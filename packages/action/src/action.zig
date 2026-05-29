@@ -3,14 +3,14 @@ const klib = @import("klib");
 
 const log = std.log.scoped(.action);
 
-const dep = @import("../dep.zig");
-const server = @import("../server.zig");
-const Event = @import("../event.zig").Event;
-const EventProperties = @import("../event.zig").Properties;
+const dep = @import("kw-core").deps;
+const server = @import("kw-core");
+const Event = @import("kw-core").event.Event;
+const EventProperties = @import("kw-core").event.Properties;
 
-const meta = @import("../utils/meta.zig");
-const shared = @import("../utils/shared.zig");
-const MPMCQueue = @import("../utils/queue.zig").StaticStrict;
+const meta = @import("kw-core").meta;
+const shared = @import("kw-core").shared;
+const MPMCQueue = @import("kw-core").queue.StaticStrict;
 
 pub const kind = .action;
 
@@ -344,5 +344,5 @@ comptime {
         .routes(&.{})
         .build();
 
-    @import("../driver.zig").AssertDriver(Drv, .action);
+    @import("kw-core").driver.AssertDriver(Drv, .action);
 }
