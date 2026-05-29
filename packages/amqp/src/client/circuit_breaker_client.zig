@@ -1,7 +1,7 @@
 const std = @import("std");
 const meta = @import("klib").meta;
 
-const schema = @import("../schema.zig");
+const schema = @import("kw-core").schema;
 
 const log = std.log.scoped(.circuit_breaker_client);
 

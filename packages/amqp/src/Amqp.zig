@@ -36,8 +36,8 @@
 
 const std = @import("std");
 
-const resolver = @import("../utils/resolver.zig");
-const InternFmtCache = @import("../utils/intern_fmt_cache.zig");
+const resolver = @import("kw-core").resolver;
+const InternFmtCache = @import("kw-core").InternFmtCache;
 
 /// The type of tokens allowed in a route string
 const TokenType = enum {

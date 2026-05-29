@@ -1,10 +1,10 @@
 const std = @import("std");
 
-const Client = @import("../../client/client.zig");
-const AmqpClient = @import("../../client/amqp_client.zig");
+const Client = @import("../client/client.zig");
+const AmqpClient = @import("../client/amqp_client.zig");
 
-const BaseConfig = @import("../../utils/config.zig").BaseConfig;
-const Pool = @import("../../utils/pool.zig").Pool;
+const BaseConfig = @import("kw-core").config.BaseConfig;
+const Pool = @import("kw-core").pool.Pool;
 
 pub const AmqpClientContext = struct {
     pub fn eql(a: Client, b: Client) bool {

@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const schema = @import("../schema.zig");
+const schema = @import("kw-core").schema;
 
 const Client = @import("client.zig");
 const ChannelOpts = Client.ChannelOpts;

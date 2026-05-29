@@ -3,7 +3,7 @@
 const std = @import("std");
 const amqp = @import("zamqp");
 
-const schema = @import("../schema.zig");
+const schema = @import("kw-core").schema;
 
 /// The client interface
 const Client = @This();

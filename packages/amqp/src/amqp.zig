@@ -1,23 +1,23 @@
 const std = @import("std");
 const klib = @import("klib");
-const kw = @import("../root.zig");
+const core = @import("kw-core");
 
-const Client = kw.Client;
-const schema = kw.schema;
-const conftype = kw.config.BaseConfig;
-const cache = kw.cache;
-const mem = kw.mem;
-const InternFmtCache = kw.InternFmtCache;
-const AmqpTemplate = @import("../template/Amqp.zig");
+pub const Client = @import("client/client.zig");
+const schema = core.schema;
+const conftype = core.config.BaseConfig;
+const cache = @import("kw-cache");
+const mem = core.mem;
+const InternFmtCache = core.InternFmtCache;
+const AmqpTemplate = @import("Amqp.zig");
 
-const meta = kw.meta;
-const dep = kw.deps;
-const shared = kw.shared;
-const server = kw.server;
-const EventProperties = kw.event.Properties;
-const EventPropertiesEx = kw.event.ExtendedProperties;
-const Event = kw.event.Event;
-const MPMCQueue = kw.queue.StaticStrict;
+const meta = core.meta;
+const dep = core.deps;
+const shared = core.shared;
+const server = core;
+const EventProperties = core.event.Properties;
+const EventPropertiesEx = core.event.ExtendedProperties;
+const Event = core.event.Event;
+const MPMCQueue = core.queue.StaticStrict;
 
 pub const kind = .amqp;
 
@@ -112,8 +112,8 @@ fn Unwrap(comptime I: type) []const type {
 
 fn EnsureProvider(comptime key: @Type(.enum_literal), comptime R: type, comptime I: type) type {
     return struct {
-        const Static = kw.cache.context.memory.Container(
-            kw.cache.context.memory.Cache(Provided(R), Unwrap(I))
+        const Static = cache.context.memory.Container(
+            cache.context.memory.Cache(Provided(R), Unwrap(I))
                 .key(key)
                 .evict(.none)
                 .residency(.{ .unlimited = {} })
@@ -1761,5 +1761,5 @@ comptime {
         .routes(&.{})
         .build();
 
-    kw.driver.AssertDriver(Drv, .amqp);
+    core.driver.AssertDriver(Drv, .amqp);
 }

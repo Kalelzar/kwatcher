@@ -4,9 +4,9 @@ const log = std.log.scoped(.amqp_client);
 const amqp = @import("zamqp");
 const uuid = @import("uuid");
 
-const schema = @import("../schema.zig");
-const config = @import("../utils/config.zig");
-const metrics = @import("../utils/metrics.zig");
+const schema = @import("kw-core").schema;
+const config = @import("kw-core").config;
+const metrics = @import("kw-core").metrics;
 
 const Client = @import("client.zig");
 

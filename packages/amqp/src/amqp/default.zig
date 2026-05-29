@@ -1,10 +1,10 @@
 const std = @import("std");
 
-const dep = @import("../../dep.zig");
-const DriverRegistry = @import("../../driver.zig").Drivers;
-const Client = @import("../../client/client.zig");
-const Resolver = @import("../../utils/resolver.zig").Resolver;
-const InternFmtCache = @import("../../utils/intern_fmt_cache.zig");
+const dep = @import("kw-core").deps;
+const DriverRegistry = @import("kw-core").driver.Drivers;
+const Client = @import("../client/client.zig");
+const Resolver = @import("kw-core").resolver.Resolver;
+const InternFmtCache = @import("kw-core").InternFmtCache;
 
 const Pool = @import("pool.zig").ClientPool;
 
