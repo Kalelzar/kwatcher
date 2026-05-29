@@ -3,16 +3,18 @@ const klib = @import("klib");
 
 const log = std.log.scoped(.cron);
 
-const dep = @import("../dep.zig");
-const server = @import("../server.zig");
-const Event = @import("../event.zig").Event;
+const core = @import("kw-core");
 
-const CronTemplate = @import("../template/Cron.zig");
+const dep = core.deps;
+const server = core;
+const Event = core.event.Event;
 
-const shared = @import("../utils/shared.zig");
-const meta = @import("../utils/meta.zig");
+const CronTemplate = @import("Cron.zig");
 
-const MPMCQueue = @import("../utils/queue.zig").StaticStrict;
+const shared = core.shared;
+const meta = core.meta;
+
+const MPMCQueue = core.queue.StaticStrict;
 
 pub const kind = .cron;
 
@@ -705,5 +707,5 @@ comptime {
         .routes(&.{})
         .build();
 
-    @import("../driver.zig").AssertDriver(Drv, .cron);
+    core.driver.AssertDriver(Drv, .cron);
 }
