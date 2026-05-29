@@ -1,5 +1,5 @@
 const std = @import("std");
-const schema = @import("../../schema.zig");
+const schema = @import("kw-core").schema;
 const klib = @import("klib");
 
 pub const ClientData = struct {

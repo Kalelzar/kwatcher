@@ -1,5 +1,5 @@
 const ClientRegistry = @This();
-const schema = @import("../../schema.zig");
+const schema = @import("kw-core").schema;
 const RegistrationState = @import("schema.zig").RegistrationState;
 
 state: RegistrationState = .unregistered,

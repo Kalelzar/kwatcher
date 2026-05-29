@@ -3,12 +3,12 @@ const ProtocolConfig = @import("config.zig");
 const Registry = @import("registry.zig");
 const Scheduler = @import("client_registration.zig").Scheduler;
 
-const Drivers = @import("../../driver.zig").Drivers;
+const Drivers = @import("kw-core").driver.Drivers;
 
-const resolver = @import("../../utils/resolver.zig");
-const DepCtx = @import("../../dep.zig").DepCtx;
+const resolver = @import("kw-core").resolver;
+const DepCtx = @import("kw-core").deps.DepCtx;
 
-const amqp = @import("../../v2/amqp.zig");
+const amqp = @import("kw-amqp");
 
 pub fn Static(comptime Context: type, comptime Config: type) type {
     const path = "protocols.client_registration";

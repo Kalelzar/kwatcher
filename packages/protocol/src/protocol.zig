@@ -1,5 +1,5 @@
 const std = @import("std");
-const Drivers = @import("../driver.zig").Drivers;
+const Drivers = @import("kw-core").driver.Drivers;
 
 pub const client_registration = @import("client-registration/client_registration.zig");
 

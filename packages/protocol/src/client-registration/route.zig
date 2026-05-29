@@ -1,14 +1,14 @@
 const std = @import("std");
 const log = std.log.scoped(.client);
-const metrics = @import("../../utils/metrics.zig");
-const dep = @import("../../dep.zig");
+const metrics = @import("kw-core").metrics;
+const dep = @import("kw-core").deps;
 
 const Config = @import("config.zig");
-const InternFmtCache = @import("../../utils/intern_fmt_cache.zig");
+const InternFmtCache = @import("kw-core").InternFmtCache;
 
-const Client = @import("../../client/client.zig");
+const Client = @import("kw-amqp").Client;
 
-const base_schema = @import("../../schema.zig");
+const base_schema = @import("kw-core").schema;
 
 const schema = @import("schema.zig");
 const ClientRegistry = @import("registry.zig");

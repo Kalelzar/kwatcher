@@ -5,8 +5,8 @@ pub const registry = @import("registry.zig");
 pub const deps = @import("deps.zig");
 pub const Config = @import("config.zig");
 
-const amqp = @import("../../v2/amqp.zig");
-const cron = @import("../../v2/cron.zig");
+const amqp = @import("kw-amqp");
+const cron = @import("kw-cron");
 
 /// Minimal context with just the fields our route templates reference.
 /// The consume route `client.ack.{client.id}` resolves `client.id` against
