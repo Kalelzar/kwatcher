@@ -1,7 +1,7 @@
 const std = @import("std");
 const klib = @import("klib");
 const cache = @import("cache.zig");
-const dep = @import("../dep.zig");
+const dep = @import("kw-core").deps;
 
 pub fn SetBuilder(
     comptime Data: type,

@@ -1,6 +1,6 @@
 const klib = @import("klib");
 const std = @import("std");
-const metrics = @import("../utils/metrics.zig");
+const metrics = @import("kw-core").metrics;
 const cache = @import("cache.zig");
 
 fn Node(comptime Data: type) type {

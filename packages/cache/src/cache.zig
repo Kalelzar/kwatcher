@@ -1,6 +1,6 @@
 const std = @import("std");
-const dep = @import("../dep.zig");
-const metrics = @import("../utils/metrics.zig");
+const dep = @import("kw-core").deps;
+const metrics = @import("kw-core").metrics;
 const build_config = @import("build_config");
 
 pub const SetBuilder = @import("set_builder.zig").SetBuilder;

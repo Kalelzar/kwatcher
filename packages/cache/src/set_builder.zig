@@ -1,5 +1,5 @@
 const std = @import("std");
-const dep = @import("../dep.zig");
+const dep = @import("kw-core").deps;
 const cache = @import("cache.zig");
 
 pub const EvictionStrategy = enum {

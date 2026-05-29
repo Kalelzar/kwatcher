@@ -1,5 +1,5 @@
 const std = @import("std");
-const dep = @import("../dep.zig");
+const dep = @import("kw-core").deps;
 
 /// A hot/cold cache that will either retrieve from cache or retrieve the element from the cold path
 /// and automatically cache it.
