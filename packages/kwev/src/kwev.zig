@@ -3,7 +3,8 @@ pub const Writer = @import("writer.zig").Writer;
 pub const Reader = @import("reader.zig").Reader;
 pub const MappedFile = @import("mapped_file.zig").MappedFile;
 pub const structures = @import("structure.zig");
-const drivers = @import("../driver.zig");
+pub const recorder = @import("recorder.zig");
+const drivers = @import("kw-core").driver;
 
 pub const KWEV = struct {
     file: MappedFile,
