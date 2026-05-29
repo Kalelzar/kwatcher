@@ -20,7 +20,7 @@
 //! ```
 
 const std = @import("std");
-const Resolver = @import("../utils/resolver.zig").Resolver;
+const Resolver = @import("kw-core").resolver.Resolver;
 
 pub const Lexer = struct {
     const Kind = enum {

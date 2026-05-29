@@ -1,12 +1,12 @@
 pub const std = @import("std");
 pub const klib = @import("klib");
-pub const dep = @import("../dep.zig");
-pub const response = @import("../v2/http/response.zig");
-pub const http = @import("../template/Http.zig");
-pub const driver = @import("../v2/http.zig");
-pub const mem = @import("../mem/mem.zig");
+pub const dep = @import("kw-core").deps;
+pub const response = @import("../http/response.zig");
+pub const http = @import("../Http.zig");
+pub const driver = @import("../http.zig");
+pub const mem = @import("kw-core").mem;
 
-const EventPropertiesEx = @import("../event.zig").ExtendedProperties;
+const EventPropertiesEx = @import("kw-core").event.ExtendedProperties;
 const Statuses = packed struct(u9) {
     get: u1 = 0,
     head: u1 = 0,

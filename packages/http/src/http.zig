@@ -2,23 +2,23 @@ const std = @import("std");
 const klib = @import("klib");
 const httpz = @import("httpz");
 
-const kw = @import("../root.zig");
+const core = @import("kw-core");
 
-const schema = kw.schema;
-const cache = kw.cache;
-const mem = kw.mem;
-const InternFmtCache = kw.InternFmtCache;
-const HttpTemplate = @import("../template/Http.zig");
+const schema = core.schema;
+const cache = @import("kw-cache");
+const mem = core.mem;
+const InternFmtCache = core.InternFmtCache;
+const HttpTemplate = @import("Http.zig");
 
-const meta = kw.meta;
-const dep = kw.deps;
-const shared = kw.shared;
-const server = kw.server;
-const EventProperties = kw.event.Properties;
-const EventPropertiesEx = kw.event.ExtendedProperties;
-const Event = kw.event.Event;
-const MPMCQueue = kw.queue.StaticStrict;
-const Resolver = kw.resolver.Resolver;
+const meta = core.meta;
+const dep = core.deps;
+const shared = core.shared;
+const server = core;
+const EventProperties = core.event.Properties;
+const EventPropertiesEx = core.event.ExtendedProperties;
+const Event = core.event.Event;
+const MPMCQueue = core.queue.StaticStrict;
+const Resolver = core.resolver.Resolver;
 const Router = @import("http/router.zig");
 
 pub const kind = .http;
@@ -29,6 +29,11 @@ pub const DefaultErrorHandler = @import("http/default_error_handler.zig").Defaul
 
 // TODO: pub const default = @import("amqp/default.zig").default;
 // TODO: pub const defaultFor = @import("amqp/default.zig").defaultFor;
+
+pub const middleware = struct {
+    pub const cors = @import("middleware/cors.zig").WithCors;
+    pub const Cors = @import("middleware/cors.zig");
+};
 
 pub const Driver = shared.DriverBuilder(DriverBuilder, true);
 
@@ -703,7 +708,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         // FIXME: Context should only be required if we have route parameters
                         pub const Dependencies = __Dependencies ++ .{
-                            kw.mem.ScopedAllocator,
+                            core.mem.ScopedAllocator,
                             std.mem.Allocator,
                             *Context, //FIXME: This should not be a pointer
                         };
@@ -833,5 +838,5 @@ comptime {
         .routes(&.{})
         .build();
 
-    kw.driver.AssertDriver(Drv, .http);
+    core.driver.AssertDriver(Drv, .http);
 }

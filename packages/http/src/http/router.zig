@@ -1,5 +1,5 @@
 const std = @import("std");
-const http = @import("../../template/Http.zig");
+const http = @import("../Http.zig");
 
 const Route = http.RouteGen.Route;
 

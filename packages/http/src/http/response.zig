@@ -1,5 +1,6 @@
 const std = @import("std");
-const kw = @import("../../root.zig");
+const http = @import("../http.zig");
+const core = @import("kw-core");
 
 pub const ProblemDetails = struct {
     type: anyerror,
@@ -38,7 +39,7 @@ pub fn Json(
         const statuses = StatusEnum;
         value: ApiResult(Result, ProblemDetails, expected_statuses),
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *kw.http.Response) !void {
+        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
             res.content_type = .JSON;
             res.status = @intFromEnum(std.meta.activeTag(self.value));
             // NOTE: We might want to set content_type to application/problem+json for 400+ codes
@@ -59,7 +60,7 @@ pub fn Json(
                     return toStatus(a) == toStatus(b);
                 }
             };
-            const stats = kw.shared.SetUnionEql(@TypeOf(expected_statuses[0]), expected_statuses, new_statuses, Eql);
+            const stats = core.shared.SetUnionEql(@TypeOf(expected_statuses[0]), expected_statuses, new_statuses, Eql);
             return Json(Result, stats);
         }
     };
@@ -161,16 +162,16 @@ pub fn FullRequest(comptime Body: ?type, comptime Query: ?type) type {
     comptime var fields: []const S = &.{};
     fields = fields ++ .{S{
         .name = "request",
-        .type = *kw.http.Request,
+        .type = *http.Request,
         .is_comptime = false,
-        .alignment = @alignOf(*kw.http.Request),
+        .alignment = @alignOf(*http.Request),
         .default_value_ptr = null,
     }};
     fields = fields ++ .{S{
         .name = "response",
-        .type = *kw.http.Response,
+        .type = *http.Response,
         .is_comptime = false,
-        .alignment = @alignOf(*kw.http.Response),
+        .alignment = @alignOf(*http.Response),
         .default_value_ptr = null,
     }};
     if (Body) |B| {
