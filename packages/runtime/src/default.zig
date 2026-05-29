@@ -1,8 +1,9 @@
 const std = @import("std");
-const mem = @import("mem/mem.zig");
-const schema = @import("schema.zig");
-const Resolver = @import("utils/resolver.zig").Resolver;
-const dep = @import("dep.zig");
+const core = @import("kw-core");
+const mem = core.mem;
+const schema = core.schema;
+const Resolver = core.resolver.Resolver;
+const dep = core.deps;
 
 pub fn Static(comptime Config: type, comptime clinfo: schema.Client.V1) type {
     return struct {

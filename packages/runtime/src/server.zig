@@ -4,45 +4,23 @@ const klib = @import("klib");
 
 const log = std.log.scoped(.server);
 
-const Drivers = @import("driver.zig").Drivers;
-const Event = @import("event.zig").Event;
-const Props = @import("event.zig").Properties;
-const ExProps = @import("event.zig").ExtendedProperties;
-const dep = @import("dep.zig");
+const core = @import("kw-core");
+const Drivers = core.driver.Drivers;
+const Event = core.event.Event;
+const Props = core.event.Properties;
+const ExProps = core.event.ExtendedProperties;
+const dep = core.deps;
 
-const shared = @import("utils/shared.zig");
-const arc = @import("utils/arc.zig");
-const MCMPQueue = @import("utils/queue.zig").StaticStrict;
+const shared = core.shared;
+const arc = core.arc;
+const MCMPQueue = core.queue.StaticStrict;
 
-const kwev = @import("kwev/kwev.zig");
-const recorder = @import("kwev/recorder.zig");
+const kwev = @import("kw-kwev");
+const recorder = kwev.recorder;
 
-const ScopedAllocator = @import("mem/mem.zig").ScopedAllocator;
+const ScopedAllocator = core.mem.ScopedAllocator;
 
 pub const Root = @This();
-
-pub fn genAccepts(comptime ET: type, comptime T: type) *const fn (ET) bool {
-    const H = struct {
-        pub fn accepts(e: ET) bool {
-            const v = @intFromEnum(e);
-
-            const bounds = comptime blk: {
-                var min: u12 = std.math.maxInt(u12);
-                var max: u12 = std.math.minInt(u12);
-                for (@typeInfo(T).@"enum".fields) |f| {
-                    if (min > f.value) min = f.value;
-                    if (max < f.value) max = f.value;
-                }
-
-                break :blk .{ .min = min, .max = max - 1 };
-            };
-
-            return v >= bounds.min and v <= bounds.max;
-        }
-    };
-
-    return &H.accepts;
-}
 
 const PropCtx = struct {
     props: Props,

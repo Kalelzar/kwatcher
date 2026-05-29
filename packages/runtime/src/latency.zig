@@ -1,7 +1,7 @@
 pub const std = @import("std");
 pub const klib = @import("klib");
-pub const dep = @import("../dep.zig");
-const EventPropertiesEx = @import("../event.zig").ExtendedProperties;
+pub const dep = @import("kw-core").deps;
+const EventPropertiesEx = @import("kw-core").event.ExtendedProperties;
 
 pub fn WithLatency(comptime routes: []const type) []type {
     if (comptime routes.len == 0) return routes;
