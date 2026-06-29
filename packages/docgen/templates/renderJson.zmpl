@@ -1,0 +1,1 @@
+@partial viewJson(body: $.body)
