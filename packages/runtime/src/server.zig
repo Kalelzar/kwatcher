@@ -123,7 +123,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                     E,
                     std.mem.Alignment.@"16",
                     size,
-                ), try alloc.alloc(u1, size)),
+                ), try alloc.alloc(MCMPQueue(E).Occupancy, size)),
                 .deps = context.become(Deps),
                 .consumers = consumers,
             };
