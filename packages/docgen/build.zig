@@ -133,8 +133,22 @@ pub fn build(b: *std.Build) !void {
     });
 
     // Steps:
+    //
+    // The exe and the orchestrator tests import the build-time-injected
+    // `entrypoint` / `kw-gen--modules`, which only exist once a consumer's
+    // `build_docgen.wire` has run — standalone (this repo's CI), they cannot
+    // compile BY DESIGN. wire instantiates this package with `.all = true`,
+    // so gating them on -Dall keeps full consumer coverage while a plain
+    // `zig build check`/`test` covers the standalone-compilable surface.
     const check = b.step("check", "Build without generating artifacts.");
-    check.dependOn(&exe.step);
+    check.dependOn(&docschema_tests.step);
+    check.dependOn(&docexample_tests.step);
+    if (build_all) {
+        check.dependOn(&exe.step);
+        // Compile-only here; the runs stay off the codegen critical path
+        // (see the note on `test` below).
+        check.dependOn(&tests.step);
+    }
 
     // The exe deliberately does NOT depend on the test runs: the orchestrator
     // tests compile the consumer's whole app graph (they import `entrypoint`),
@@ -142,7 +156,7 @@ pub fn build(b: *std.Build) !void {
     // of the codegen chain. Consumers reach this `test` step through
     // `build_docgen.wire`'s Result and run it in parallel instead.
     const test_step = b.step("test", "Run the unit tests.");
-    test_step.dependOn(&run_tests.step);
+    if (build_all) test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_docschema_tests.step);
     test_step.dependOn(&run_docexample_tests.step);
 
