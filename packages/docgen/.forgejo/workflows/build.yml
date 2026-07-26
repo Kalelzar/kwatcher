@@ -24,5 +24,7 @@ jobs:
           git submodule update --init --recursive --jobs 8 --depth 1
       - name: Get Zig
         uses: https://github.com/mlugg/setup-zig@v2
+      - name: Check
+        run: zig build check --summary all
       - name: Test
         run: zig build test --summary all
