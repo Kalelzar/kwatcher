@@ -80,6 +80,25 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_tests.step);
     lib.step.dependOn(&run_tests.step);
 
+    // ThreadSanitizer over the std-only lock-free primitives. Not part of
+    // `test`: TSan is glibc-flavored (no musl/alpine CI), and zig's bundled
+    // libtsan fails against some native header sets — hence the pinned
+    // -gnu target. Run locally: `zig build test-tsan`. TSan is a dynamic
+    // detector: it only flags an unsynchronized pair it actually observes,
+    // so treat a clean run as absence of evidence, not proof — the arm CI
+    // stress runs remain the authority for weak-memory bugs.
+    const tsan_target = b.resolveTargetQuery(.{ .os_tag = .linux, .abi = .gnu });
+    const tsan_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/queue.zig"),
+        .target = tsan_target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    const tsan_tests = b.addTest(.{ .root_module = tsan_mod });
+    const run_tsan_tests = b.addRunArtifact(tsan_tests);
+    const tsan_step = b.step("test-tsan", "Run concurrency tests under ThreadSanitizer (glibc hosts).");
+    tsan_step.dependOn(&run_tsan_tests.step);
+
     // - fmt
     const fmt_step = b.step("fmt", "Check formatting");
     fmt_step.dependOn(&fmt.step);
