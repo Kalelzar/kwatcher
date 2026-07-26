@@ -78,7 +78,10 @@ pub fn build(b: *std.Build) !void {
     // sections it can't process), and the backend is Debug-quality — release
     // builds want LLVM's optimizer. The old LLVM pin (u128 queue atomics,
     // ziglang/zig#24181) is dead since kw-core's queue header went u64.
-    const no_llvm = target.result.abi == .musl and optimize == .Debug;
+    // x86_64-only: the self-hosted aarch64 backend is immature and crashes
+    // outright on real code (observed on the arm CI runners) — arm always
+    // takes LLVM.
+    const no_llvm = target.result.cpu.arch == .x86_64 and target.result.abi == .musl and optimize == .Debug;
 
     const tests = b.addTest(.{
         .root_module = kw_docgen,
