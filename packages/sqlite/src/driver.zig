@@ -1188,7 +1188,7 @@ test "call pushes onto the bound queue" {
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
-    var occ = [_]u1{0} ** 4;
+    var occ: [4]MPMCQueue(TestEvent).Occupancy = undefined;
     var q = MPMCQueue(TestEvent).init(&buf, &occ);
     h.bind(&q);
 
