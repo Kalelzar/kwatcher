@@ -39,21 +39,34 @@ pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
         free: std.Thread.Semaphore,
         buffer: []T,
         header: Header align(@sizeOf(Header)), // head Half | len Half
-        occupancy: []u1,
+        /// Per-slot sequence numbers (Vyukov-style), NOT a boolean bitmap: a
+        /// slot is writable for logical position P when its sequence equals
+        /// P, and readable when it equals P+1. Encoding the lap into the
+        /// value is load-bearing — with a 1-bit flag, a consumer whose
+        /// sibling's occupancy-clear store is still in flight can observe
+        /// the PREVIOUS lap's "full" bit at a current header, read the
+        /// stale value and commit its CAS, duplicating one element and
+        /// orphaning the fresh write a lap behind (observed on aarch64,
+        /// where stores linger; x86's store buffer makes the window tiny
+        /// but it exists there too).
+        occupancy: []Half,
         mask: usize,
 
         const Self = @This();
+
+        /// The element type of the occupancy buffer expected by `init`.
+        pub const Occupancy = Half;
 
         /// Initialize a new queue backed by a buffer.
         ///
         /// `buffer.len` must be a power of two no larger than half the
         /// `Half` range (the len half must hold buffer.len inclusive, and
         /// the head half's wrap must stay divisible by buffer.len).
-        pub fn init(buffer: []T, occupancy_buffer: []u1) Self {
+        pub fn init(buffer: []T, occupancy_buffer: []Half) Self {
             std.debug.assert(buffer.len == occupancy_buffer.len);
             std.debug.assert(std.math.isPowerOfTwo(buffer.len));
             std.debug.assert(buffer.len <= std.math.maxInt(Half) / 2 + 1);
-            @memset(occupancy_buffer, 0);
+            for (occupancy_buffer, 0..) |*seq, i| seq.* = @intCast(i);
             return .{
                 .header = 0,
                 .buffer = buffer,
@@ -82,18 +95,21 @@ pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
 
         fn pushOne(self: *Self, data: T) usize {
             const old = @atomicRmw(Header, &self.header, .Add, 1, .acq_rel);
-            const len: Header = old & half_mask;
-            const head: Header = old >> half_bits;
-            const index: usize = @intCast((head + len) & @as(Header, @intCast(self.mask)));
-            while (true) {
-                if (@atomicLoad(u1, &self.occupancy[index], .acquire) == 1) {
-                    std.atomic.spinLoopHint();
-                    continue;
-                }
-                self.buffer[index] = data;
-                @atomicStore(u1, &self.occupancy[index], 1, .release);
-                return index;
+            const len: Half = @truncate(old & half_mask);
+            const head: Half = @truncate(old >> half_bits);
+            // The logical position claimed by this push; fixed at
+            // reservation, mod-2^half like the head counter.
+            const pos: Half = head +% len;
+            const index: usize = @intCast(pos & @as(Half, @intCast(self.mask)));
+            // Wait until the previous lap's consumer has advanced the slot
+            // sequence to exactly our position — "some lap's empty" is not
+            // enough, ours specifically.
+            while (@atomicLoad(Half, &self.occupancy[index], .acquire) != pos) {
+                std.atomic.spinLoopHint();
             }
+            self.buffer[index] = data;
+            @atomicStore(Half, &self.occupancy[index], pos +% 1, .release);
+            return index;
         }
 
         pub fn pop(self: *Self) T {
@@ -111,18 +127,24 @@ pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
         }
 
         fn popOne(self: *Self) T {
+            const cap: Half = @intCast(self.buffer.len);
             while (true) {
                 // Re-read the header EVERY iteration, including on the
-                // occupancy spin: a sibling consumer may pop the slot we
-                // snapshotted and clear its occupancy bit — with a stale
-                // head we would spin on that empty slot until the ring
-                // wraps a full lap (a 100%-CPU livelock under sparse
-                // traffic, holding an unserved token).
+                // sequence spin: a sibling consumer may pop the slot we
+                // snapshotted — with a stale head we would spin on that
+                // slot until the ring wraps a full lap (a 100%-CPU
+                // livelock under sparse traffic, holding an unserved
+                // token).
                 const old = @atomicLoad(Header, &self.header, .acquire);
                 const len: Header = old & half_mask;
                 const head: Header = old >> half_bits;
-                const index: usize = @intCast(head & @as(Header, @intCast(self.mask)));
-                if (@atomicLoad(u1, &self.occupancy[index], .acquire) == 0) {
+                const pos: Half = @truncate(head);
+                const index: usize = @intCast(pos & @as(Half, @intCast(self.mask)));
+                // Readable only when the sequence is exactly pos+1: the
+                // producer FOR THIS LAP has published. A leftover "full"
+                // from the previous lap compares unequal and keeps us
+                // spinning instead of handing us a stale value.
+                if (@atomicLoad(Half, &self.occupancy[index], .acquire) != pos +% 1) {
                     std.atomic.spinLoopHint();
                     continue;
                 }
@@ -134,7 +156,9 @@ pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
                     std.atomic.spinLoopHint();
                     continue;
                 }
-                @atomicStore(u1, &self.occupancy[index], 0, .release);
+                // Mark the slot empty FOR THE NEXT LAP: its producer claims
+                // logical position pos+cap.
+                @atomicStore(Half, &self.occupancy[index], pos +% cap, .release);
                 return slot;
             }
         }
@@ -180,7 +204,7 @@ test "concurrent consumers do not livelock on a shared head slot" {
     const n_consumers = 2;
 
     var buf: [4]u64 = undefined;
-    var occ = [_]u1{0} ** 4;
+    var occ: [4]Q.Occupancy = undefined;
     var q = Q.init(&buf, &occ);
 
     const Ctx = struct {

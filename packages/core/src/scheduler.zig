@@ -246,13 +246,13 @@ const TestEV = union(enum) { internal: event.BaseValues };
 const TestYield = Internal.Yield(event.Base, TestEV);
 const TestE = event.Event(event.Base, TestEV);
 
-fn testQueue(buffer: []TestE, occupancy: []u1) MPMCQueue(TestE) {
+fn testQueue(buffer: []TestE, occupancy: []MPMCQueue(TestE).Occupancy) MPMCQueue(TestE) {
     return MPMCQueue(TestE).init(buffer, occupancy);
 }
 
 test "enqueue pushes a prebuilt event as-is" {
     var buf: [2]TestE = undefined;
-    var occ: [2]u1 = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
     var yield = TestYield.init();
     yield.bind(&q);
@@ -267,7 +267,7 @@ test "enqueue pushes a prebuilt event as-is" {
 
 test "enqueue on a full queue returns WouldBlock" {
     var buf: [2]TestE = undefined;
-    var occ: [2]u1 = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
     var yield = TestYield.init();
     yield.bind(&q);
@@ -280,7 +280,7 @@ test "enqueue on a full queue returns WouldBlock" {
 
 test "enqueueIndirect consumes the pointer and pushes a copy" {
     var buf: [2]TestE = undefined;
-    var occ: [2]u1 = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
     var yield = TestYield.init();
     yield.bind(&q);
@@ -298,7 +298,7 @@ test "enqueueIndirect consumes the pointer and pushes a copy" {
 
 test "enqueueIndirect on a full queue drops the event but still frees" {
     var buf: [2]TestE = undefined;
-    var occ: [2]u1 = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
     var yield = TestYield.init();
     yield.bind(&q);
@@ -318,7 +318,7 @@ test "enqueueIndirect on a full queue drops the event but still frees" {
 
 test "shim enqueueIndirect routes through the bridge" {
     var buf: [2]TestE = undefined;
-    var occ: [2]u1 = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
     var yield = TestYield.init();
     yield.bind(&q);
