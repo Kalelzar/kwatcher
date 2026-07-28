@@ -33,6 +33,32 @@ pub const Db = struct {
         // FKs are a per-connection opt-in in sqlite; without this the
         // REFERENCES clauses we generate are decorative.
         try conn.execNoArgs("PRAGMA foreign_keys = ON");
+
+        // The default rollback journal costs three fsyncs plus a journal
+        // create/unlink per commit, and on ext4 every one of those drags an
+        // fs-wide jbd2 log commit that stalls unrelated threads. WAL turns a
+        // commit into an append. Stored in the DB header, so this is a no-op
+        // once the file has been converted.
+        try conn.execNoArgs("PRAGMA journal_mode = WAL");
+        // Only meaningful under WAL, and only safe there: a torn WAL tail is
+        // discarded on recovery, so a power cut can lose recent commits but
+        // cannot corrupt the file. Unlike journal_mode this is per-connection
+        // and resets to FULL on every open, so it has to live here.
+        try conn.execNoArgs("PRAGMA synchronous = NORMAL");
+
+        // WAL silently falls back (network fs, no shm, read-only dir) and
+        // reports the mode it actually got; failing loudly beats quietly
+        // paying for the rollback journal we thought we'd turned off.
+        // ":memory:" and temp databases legitimately report "memory" — they
+        // have no journal to speak of — so those are not a fallback.
+        if (try conn.row("PRAGMA journal_mode", .{})) |r| {
+            defer r.deinit();
+            const mode = r.text(0);
+            const ok = std.ascii.eqlIgnoreCase(mode, "wal") or
+                std.ascii.eqlIgnoreCase(mode, "memory");
+            if (!ok) return error.WalUnavailable;
+        } else return error.WalUnavailable;
+
         return .{ .conn = conn };
     }
 
