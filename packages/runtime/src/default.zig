@@ -90,8 +90,11 @@ pub fn default(
     .Static(category, *Static(@TypeOf(conf), clinfo))
     .Scoped(category, Scoped) {
     const H = struct {
-        var buf: [64 * 1024]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        // The pool carves blocks sized off std.heap.page_size_max, which is a
+        // comptime worst-case bound (64 KiB on aarch64 vs 4 KiB on x86_64). A
+        // fixed buffer sized for one target can't satisfy even a single block on
+        // the other, so back the pool with an arena that grows on demand instead.
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         var fixme_move_elsewhere_cache: ?Static(@TypeOf(conf), clinfo) = null;
     };
 
@@ -99,7 +102,7 @@ pub fn default(
         H.fixme_move_elsewhere_cache = .init(
             allocator,
             conf,
-            H.fba.allocator(),
+            H.arena.allocator(),
         );
     }
 
