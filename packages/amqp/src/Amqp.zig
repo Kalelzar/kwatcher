@@ -20,12 +20,14 @@
 //! A route string is defined as follows:
 //! ```ebnf
 //! RouteString    ::= MethodDeclaration
-//! MethodDeclaration ::= PublishDeclaration | ConsumeDeclaration | ReplyDeclaration | ProvideDeclaration
+//! MethodDeclaration ::= PublishDeclaration | ConsumeDeclaration | ReplyDeclaration | ProvideDeclaration | UnroutedDeclaration | RejectedDeclaration
 //!
 //! PublishDeclaration ::= "publish" [ Modifier ] ":" EventName " " ExchangeName "/" RoutingKey
 //! ConsumeDeclaration ::= "consume" [ Modifier ] ":" EventName " " ExchangeName "/" BindingKey [ "/" QueueName ]
 //! ReplyDeclaration   ::= "reply" [ Modifier ] ":" EventName " " ExchangeName "/" BindingKey [ "/" QueueName ]
 //! ProvideDeclaration ::= "provide" [ Modifier ] ":" EventName " " ExchangeName "/" BindingKey [ "/" QueueName ]
+//! UnroutedDeclaration ::= "unrouted" ":" EventName
+//! RejectedDeclaration ::= "rejected" ":" EventName
 //!
 //! EventName      ::= Identifier
 //!
@@ -455,7 +457,7 @@ pub const ProvideExpr = struct {
     }
 };
 
-/// An expression that represents a 'reply' route.
+/// The aggregate of expressions
 const ExprType = enum {
     reply,
     publish,
@@ -465,7 +467,7 @@ const ExprType = enum {
     unrouted,
 };
 
-/// The
+/// An expression that represents a 'reply' route.
 pub const ReplyExpr = struct {
     /// The method of the expression -> always 'reply'.
     method: ExprType = .reply,

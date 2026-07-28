@@ -48,7 +48,6 @@ pub const BindOpts = struct {
 };
 
 /// Represents a consumed message.
-/// TODO: Reduce dependance on amqp implementation details.
 pub const Response = union(enum) {
     incoming: MessageResponse,
     returned: ReturnedMessage,
@@ -84,6 +83,7 @@ pub const Properties = struct {
     }
 };
 
+/// A live message
 pub const MessageResponse = struct {
     /// The key that was used to route the message
     routing_key: []const u8,
@@ -98,7 +98,6 @@ pub const MessageResponse = struct {
     /// The received message
     message: struct {
         /// Any additional properties attached to the message
-        /// TODO: Abstract away amqp internals.
         basic_properties: Properties,
         /// The raw string body of the message.
         body: []const u8,
@@ -117,6 +116,7 @@ pub const MessageResponse = struct {
     }
 };
 
+/// A returned message that couldn't be routed
 pub const ReturnedMessage = struct {
     /// The key that was used to route the message
     routing_key: []const u8,
@@ -124,7 +124,6 @@ pub const ReturnedMessage = struct {
     exchange: []const u8,
     message: struct {
         /// Any additional properties attached to the message
-        /// TODO: Abstract away amqp internals.
         basic_properties: Properties,
         /// The raw string body of the message.
         body: []const u8,
@@ -215,7 +214,8 @@ pub fn id(self: Client) []const u8 {
 }
 
 /// Attempt to connect to the configured broker with the client.
-/// Will fail on a client that is already connected.
+/// Whether reconnecting while already connected is an error
+/// is decided by the backend.
 pub fn connect(self: Client) !void {
     return self.vtable.connect(self.ptr);
 }

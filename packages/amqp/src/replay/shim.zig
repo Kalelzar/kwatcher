@@ -17,11 +17,7 @@
 const std = @import("std");
 const dep = @import("kw-core").deps;
 
-/// Type-erased handle for queueing an amqp replay pass. Framework code
-/// (e.g. exported cron routes) can require this without naming the
-/// app-assembled scheduler type. Deliberately separate from
-/// `AmqpSchedulerShim`: replay is independent of the publish routes that
-/// shim is parameterized over.
+/// Type-erased handle for queueing an amqp replay pass.
 pub const ReplayShim = struct {
     pub const ReplayExtra = struct { inj: ?*dep.DepCtx = null };
 
@@ -50,9 +46,7 @@ pub fn ReplayBridge(comptime RealScheduler: type) type {
 }
 
 /// DI factory wrapper that lazily creates a `ReplayBridge` on first
-/// request. The factory method depends on `RealScheduler`, which the DI
-/// system resolves from the `SchedulerCtx.schedulerFac` registered by the
-/// Server in `bind()`.
+/// request.
 pub fn ReplayShimCtx(comptime RealScheduler: type) type {
     const BridgeType = ReplayBridge(RealScheduler);
     return struct {
@@ -67,8 +61,6 @@ pub fn ReplayShimCtx(comptime RealScheduler: type) type {
     };
 }
 
-// Ref all decls — the bridge/ctx generics are instantiated concretely by
-// `defaultFor` against the app-assembled scheduler.
 comptime {
     std.testing.refAllDecls(@This());
 }

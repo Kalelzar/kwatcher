@@ -73,9 +73,6 @@ pub const ReplayManager = struct {
         var oldest_timestamp: ?i64 = null;
         while (try it.next()) |entry| {
             if (entry.kind != .file) continue;
-            // Also intentionally skips `.rcd.part` (still being written),
-            // `.rcd.checkpoint` sidecars, `.rcd.lock` claims, and
-            // `.rcd.bad` quarantined files.
             if (!std.mem.endsWith(u8, entry.name, ".rcd")) continue;
             if (skip.contains(entry.name)) continue;
 
@@ -114,10 +111,7 @@ pub const ReplayManager = struct {
     const lock_stale_ns: i128 = 5 * std.time.ns_per_min;
 
     /// Try to claim one recording via an atomically-created `<name>.lock`
-    /// sentinel — `O_CREAT|O_EXCL` is respected on every platform and
-    /// filesystem, unlike advisory flock-style locks. Returns null when
-    /// another replayer holds a live claim on this file; concurrent
-    /// replayers cooperate by claiming different files.
+    /// sentinel. Returns null when another replayer holds a live claim on this file.
     fn claimRecording(self: *ReplayManager, lock_path: []const u8) !?std.fs.File {
         var attempt: u2 = 0;
         while (attempt < 2) : (attempt += 1) {
@@ -158,8 +152,6 @@ pub const ReplayManager = struct {
 
     pub fn replay(self: *ReplayManager) !void {
         log.debug("Replaying from '{s}'", .{self.replay_dir_path});
-        // Recordings claimed by other replayers this pass; skipped rather
-        // than retried so the pass always makes progress.
         var skip: std.StringHashMapUnmanaged(void) = .{};
         defer {
             var it = skip.keyIterator();
@@ -189,12 +181,21 @@ pub const ReplayManager = struct {
             const start_time = std.time.microTimestamp();
 
             var player = try Player.init(self.allocator, self.client, path);
-            defer player.deinit();
+            // Both exits below (quarantine renames the recording, success
+            // deletes it) act on a file this player still holds open, so they
+            // close it first and clear the flag. POSIX tolerates renaming and
+            // unlinking an open file; Windows only does so under NT POSIX
+            // semantics, which std compiles out entirely below its
+            // `win10_rs5` minimum — closing first makes the ordering
+            // platform-independent instead of relying on that.
+            var player_open = true;
+            defer if (player_open) player.deinit();
             const prog = try std.mem.concat(self.allocator, u8, &.{ recording, ".checkpoint" });
             defer self.allocator.free(prog);
             const resumepoint = self.getResumePoint(prog) catch |e| switch (e) {
                 // A corrupt checkpoint shouldn't doom the recording:
                 // drop it and replay from the top.
+                // We are promising "at least once" delivery.
                 error.InvalidCheckpoint => blk: {
                     log.warn("Corrupt checkpoint for '{s}'; replaying from the start.", .{recording});
                     self.replay_dir.deleteFile(prog) catch {};
@@ -224,6 +225,8 @@ pub const ReplayManager = struct {
                 => {
                     log.warn("Recording '{s}' is corrupt: {t}", .{ recording, e });
                     metrics.replayFailure() catch {};
+                    player.deinit();
+                    player_open = false;
                     try self.quarantine(recording, prog);
                     continue;
                 },
@@ -240,9 +243,10 @@ pub const ReplayManager = struct {
             metrics.recordingReplayed() catch {};
 
             log.info("Replay successful. Deleting file...", .{});
+            player.deinit();
+            player_open = false;
             try self.replay_dir.deleteFile(recording);
             self.replay_dir.deleteFile(prog) catch |err| switch (err) {
-                // It's okay if the checkpoint file didn't exist (for a perfect run)
                 error.FileNotFound => {},
                 else => return err,
             };
@@ -255,8 +259,8 @@ pub const Player = struct {
     client: *Client,
     reader: *OpsReader,
     allocator: std.mem.Allocator,
-    /// KWRC header version of the loaded recording; decides the publish
-    /// record layout (v2 appends the publisher key).
+    /// Version 1 is deprecated.
+    /// Version 2 is the only format that is produced.
     version: u8 = 0,
 
     string_cache: std.StringArrayHashMapUnmanaged([]const u8),
@@ -350,9 +354,6 @@ pub const Player = struct {
         const reply_to = try self.reader.strOpt();
         const correlation_id = try self.reader.strOpt();
         const expires_at = try self.reader.byteOpt(u64);
-        // KWRC v2: the DurableCacheClient appends the publisher key after
-        // the expiration; v1 files predate it. Mandatory to consume for v2
-        // or the stream desyncs.
         const publisher_key = if (self.version >= 2) try self.reader.str() else "";
         if (!resuming) {
             const message: schema.SendMessage = .{
@@ -360,9 +361,6 @@ pub const Player = struct {
                 .options = .{
                     .routing_key = routing_key,
                     .exchange = exchange,
-                    // Stays false: replay runs against a raw non-recording
-                    // client; if it ever routes through the breaker instead,
-                    // false degrades to benign re-recording, true would drop.
                     .norecord = false,
                     .reply_to = reply_to,
                     .correlation_id = correlation_id,
@@ -408,10 +406,6 @@ pub const Player = struct {
         try self.client.unbind(actual_tag, .{ .channel_name = channel });
     }
 };
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 const LoggingClient = @import("../client/logging_client.zig");
 const Recorder = core.recorder.Recorder;

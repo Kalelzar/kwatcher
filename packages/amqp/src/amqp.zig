@@ -272,6 +272,7 @@ pub fn DriverBuilder(
 
                     pub fn write(self: ConsumeData, w: *std.Io.Writer) !void {
                         _ = self;
+                        // TODO: This needs to contain something more interesting
                         try w.writeAll(".{ .type = AmqpConsume }");
                     }
                 };
@@ -283,16 +284,15 @@ pub fn DriverBuilder(
 
                     pub fn write(self: UnroutedData, w: *std.Io.Writer) !void {
                         _ = self;
+                        // TODO: This needs to contain something more interesting
                         try w.writeAll(".{ .type = AmqpUnrouted }");
                     }
                 };
 
                 const ReplayData = struct {
-                    // Empty for now; room for e.g. `force: bool` (bypass the
-                    // breaker gate) without another event-id change later.
-
                     pub fn write(self: ReplayData, w: *std.Io.Writer) !void {
                         _ = self;
+                        // TODO: This needs to contain something more interesting
                         try w.writeAll(".{ .type = AmqpReplay }");
                     }
                 };
@@ -364,9 +364,7 @@ pub fn DriverBuilder(
                                 };
                             }
 
-                            /// Queue a replay pass over the recording dir. The
-                            /// handler gates on circuit-breaker health, so firing
-                            /// this while the broker is down is a cheap no-op.
+                            /// Queue a replay pass over the recording dir..
                             pub fn replay(self: @This(), extra: struct { inj: ?*dep.DepCtx = null }) !void {
                                 var ev = E{
                                     .event_data = @unionInit(EV, @tagName(key), .{ .replay = .{} }),
@@ -382,8 +380,8 @@ pub fn DriverBuilder(
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
-                                    // Unlike publishes, a dropped trigger is harmless:
-                                    // the next cron tick re-fires it.
+                                    // It's fine if a replay can't be scheduled.
+                                    // We can just do it again next time. No data is lost.
                                     error.WouldBlock => std.log.warn(
                                         "Event queue full; replay trigger dropped.",
                                         .{},
@@ -466,9 +464,6 @@ pub fn DriverBuilder(
                             event: *const UnroutedData,
                             evprop: EventPropertiesEx,
                         ) anyerror!void {
-                            // Guard the route list this switch actually
-                            // dispatches over: an app can have consume routes
-                            // without any unrouted routes.
                             if (comptime UnroutedRoutes.len == 0) return;
                             defer @constCast(event).internal.deinit();
                             switch (k) {
@@ -598,31 +593,25 @@ pub fn DriverBuilder(
                         ) anyerror!void {
                             if (!listen or jobs == 0) return;
 
-                            // Each worker builds its own dependency scope, so each
-                            // holds its own client lease for its whole lifetime:
-                            // jobs must not exceed the client pool size.
                             for (0..jobs) |_| {
                                 pool.spawnWg(wg, watch_inner, .{ self, deps, allocator });
                             }
                         }
 
                         pub fn watch_inner(self: *@This(), deps: anytype, allocator: std.mem.Allocator) void {
+                            // FIXME: Fuck this function. It needs to be broken up into, like, 8.
                             outer: while (@atomicLoad(bool, &self.should_run, .acquire)) {
                                 var sc = dep.scope(deps, key, allocator) catch |e| {
                                     std.log.warn(
                                         "[{s},{d}] Failed to actualize scoped context: {t}; retrying.",
                                         .{ @tagName(key), std.Thread.getCurrentId(), e },
                                     );
-                                    // stop() broadcasts `cond`, so shutdown interrupts
-                                    // this wait instead of blocking the join.
                                     self.mutex.lock();
                                     defer self.mutex.unlock();
                                     self.cond.timedWait(&self.mutex, 500 * std.time.ns_per_ms) catch {};
                                     continue :outer;
                                 };
-                                // Must stay inside the loop: every `continue :outer`
-                                // has to release the client lease so the next
-                                // iteration's actualize can reconnect it.
+
                                 defer sc.deinit();
                                 const inj: *dep.DepCtx = &sc.ctx;
 
@@ -746,8 +735,7 @@ pub fn DriverBuilder(
 
                                     switch (msg.?) {
                                         .returned => |ret| {
-                                            // Owned until handed off to the queue: every
-                                            // path that doesn't push must deinit.
+                                            // Owned until handed off to the queue: every path that doesn't push must deinit.
                                             var returned = ret;
                                             const headers = returned.message.basic_properties.headers;
                                             const pub_key = headers.get("x-publisher-key") orelse {
@@ -906,10 +894,7 @@ pub fn DriverBuilder(
                                 std.log.info("Replay skipped: circuit breaker is not closed.", .{});
                                 return;
                             }
-                            // The raw pool client under the breaker: connected
-                            // (the breaker is closed) and — critically — it never
-                            // records, so replayed publishes cannot loop back
-                            // into new recordings.
+
                             const replay_client = breaker.main_client;
 
                             var manager = try ReplayManager.init(
@@ -919,8 +904,6 @@ pub fn DriverBuilder(
                             );
                             defer manager.deinit();
                             manager.replay() catch |e| {
-                                // On Disconnected a checkpoint was written; the
-                                // next trigger resumes from it.
                                 std.log.warn("Replay aborted: {t}", .{e});
                                 return;
                             };
@@ -1147,6 +1130,7 @@ pub fn RouteBase(
         pub var exchange = exchange_template;
         pub var routing_key = routing_key_template;
         pub const id = parsed_id;
+        /// FIXME: This should be a capability
         pub const meta = route_meta;
 
         pub const CallContext = Handler.CallContext;
@@ -1280,7 +1264,10 @@ pub fn RouteParser(comptime Context: type) type {
                     else => result,
                 });
 
-            if (comptime @hasField(ActualResultType, "schema") and @hasField(ActualResultType, "options") and @FieldType(ActualResultType, "options") == schema.ConfigurableMessageOptions) {
+            if (comptime @hasField(ActualResultType, "schema") and
+                @hasField(ActualResultType, "options") and
+                @FieldType(ActualResultType, "options") == schema.ConfigurableMessageOptions)
+            {
                 const opts: schema.ConfigurableMessageOptions = actual_result.options;
                 const fmt = std.json.fmt(actual_result.schema, .{});
                 var writer = std.io.Writer.Allocating.init(alloc);
@@ -1359,7 +1346,7 @@ pub fn RouteParser(comptime Context: type) type {
             const __Dependencies = comptime blk: {
                 var deps: [fargs.len - di_start_idx]type = undefined;
                 for (fargs[di_start_idx..fargs.len], 0..) |a, i| {
-                    deps[i] = a.type.?; // TODO: check when this could ever be null. How even?
+                    deps[i] = a.type orelse @compileError("Never use varargs again.");
                 }
                 break :blk deps;
             };
@@ -1487,7 +1474,7 @@ pub fn RouteParser(comptime Context: type) type {
             const __Dependencies = comptime blk: {
                 var deps: [fargs.len - 1]type = undefined;
                 for (fargs[1..fargs.len], 0..) |a, i| {
-                    deps[i] = a.type.?; // TODO: check when this could ever be null. How even?
+                    deps[i] = a.type orelse @compileError("Never use varargs again.");
                 }
                 break :blk deps;
             };
@@ -1580,7 +1567,7 @@ pub fn RouteParser(comptime Context: type) type {
             const __Dependencies = comptime blk: {
                 var deps: [fargs.len - 1]type = undefined;
                 for (fargs[1..fargs.len], 0..) |a, i| {
-                    deps[i] = a.type.?; // TODO: check when this could ever be null. How even?
+                    deps[i] = a.type orelse @compileError("Never use varargs again.");
                 }
                 break :blk deps;
             };
@@ -1692,7 +1679,7 @@ pub fn RouteParser(comptime Context: type) type {
             const __Dependencies = comptime blk: {
                 var deps: [fargs.len - 1]type = undefined;
                 for (fargs[1..fargs.len], 0..) |a, i| {
-                    deps[i] = a.type.?; // TODO: check when this could ever be null. How even?
+                    deps[i] = a.type orelse @compileError("Never use varargs again.");
                 }
                 break :blk deps;
             };
@@ -1757,9 +1744,6 @@ pub fn RouteParser(comptime Context: type) type {
                             var wr = std.Io.Writer.Allocating.init(fba.allocator());
                             try std.zon.stringify.serialize(context, .{}, &wr.writer);
 
-                            // The entry we are about to replace dies with the push below,
-                            // so its lease can hold the new copy; only first-time provides
-                            // pay for a fresh lease.
                             const tiny_allocator = if (cch.get(inv)) |old|
                                 try palloc.recycle(old.allocator)
                             else |_|
@@ -1773,8 +1757,6 @@ pub fn RouteParser(comptime Context: type) type {
                                 .{},
                             );
 
-                            // push overwrites in place and never returns the replaced
-                            // entry; its lease was already recycled above.
                             _ = try cch.push(.init(copy, tiny_allocator), inv);
                         }
                     };
@@ -1834,7 +1816,7 @@ pub fn RouteParser(comptime Context: type) type {
             const __Dependencies = comptime blk: {
                 var deps: [fargs.len - 1]type = undefined;
                 for (fargs[1..fargs.len], 0..) |a, i| {
-                    deps[i] = a.type.?; // TODO: check when this could ever be null. How even?
+                    deps[i] = a.type orelse @compileError("Never use varargs again.");
                 }
                 break :blk deps;
             };
@@ -1968,10 +1950,9 @@ pub fn RouteParser(comptime Context: type) type {
     };
 }
 
-/// Given pre-parsed routes (output of `From()`), filters for publish routes
-/// and builds a type-erased scheduler whose `PublishData` is a union of only
-/// those routes' CallContexts. The resulting type is deterministic from the
-/// routes alone — no consumer types needed.
+/// A shim for the amqp scheduler over a specific set of routes.
+/// Can be used by libraries to access the scheduler since the final type
+/// is not known until the end-user's application is contructed.
 pub fn AmqpSchedulerShim(comptime Routes: []const type) type {
     const PubRoutes = FilterRoutes(Routes, .publish);
     const ShimPD = shared.UniteCallContext(PubRoutes);
@@ -1989,10 +1970,7 @@ pub fn AmqpSchedulerShim(comptime Routes: []const type) type {
     };
 }
 
-/// Adapts a shim scheduler's PublishData to a real Scheduler's PublishData
-/// by mapping union fields by name. Works because protocol routes are always
-/// included in the real driver (via `kw.protocol.use()`), so the real
-/// PublishData union has fields with the same names and types.
+/// Bind a real scheduler to a shim
 pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
     // Extract the real PublishData type from the Scheduler's publish method signature.
     const RealPublishData = @typeInfo(@TypeOf(RealScheduler.publish)).@"fn".params[1].type.?;
@@ -2018,10 +1996,7 @@ pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
     };
 }
 
-/// DI factory wrapper that lazily creates a `SchedulerBridge` on first
-/// request. The factory method depends on `RealScheduler`, which the DI
-/// system resolves from the `SchedulerCtx.schedulerFac` registered by the
-/// Server in `bind()`.
+/// Register a shim scheduler with DI.
 pub fn BridgeShimCtx(comptime Shim: type, comptime RealScheduler: type) type {
     const BridgeType = SchedulerBridge(Shim, RealScheduler);
     return struct {

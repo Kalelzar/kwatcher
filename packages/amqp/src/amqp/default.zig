@@ -29,6 +29,7 @@ const InternFmtCache = @import("kw-core").InternFmtCache;
 const Pool = @import("pool.zig").ClientPool;
 const ReplayShimCtx = @import("../replay/shim.zig").ReplayShimCtx;
 
+/// The default static dependency context
 pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8) type {
     const OurConfig = Resolver(Config).resolveType(subpath);
     return struct {
@@ -40,10 +41,14 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         caches: ?DurableCacheClient.Registry = null,
         context: Context = .{},
 
+        /// A factory producing a narrowed view into the config matching just the current AMQP driver's config
+        /// @lifetime transient
         pub fn ourConfig(inj: *dep.DepCtx, config: *Config) !*OurConfig {
             return Resolver(Config).resolveRef(inj, subpath, config);
         }
 
+        /// A factory producing a client pool.
+        /// @lifetime static
         pub fn clientPool(self: *@This(), allocator: std.mem.Allocator, config: *OurConfig) !*Pool {
             if (self.client_pool) |*p| {
                 @branchHint(.likely);
@@ -68,6 +73,8 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             return &self.client_pool.?;
         }
 
+        /// A factory producing the circuit breaker registry.
+        /// @lifetime static
         pub fn breakerRegistry(self: *@This(), allocator: std.mem.Allocator) *BreakerRegistry {
             if (self.breakers) |*b| {
                 @branchHint(.likely);
@@ -87,6 +94,8 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             return &self.breakers.?;
         }
 
+        /// A factory producing the durable cache client registry
+        /// @lifetime static
         pub fn durableCacheRegistry(self: *@This(), allocator: std.mem.Allocator) *DurableCacheClient.Registry {
             if (self.caches) |*c| {
                 @branchHint(.likely);
@@ -106,6 +115,8 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             return &self.caches.?;
         }
 
+        /// A string intern table.
+        /// @lifetime static
         pub fn fmtCache(self: *@This(), allocator: std.mem.Allocator) *InternFmtCache {
             if (self.fmt) |*p| {
                 @branchHint(.likely);
@@ -126,6 +137,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             return &self.fmt.?;
         }
 
+        /// Deconstructs the container when it goes out of "scope".
         pub fn deconstruct(self: *@This(), allocator: std.mem.Allocator) void {
             //self.lock.mutex.lock();
             //defer self.lock.mutex.unlock();
@@ -156,14 +168,15 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
     };
 }
 
+/// The default AMQP scoped dependency context.
+/// Mostly concerned with leasing a client
 const Scoped = struct {
-    /// The injectable Client: the leased pool client tied to its persistent
-    /// durable-recording fallback through the persistent circuit breaker.
+    /// The composite circuit-breaker client.
     client: Client = undefined,
-    /// Optional so compile() skips it: a second Client-typed field would
-    /// steal the injection slot from `client`.
+    /// A cache for the leased client.
     lease: ?Client = null,
 
+    /// Constructs a new dependency context
     pub fn construct(
         self: *Scoped,
         pool: *Pool,
@@ -176,22 +189,21 @@ const Scoped = struct {
         self.lease = lease;
         const fallback = try caches.get(lease.id(), conf.*);
         self.client = try breakers.wrap(lease, fallback);
-        // Fault through the breaker only when the pooled client isn't
-        // already connected: an unreachable broker engages the fallback
-        // now, so the injected Client is already routed correctly by the
-        // time it reaches a user — while a healthy connection is reused
-        // as-is instead of being torn down and rebuilt every scope.
         const main: *AmqpClient = @ptrCast(@alignCast(lease.ptr));
         if (main.state != .connected) {
             try self.client.connect();
         }
     }
 
+    /// Returns the lease back to the pool
     pub fn deconstruct(self: *Scoped, pool: *Pool) void {
         if (self.lease) |lease| pool.release(lease) catch {};
     }
 };
 
+/// Constructs the default dependency context for AMQP drivers.
+/// This should be called once each for each AMQP driver or the same
+/// types must be otherwise provided.
 pub fn default(
     comptime category: anytype,
     dephub: anytype,
@@ -212,10 +224,12 @@ pub fn default(
         .scoped(category, Scoped);
 }
 
-// NOTE: This assumes that category is the driver key.
-// We should provide an overload for when that is not the case, though the rest of the system does too
+/// Constructs the default dependency context for AMQP drivers.
+/// This should be called once each for each AMQP driver or the same
+/// types must be otherwise provided.
 pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
     return struct {
+        /// Applies the fixture to the DepHub.
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
@@ -233,6 +247,7 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
                 .static(.all, &H.replay_shim);
         }
 
+        /// Aplies the Type fixture to the DepHub
         pub fn Return(comptime category: anytype, comptime Config: type, comptime DH: type) type {
             const Us = drv.get(category);
             const path = Us.config_path;

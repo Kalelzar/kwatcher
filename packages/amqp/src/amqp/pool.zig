@@ -22,28 +22,38 @@ const AmqpClient = @import("../client/amqp_client.zig");
 const BaseConfig = @import("kw-core").config.BaseConfig;
 const Pool = @import("kw-core").pool.Pool;
 
+/// A default context for the client pool
+/// It's mostly a noop that does comparisons
 pub const AmqpClientContext = struct {
+    /// Compare clients by their intrinsic id
     pub fn eql(a: Client, b: Client) bool {
         return std.mem.eql(u8, a.id(), b.id());
     }
 
+    /// Cancel a client's ongoing operations
     pub fn cancel(a: Client) !void {
         _ = a;
         // NOOP: The amqp client does not support cancellation as of this time.
     }
 
+    /// Deinitialize a client
+    // NOOP: This is just a vtable interface, free the actual underlying client later.
     pub fn deinit(a: Client) void {
         _ = a;
-        // NOOP: This is just a vtable interface, free the actual underlying client later.
     }
 };
 
+/// An object pool of Client vtables.
 const AmqpClientPool = Pool(Client, AmqpClientContext);
 
+/// An amqp client pool.
 pub const ClientPool = struct {
+    /// The object pool that manages client leases
     pool: AmqpClientPool,
+    /// A list of the concrete clients that back the pool's vtables.
     clients: []AmqpClient,
 
+    /// Initialize a new pool of the given size.
     pub fn init(allocator: std.mem.Allocator, configuration: *BaseConfig, pool_size: u8, timeout_ns: u64) !ClientPool {
         const buf = try allocator.alloc(AmqpClient, pool_size);
         var namebuf: [64]u8 = undefined;
@@ -59,6 +69,8 @@ pub const ClientPool = struct {
         };
     }
 
+    /// Deinitializes the client pool. This must accept the same allocator
+    /// used for initialization.
     pub fn deinit(self: *ClientPool, allocator: std.mem.Allocator) void {
         self.pool.deinit(allocator);
         for (self.clients) |*c| {
@@ -67,6 +79,8 @@ pub const ClientPool = struct {
         allocator.free(self.clients);
     }
 
+    /// Lease a new client. This will preconnect the client if it isn't already connected and thus can
+    /// fail if a broker is unreachable or refuses connection.
     pub fn lease(self: *ClientPool) !Client {
         const client: Client = try self.leaseNow();
         const internal: *AmqpClient = @ptrCast(@alignCast(client.ptr));
@@ -77,14 +91,12 @@ pub const ClientPool = struct {
         return client;
     }
 
-    /// Leases a client without pre-faulting the connection. Callers that
-    /// route through a fault-handling wrapper (e.g. a circuit breaker)
-    /// connect through that wrapper instead, so an unreachable broker
-    /// engages the fallback rather than failing the lease.
+    /// Leases a client without pre-faulting the connection.
     pub fn leaseNow(self: *ClientPool) !Client {
         return self.pool.lease();
     }
 
+    /// Release a client lease
     pub fn release(self: *ClientPool, c: Client) !void {
         c.reset();
         try self.pool.release(c);

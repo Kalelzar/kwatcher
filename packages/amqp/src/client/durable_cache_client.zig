@@ -46,9 +46,7 @@ const Recording = struct {
     temppath: []const u8,
 };
 
-/// Tracks one persistent DurableCacheClient per primary client id. Keeping
-/// the fallback alive across dependency scopes means an outage produces one
-/// recording per pool client instead of one file per scope.
+/// Tracks one persistent DurableCacheClient per primary client id.
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     mutex: std.Thread.Mutex = .{},
@@ -68,8 +66,7 @@ pub const Registry = struct {
     }
 
     /// Returns the persistent fallback Client for `primary_id`, creating it
-    /// on first use. `primary_id` must be stable for the registry's lifetime
-    /// (pool client ids are).
+    /// on first use.
     pub fn get(self: *Registry, primary_id: []const u8, config_file: config.BaseConfig) !Client {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -100,9 +97,8 @@ pub fn deinit(self: *DurableCacheClient) void {
     self.allocator.free(self.id);
 }
 
+/// Creates a new file for recordings
 fn nextFile(self: *DurableCacheClient) ![]const u8 {
-    // The id disambiguates recordings created in the same second (several
-    // circuit breakers can fault their fallbacks simultaneously).
     const file_name =
         try std.fmt.allocPrint(
             self.allocator,
@@ -132,7 +128,7 @@ fn getSelf(ptr: *anyopaque) *DurableCacheClient {
     return @ptrCast(@alignCast(ptr));
 }
 
-/// Returns the internal id of the client.
+/// Returns the intrinsic id of the client.
 /// NOTE: You are probably looking for @see{ClientRegistry.id} instead.
 fn getId(ptr: *anyopaque) []const u8 {
     const self = getSelf(ptr);
@@ -140,12 +136,7 @@ fn getId(ptr: *anyopaque) []const u8 {
 }
 
 /// Flush the record that was just written, then rotate the recording once
-/// it grows past the configured size. Every record is flushed to disk as
-/// soon as it is complete — this client is a fallback for a broker that is
-/// already failing, so durability beats write batching. Rotation is a
-/// finalize + fresh recording (KWRC files are stateful: each needs its own
-/// header and anchor numbering), which only ever happens on a record
-/// boundary, so every rotated file is self-contained.
+/// it grows past the configured size.
 fn recordFlushed(self: *DurableCacheClient, rec: *Recording) !void {
     try rec.writer.interface.flush();
     const written = rec.file.getPos() catch return;
@@ -156,8 +147,7 @@ fn recordFlushed(self: *DurableCacheClient, rec: *Recording) !void {
 }
 
 /// Start a new recording.
-/// A no-op when already recording: circuit-breaker fault paths connect the
-/// fallback more than once (trip + connect fault), and must not fail.
+/// A no-op when already recording.
 pub fn connect(ptr: *anyopaque) anyerror!void {
     const self = getSelf(ptr);
     if (self.recording != null) {
@@ -167,6 +157,7 @@ pub fn connect(ptr: *anyopaque) anyerror!void {
     try self.startRecording();
 }
 
+/// Start a new recording
 fn startRecording(self: *DurableCacheClient) !void {
     const filepath = try self.nextFile();
     errdefer self.allocator.free(filepath);
@@ -190,8 +181,7 @@ fn startRecording(self: *DurableCacheClient) !void {
 }
 
 /// Finalize the current recording.
-/// A no-op when not recording: the circuit breaker disconnects the fallback
-/// on recovery even if it never faulted it, and must not fail.
+/// A no-op when not recording.
 fn disconnect(ptr: *anyopaque) anyerror!void {
     const self = getSelf(ptr);
     self.finalize();
@@ -276,9 +266,8 @@ fn unbind(
     try self.recordFlushed(rec);
 }
 
-/// You can't consume a message while recording
-// This always returns null, but honors the blocking contract of consume
-// (wait up to timeout_ns) so polling consumers don't hot-spin on it.
+/// This is a NOOP. You can't consume a message while recording.
+/// Given timeouts will be respected.
 fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Response {
     const self = getSelf(ptr);
     _ = self;
@@ -286,9 +275,8 @@ fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Response {
     return null;
 }
 
-/// You can't return a message while recording
-// This always returns null, but honors the blocking contract of getReturns
-// (wait up to timeout_ns) so polling consumers don't hot-spin on it.
+/// This is a NOOP. You can't return a message while recording
+/// Given timeouts will be respected.
 fn getReturns(ptr: *anyopaque, timeout_ns: i64) anyerror!?Client.ReturnedMessage {
     const self = getSelf(ptr);
     _ = self;
@@ -313,8 +301,6 @@ fn publish(
     try rec.recorder.strOpt(message.options.reply_to);
     try rec.recorder.strOpt(message.options.correlation_id);
     try rec.recorder.byteOpt(u64, message.options.expiration);
-    // The real client sends this as the x-publisher-key header; without it
-    // a replayed message can't be attributed (or returned as unrouted).
     try rec.recorder.str(message.options.publisher_key);
     try self.recordFlushed(rec);
 }
