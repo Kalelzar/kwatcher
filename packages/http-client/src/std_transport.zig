@@ -1,0 +1,665 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! The real transport: one shared `std.http.Client` per driver instance.
+//! The client is documented threadsafe and its keep-alive `ConnectionPool`
+//! is mutexed, so the request pool's workers and sync `invoke` all drive
+//! requests through this one instance concurrently.
+//!
+//! Redirects are always received raw (`redirect_behavior = .unhandled`) and
+//! followed here, so per-route claimed 3xx statuses can be delivered to
+//! their handlers instead. Unlike std's internal follower, buffered request
+//! bodies CAN be re-sent after a redirect (we hold the full bytes); streamed
+//! bodies cannot (`error.UnrewindableBody`).
+//!
+//! Divergence from the surface doc: bodies on GET/HEAD/DELETE-style methods
+//! (`method.requestHasBody() == false`) are rejected with
+//! `error.BodyNotAllowedForMethod` — std.http asserts on them, so "your
+//! feet" would be a crash, not a request.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const log = std.log.scoped(.http_client);
+
+const transport_mod = @import("transport.zig");
+const config_mod = @import("config.zig");
+
+const Transport = transport_mod.Transport;
+const Wire = transport_mod.Wire;
+const Exchange = transport_mod.Exchange;
+const Header = transport_mod.Header;
+
+pub const StdTransport = struct {
+    client: std.http.Client,
+    /// Persistent allocator for per-exchange holders: they carry the
+    /// transfer + decompression buffers (~72KiB), far too big for the pooled
+    /// scope arenas the engine allocates from.
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator, conf: *const config_mod.Config) !StdTransport {
+        var self = StdTransport{
+            .client = .{ .allocator = allocator },
+            .allocator = allocator,
+        };
+        errdefer self.client.deinit();
+
+        self.client.connection_pool.free_size = conf.keepalive.max_connections;
+
+        // TLS pinning: trust exactly the configured certificates and never
+        // scan the system store. Load failures surface here, at startup —
+        // not per-request.
+        const tls = conf.tls;
+        if (tls.ca_bundle_paths.len > 0 or tls.ca_bundle_dirs.len > 0) {
+            for (tls.ca_bundle_paths) |path| {
+                try self.client.ca_bundle.addCertsFromFilePath(allocator, std.fs.cwd(), path);
+            }
+            for (tls.ca_bundle_dirs) |dir| {
+                try self.client.ca_bundle.addCertsFromDirPath(allocator, std.fs.cwd(), dir);
+            }
+            @atomicStore(bool, &self.client.next_https_rescan_certs, false, .release);
+        }
+
+        return self;
+    }
+
+    pub fn deinit(self: *StdTransport) void {
+        self.client.deinit();
+    }
+
+    pub fn transport(self: *StdTransport) Transport {
+        return .{
+            .ptr = self,
+            .vtable = &.{ .open = openImpl },
+        };
+    }
+
+    /// Everything one live exchange needs, in stable (arena) memory: the
+    /// Response holds a pointer to the Request, so the Request must not move
+    /// after `receiveHead`.
+    const Holder = struct {
+        req: std.http.Client.Request,
+        response: std.http.Client.Response,
+        decompress: std.http.Decompress,
+        reader: *std.Io.Reader,
+        gpa: std.mem.Allocator,
+        transfer_buf: [8192]u8,
+        decompress_buf: [std.compress.flate.max_window_len]u8,
+
+        fn release(ctx: *anyopaque) void {
+            const holder: *Holder = @ptrCast(@alignCast(ctx));
+            // Drain the unread remainder so the protocol reader reaches its
+            // terminal state and deinit can return the connection to the
+            // keep-alive pool instead of closing it. A fully-read body has
+            // already returned the protocol reader to `.ready` — draining
+            // again would touch a dead state-union field.
+            switch (holder.req.reader.state) {
+                .ready => {},
+                else => _ = holder.reader.discardRemaining() catch {},
+            }
+            holder.req.deinit();
+            holder.gpa.destroy(holder);
+        }
+    };
+
+    /// Best-effort socket deadline: std.http has no per-request timeout, so
+    /// the read/write timeouts land on the socket. A timed-out syscall
+    /// surfaces as a read/write failure (=> transport failure upstream).
+    fn setSocketTimeouts(conn: *std.http.Client.Connection, timeout_ms: u64) void {
+        if (builtin.os.tag == .windows) return; // timeval-based setsockopt is POSIX-only
+        const stream = conn.stream_reader.getStream();
+        const tv = std.posix.timeval{
+            .sec = @intCast(timeout_ms / std.time.ms_per_s),
+            .usec = @intCast((timeout_ms % std.time.ms_per_s) * std.time.us_per_ms),
+        };
+        const bytes = std.mem.asBytes(&tv);
+        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
+        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
+    }
+
+    fn sameOrigin(a: std.Uri, b: std.Uri) bool {
+        if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+        var abuf: [std.Uri.host_name_max]u8 = undefined;
+        var bbuf: [std.Uri.host_name_max]u8 = undefined;
+        const ahost = a.getHost(&abuf) catch return false;
+        const bhost = b.getHost(&bbuf) catch return false;
+        if (!std.ascii.eqlIgnoreCase(ahost, bhost)) return false;
+        return a.port == b.port;
+    }
+
+    fn openImpl(ptr: *anyopaque, wire: Wire, allocator: std.mem.Allocator) anyerror!Exchange {
+        const self: *StdTransport = @ptrCast(@alignCast(ptr));
+
+        var uri = std.Uri.parse(wire.url) catch return error.InvalidUrl;
+        var method = wire.method;
+        var body = wire.body;
+        var redirects_left: u16 = wire.redirects.max;
+
+        // Split our headers into std's shape: Content-Type rides the
+        // overridable standard slot; everything else is extra. Accept-
+        // Encoding is pinned to what we can actually decompress (flate).
+        const content_type: ?[]const u8 = switch (body) {
+            .none => null,
+            .buffered => |b| b.content_type,
+            .stream => |s| s.content_type,
+        };
+        const extra = try allocator.alloc(std.http.Header, wire.headers.len);
+        for (wire.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
+
+        while (true) {
+            const holder = try self.allocator.create(Holder);
+            holder.gpa = self.allocator;
+            errdefer self.allocator.destroy(holder);
+            holder.req = try self.client.request(method, uri, .{
+                .redirect_behavior = .unhandled,
+                .headers = .{
+                    .content_type = if (content_type != null and body != .none)
+                        .{ .override = content_type.? }
+                    else
+                        .default,
+                    .accept_encoding = .{ .override = "gzip, deflate" },
+                },
+                .extra_headers = extra,
+            });
+            var req_alive = true;
+            errdefer if (req_alive) holder.req.deinit();
+
+            // No zstd: our decompress window buffer is flate-sized.
+            holder.req.accept_encoding[@intFromEnum(std.http.ContentEncoding.zstd)] = false;
+
+            if (wire.timeout_ms > 0) {
+                if (holder.req.connection) |conn| setSocketTimeouts(conn, wire.timeout_ms);
+            }
+
+            switch (body) {
+                .none => try holder.req.sendBodiless(),
+                .buffered => |b| {
+                    if (!method.requestHasBody()) return error.BodyNotAllowedForMethod;
+                    try holder.req.sendBodyComplete(b.bytes);
+                },
+                .stream => |s| {
+                    if (!method.requestHasBody()) return error.BodyNotAllowedForMethod;
+                    holder.req.transfer_encoding = if (s.content_length) |len|
+                        .{ .content_length = len }
+                    else
+                        .chunked;
+                    var bw = try holder.req.sendBody(&holder.transfer_buf);
+                    _ = s.reader.streamRemaining(&bw.writer) catch return error.StreamBodyFailed;
+                    try bw.end();
+                    try holder.req.connection.?.flush();
+                },
+            }
+
+            // The aux buffer is only touched by receiveHead's internal
+            // redirect handling, which `.unhandled` never enters.
+            var no_redirect_buf: [0]u8 = .{};
+            holder.response = try holder.req.receiveHead(&no_redirect_buf);
+            const status = holder.response.head.status;
+
+            if (status.class() == .redirect and !wire.redirects.claims(@intFromEnum(status))) {
+                if (redirects_left == 0) return error.TooManyRedirects;
+                redirects_left -= 1;
+
+                const location = holder.response.head.location orelse
+                    return error.RedirectMissingLocation;
+
+                // Resolve relative to the current URI. resolveInPlace wants
+                // the reference at the start of a scratch buffer it may also
+                // use for merging paths.
+                const aux = try allocator.alloc(u8, location.len + wire.url.len + 64);
+                @memcpy(aux[0..location.len], location);
+                // The location slice dies with the response buffers on
+                // deinit; it has been copied into `aux` already.
+                holder.req.deinit();
+                req_alive = false;
+
+                var aux_slice: []u8 = aux;
+                const new_uri = uri.resolveInPlace(location.len, &aux_slice) catch {
+                    return error.RedirectInvalidLocation;
+                };
+
+                if (!sameOrigin(uri, new_uri) and !wire.redirects.cross_origin) {
+                    return error.CrossOriginRedirect;
+                }
+
+                // std's method-rewrite rules (Request.redirect): 303 always
+                // becomes a body-less GET; 301/302 do only for POST.
+                if (switch (status) {
+                    .see_other => true,
+                    .moved_permanently, .found => method == .POST,
+                    else => false,
+                }) {
+                    method = .GET;
+                    body = .none;
+                } else if (body == .stream) {
+                    // A drained reader has no rewind; buffered bodies are
+                    // simply re-sent.
+                    return error.UnrewindableBody;
+                }
+
+                uri = new_uri;
+                self.allocator.destroy(holder);
+                continue;
+            }
+
+            // Terminal response. Copy headers into the arena BEFORE touching
+            // the body reader (reader() invalidates the head's strings).
+            var count: usize = 0;
+            var it = holder.response.head.iterateHeaders();
+            while (it.next()) |_| count += 1;
+            const headers = try allocator.alloc(Header, count);
+            it = holder.response.head.iterateHeaders();
+            var i: usize = 0;
+            while (it.next()) |h| : (i += 1) {
+                headers[i] = .{
+                    .name = try allocator.dupe(u8, h.name),
+                    .value = try allocator.dupe(u8, h.value),
+                };
+            }
+
+            holder.reader = holder.response.readerDecompressing(
+                &holder.transfer_buf,
+                &holder.decompress,
+                &holder.decompress_buf,
+            );
+
+            return .{
+                .status = status,
+                .headers = headers,
+                .reader = holder.reader,
+                .ctx = holder,
+                .release_fn = Holder.release,
+            };
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests — against an in-process std.http.Server on an ephemeral port.
+// Plain HTTP only: std's Server has no TLS, so the TLS test covers pinning
+// wiring, not a handshake.
+// ---------------------------------------------------------------------------
+
+const t = std.testing;
+
+const TestHandlerFn = *const fn (req: *std.http.Server.Request, port: u16) anyerror!void;
+
+/// Serve exactly `total` requests across however many connections the
+/// client opens, then exit.
+fn serveN(listener: *std.net.Server, total: usize, handler: TestHandlerFn, port: u16) void {
+    var served: usize = 0;
+    while (served < total) {
+        const conn = listener.accept() catch return;
+        defer conn.stream.close();
+        var recv_buf: [8192]u8 = undefined;
+        var send_buf: [8192]u8 = undefined;
+        var reader = conn.stream.reader(&recv_buf);
+        var writer = conn.stream.writer(&send_buf);
+        var server = std.http.Server.init(reader.interface(), &writer.interface);
+        while (served < total) {
+            var req = server.receiveHead() catch break;
+            served += 1;
+            handler(&req, port) catch return;
+        }
+    }
+}
+
+const Upstream = struct {
+    listener: std.net.Server,
+    thread: std.Thread,
+    port: u16,
+
+    fn start(total: usize, handler: TestHandlerFn) !*Upstream {
+        const self = try t.allocator.create(Upstream);
+        errdefer t.allocator.destroy(self);
+        const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+        self.listener = try addr.listen(.{ .reuse_address = true });
+        self.port = self.listener.listen_address.in.getPort();
+        self.thread = try std.Thread.spawn(.{}, serveN, .{ &self.listener, total, handler, self.port });
+        return self;
+    }
+
+    fn stop(self: *Upstream) void {
+        self.thread.join();
+        self.listener.deinit();
+        t.allocator.destroy(self);
+    }
+
+    fn url(self: *Upstream, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}{s}", .{ self.port, path });
+    }
+};
+
+fn testWire(target: []const u8, body: transport_mod.BodyPlan, redirects: transport_mod.RedirectPolicy) Wire {
+    return .{
+        .method = .GET,
+        .url = target,
+        .headers = &.{},
+        .body = body,
+        .timeout_ms = 5_000,
+        .redirects = redirects,
+    };
+}
+
+fn readAllBody(ex: *const Exchange, allocator: std.mem.Allocator) ![]const u8 {
+    return ex.reader.allocRemaining(allocator, .unlimited);
+}
+
+test "plain 200 with body and headers" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("{\"total\":1}", .{
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(1, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    const target = try up.url(arena.allocator(), "/api/thing");
+    const ex = try tp.transport().open(testWire(target, .none, .{ .max = 3, .cross_origin = false }), arena.allocator());
+    try t.expectEqual(std.http.Status.ok, ex.status);
+    try t.expectEqualStrings("application/json", ex.contentType().?);
+    const body = try readAllBody(&ex, arena.allocator());
+    try t.expectEqualStrings("{\"total\":1}", body);
+    ex.release();
+}
+
+test "unclaimed redirect is followed transparently" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            if (std.mem.eql(u8, req.head.target, "/start")) {
+                try req.respond("", .{
+                    .status = .found,
+                    .extra_headers = &.{.{ .name = "location", .value = "/next" }},
+                });
+            } else {
+                try t.expectEqualStrings("/next", req.head.target);
+                try req.respond("arrived", .{});
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(2, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    const target = try up.url(arena.allocator(), "/start");
+    const ex = try tp.transport().open(testWire(target, .none, .{ .max = 3, .cross_origin = false }), arena.allocator());
+    try t.expectEqual(std.http.Status.ok, ex.status);
+    const body = try readAllBody(&ex, arena.allocator());
+    try t.expectEqualStrings("arrived", body);
+    ex.release();
+}
+
+test "claimed redirect is delivered raw" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("", .{
+                .status = .found,
+                .extra_headers = &.{.{ .name = "location", .value = "/elsewhere" }},
+            });
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(1, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    const target = try up.url(arena.allocator(), "/start");
+    const ex = try tp.transport().open(testWire(target, .none, .{
+        .max = 3,
+        .cross_origin = false,
+        .claimed = &.{@intFromEnum(std.http.Status.found)},
+    }), arena.allocator());
+    try t.expectEqual(std.http.Status.found, ex.status);
+    var view = false;
+    for (ex.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "location")) {
+            try t.expectEqualStrings("/elsewhere", h.value);
+            view = true;
+        }
+    }
+    try t.expect(view);
+    ex.release();
+}
+
+test "redirect limit surfaces as TooManyRedirects" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("", .{
+                .status = .found,
+                .extra_headers = &.{.{ .name = "location", .value = "/loop" }},
+            });
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(3, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    const target = try up.url(arena.allocator(), "/loop");
+    try t.expectError(
+        error.TooManyRedirects,
+        tp.transport().open(testWire(target, .none, .{ .max = 2, .cross_origin = false }), arena.allocator()),
+    );
+}
+
+test "cross-origin redirect is refused by default" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("", .{
+                .status = .found,
+                .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/x" }},
+            });
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(1, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    const target = try up.url(arena.allocator(), "/start");
+    try t.expectError(
+        error.CrossOriginRedirect,
+        tp.transport().open(testWire(target, .none, .{ .max = 3, .cross_origin = false }), arena.allocator()),
+    );
+}
+
+test "303 rewrites the method to GET and drops the body" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            if (std.mem.eql(u8, req.head.target, "/submit")) {
+                try t.expectEqual(std.http.Method.POST, req.head.method);
+                var buf: [64]u8 = undefined;
+                const r = try req.readerExpectContinue(&buf);
+                var sink: [64]u8 = undefined;
+                _ = try r.readSliceShort(&sink);
+                try req.respond("", .{
+                    .status = .see_other,
+                    .extra_headers = &.{.{ .name = "location", .value = "/done" }},
+                });
+            } else {
+                try t.expectEqual(std.http.Method.GET, req.head.method);
+                try req.respond("ok", .{});
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(2, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    var payload = "form data".*;
+    var wire = testWire(try up.url(arena.allocator(), "/submit"), .{ .buffered = .{
+        .content_type = "text/plain",
+        .bytes = &payload,
+    } }, .{ .max = 3, .cross_origin = false });
+    wire.method = .POST;
+    const ex = try tp.transport().open(wire, arena.allocator());
+    try t.expectEqual(std.http.Status.ok, ex.status);
+    ex.release();
+}
+
+test "content-length upload" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            var buf: [256]u8 = undefined;
+            const r = try req.readerExpectContinue(&buf);
+            var body: [256]u8 = undefined;
+            const n = try r.readSliceShort(&body);
+            try t.expectEqualStrings("hello world", body[0..n]);
+            try req.respond("got it", .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(1, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    var payload = "hello world".*;
+    var wire = testWire(try up.url(arena.allocator(), "/upload"), .{ .buffered = .{
+        .content_type = "text/plain",
+        .bytes = &payload,
+    } }, .{ .max = 3, .cross_origin = false });
+    wire.method = .POST;
+    const ex = try tp.transport().open(wire, arena.allocator());
+    try t.expectEqual(std.http.Status.ok, ex.status);
+    ex.release();
+}
+
+test "chunked streaming upload" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            var buf: [256]u8 = undefined;
+            const r = try req.readerExpectContinue(&buf);
+            var body: [256]u8 = undefined;
+            const n = try r.readSliceShort(&body);
+            try t.expectEqualStrings("streamed bytes", body[0..n]);
+            try req.respond("got it", .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(1, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    var fixed = std.Io.Reader.fixed("streamed bytes");
+    var wire = testWire(try up.url(arena.allocator(), "/upload"), .{ .stream = .{
+        .reader = &fixed,
+        .content_type = "application/octet-stream",
+        .content_length = null,
+    } }, .{ .max = 3, .cross_origin = false });
+    wire.method = .POST;
+    const ex = try tp.transport().open(wire, arena.allocator());
+    try t.expectEqual(std.http.Status.ok, ex.status);
+    ex.release();
+}
+
+test "body on a bodiless method is rejected, not asserted" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("", .{});
+        }
+    };
+    const up = try Upstream.start(1, H.handle);
+    // The client never sends a request; unblock the serve thread manually.
+    defer {
+        const conn = std.net.tcpConnectToHost(t.allocator, "127.0.0.1", up.port) catch null;
+        if (conn) |c| {
+            var send_buf: [128]u8 = undefined;
+            var w = c.writer(&send_buf);
+            w.interface.writeAll("GET / HTTP/1.1\r\nhost: x\r\n\r\n") catch {};
+            w.interface.flush() catch {};
+            var recv: [256]u8 = undefined;
+            var r = c.reader(&recv);
+            _ = r.interface().readSliceShort(&recv) catch {};
+            c.close();
+        }
+        up.stop();
+    }
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    var payload = "nope".*;
+    const target = try up.url(arena.allocator(), "/x");
+    try t.expectError(
+        error.BodyNotAllowedForMethod,
+        tp.transport().open(testWire(target, .{ .buffered = .{
+            .content_type = "text/plain",
+            .bytes = &payload,
+        } }, .{ .max = 3, .cross_origin = false }), arena.allocator()),
+    );
+}
+
+test "TLS pinning wiring: pinned bundle disables the system rescan" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "pinned.pem", .data = "" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pem_path = try tmp.dir.realpath("pinned.pem", &path_buf);
+
+    var tp = try StdTransport.init(t.allocator, &.{
+        .base_uri = "unused",
+        .tls = .{ .ca_bundle_paths = &.{pem_path} },
+    });
+    defer tp.deinit();
+
+    try t.expect(!tp.client.next_https_rescan_certs);
+
+    // Default config keeps std behavior (rescan on first HTTPS use).
+    var tp2 = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp2.deinit();
+    try t.expect(tp2.client.next_https_rescan_certs);
+}
