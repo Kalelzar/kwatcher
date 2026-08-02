@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) !void {
     // Dependencies:
     // 1st Party:
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
+    const kw_http_core = kwDependency(b, "kw_http_core", "kw_http_core_vendored", "http-core", .{ .target = target, .optimize = optimize }).module("kw-http-core");
     const kw_cache = kwDependency(b, "kw_cache", "kw_cache_vendored", "cache", .{ .target = target, .optimize = optimize }).module("kw-cache");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
@@ -103,6 +104,7 @@ pub fn build(b: *std.Build) !void {
     // Imports:
     // 1st Party:
     kw_http.addImport("kw-core", kw_core);
+    kw_http.addImport("kw-http-core", kw_http_core);
     kw_http.addImport("kw-cache", kw_cache);
     kw_http.addImport("klib", klib);
 

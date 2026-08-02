@@ -8,6 +8,10 @@
             .path = "../core",
         },
         .kw_core_vendored = .{ .path = "vendor/core" },
+        .kw_http_core = .{
+            .path = "../http-core",
+        },
+        .kw_http_core_vendored = .{ .path = "vendor/http-core" },
         .kw_cache = .{
             .path = "../cache",
         },

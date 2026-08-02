@@ -68,6 +68,8 @@ pub const Config = struct {
     /// interfaces).
     host: []const u8 = "127.0.0.1",
     port: u16 = 2000,
+    // The amount of threads to spawn for the httpz worker pool.
+    workers: u16 = 8,
 };
 
 pub fn DriverBuilder(
@@ -209,7 +211,7 @@ pub fn DriverBuilder(
                             var handler = Handler{ .self = self };
                             const _server = httpz.Server(*Handler).init(
                                 alloc,
-                                .{ .address = .{ .addr = address } },
+                                .{ .address = .{ .addr = address }, .thread_pool = .{ .count = conf.workers } },
                                 &handler,
                             ) catch null;
                             if (_server == null) @panic("Could not start server.");
