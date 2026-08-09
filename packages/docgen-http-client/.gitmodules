@@ -1,0 +1,3 @@
+[submodule "vendor/docindex"]
+	path = vendor/docindex
+	url = https://git.kalelzar.xyz/kalelzar/kw-docindex.git
