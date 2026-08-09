@@ -85,6 +85,7 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             *Settings,
                             *state_mod.AuthState,
                             *state_mod.AuthCtx,
+                            *state_mod.DiscoveryStore,
                         };
 
                         pub fn call(
@@ -103,6 +104,7 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             const settings = try inj.require(*Settings);
                             const state = try inj.require(*state_mod.AuthState);
                             const auth_ctx = try inj.require(*state_mod.AuthCtx);
+                            const store = try inj.require(*state_mod.DiscoveryStore);
 
                             // The pooled request allocator is a single 4KiB bump
                             // block — not enough for JWT parsing. Parse into a
@@ -112,20 +114,22 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             auth_ctx.arena = std.heap.ArenaAllocator.init(persistent);
                             const arena = auth_ctx.arena.?.allocator();
 
-                            var keyset = try state.keys(settings, .{});
+                            // Verification is deliberately network-free: the
+                            // egress driver keeps the store warm through the
+                            // event queue (every IdP fetch is a recorded
+                            // event). Cold store => challenge; the refresh
+                            // schedule bounds both the cold window and, on an
+                            // unknown kid, key-rotation recovery — no inline
+                            // refetch here anymore.
+                            var keyset = store.latestKeys() orelse
+                                return fail(res, null);
                             const parsed = jwt.parse(arena, token, &keyset) catch |e| switch (e) {
-                                // Unknown kid may just mean the provider rotated
-                                // its keys since we cached them: refresh once.
-                                error.InvalidKid => blk: {
-                                    keyset = try state.keys(settings, .{ .force = true });
-                                    break :blk jwt.parse(arena, token, &keyset) catch
-                                        return fail(res, "invalid_token");
-                                },
                                 error.OutOfMemory => return error.OutOfMemory,
                                 else => return fail(res, "invalid_token"),
                             };
 
-                            const wk = try state.discoveryData(settings);
+                            const wk = store.wellKnown() orelse
+                                return fail(res, null);
                             jwt.validate(&parsed.claims, .{
                                 .now = std.time.timestamp(),
                                 .issuer = wk.issuer,

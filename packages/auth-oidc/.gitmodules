@@ -10,3 +10,6 @@
 [submodule "vendor/zettel"]
 	path = vendor/zettel
 	url = https://git.kalelzar.xyz/kalelzar/zettel.git
+[submodule "vendor/http-client"]
+	path = vendor/http-client
+	url = https://git.kalelzar.xyz/kalelzar/kw-http-client.git

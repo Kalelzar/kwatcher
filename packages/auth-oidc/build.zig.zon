@@ -12,6 +12,10 @@
             .path = "../http",
         },
         .kw_http_vendored = .{ .path = "vendor/http" },
+        .kw_http_client = .{
+            .path = "../http-client",
+        },
+        .kw_http_client_vendored = .{ .path = "vendor/http-client" },
         .klib = .{
             .url = "git+https://github.com/Kalelzar/klib.git#a81bd4406c9517ad18bfea391733df29fc85a8ca",
             .hash = "klib-0.0.0-vum4ZE-TAAAQBM7CM-zftirjIOFLrms-j6bzgaWdMPF-",

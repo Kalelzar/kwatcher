@@ -89,12 +89,14 @@ pub fn build(b: *std.Build) !void {
     // 1st Party:
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
     const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .target = target, .optimize = optimize }).module("kw-http");
+    const kw_http_client = kwDependency(b, "kw_http_client", "kw_http_client_vendored", "http-client", .{ .target = target, .optimize = optimize }).module("kw-http-client");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
     // Imports:
     // 1st Party:
     kw_auth_oidc.addImport("kw-core", kw_core);
     kw_auth_oidc.addImport("kw-http", kw_http);
+    kw_auth_oidc.addImport("kw-http-client", kw_http_client);
     kw_auth_oidc.addImport("klib", klib);
 }
 

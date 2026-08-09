@@ -29,55 +29,122 @@ const Identity = @import("identity.zig").Identity;
 /// Process-wide auth state. Thread-safe: the HTTP driver dispatches requests
 /// on a worker pool.
 ///
-/// Superseded key sets are retained (not freed) on refresh: a concurrent
-/// request may still be verifying against the old set, and rotations are
-/// rare enough that the leak is bounded and harmless.
+/// Discovery + JWKS storage moved to `DiscoveryStore` (fed by the egress
+/// driver through the event queue, so every IdP fetch is a recorded event);
+/// what remains here is the persistent allocator backing the per-request
+/// parse arenas.
 pub const AuthState = struct {
     /// Persistent allocator, set by `di.extension.apply`.
     alloc: ?std.mem.Allocator = null,
-    mutex: std.Thread.Mutex = .{},
-    well_known: ?std.json.Parsed(discovery.WellKnown) = null,
-    keysets: std.ArrayList(std.json.Parsed(jwk.KeySet)) = .empty,
-
-    pub fn discoveryData(self: *AuthState, settings: *const settings_mod.Settings) !discovery.WellKnown {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.discoveryLocked(settings);
-    }
-
-    pub fn keys(
-        self: *AuthState,
-        settings: *const settings_mod.Settings,
-        opts: struct { force: bool = false },
-    ) !jwk.KeySet {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        if (!opts.force and self.keysets.items.len != 0) {
-            return self.keysets.items[self.keysets.items.len - 1].value;
-        }
-
-        const alloc = self.alloc orelse return error.NotInitialized;
-        const wk = try self.discoveryLocked(settings);
-        const parsed = try discovery.fetchKeySet(alloc, wk.jwks_uri);
-        errdefer parsed.deinit();
-        try self.keysets.append(alloc, parsed);
-        return parsed.value;
-    }
-
-    fn discoveryLocked(self: *AuthState, settings: *const settings_mod.Settings) !discovery.WellKnown {
-        if (self.well_known) |p| return p.value;
-        const alloc = self.alloc orelse return error.NotInitialized;
-        self.well_known = try discovery.fetchWellKnown(alloc, settings.well_known);
-        return self.well_known.?.value;
-    }
 
     pub fn deinit(self: *AuthState) void {
+        self.* = .{};
+    }
+};
+
+/// Process-wide OIDC discovery + JWKS storage: written ONLY by the egress
+/// routes (`egress.Routes` — every fetch goes through the event queue and
+/// lands in kwev), read by the verification middleware and anything else
+/// that needs the provider metadata. Registered once, at `.all`, by the app
+/// (`.static(.all, &store_ctx)`): one IdP's documents serve every enforced
+/// scope regardless of audience.
+///
+/// The verification path is deliberately network-free: before the first
+/// successful refresh (`wellKnown()`/`latestKeys()` return null) requests
+/// fail their auth challenge; the refresh schedule bounds both the cold
+/// window and key-rotation recovery.
+///
+/// Refreshes are change-detected: a payload byte-identical to the previous
+/// one is discarded, so superseded parses are retained (never freed — a
+/// concurrent request may still be verifying against the old set) only on
+/// REAL rotations, keeping the historical bounded-leak semantics without
+/// growing on every tick.
+pub const DiscoveryStore = struct {
+    /// Persistent allocator, set by the app before registration.
+    alloc: ?std.mem.Allocator = null,
+    mutex: std.Thread.Mutex = .{},
+    well_known: ?std.json.Parsed(discovery.WellKnown) = null,
+    well_known_raw: []const u8 = "",
+    keysets: std.ArrayList(std.json.Parsed(jwk.KeySet)) = .empty,
+    keyset_raw: []const u8 = "",
+    retired_well_known: std.ArrayList(std.json.Parsed(discovery.WellKnown)) = .empty,
+
+    pub fn installWellKnown(self: *DiscoveryStore, bytes: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const alloc = self.alloc orelse return error.NotInitialized;
+
+        if (self.well_known != null and std.mem.eql(u8, self.well_known_raw, bytes)) return;
+
+        const parsed = try std.json.parseFromSlice(discovery.WellKnown, alloc, bytes, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        });
+        errdefer parsed.deinit();
+        const raw = try alloc.dupe(u8, bytes);
+
+        if (self.well_known) |old| {
+            // Retain, don't free: a concurrent request may hold `issuer`.
+            self.retired_well_known.append(alloc, old) catch {};
+            alloc.free(self.well_known_raw);
+        }
+        self.well_known = parsed;
+        self.well_known_raw = raw;
+    }
+
+    pub fn installKeys(self: *DiscoveryStore, bytes: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const alloc = self.alloc orelse return error.NotInitialized;
+
+        if (self.keysets.items.len != 0 and std.mem.eql(u8, self.keyset_raw, bytes)) return;
+
+        const parsed = try std.json.parseFromSlice(jwk.KeySet, alloc, bytes, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        });
+        errdefer parsed.deinit();
+        const raw = try alloc.dupe(u8, bytes);
+
+        if (self.keyset_raw.len != 0) alloc.free(self.keyset_raw);
+        // Superseded sets stay in the list (see the type doc).
+        try self.keysets.append(alloc, parsed);
+        self.keyset_raw = raw;
+    }
+
+    pub fn wellKnown(self: *DiscoveryStore) ?discovery.WellKnown {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return if (self.well_known) |p| p.value else null;
+    }
+
+    pub fn latestKeys(self: *DiscoveryStore) ?jwk.KeySet {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.keysets.items.len == 0) return null;
+        return self.keysets.items[self.keysets.items.len - 1].value;
+    }
+
+    pub fn deinit(self: *DiscoveryStore) void {
         const alloc = self.alloc orelse return;
         if (self.well_known) |p| p.deinit();
+        if (self.well_known_raw.len != 0) alloc.free(self.well_known_raw);
+        for (self.retired_well_known.items) |p| p.deinit();
+        self.retired_well_known.deinit(alloc);
         for (self.keysets.items) |p| p.deinit();
         self.keysets.deinit(alloc);
+        if (self.keyset_raw.len != 0) alloc.free(self.keyset_raw);
         self.* = .{};
+    }
+};
+
+/// Static DI context carrying the process-wide `DiscoveryStore`; the app
+/// registers ONE instance at `.all`.
+pub const DiscoveryStoreCtx = struct {
+    store: DiscoveryStore = .{},
+
+    pub fn deconstruct(self: *DiscoveryStoreCtx) void {
+        self.store.deinit();
     }
 };
 

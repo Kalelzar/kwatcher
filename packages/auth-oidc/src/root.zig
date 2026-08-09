@@ -44,6 +44,11 @@ pub const Identity = @import("identity.zig").Identity;
 pub const AuthState = @import("state.zig").AuthState;
 pub const AuthStateCtx = @import("state.zig").AuthStateCtx;
 pub const AuthCtx = @import("state.zig").AuthCtx;
+pub const DiscoveryStore = @import("state.zig").DiscoveryStore;
+pub const DiscoveryStoreCtx = @import("state.zig").DiscoveryStoreCtx;
+
+/// OIDC discovery/JWKS as egress-driver routes (recorded IdP traffic).
+pub const egress = @import("egress.zig");
 
 pub const WithAuth = @import("middleware.zig").WithAuth;
 pub const Opts = @import("middleware.zig").Opts;
