@@ -35,6 +35,7 @@ const Resolver = @import("kw-core").resolver.Resolver;
 const config_mod = @import("config.zig");
 const transport_mod = @import("transport.zig");
 const StdTransport = @import("std_transport.zig").StdTransport;
+const engine = @import("engine.zig");
 
 /// The static dependency context for one egress driver instance.
 pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8) type {
@@ -100,12 +101,16 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
             const H = struct {
                 var s = S{};
             };
-            return dephub.static(category, &H.s);
+            return dephub
+                .static(category, &H.s)
+                .scoped(category, engine.RequestArena);
         }
 
         pub fn Return(comptime category: anytype, comptime Config: type, comptime DH: type) type {
             const Us = drv.get(category);
-            return DH.Static(category, *Static(Context, Config, Us.config_path));
+            return DH
+                .Static(category, *Static(Context, Config, Us.config_path))
+                .Scoped(category, engine.RequestArena);
         }
     };
 }

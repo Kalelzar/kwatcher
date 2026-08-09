@@ -28,6 +28,12 @@ const Resolver = core.resolver.Resolver;
 
 const Route = @import("Route.zig");
 
+/// Does the base URI carry a path component past `scheme://host[:port]`?
+fn baseHasPath(base: []const u8) bool {
+    const scheme_end = if (std.mem.indexOf(u8, base, "://")) |i| i + 3 else 0;
+    return std.mem.indexOfScalarPos(u8, base, scheme_end, '/') != null;
+}
+
 /// RFC 3986 unreserved characters — everything else is percent-encoded.
 /// Deliberately conservative: encoding a sub-delim that didn't strictly need
 /// it is always valid.
@@ -93,7 +99,10 @@ pub fn build(
     try w.writeAll(base);
 
     if (segments.len == 0) {
-        try w.writeAll("/");
+        // A zero-segment route against an origin-only base still needs a
+        // request path; a base that already carries one (e.g. a full
+        // endpoint URL via a `Request.base_uri` override) is used verbatim.
+        if (!baseHasPath(base)) try w.writeAll("/");
     } else {
         inline for (segments) |seg| {
             switch (seg) {
@@ -227,4 +236,14 @@ test "root path" {
     var inj: core.deps.DepCtx = undefined;
     const url = try build(segs, struct {}, &inj, "http://localhost:2000", .{}, .{}, arena.allocator());
     try t.expectEqualStrings("http://localhost:2000/", url);
+}
+
+test "zero-segment route uses a path-carrying base verbatim" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const segs = comptime Route.parse("GET / @x").segments;
+    var inj: core.deps.DepCtx = undefined;
+    // The jwks_uri case: a full endpoint URL arriving via base_uri override.
+    const url = try build(segs, struct {}, &inj, "https://idp.test/realms/x/certs", .{}, .{}, arena.allocator());
+    try t.expectEqualStrings("https://idp.test/realms/x/certs", url);
 }

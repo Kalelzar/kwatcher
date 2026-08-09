@@ -72,6 +72,33 @@ fn scopedAllocator(inj: *dep.DepCtx) !std.mem.Allocator {
     return scoped.value;
 }
 
+/// Scoped DI context backing request/response body memory. The pooled scope
+/// allocator is a single ~8KiB bump block — plenty for URLs and headers,
+/// far too small for real response bodies — so bodies go through a lazily
+/// created arena on this ctx instead (the AuthCtx pattern): the hub tears it
+/// down at scope end, which is exactly the documented lifetime of handler
+/// results ("they die with the caller's scope"). Registered per driver
+/// category by `defaultFor`; when absent (bare test fixtures, foreign-scope
+/// invokes without registration) the engine falls back to the scope block.
+pub const RequestArena = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+
+    pub fn deconstruct(self: *RequestArena) void {
+        if (self.arena) |*a| a.deinit();
+        self.arena = null;
+    }
+};
+
+/// The allocator for body-sized data (wire bodies, decoded values).
+fn bodyAllocator(inj: *dep.DepCtx, fallback: std.mem.Allocator) std.mem.Allocator {
+    const ctx = inj.require(*RequestArena) catch return fallback;
+    if (ctx.arena == null) {
+        const persistent = inj.require(std.mem.Allocator) catch return fallback;
+        ctx.arena = std.heap.ArenaAllocator.init(persistent);
+    }
+    return ctx.arena.?.allocator();
+}
+
 const HeaderList = struct {
     items: std.ArrayList(Header) = .empty,
     allocator: std.mem.Allocator,
@@ -180,7 +207,7 @@ fn performSimple(
         return error.UnexpectedStatus;
     }
 
-    const value = try codec.decodeAs(Model.ResponseSchema, ex.reader, allocator, ex.contentType());
+    const value = try codec.decodeAs(Model.ResponseSchema, ex.reader, bodyAllocator(inj, allocator), ex.contentType());
 
     if (comptime Base.inner.provide) {
         @import("provide.zig").store(Model.ResponseSchema, inj, value, allocator) catch |e| {
@@ -233,10 +260,11 @@ fn performOperation(
 
     var plan: transport_mod.BodyPlan = .none;
     if (comptime info.Body) |B| {
+        const body_alloc = bodyAllocator(inj, allocator);
         if (comptime info.returns_override) {
-            if (ret.body) |body_value| plan = try planBody(B, body_value, allocator);
+            if (ret.body) |body_value| plan = try planBody(B, body_value, body_alloc);
         } else {
-            plan = try planBody(B, ret, allocator);
+            plan = try planBody(B, ret, body_alloc);
         }
     }
     if (comptime info.returns_override) {
@@ -376,7 +404,7 @@ fn runHandler(
             if (comptime codec.classify(B) == .stream) {
                 c.body = ex.reader;
             } else {
-                c.body = codec.decodeAs(B, ex.reader, allocator, ex.contentType()) catch |e| {
+                c.body = codec.decodeAs(B, ex.reader, bodyAllocator(inj, allocator), ex.contentType()) catch |e| {
                     log.warn("{s}: failed to decode {d} response body as {s}: {t}", .{
                         Base.id, @intFromEnum(ex.status), @typeName(B), e,
                     });

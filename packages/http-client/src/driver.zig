@@ -837,6 +837,9 @@ const TestInjector = struct {
         route_ctx: TestContext = .{ .client = .{ .id = "client-1" } },
         user: server.schema.UserInfo,
         pool: server.mem.PoolAllocator,
+        // Body arena (normally scoped via defaultFor; static here — the
+        // fixture's backing arena reclaims it wholesale).
+        req_arena: engine.RequestArena = .{},
     };
 
     const Builder = TestRegistry.drivers[1];
