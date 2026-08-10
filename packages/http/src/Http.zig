@@ -14,7 +14,6 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Ingress route parsing: the shared grammar (kw-http-core) plus the
 //! ingress-specific generation stage (`RouteGen`), which types captures out
 //! of the handler's first parameter and `[param]` segments out of the
