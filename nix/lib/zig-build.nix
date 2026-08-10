@@ -15,6 +15,12 @@ let
   zigEnv = ''
     export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
     export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+    # Nix runs builders under a pty, so zig thinks it has an interactive
+    # terminal and animates its progress tree — which turns build logs into
+    # walls of blank/escape-code lines. A dumb terminal disables the
+    # animation; NO_COLOR keeps error trees to plain ASCII.
+    export TERM=dumb
+    export NO_COLOR=1
   '';
 
   unpackWorkspace = workspace: relPath: ''

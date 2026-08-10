@@ -40,8 +40,8 @@ Flake outputs per repo: `packages.{default,zigDeps,workspace}`,
 - `scripts/update-deps-hash.sh [flake-ref]` — TOFU the zigDeps hash.
 
 In the umbrella repo: `nix/dev-build.sh <dir|umbrella>` (build from the local
-working tree, no pushes needed), `nix/bootstrap-layer.sh <n|umbrella>`
-(one-time lock+build+commit+push per dependency layer),
+working tree, no pushes needed), `nix/bootstrap.sh`
+(one-shot idempotent lock+build+commit+push in dependency order),
 `nix/update-all.sh` (fleet-wide lock refresh in dependency order).
 
 ## Conventions
