@@ -17,10 +17,7 @@
 const std = @import("std");
 const DepCtx = @import("ctx.zig").DepCtx;
 
-/// Owns one scoped dependency context: compile → prepare → actualize on init,
-/// deactualize → reset on deinit. Cheap enough to build per worker thread,
-/// which gives every watch worker its own context (and e.g. its own pooled
-/// client lease) instead of sharing one actualized context across threads.
+/// Owns one scoped dependency context.
 pub fn Scope(comptime Hub: type, comptime key: anytype) type {
     return struct {
         ctx: DepCtx,
@@ -53,8 +50,7 @@ pub fn scope(hub: anytype, comptime key: anytype, allocator: std.mem.Allocator) 
     return Scope(@TypeOf(hub.*), key).init(hub, allocator);
 }
 
-// Ref all decls — Scope is a generic over a concrete hub type; it is
-// instantiated concretely by the driver watch loops.
+// Ref all decls
 comptime {
     std.testing.refAllDecls(@This());
 }

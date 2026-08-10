@@ -141,11 +141,13 @@ pub fn build(b: *std.Build) !void {
     b.addNamedLazyPath("schema-dir", b.path("schema"));
 }
 
+// FIXME: This should be reused from somewhere
 fn kwWorkspace(b: *std.Build) bool {
     b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
+// FIXME: This should be reused from somewhere
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
     b.build_root.handle.access(path, .{}) catch return false;
     return true;
@@ -155,6 +157,7 @@ fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
 /// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
 /// marker) so every consumer shares one module instance; fall back to this
 /// package's own vendored submodule for standalone checkouts.
+// FIXME: This should be reused from somewhere
 fn kwDependency(
     b: *std.Build,
     comptime sibling_dep: []const u8,

@@ -17,6 +17,7 @@
 const std = @import("std");
 const klib = @import("klib");
 
+/// FIXME: Why is this here?
 pub fn Keyed(comptime Data: type, comptime key: anytype) type {
     _ = key;
     return struct {
@@ -24,6 +25,7 @@ pub fn Keyed(comptime Data: type, comptime key: anytype) type {
     };
 }
 
+// @deprecated.
 pub const InternalArena = klib.mem.InstrumentedArena;
 
 pub const PoolAllocator = @import("pool_allocator.zig").PoolAllocator;

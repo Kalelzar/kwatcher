@@ -21,6 +21,7 @@
 //! while the wire schemas and pure models are re-exported from the
 //! generated `kw-core-schema` module so `@import("kw-core").schema.X`
 //! keeps working unchanged.
+//FIXME: Ideally this file is completely unnecessary and all of this can exist in zettel code.
 const std = @import("std");
 
 const klib = @import("klib");
@@ -217,6 +218,7 @@ pub const Heartbeat = struct {
 /// The Metrics schema namespace
 pub const Metrics = struct {
     /// The Metrics.V1 schema.
+    /// FIXME: This can already be done in zettel, no parametric schema needed.
     pub fn V1() type {
         return Schema(
             1,

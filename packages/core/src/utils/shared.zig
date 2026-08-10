@@ -14,6 +14,9 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+/// FIXME: I feel like this file is way too unfocused.
+/// a meta subfolder with more focused grouping could be nice.
+/// Also, it is not clear why this is different from meta.zig?
 const std = @import("std");
 const meta = @import("meta.zig");
 const klib = @import("klib");
@@ -24,6 +27,7 @@ const InternFmtCache = @import("intern_fmt_cache.zig");
 const resolver = @import("resolver.zig");
 const arc = @import("arc.zig");
 
+/// The options required to construct a driver.
 pub const DriverOptions = union(enum) {
     key: @Type(.enum_literal),
     config_path: []const u8,
@@ -33,6 +37,9 @@ pub const DriverOptions = union(enum) {
     error_handler: type,
 };
 
+/// A builder for a driver.
+/// Your driver should hand this out to the user.
+/// If you are the user; you are very lost.
 pub fn DriverBuilder(comptime Driver: anytype, comptime requires_config: bool) type {
     const Opts = DriverOptions;
     return struct {
@@ -136,6 +143,7 @@ pub fn DriverBuilder(comptime Driver: anytype, comptime requires_config: bool) t
 
                 if (rts.len == 0) {
                     //                    @compileError("No routes");
+                    // TODO: Decide if the error above should be enforeced or if 0 route drivers are ok.
                 }
 
                 if (requires_config) {
@@ -148,6 +156,8 @@ pub fn DriverBuilder(comptime Driver: anytype, comptime requires_config: bool) t
     };
 }
 
+/// Create an enum of all route ids of the given routes.
+/// Gives us a free uniqueness check.
 pub fn EnumerateRoutes(comptime Routes: []const type) type {
     var defs: [Routes.len]std.builtin.Type.EnumField = undefined;
 
@@ -172,7 +182,11 @@ pub fn EnumerateRoutes(comptime Routes: []const type) type {
     });
 }
 
+/// Constructs a union of all CallContexts of the routes.
+/// Keyed by  route id.
 pub fn UniteCallContext(comptime Routes: []const type) type {
+    // We should accept this from outside. Yes, it makes calling it uglier.
+    // No, we should not torture the compiler.
     const E = EnumerateRoutes(Routes);
     var defs: [Routes.len]std.builtin.Type.UnionField = undefined;
 
@@ -198,6 +212,9 @@ pub fn UniteCallContext(comptime Routes: []const type) type {
     });
 }
 
+// FIXME: This desperately needs a better name.
+/// Swaps the ith element of a comptime list... By rebuilding the whole thing.
+/// TODO: Figure out a better way that doesn't commit warcrimes against the eval branch quota.
 pub fn Mod(comptime T: type, comptime i: usize, comptime As: []const T, comptime B: T) []const T {
     const buf = comptime blk: {
         @setEvalBranchQuota(As.len * 200 + 2000);
@@ -210,6 +227,11 @@ pub fn Mod(comptime T: type, comptime i: usize, comptime As: []const T, comptime
     return &buf;
 }
 
+/// Consturcts a new set that contains all the elements in As and all elements in Bs that are not in As.
+/// T must support the `==` operator.
+/// For a generic version see SetUnionEql
+/// Quirk: If As contains any duplicates then they are retained.
+/// Duplicate in Bs are skipped.
 pub inline fn SetUnion(comptime T: type, comptime As: []const T, comptime Bs: []const T) []const T {
     @setEvalBranchQuota((As.len + Bs.len) * 300);
     const Ctx = struct {
@@ -221,6 +243,10 @@ pub inline fn SetUnion(comptime T: type, comptime As: []const T, comptime Bs: []
     return SetUnionEql(T, As, Bs, Ctx);
 }
 
+/// Consturcts a new set that contains all the elements in As and all elements in Bs that are not in As.
+/// For a version that assumes `==` see SetUnion
+/// Quirk: If As contains any duplicates then they are retained.
+/// Duplicate in Bs are skipped.
 pub fn SetUnionEql(comptime T: type, comptime As: anytype, comptime Bs: anytype, comptime EqlCtx: type) []const T {
     @setEvalBranchQuota((As.len + Bs.len) * 200);
     var len: usize = 0;
@@ -243,12 +269,23 @@ pub fn SetUnionEql(comptime T: type, comptime As: anytype, comptime Bs: anytype,
     return buf[0..len];
 }
 
+/// Merges al the dependencies of the given routes into a deduplicated list.
 pub fn MergeDeps(comptime Routes: []const type, comptime extra: []const type) []const type {
+    // The dedup scan is quadratic in the total dependency count; scale the
+    // quota with the input instead of letting large route sets hit the
+    // default 1000-branch ceiling.
+    comptime var total: usize = extra.len;
+    inline for (Routes) |R| total += R.Dependencies.len;
+    @setEvalBranchQuota(total * total * 4 + 2000);
     var len: usize = 0;
     const buf = comptime blk: {
         var buf: [8192]type = undefined;
         for (Routes) |R| {
+            // FIXME: We really do need to keep the source of these dependencies. We have it and just throw it away.
+            // Right now a missing dependency gives a rather unhelpful error.
             deps: for (R.Dependencies) |D| {
+                // FIXME: This shouldn't deduplicate here maybe? Doing it once at the edge is probably cheaper
+                // branch quote wise.
                 for (0..len) |i| {
                     if (buf[i] == D) continue :deps;
                 }
@@ -270,6 +307,9 @@ pub fn MergeDeps(comptime Routes: []const type, comptime extra: []const type) []
     return buf[0..len];
 }
 
+/// Constructs a comptime-known map of the route ids of a given route.
+/// Can be useful if you need to look up a route id enum from a string.
+/// ...TODO; Check if this provides any value over std.meta.stringToEnum.
 pub fn RouteMap(comptime Routes: []const type) std.StaticStringMap(EnumerateRoutes(Routes)) {
     const E = EnumerateRoutes(Routes);
     const kvs = comptime blk: {
@@ -282,6 +322,7 @@ pub fn RouteMap(comptime Routes: []const type) std.StaticStringMap(EnumerateRout
     return .initComptime(kvs);
 }
 
+// FIXME: All these templates are only used by AMQP. They probably belong there.
 /// Encodes a dynamic template that is free-standing.
 /// i.e the value can be safely replaced because nothing is depending on it.
 pub fn FreeTemplate(
@@ -347,6 +388,8 @@ const DTR = struct {
 
 pub const DTValue = arc.ArcCtx(DTR, DTCtx);
 
+/// Encodes a dynamic template that needs to retain it's value for more than one operation
+/// and to keep the value alive until all users have switched to the newer version.
 pub fn DependantTemplate(
     comptime Context: type,
     comptime key: []const u8,

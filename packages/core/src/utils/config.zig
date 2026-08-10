@@ -22,6 +22,8 @@ const klib = @import("klib");
 const meta = klib.meta;
 const config = klib.config;
 
+// FIXME: This is the AMPQ config. It belongs with the AMQP driver.
+// This is a holdover from when Kwatcher was AMQP-only (v1)
 pub const BaseConfig = struct {
     server: struct {
         host: []const u8 = "localhost",
@@ -32,6 +34,7 @@ pub const BaseConfig = struct {
         username: []const u8,
         password: []const u8,
     },
+    /// FIXME: This doesn't belong here. We need a separate base config that can hold stuff like this.
     user: struct {
         // If left null it will be auto-generated from hostname + user name
         // Only override if you want to do some data correlation based on user id
@@ -64,10 +67,15 @@ pub const BaseConfig = struct {
     } = .{},
 };
 
+/// Extend a config with an extension.
+/// @deprecated This is legacy code.
 pub fn Config(comptime Extension: type) type {
     return config.Config(BaseConfig, Extension);
 }
 
+/// FIXME: This used to be part of a system that allowed configuration to be loaded from mulitple files.
+/// The idea is neat though so we should resurrect it even if this implementation was shite.
+/// FIXME: If we do reuse something like this... We should really generate it from the fucking BaseConfig above.
 pub const _BaseNullable = config.validate(BaseConfig, struct {
     server: struct {
         host: ?[]const u8 = null,
@@ -96,6 +104,7 @@ pub const _BaseNullable = config.validate(BaseConfig, struct {
     } = .{},
 });
 
+/// Finds a config file.
 pub fn findConfigFile(
     comptime ConfigType: type,
     allocator: std.mem.Allocator,
@@ -109,6 +118,8 @@ pub fn findConfigFile(
     );
 }
 
+/// Updates a config file in place.
+/// @deprecated Abominable. Kill it with fire.
 pub fn findConfigToUpdate(
     conf_value: anytype,
     allocator: std.mem.Allocator,
@@ -122,6 +133,8 @@ pub fn findConfigToUpdate(
     );
 }
 
+/// Does a multi-file load of the config.
+/// Would be cool if it worked again.
 pub fn findConfigFileWithDefaults(
     comptime ConfigType: type,
     comptime config_name: []const u8,

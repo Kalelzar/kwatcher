@@ -52,6 +52,8 @@ pub const PoolAllocator = struct {
         return new_block.allocator();
     }
 
+    /// FIXME: This doesn't currently work because we create a block of a weird size and then the regular creation will lease that block out instead of the normal one.
+    /// This needs whole lot more piping.
     pub fn suballocatorCustom(self: *PoolAllocator, size: usize) !std.mem.Allocator {
         self.mutex.lock();
         defer self.mutex.unlock();

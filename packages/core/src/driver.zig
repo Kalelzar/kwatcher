@@ -19,7 +19,11 @@ const meta = @import("utils/meta.zig");
 const event = @import("event.zig");
 const Internal = @import("scheduler.zig").Internal;
 
+/// The driver registry that constructs much of the type machinery related to drivers.
+/// This is *comptime* only. You may not extend the list of drivers and/or routes at runtime.
 pub const Drivers = struct {
+    /// The start of the user-assignable event block.
+    /// The first 100 slots are reserved for the framework.
     block_start: u12 = 100,
     drivers: []const type,
 
@@ -29,10 +33,14 @@ pub const Drivers = struct {
         };
     }
 
+    /// Get a driver by key.
     pub fn get(comptime self: Drivers, comptime key: DriverKeys(self)) type {
         return comptime self.drivers[@intFromEnum(key)];
     }
 
+    /// Registers a new driver into the registry.
+    /// Ensures the event block does not overlap with other drivers.
+    // FIXME: This should probably just be `register'. What is a handler in this context?
     pub fn registerHandler(comptime self: Drivers, comptime HT: anytype) Drivers {
         const T = HT(self.block_start);
         const next_start = T.__block_end();
@@ -46,6 +54,9 @@ pub const Drivers = struct {
         return self.block_start;
     }
 
+    /// Constructs an enum of all events registered in the driver.
+    /// Event names are auto-prefixed with the driver key name so that
+    /// they never conflict (names have to be unique).
     pub fn EventList(comptime self: Drivers) type {
         comptime {
             var defs: [self.last() - 100 + meta.count(event.Base)]std.builtin.Type.EnumField = undefined;
@@ -87,6 +98,9 @@ pub const Drivers = struct {
         }
     }
 
+    /// Constructs the complete event payload union.
+    /// Each member of this union is the driver key with their own event payload
+    /// which is typically also a union.
     pub fn EventValues(comptime self: Drivers) type {
         var value: [self.drivers.len]std.builtin.Type.UnionField = undefined;
 
@@ -121,10 +135,16 @@ pub const Drivers = struct {
         return H.Get;
     }
 
+    /// Get a bag of all schedulers for the drivers.
+    /// Indexable by driver key.
+    /// DO NOT ATTEMPT TO PUT ANY OF THE HELD TYPES IN ARGUMENT LISTS OR RETURN TYPES.
+    /// If you need any in a route 'require()' it from a DepCtx.
+    /// If you are in library code and cannot reach this type, drivers may provide a shim for you.
     pub fn SchedulerMap(comptime self: Drivers) *const fn (comptime self.DriverKeys()) type {
         return SchedulerMapImpl(self.DriverKeys(), &self.Schedulers());
     }
 
+    /// A dependency context that constructs a scheduler per driver.
     pub fn SchedulerCtx(comptime self: Drivers) [self.drivers.len]type {
         const Ss = self.Schedulers();
         var res: [self.drivers.len]type = undefined;
@@ -139,6 +159,7 @@ pub const Drivers = struct {
         return res;
     }
 
+    /// The keys of all drivers as an enum.
     pub fn DriverKeys(comptime self: Drivers) type {
         var value: [self.drivers.len]std.builtin.Type.EnumField = undefined;
         inline for (self.drivers, 0..) |D, i| {
@@ -161,6 +182,7 @@ pub const Drivers = struct {
         return values;
     }
 
+    // FIXMe: I think I may be blind but this looks to be byte-identical with DriverKeys?
     pub fn EventValueKeys(comptime self: Drivers) type {
         var value: [self.drivers.len]std.builtin.Type.EnumField = undefined;
 
@@ -184,6 +206,8 @@ pub const Drivers = struct {
         return values;
     }
 
+    /// Gets a struct of all config types registered by drivers.
+    /// Keyed by driver key.
     pub fn DriverConfig(comptime self: Drivers) type {
         var value: [self.drivers.len]std.builtin.Type.StructField = undefined;
         var added = 0;
@@ -212,6 +236,8 @@ pub const Drivers = struct {
         return values;
     }
 
+    /// Get a list of all schedulers.
+    /// You probably want SchedulerMap.
     pub fn Schedulers(comptime self: Drivers) [self.drivers.len]type {
         var schedulers: [self.drivers.len]type = undefined;
         const hs = self.Handlers(self.EventList(), self.EventValues());
@@ -221,6 +247,9 @@ pub const Drivers = struct {
         return schedulers;
     }
 
+    /// Construct the actual handlers from the comptime driver.
+    /// This freezes the event types and lets the drivers actually know the type.
+    // TODO: This needs to accept a DepHub
     pub fn Handlers(comptime self: Drivers, comptime ET: type, comptime EV: type) [self.drivers.len]type {
         var handlers: [self.drivers.len]type = undefined;
         for (self.drivers, 0..) |D, i| {
@@ -229,6 +258,9 @@ pub const Drivers = struct {
         return handlers;
     }
 
+    /// Initialize the handlers of each driver.
+    /// DI-enabled. Any parameters of their init function is filled in by their category injector
+    /// but only for the .static lifetime.
     pub fn initAll(comptime self: Drivers, allocator: std.mem.Allocator, deps: anytype, comptime ET: type, comptime EV: type) !std.meta.Tuple(&self.Handlers(ET, EV)) {
         const Hs = self.Handlers(ET, EV);
         const Deps = @TypeOf(deps.*);
@@ -249,6 +281,8 @@ pub const Drivers = struct {
     }
 };
 
+/// Asserts that a driver is a driver.
+/// FIXME: Probably not exhaustive.
 pub fn AssertDriver(comptime Drv: anytype, comptime expected_key: @Type(.enum_literal)) void {
     const DrvT = @TypeOf(Drv.*);
     const drv_ti: std.builtin.Type = @typeInfo(DrvT);

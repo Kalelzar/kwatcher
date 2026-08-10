@@ -19,6 +19,7 @@ const shared = @import("../utils/shared.zig");
 const meta = @import("../utils/meta.zig");
 const Analyser = @import("analyser.zig").Analyser;
 
+// FIXME: This thing here is kind of messy. I wonder if there is a better way to factor it?
 pub fn DCategory(
     comptime tag: anytype,
     comptime lifetime: anytype,
@@ -111,6 +112,7 @@ pub fn DepMap(comptime _Categories: []const type, _Lifetime: type) type {
             return DepMap(res, Lifetime);
         }
 
+        /// FIXME: This should retain the requirement orign information somehow.
         pub fn requires(comptime tag: anytype, comptime lifetime: Lifetime, comptime Reqs: []const type) type {
             if (std.mem.eql(u8, @tagName(tag), "all")) {
                 return requiresAll(Reqs, lifetime);
@@ -142,6 +144,7 @@ pub fn DepMap(comptime _Categories: []const type, _Lifetime: type) type {
             return DepMap(NewCategories, Lifetime);
         }
 
+        /// FIXME: This should retain the requirement orign information somehow.
         fn requiresAll(comptime Reqs: []const type, comptime lifetime: Lifetime) type {
             const buf = comptime blk: {
                 var buf: [Categories.len]type = undefined;

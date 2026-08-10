@@ -14,6 +14,11 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+// FIXME: Worth noting that these metrics and the system here was designed for V1.
+// V2 will initialize this for the remaining callers so they do not OOM but
+// realistically nothing emits this data.
+// In the future this will be reworked for V2. The work is deferred for the moment.
+
 const std = @import("std");
 const m = @import("metrics");
 const klib = @import("klib");

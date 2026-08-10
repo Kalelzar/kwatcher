@@ -128,6 +128,7 @@ pub const DepCtx = struct {
             if (self.parent) |p| {
                 return try p.require(T);
             } else {
+                // FIXME: Oh, how I long for any sort of idea on how to make this impossible at comptime.
                 std.log.err("Dependency not found: {s}", .{@typeName(T)});
                 return error.DependencyNotFound;
             }
@@ -226,6 +227,7 @@ pub const DepCtx = struct {
     }
 };
 
+/// TODO: Surely there is a better way to do this than a hash map.
 pub const Cache = std.ArrayHashMapUnmanaged(klib.meta.TypeId, Resolved, TidArrayHashContext, false);
 
 comptime {

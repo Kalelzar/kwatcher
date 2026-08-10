@@ -46,35 +46,38 @@ pub fn genAccepts(comptime ET: type, comptime T: type) *const fn (ET) bool {
     return &H.accepts;
 }
 
+/// The base internal events
 pub const Base = enum(u12) {
+    /// Does nothing.
     noop,
+    /// Triggers a shutdown
     shutdown,
+    /// Shuts down individual threads as they encounter it.
+    /// Serves as a poison pill.
     shutdownImminent,
 };
 
+/// The base internal event values.
 pub const BaseValues = union(Base) {
     noop: struct {},
     shutdown: struct {},
     shutdownImminent: struct {},
 };
 
+/// The properties that each event has.
 pub const Properties = struct {
+    /// FIXME: This should be removed maybe?
     attempts: u8 = 0,
+    /// The correlation id of each event.
     correlation_id: CorrelationID = .unset,
 };
 
-/// Stamp the current event's correlation id for the route about to handle
-/// it: an unset id means this event is a trace root (cron fire, signal,
-/// ingress without a wire id); a set id (scheduler copy or wire header) is
-/// continued with a hop. Drivers call this exactly once per dispatch, at the
-/// earliest moment the handling route is known; nothing else may write the
-/// id afterwards. Returns the stamped properties.
+/// Stamp the route id into the correlation id. Comptime-known routes only.
 pub fn stampRoute(inj: *DepCtx, comptime route_id: []const u8) !Properties {
     return stampOp(inj, comptime CorrelationID.hash(route_id));
 }
 
-/// `stampRoute` for the rare runtime-known operation (cron anonymous jobs):
-/// takes a pre-hashed op id so no dispatch ever hashes at runtime.
+/// `stampRoute` for the rare runtime-known operation.
 pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
     const props = try inj.require(*Properties);
     if (props.correlation_id.isUnset()) {
@@ -89,14 +92,22 @@ pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
     return props.*;
 }
 
+/// Extended properties.
+/// These contain the base properties + some useful metadata
+/// for places that it cannot be easily obtained in (middleware)
 pub const ExtendedProperties = klib.meta.MergeStructs(
     Properties,
     struct {
+        /// FIXME: Perhaps this needs to be kind?
         type: []const u8,
+        /// FIXME: Perhaps this should be key?
         driver: []const u8,
     },
 );
 
+/// Constructs the complete event type closure.
+/// This type is not nameable in code at all.
+/// If you need it you will have to obtain it from an existing event.
 pub fn Event(EventType: type, EventValues: type) type {
     return struct {
         pub const ET = EventType;

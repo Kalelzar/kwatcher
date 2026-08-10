@@ -16,21 +16,17 @@
 
 const std = @import("std");
 
-/// A 32-byte trace identity per KWEV.md §5: an immutable trace identity
-/// (root timestamp, root operation, user, entropy) followed by a mutable hop
-/// identity (parent_span → span links). Events that share the immutable part
-/// belong to one trace; each route execution is a hop with its own span.
-///
-/// Note the packed layout is LSB-first in the backing integer — byte-level
-/// sortability (timestamp-first prefix scans) comes from the explicit
-/// big-endian `toBytes` encoding, never from `@bitCast`.
+/// A 32-byte trace identity:
+/// An immutable trace identity (root timestamp, root operation, user, entropy)
+/// Mutable hop identity (parent_span → span links).
+/// Events that share the immutable part belong to one.
 pub const CorrelationID = packed struct(u256) {
     // === IMMUTABLE TRACE IDENTITY (22 bytes) ===
     timestamp: u64,
     version: u8,
     root_op_id: u32,
     user_id: u32,
-    flags: u8,
+    flags: u8, // Reserved for future use.
     entropy: u32,
 
     // === MUTABLE HOP IDENTITY (10 bytes) ===
@@ -44,9 +40,8 @@ pub const CorrelationID = packed struct(u256) {
         return @as(u256, @bitCast(self)) == 0;
     }
 
-    /// FNV-1a-32 over an operation (route) identifier. Callable at comptime;
-    /// route ids are comptime-known everywhere except cron's anonymous jobs,
-    /// which hash once at registration and carry the u32.
+    /// FNV-1a-32 over an operation (route) identifier.
+    /// FNV-1a-32 is chosen because it runs at comptime and this doesn't blow up the quota that much.
     pub fn hash(op: []const u8) u32 {
         if (@inComptime()) {
             @setEvalBranchQuota(comptime @intCast(100 * op.len));
@@ -70,8 +65,7 @@ pub const CorrelationID = packed struct(u256) {
         };
     }
 
-    /// Continue the trace into the next operation: the current span becomes
-    /// the parent and this hop gets a fresh span of its own.
+    /// Continue the trace into the next operation.
     pub fn hop(self: CorrelationID, op_id: u32) CorrelationID {
         var next = self;
         next.current_op_id = op_id;
@@ -80,8 +74,8 @@ pub const CorrelationID = packed struct(u256) {
         return next;
     }
 
-    /// Big-endian, declaration-ordered encoding: timestamp leads, so the
-    /// byte (and hex) form sorts by trace start time.
+    /// Big-endian, declaration-ordered encoding.
+    /// The result is time-sortable like a UUID v7
     pub fn toBytes(self: CorrelationID) [32]u8 {
         var out: [32]u8 = undefined;
         std.mem.writeInt(u64, out[0..8], self.timestamp, .big);
@@ -110,7 +104,7 @@ pub const CorrelationID = packed struct(u256) {
         };
     }
 
-    /// The immutable trace identity: the first 22 bytes of the encoding.
+    /// The immutable trace identity.
     pub fn traceId(self: CorrelationID) [22]u8 {
         return self.toBytes()[0..22].*;
     }
@@ -119,8 +113,7 @@ pub const CorrelationID = packed struct(u256) {
         return std.mem.eql(u8, &self.traceId(), &other.traceId());
     }
 
-    /// 64 lowercase hex characters of the big-endian encoding — the wire
-    /// and display form (AMQP correlation_id, x-correlation-id, UI).
+    /// 64 lowercase hex characters of the big-endian encoding.
     pub fn format(self: CorrelationID, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const bytes = self.toBytes();
         try writer.print("{x}", .{&bytes});

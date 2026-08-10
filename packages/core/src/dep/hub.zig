@@ -28,12 +28,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         pub const DependencyMap = DM;
         pub const StaticMap = Statics;
 
-        // The dependency graph is u8-indexed (analyser.zig), so it can never
-        // hold more than 255 nodes; statics are a subset of that. Reserving the
-        // worst case up front (255 * @sizeOf(StaticBinder) ~= 4KiB) means the
-        // backing buffer is allocated exactly once, while empty, and never
-        // reallocates. That removes the UAF where `static()`'s by-value header
-        // copy outlives a reallocated buffer — see static()/staticAssumeRegistered().
+        /// Graph can only contain this many items anyway.
         pub const max_statics = 255;
 
         statics: std.ArrayList(StaticBinder),
@@ -350,6 +345,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         pub fn newBlank(comptime drivers: DriverRegistry, alloc: std.mem.Allocator) Drivers(drivers) {
             var dh: Drivers(drivers) = .{ .statics = .{} };
             // FIXME: This needs to ensure that the entire dep list can fit.
+            // Context: Right now is set to 16 because it blows up the entire allocator in the server.zig loop.
             dh.statics.ensureTotalCapacity(alloc, 16) catch unreachable;
             return dh;
         }

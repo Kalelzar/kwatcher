@@ -19,7 +19,12 @@ const event = @import("event.zig");
 const MPMCQueue = @import("utils/queue.zig").StaticStrict;
 const dep = @import("dep.zig");
 
+/// An always-enabled internal driver.
+/// Provides some server-side actions and generic capabilities.
+/// Generally not useful in user code. If you find yourself here
+/// know that you are knee-deep in the weeds.
 pub const Internal = struct {
+    /// FIXME: Sort and document these.
     pub const key = .internal;
     pub const kind = .internal;
     pub const jobs = 0;
@@ -27,10 +32,14 @@ pub const Internal = struct {
     pub const EventType = event.Base;
     pub const EventValues = event.BaseValues;
 
+    // TODO: This needs to accept a DepHub.
+    /// A concrete instance of the driver closed over
+    /// the actual event set.
     pub fn Yield(comptime ET: type, comptime EV: type) type {
         const E = comptime event.Event(ET, EV);
         return struct {
             const Self = @This();
+            /// The shared queue of the server.
             queue: ?*MPMCQueue(E) = null,
             should_run: bool = true,
 
@@ -38,9 +47,12 @@ pub const Internal = struct {
                 return .{};
             }
 
+            /// A scheduler that allows some server-specific actions to happen in library and/or user code.
             pub const Scheduler = struct {
                 parent: *Self,
 
+                /// Schedule a shutdown of the entire server.
+                // FIXME: The injector and the correlation_id should be required.
                 pub fn shutdown(self: @This(), extra: struct { inj: ?*dep.DepCtx = null }) !void {
                     if (!@atomicLoad(bool, &self.parent.should_run, .acquire)) return;
 
@@ -62,6 +74,7 @@ pub const Internal = struct {
                         if (p.correlation_id.isUnset()) {
                             std.log.err("scheduling a shutdown from a handler without a correlation id (bug)", .{});
                         }
+                        // FIXME: This should probably be a new hop.
                         ev.properties.correlation_id = p.correlation_id;
                     }
 
@@ -73,22 +86,14 @@ pub const Internal = struct {
                 }
 
                 /// Pushes a prebuilt composed event onto the server queue.
-                /// The event was fully built earlier (correlation stamped at
-                /// build time by callLater/publishLater); nothing is
-                /// re-stamped here. Returns error.WouldBlock if the queue
-                /// stays full for ~1ms — the event is by value, so the
-                /// caller loses nothing on failure.
+                /// Can fail if the queue is full.
+                /// This will never attempt preemptive execution.
                 pub fn enqueue(self: @This(), ev: E) !void {
                     _ = try self.parent.queue.?.tryPush(ev, std.time.ns_per_ms);
                 }
 
-                /// Type-erased variant for callers holding a heap-allocated
-                /// `*E` as `*anyopaque`. ALWAYS consumes the pointer: on
-                /// success the event is copied onto the queue; on a full
-                /// queue it is warned and dropped. Either way
-                /// `extra.allocator` — the allocator that created the
-                /// pointer, in practice the persistent app allocator —
-                /// frees it.
+                /// Enqueue a type-erased event onto the server queue.
+                /// Same as enqueue but resurrects the event type.
                 pub fn enqueueIndirect(
                     self: @This(),
                     ptr: *anyopaque,
@@ -117,6 +122,9 @@ pub const Internal = struct {
                 _ = allocator;
             }
 
+            /// Returns the set of events this driver answers for.
+            /// Unlike most drivers we do not necessarily declare all of our events here
+            /// since some are special-cased inside the server itself.
             pub fn accepts(e: ET) bool {
                 const v = @intFromEnum(e);
 
@@ -134,6 +142,8 @@ pub const Internal = struct {
                 if (v >= bounds.min and v <= bounds.max) {
                     const base_e: event.Base = @enumFromInt(v);
                     switch (base_e) {
+                        // This is not a mistake. We currently handle
+                        // NO events here in the driver.
                         .noop, .shutdown, .shutdownImminent => false,
                         else => false,
                     }
@@ -165,13 +175,6 @@ pub const Internal = struct {
 };
 
 /// Type-erased handle to the internal driver's scheduler.
-///
-/// The real `Internal.Yield(ET, EV).Scheduler` is parameterized by the full
-/// event union — a type only known in the end-user's program once the driver
-/// set is assembled. Framework packages (e.g. pre-built runtime routes) cannot
-/// name it, so they depend on this fixed vtable instead. Unlike the AMQP shim,
-/// the internal scheduler's inputs carry no route-derived data, so a plain
-/// function pointer suffices — no per-route union mapping.
 pub const InternalSchedulerShim = struct {
     pub const ShutdownExtra = struct { inj: ?*dep.DepCtx = null };
     pub const EnqueueExtra = struct { allocator: std.mem.Allocator };
@@ -222,9 +225,7 @@ pub fn SchedulerBridge(comptime RealScheduler: type) type {
     };
 }
 
-/// DI factory wrapper that lazily builds a `SchedulerBridge` on first request.
-/// `shimSchedulerFac` depends on the concrete `RealScheduler`, which the DI
-/// system resolves from the `SchedulerCtx` the Server registers in `bind()`.
+/// DI factory for the scheduler shim.
 pub fn BridgeShimCtx(comptime RealScheduler: type) type {
     const BridgeType = SchedulerBridge(RealScheduler);
     return struct {
@@ -239,9 +240,6 @@ pub fn BridgeShimCtx(comptime RealScheduler: type) type {
     };
 }
 
-// Mirrors the app-side composition (driver.zig EventValues()): the internal
-// driver's events sit under an `internal` union arm keyed by driver key,
-// which `shutdown`'s @unionInit relies on.
 const TestEV = union(enum) { internal: event.BaseValues };
 const TestYield = Internal.Yield(event.Base, TestEV);
 const TestE = event.Event(event.Base, TestEV);

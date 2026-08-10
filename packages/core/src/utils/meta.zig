@@ -16,6 +16,10 @@
 
 const std = @import("std");
 
+/// Constructs a new list that is in reverse.
+/// FIXME: Consider implementing a variation that constructs a
+/// comptime iterator over the list so we don't blow out the
+/// quota as much.
 pub fn reverse(comptime r: []const type) []const type {
     const o = comptime blk: {
         var o: [r.len]type = undefined;
@@ -28,6 +32,7 @@ pub fn reverse(comptime r: []const type) []const type {
     return &o;
 }
 
+/// Flattens the given type into a []const type
 pub fn flatten(r: anytype) []const type {
     const T = @TypeOf(r);
     if (comptime T == []type) {
@@ -52,7 +57,7 @@ pub fn flatten(r: anytype) []const type {
     return t;
 }
 
-/// Shrink an int down to the smallest unsigned integer that it will fit in.
+/// Construct the smallest unsigned integer type that will fit the given value.
 pub fn UIntShrink(comptime i: anytype) type {
     comptime {
         const leading_zeroes = @clz(i);
@@ -61,6 +66,7 @@ pub fn UIntShrink(comptime i: anytype) type {
     }
 }
 
+/// Truncate a value to fit to
 pub inline fn shrinkInt(comptime i: anytype) UIntShrink(i) {
     return @intCast(i);
 }
@@ -82,6 +88,7 @@ pub inline fn shrinkEnum(comptime e: type, comptime max: anytype) type {
     }
 }
 
+/// Gets the tag type of an enum.
 pub fn tagOf(comptime Enum: type) type {
     const ti = @typeInfo(Enum);
     switch (ti) {
@@ -92,6 +99,7 @@ pub fn tagOf(comptime Enum: type) type {
     }
 }
 
+/// Gets the max value of an enum.
 pub fn lastOf(comptime Enum: type) tagOf(Enum) {
     const fields = @typeInfo(Enum).@"enum".fields;
     if (fields.len == 0) return 0;
@@ -102,11 +110,13 @@ pub fn lastOf(comptime Enum: type) tagOf(Enum) {
     return max;
 }
 
+/// Gets the amount of elements in an enum.
 pub fn count(comptime Enum: type) tagOf(Enum) {
     const fields = @typeInfo(Enum).@"enum".fields;
     return fields.len;
 }
 
+/// Gets the min value of an enum.
 pub fn firstOf(comptime Enum: type) tagOf(Enum) {
     const fields = @typeInfo(Enum).@"enum".fields;
     if (fields.len == 0) return 0;
@@ -117,6 +127,7 @@ pub fn firstOf(comptime Enum: type) tagOf(Enum) {
     return min;
 }
 
+/// Constructs an enum containing a single literal from a string.
 pub fn EnumLiteral(comptime string: []const u8) type {
     const field = std.builtin.Type.EnumField{
         .name = @ptrCast(string ++ .{0}),
@@ -137,6 +148,7 @@ pub fn enumLiteral(comptime string: []const u8) EnumLiteral(string) {
     return @enumFromInt(0);
 }
 
+/// Verifies that an enum contains the given key.
 pub fn hasKey(comptime E: type, comptime v: anytype) bool {
     const eTi = @typeInfo(E);
     const vTi = @typeInfo(@TypeOf(v));
@@ -159,6 +171,7 @@ pub fn hasKey(comptime E: type, comptime v: anytype) bool {
     }
 }
 
+/// Gets a list of all enum values.
 pub fn arrayFromEnum(comptime E: type) []const E {
     const ti = @typeInfo(E);
     switch (ti) {
@@ -176,6 +189,8 @@ pub fn arrayFromEnum(comptime E: type) []const E {
     }
 }
 
+/// Gets the Bare underlying type of the given type.
+/// This will recursively strip error unions, optionals and pointers.
 pub fn Bare(comptime T: type) type {
     const ti = @typeInfo(T);
     return switch (ti) {
