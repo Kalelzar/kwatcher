@@ -33,7 +33,6 @@ pub fn build(b: *std.Build) !void {
     const kw_docindex = kwDependency(b, "kw_docindex", "kw_docindex_vendored", "docindex", .{ .target = target, .optimize = optimize }).module("kw-docindex");
     kw_docgen_http_client.addImport("kw-docindex", kw_docindex);
 
-
     const tests = b.addTest(.{
         .root_module = kw_docgen_http_client,
         .use_llvm = true,
