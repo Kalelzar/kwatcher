@@ -1,0 +1,126 @@
+{
+  "nodes": {
+    "kw-core": {
+      "inputs": {
+        "kw-nix": [
+          "kw-nix"
+        ],
+        "kw-zettel": "kw-zettel"
+      },
+      "locked": {
+        "lastModified": 1786324388,
+        "narHash": "sha256-RXcGMrrwh0DHiWZZFb+0BEgHHulXCwPYuiHlIAypnhA=",
+        "ref": "refs/heads/master",
+        "rev": "2ea56a317818d1ce04b9154b9de4db7c537d7ef8",
+        "revCount": 78,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
+      }
+    },
+    "kw-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1786323854,
+        "narHash": "sha256-LEbptlROt0FSNgNysgsur23Ig2hKGiS4JV/BIgWRTCg=",
+        "ref": "refs/heads/master",
+        "rev": "f859788e34a79b97603f56c3287ed150fdc231cd",
+        "revCount": 2,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      }
+    },
+    "kw-orm-sqlite": {
+      "inputs": {
+        "kw-nix": [
+          "kw-nix"
+        ],
+        "sqlite3": "sqlite3"
+      },
+      "locked": {
+        "lastModified": 1786324213,
+        "narHash": "sha256-lI8Q26h0D+OxGe720QtqIz3zWaMHMC5jNg/DwsesVv0=",
+        "ref": "refs/heads/master",
+        "rev": "96a26378cac60c7f20416c5cadf1491d3b2d5958",
+        "revCount": 9,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-orm-sqlite.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-orm-sqlite.git"
+      }
+    },
+    "kw-zettel": {
+      "inputs": {
+        "kw-nix": [
+          "kw-core",
+          "kw-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1786324052,
+        "narHash": "sha256-kLySJ76Cn/bez+BsAW2JRvBl1VJd+GVoV9S8NQHUYIU=",
+        "ref": "refs/heads/master",
+        "rev": "c84020c7717222e3f48b5a7762fd78a68f44d733",
+        "revCount": 35,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1786106723,
+        "narHash": "sha256-zDSUbpoeo/9ZmD2+wXnzxoo1+uhL8vxc0b8yuYMKYq0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f13ff45afd1bb73e640eaa08a7066dbed07e3238",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kw-core": "kw-core",
+        "kw-nix": "kw-nix",
+        "kw-orm-sqlite": "kw-orm-sqlite"
+      }
+    },
+    "sqlite3": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1755892549,
+        "narHash": "sha256-SPuXTBY3HnJw6yQlIPOe6hkNXFYopqhkFpd3I5u7wRI=",
+        "ref": "refs/heads/master",
+        "rev": "ff8975665933f3d389dda0e64124bbd07e573393",
+        "revCount": 3,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/sqlite3.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/sqlite3.git"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
