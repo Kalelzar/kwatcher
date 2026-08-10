@@ -34,6 +34,7 @@ latest schema version and has helpers to convert to any other known
 schema version."
   (id string "The id of the client.")
   (name string "The name of the client.")
+  ;; FIXME: This should be using a trait for semver
   (version string "The version of the client."))
 
 (defschema client client-info "client"
@@ -41,13 +42,17 @@ schema version."
   (1 "Version 1 of the Client schema." version name)
   (2 "Version 2 of the Client schema." id version name))
 
+;; FIXME: This is sort of useless as-is. If we just want this to mean 'nonempty'
+;; then a trait in std called std:traits:not-empty-p is better (maybe even `(not std:traits:empty)')
 (deftrait client-id-p (it string)
   "A non-empty client id."
-  (--> it (length) (> 0)))
+  (--> it
+       (length)
+       (> 0)))
 
 (defmigration client:v1 client:v2 (&keyword (id client-id-p))
   "Upgrading requires the registry-issued client id and falls back to
-\"unknown\" when none is supplied; downgrading drops the id."
+'unknown' when none is supplied; downgrading drops the id."
   :up ((id :any client-id-p))
   ((client:v2:make
      :name (.name up)

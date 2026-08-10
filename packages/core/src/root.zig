@@ -33,6 +33,7 @@ pub const metrics = @import("utils/metrics.zig");
 pub const InternFmtCache = @import("utils/intern_fmt_cache.zig");
 pub const recorder = @import("utils/recorder.zig");
 pub const reader = @import("utils/reader.zig");
+pub const json = @import("utils/json.zig");
 pub const meta = @import("utils/meta.zig");
 pub const shared = @import("utils/shared.zig");
 pub const queue = @import("utils/queue.zig");
@@ -40,8 +41,6 @@ pub const resolver = @import("utils/resolver.zig");
 pub const arc = @import("utils/arc.zig");
 pub const pool = @import("utils/pool.zig");
 
-/// Event-block membership predicate, shared by every driver. Lives in core so
-/// drivers need not import the runtime.
 pub const genAccepts = @import("event.zig").genAccepts;
 
 comptime {
