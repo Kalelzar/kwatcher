@@ -100,7 +100,7 @@ pub const MappedFile = struct {
 
         // Views are aligned to the allocation granularity (64 KiB), which is
         // a stricter guarantee than the page alignment the slice type claims.
-        const ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(@ptrCast(view));
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(view));
 
         return .{
             .file = file,
