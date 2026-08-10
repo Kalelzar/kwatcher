@@ -23,6 +23,9 @@ test {
 }
 
 pub const Lexer = struct {
+    //! FIXME: Generally speaking, errors could benefit from doing the same type of error reporting that kw-http's lexer does
+    //! wherein it includes bits of the actual string that fails.x
+
     pub const Kind = enum {
         whitespace,
         number,
@@ -441,6 +444,7 @@ pub const Lexer = struct {
                     }
                     @compileError("cron: Tokenizing EOF, yet buffer is not empty?");
                 },
+                // This mayhaps can be removed?
                 else => @compileError("cron: Unimplemented"),
             }
 

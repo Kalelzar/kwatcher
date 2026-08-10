@@ -14,6 +14,8 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+//! FIXME: Same general complaints as amqp. This file is huge and unfocused and can be split apart.
+
 const std = @import("std");
 const klib = @import("klib");
 
@@ -457,7 +459,6 @@ pub fn DriverBuilder(
                                     ev.properties.correlation_id = p.correlation_id;
                                 }
 
-                                // Push outside the lock: the queue can block.
                                 _ = self.parent.queue.?.tryPush(ev, 100) catch |e| switch (e) {
                                     error.WouldBlock => {
                                         // FIXME: Words
@@ -1020,6 +1021,8 @@ test "Calculate next: 0 0 12 * * * (daily at noon)" {
 
 fn nextOffset(schedule: CronTemplate.VM.Schedule, timestamp: i64) i64 {
     // NOTE: This is probably incorrect. But my brain hurty.
+    // TODO: Implement DoW. It's weirdly useful in corpo shit since weekends
+    // but outside of that is kinda useless. Still should be supported though.
     const epoch = std.time.epoch.EpochSeconds{
         .secs = @intCast(timestamp),
     };
