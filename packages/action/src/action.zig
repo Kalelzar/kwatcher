@@ -45,6 +45,8 @@ pub fn DriverBuilder(
     const H = struct {
         pub fn ActionHandler(comptime block_start: u12) type {
             return struct {
+                // TODO: This should inherit similar doccomments as amqp.
+                // TODO: This needs sorting.
                 pub const jobs = _jobs;
                 pub const kind = Root.kind;
                 pub const key = driver_key;
@@ -79,6 +81,7 @@ pub fn DriverBuilder(
                         pub const Scheduler = struct {
                             parent: *Self,
 
+                            /// FIXME: The injector and correlation ids must be mandatory.
                             pub fn call(self: @This(), data: CallContext, extra: struct { inj: ?*dep.DepCtx = null }) !void {
                                 const value = @unionInit(
                                     EV,
@@ -90,9 +93,6 @@ pub fn DriverBuilder(
 
                                 var ev = E{
                                     .event_data = value,
-                                    // The GLOBAL event enum: driver-local
-                                    // event names are prefixed with the
-                                    // driver key at registration.
                                     .event_type = @field(ET, @tagName(key) ++ "_call"),
                                 };
 
@@ -115,6 +115,7 @@ pub fn DriverBuilder(
                                 };
                             }
 
+                            /// FIXME: The injector and correlation ids must be mandatory.
                             pub fn callLater(
                                 self: @This(),
                                 data: CallContext,
@@ -147,10 +148,15 @@ pub fn DriverBuilder(
 
                             pub fn callImmediate(self: @This(), data: CallContext, inj: *dep.DepCtx) anyerror!void {
                                 _ = self;
-                                // Runs inside the CURRENT event's scope: no
-                                // stamp — the event record can only carry
-                                // one, and re-stamping here would orphan
-                                // anything the outer route already scheduled.
+                                // TODO: Ideally this is also tracked as a separata correlation hop.
+                                // the reason it is not, is that as-is, it won't ever be kwev'ed and that means
+                                // correlation traces will miss a point forever.
+                                // The possible fix is:
+                                // Have an event in the Internal driver called record
+                                // We inject the Internal scheduler here construct an event via callLater for the given data
+                                // and we shove it into the queue as the payload to a record event.
+                                // That event is special cased in the server wherein it records the payload (instead of itself)
+                                // and does nothing else.
                                 return dispatch(data, inj, false);
                             }
                         };
@@ -440,9 +446,6 @@ comptime {
     _ = E;
 }
 
-// The queued-path scheduler bodies are only compiled when instantiated; these
-// tests exist so the `event_type` lookup against the GLOBAL event enum (the
-// `<key>_call` prefixed form) can never silently rot again.
 const TestRoutes = struct {
     pub fn ping(ctx: struct { i64 }) void {
         _ = ctx;
