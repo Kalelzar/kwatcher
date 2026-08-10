@@ -5,11 +5,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1786323854,
-        "narHash": "sha256-LEbptlROt0FSNgNysgsur23Ig2hKGiS4JV/BIgWRTCg=",
+        "lastModified": 1786325555,
+        "narHash": "sha256-Vw38kliKt1ZvDmj50C3YLqI+WfRJK6pW18yDIdnYdXI=",
         "ref": "refs/heads/master",
-        "rev": "f859788e34a79b97603f56c3287ed150fdc231cd",
-        "revCount": 2,
+        "rev": "186de008c99cbaec68572c8fc2c043c546aa688c",
+        "revCount": 3,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
       },
