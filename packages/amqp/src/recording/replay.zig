@@ -35,9 +35,7 @@ const replay_errors = error{
 };
 
 /// Replays every finished recording in a directory, oldest first, against
-/// the given client. The caller owns the client's connection lifecycle —
-/// it must arrive connected and is never connected or disconnected here
-/// (it is typically a pooled client whose connection belongs to the pool).
+/// the given client.
 ///
 /// A recording interrupted by `error.Disconnected` gets a `.checkpoint`
 /// sidecar (byte offset) and is resumed on the next replay pass; corrupt
@@ -105,13 +103,9 @@ pub const ReplayManager = struct {
         return std.mem.bytesToValue(u64, buf[0..]);
     }
 
-    /// A claim older than this belongs to a crashed replayer and may be
-    /// broken. Rotation bounds recording size (`recording_max_bytes`), so a
-    /// healthy replay of one file never takes anywhere near this long.
     const lock_stale_ns: i128 = 5 * std.time.ns_per_min;
 
-    /// Try to claim one recording via an atomically-created `<name>.lock`
-    /// sentinel. Returns null when another replayer holds a live claim on this file.
+    /// Try to claim one recording via an atomically-created `<name>.lock`.
     fn claimRecording(self: *ReplayManager, lock_path: []const u8) !?std.fs.File {
         var attempt: u2 = 0;
         while (attempt < 2) : (attempt += 1) {
@@ -181,13 +175,7 @@ pub const ReplayManager = struct {
             const start_time = std.time.microTimestamp();
 
             var player = try Player.init(self.allocator, self.client, path);
-            // Both exits below (quarantine renames the recording, success
-            // deletes it) act on a file this player still holds open, so they
-            // close it first and clear the flag. POSIX tolerates renaming and
-            // unlinking an open file; Windows only does so under NT POSIX
-            // semantics, which std compiles out entirely below its
-            // `win10_rs5` minimum — closing first makes the ordering
-            // platform-independent instead of relying on that.
+
             var player_open = true;
             defer if (player_open) player.deinit();
             const prog = try std.mem.concat(self.allocator, u8, &.{ recording, ".checkpoint" });

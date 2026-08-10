@@ -45,8 +45,7 @@ pub fn ReplayBridge(comptime RealScheduler: type) type {
     };
 }
 
-/// DI factory wrapper that lazily creates a `ReplayBridge` on first
-/// request.
+/// DI factory wrapper that lazily creates a `ReplayBridge` on first request.
 pub fn ReplayShimCtx(comptime RealScheduler: type) type {
     const BridgeType = ReplayBridge(RealScheduler);
     return struct {

@@ -34,6 +34,7 @@ pub const State = enum {
     half_open, // Testing if main is back
 };
 
+/// FIXME: This should be exposed in the driver config
 const Config = struct {
     failure_threshold: u32 = 3,
     recovery_timeout_ms: u64 = 30000, // 30 seconds
@@ -49,6 +50,7 @@ failure_count: u32 = 0,
 last_failure_time: i64 = 0,
 half_open_successes: u32 = 0,
 config: Config,
+/// FIXME: I don't think we need this. Clients are never used in multiple threads.
 mutex: std.Thread.Mutex = .{},
 
 pub fn init(
@@ -130,7 +132,7 @@ fn recordFailure(self: *CircuitBreakingClient, err: anyerror) !void {
     self.mutex.lock();
     defer self.mutex.unlock();
     log.err("Error {t}", .{err});
-    // Don't trip on application errors
+
     if (!isConnectivityError(err)) return;
 
     self.last_failure_time = std.time.milliTimestamp();
@@ -171,9 +173,7 @@ fn executeWithCircuitBreaker(
         } else |err| {
             try self.recordFailure(err);
 
-            // Forward connectivity failures on the main client straight to
-            // the fallback — waiting for the breaker to trip would lose the
-            // operations that accumulate the failure count.
+            // We are not dropping any actions.
             if (isConnectivityError(err) and client_instance.ptr == self.main_client.ptr) {
                 log.debug("Retrying operation on fallback client", .{});
                 return @call(.auto, op, .{self.fallback_client} ++ args);
@@ -199,10 +199,7 @@ fn getId(ptr: *anyopaque) []const u8 {
 
 pub fn connect(ptr: *anyopaque) anyerror!void {
     const self = getSelf(ptr);
-    // Route the fault by breaker state: an open circuit connects the
-    // fallback without paying for a doomed (and potentially slow) main
-    // attempt; once getCurrentClient hands main back (half-open), the
-    // attempt below doubles as the recovery probe.
+
     const current = self.getCurrentClient();
     if (current.ptr != self.main_client.ptr) {
         return current.connect();
@@ -218,7 +215,7 @@ pub fn connect(ptr: *anyopaque) anyerror!void {
 
 fn disconnect(ptr: *anyopaque) anyerror!void {
     const self = getSelf(ptr);
-    // Disconnect both
+
     self.main_client.disconnect() catch {};
     self.fallback_client.disconnect() catch {};
 }

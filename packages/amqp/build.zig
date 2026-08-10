@@ -125,6 +125,7 @@ fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
 /// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
 /// marker) so every consumer shares one module instance; fall back to this
 /// package's own vendored submodule for standalone checkouts.
+/// FIXME: This should really be extracted into some global helper (maybe a kw-build?)
 fn kwDependency(
     b: *std.Build,
     comptime sibling_dep: []const u8,

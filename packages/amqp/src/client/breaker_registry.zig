@@ -21,13 +21,6 @@ const CircuitBreakingClient = @import("circuit_breaker_client.zig");
 
 /// Ties a primary Client to a fallback Client through a persistent
 /// CircuitBreakingClient, tracked by the primary's id.
-///
-/// Breaker state (failure count, open/half-open timers) has to outlive the
-/// short-lived dependency scopes that lease clients, or the failure
-/// threshold could never be reached; this registry owns that state. The
-/// fallback is swapped in on every wrap, so callers may pass scope-local
-/// fallbacks (logging, recording, an alternate broker) — the previous
-/// fallback is never referenced again after the swap.
 const BreakerRegistry = @This();
 
 allocator: std.mem.Allocator,
@@ -48,10 +41,7 @@ pub fn deinit(self: *BreakerRegistry) void {
 }
 
 /// Returns a Client routing through the persistent breaker for `primary`,
-/// keyed by `primary.id()`. The same primary always resolves to the same
-/// breaker, so failures accumulate across scopes. `primary` must be stable
-/// for the registry's lifetime (pool clients are); `fallback` only needs to
-/// outlive the caller's use of the returned Client.
+/// keyed by `primary.id()`.
 pub fn wrap(self: *BreakerRegistry, primary: Client, fallback: Client) !Client {
     self.mutex.lock();
     defer self.mutex.unlock();
@@ -75,11 +65,7 @@ pub fn wrap(self: *BreakerRegistry, primary: Client, fallback: Client) !Client {
 }
 
 /// Resolves a Client previously returned by `wrap` back to its breaker.
-/// Returns null when `wrapped` is not a breaker-wrapped client — callers
-/// use this to validate the wrapping invariant instead of downcasting
-/// blindly. A key lookup cannot work here: the map keys are primary ids
-/// while `wrapped.id()` is the breaker's own id, so this scans by pointer
-/// identity (bounded by the pool size).
+/// Returns null when `wrapped` is not a breaker-wrapped client.
 pub fn breakerOf(self: *BreakerRegistry, wrapped: Client) ?*CircuitBreakingClient {
     self.mutex.lock();
     defer self.mutex.unlock();

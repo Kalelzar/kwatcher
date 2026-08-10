@@ -63,6 +63,7 @@ const Root = @This();
 
 pub const Driver = shared.DriverBuilder(DriverBuilder, true);
 
+/// FIXME: This doesn't belong here.
 pub fn Provided(comptime T: type) type {
     return struct {
         allocator: std.mem.Allocator,
@@ -81,6 +82,7 @@ pub fn Provided(comptime T: type) type {
     };
 }
 
+/// FIXME: This doesn't belong here.
 fn FilterRoutes(comptime Rs: []const type, comptime method: anytype) []const type {
     const count = comptime blk: {
         var count = 0;
@@ -106,6 +108,7 @@ fn FilterRoutes(comptime Rs: []const type, comptime method: anytype) []const typ
     return &Nrs;
 }
 
+/// FIXME: This doesn't belong here.
 fn ConstructProviders(comptime Rs: []const type) []const struct { type, type } {
     const Ts = comptime blk: {
         var Ts: [Rs.len]struct { type, type } = undefined;
@@ -119,6 +122,7 @@ fn ConstructProviders(comptime Rs: []const type) []const struct { type, type } {
     return &Ts;
 }
 
+/// FIXME: This doesn't belong here.
 fn Unwrap(comptime I: type) []const type {
     switch (@typeInfo(I)) {
         .@"struct" => |s| {
@@ -137,6 +141,7 @@ fn Unwrap(comptime I: type) []const type {
     }
 }
 
+/// FIXME: This doesn't belong here.
 fn EnsureProvider(comptime key: @Type(.enum_literal), comptime R: type, comptime I: type) type {
     return struct {
         const Static = cache.context.memory.Container(
@@ -168,6 +173,7 @@ fn EnsureProvider(comptime key: @Type(.enum_literal), comptime R: type, comptime
     };
 }
 
+/// FIXME: This doesn't belong here.
 fn ProvideAll(comptime Rs: []const struct { type, type }) type {
     return struct {
         fn applyNext(
@@ -228,43 +234,98 @@ pub fn DriverBuilder(
     const H = struct {
         pub fn AmqpHandler(comptime block_start: u12) type {
             return struct {
+                // FIXME: Sort this in a sane way.
+                /// The type of the configuration file used by this driver.
                 pub const ConfigType = conftype;
+                /// The path in the global config object where our config can be found.
                 pub const config_path = config;
+                /// The amount of parallel workers listening for messages
                 pub const jobs = _jobs;
+                /// The kind of the driver. Always `amqp'.
                 pub const kind = Root.kind;
+                /// The user-defined unique driver identifier key.
                 pub const key = driver_key;
+                /// The entire list of routes that were provided to this driver.
                 pub const Routes = _Routes;
                 const Uniq = ConsRoutes ++ PubRoutes;
+                /// A key enum generated from the ids of all provided routes.
                 pub const RouteKeys = shared.EnumerateRoutes(Uniq);
+                /// The list of routes for the `publish` method.
                 pub const PubRoutes = FilterRoutes(Routes, .publish);
+                /// The route keys for the `publish` method.
                 pub const PubRouteKeys = shared.EnumerateRoutes(PubRoutes);
+                /// The CallContexts for `publish' routes. This is always the initial tuple argument.
                 pub const PubCallContext = shared.UniteCallContext(PubRoutes);
+                /// The list of routes for the `unrouted` method.
                 pub const UnroutedRoutes = FilterRoutes(Routes, .unrouted);
+                /// The route keys of all `unrouted` routes. These must all match a `publish` key.
+                /// TODO: Verify that `unrouted` routes work for `reply` routes as well and update the comment above.
                 pub const UnroutedRouteKeys = shared.EnumerateRoutes(UnroutedRoutes);
+                /// The call context for the `unrouted` routes.
                 pub const UnroutedCallContext = shared.UniteCallContext(UnroutedRoutes);
+                /// The routes for all consuming routes. This unites `.consume`, `.reply` and `.provide` routes.
                 pub const ConsRoutes = FilterRoutes(Routes, .consume) ++ FilterRoutes(Routes, .reply) ++ FilterRoutes(Routes, .provide);
+                /// The routes for just the `provide` method.
                 pub const ProviderRoutes = FilterRoutes(Routes, .provide);
+                /// The route keys for all consuming routes.
                 pub const ConsRouteKeys = shared.EnumerateRoutes(ConsRoutes);
+                /// The call contexts for all consuming routes.
                 pub const ConsCallContext = shared.UniteCallContext(ConsRoutes);
+
+                /// The list of dependencies that are hard-required by the driver implementation united with the
+                /// dependencies of each route.
+                /// Verification is comptime. If any of these cannot be provided by the DepHub compilation fails.
                 pub const Dependencies = shared.MergeDeps(
                     Routes,
-                    &.{ Client, std.mem.Allocator, *BreakerRegistry, *conftype },
+                    &.{
+                        // We need a client to make AMQP requests.
+                        // It's a vtable so the implementation is swappable.
+                        Client,
+                        // We need a persistent allocator.
+                        std.mem.Allocator,
+                        // We need access to a breaker registry for replays.
+                        // FIXME: Find a way to eliminate this if possible.
+                        *BreakerRegistry,
+                        // We need to access our own config file.
+                        *conftype,
+                    },
                 );
 
+                /// A list of all types provided by this driver.
                 pub const Provides = ConstructProviders(ProviderRoutes);
+
+                /// A dependency context generated from this driver.
                 pub const DependencyContext = ProvideAll(Provides);
 
+                /// A static lookup map for routes.
+                /// FIXME: Internally this generates keys... again. We already have some.
+                /// Let's give the compiler a little break and reuse them.
                 pub const map = shared.RouteMap(Routes);
 
+                /// The events that this driver emits and/or handles.
                 pub const EventType = enum(u12) {
+                    /// An event that sends an amqp message.
+                    /// @trait trigger
                     send = block_start,
+                    /// An event that handles a received message.
+                    /// @trait produce
                     recv,
+                    /// An event that handles a message that was previously
+                    /// published by us but nobody was listening for it.
+                    /// FIXME: These should be recorded for replay if we do not handle them.
+                    /// We should also expose a way for the user to record the message
+                    /// even if they handle it.
                     unrouted,
+                    /// An event that runs replays, publishing messages that
+                    /// could not initially be sent to a target.
                     replay,
                 };
 
+                /// The payload for `send` events.
+                /// It's an union keyed by the publish route id.
                 pub const PublishData = PubCallContext;
 
+                /// The payload for `recv` events.
                 const ConsumeData = struct {
                     consumer_tag: ConsRouteKeys,
                     body: []const u8,
@@ -277,6 +338,8 @@ pub fn DriverBuilder(
                     }
                 };
 
+                /// The payload for `unrouted` events.
+                /// Mostly equivalent to `ConsumeData` but is backed by a different source.
                 const UnroutedData = struct {
                     publisher_tag: UnroutedRouteKeys,
                     body: []const u8,
@@ -289,6 +352,8 @@ pub fn DriverBuilder(
                     }
                 };
 
+                /// The payload for `replay ` events.
+                /// Empty.
                 const ReplayData = struct {
                     pub fn write(self: ReplayData, w: *std.Io.Writer) !void {
                         _ = self;
@@ -297,6 +362,7 @@ pub fn DriverBuilder(
                     }
                 };
 
+                /// The actual event payload union.
                 pub const EventValues = union(EventType) {
                     send: PublishData,
                     recv: ConsumeData,
@@ -304,24 +370,42 @@ pub fn DriverBuilder(
                     replay: ReplayData,
                 };
 
+                /// TODO: This should be removed.
                 pub inline fn __block_end() u12 {
                     comptime {
                         return block_start + meta.count(EventType);
                     }
                 }
 
+                /// Construct a type-safe closure around the entire event set.
+                /// This is the runtime handler.
                 pub fn Yield(comptime ET: type, comptime EV: type) type {
                     const E = Event(ET, EV);
                     return struct {
+                        /// The same queue used by the server.
                         queue: ?*MPMCQueue(E) = null,
+                        /// FIXME: Document this. I assume this has something to do with shutdown? I do not remember.
                         cond: std.Thread.Condition = .{},
+                        /// FIXME: Document this.
                         mutex: std.Thread.Mutex = .{},
                         should_run: bool = true,
+
                         const Self = @This();
+
+                        /// A function that lets the server know what events we accept.
+                        /// We use their helper to tell them we just handle our own set.
                         pub const accepts = server.genAccepts(ET, EventType);
+
+                        /// The scheduler is the main point of interaction the outside world has with the driver.
+                        /// It lets us sneak out the event types in places where they would be otherwise unknowable.
+                        /// This means that any interaction with the driver is type-safe and compiler-checked.
                         pub const Scheduler = struct {
+                            /// We hold a reference to the initial driver.
                             parent: *Self,
 
+                            /// Publish a message with the given payload.
+                            /// Optionally accepts an injector to propagate the current correlation id with a new hop.
+                            /// FIXME: The above should not be optional. Always require the injector.
                             pub fn publish(self: @This(), data: PublishData, extra: struct { inj: ?*dep.DepCtx = null }) !void {
                                 const value = @unionInit(
                                     EV,
@@ -364,32 +448,10 @@ pub fn DriverBuilder(
                                 };
                             }
 
-                            /// Queue a replay pass over the recording dir..
-                            pub fn replay(self: @This(), extra: struct { inj: ?*dep.DepCtx = null }) !void {
-                                var ev = E{
-                                    .event_data = @unionInit(EV, @tagName(key), .{ .replay = .{} }),
-                                    .event_type = @field(ET, @tagName(key) ++ "_replay"),
-                                };
-
-                                if (extra.inj) |inj| {
-                                    const p = try inj.require(EventProperties);
-                                    ev.properties.correlation_id = p.correlation_id;
-                                }
-
-                                _ = self.parent.queue.?.tryPush(
-                                    ev,
-                                    std.time.ns_per_ms * 1,
-                                ) catch |e| switch (e) {
-                                    // It's fine if a replay can't be scheduled.
-                                    // We can just do it again next time. No data is lost.
-                                    error.WouldBlock => std.log.warn(
-                                        "Event queue full; replay trigger dropped.",
-                                        .{},
-                                    ),
-                                    else => return e,
-                                };
-                            }
-
+                            /// Construct an event that can publish a message with the given payload.
+                            /// This does NOT schedule the event with the queue. That is the responsibility of the caller.
+                            /// Optionally accepts an injector to propagate the current correlation id with a new hop.
+                            /// FIXME: The above should not be optional. Always require the injector.
                             pub fn publishLater(self: @This(), data: PublishData, extra: struct { inj: ?*dep.DepCtx = null }) !E {
                                 _ = self;
                                 const value = @unionInit(
@@ -414,6 +476,34 @@ pub fn DriverBuilder(
                                 }
 
                                 return ev;
+                            }
+
+                            /// Queue a replay pass over the recording dir..
+                            /// Optionally accepts an injector to propagate the current correlation id with a new hop.
+                            /// FIXME: The above should not be optional. Always require the injector.
+                            pub fn replay(self: @This(), extra: struct { inj: ?*dep.DepCtx = null }) !void {
+                                var ev = E{
+                                    .event_data = @unionInit(EV, @tagName(key), .{ .replay = .{} }),
+                                    .event_type = @field(ET, @tagName(key) ++ "_replay"),
+                                };
+
+                                if (extra.inj) |inj| {
+                                    const p = try inj.require(EventProperties);
+                                    ev.properties.correlation_id = p.correlation_id;
+                                }
+
+                                _ = self.parent.queue.?.tryPush(
+                                    ev,
+                                    std.time.ns_per_ms * 1,
+                                ) catch |e| switch (e) {
+                                    // It's fine if a replay can't be scheduled.
+                                    // We can just do it again next time. No data is lost.
+                                    error.WouldBlock => std.log.warn(
+                                        "Event queue full; replay trigger dropped.",
+                                        .{},
+                                    ),
+                                    else => return e,
+                                };
                             }
                         };
 
@@ -584,6 +674,8 @@ pub fn DriverBuilder(
                             };
                         }
 
+                        /// Spawn all the jobs that will be consuming messages.
+                        /// If not listening or jobs is 0 this is a NOOP.
                         pub fn watch(
                             self: *@This(),
                             wg: *std.Thread.WaitGroup,
@@ -598,6 +690,7 @@ pub fn DriverBuilder(
                             }
                         }
 
+                        /// FIXME: Should this be pub? I don't think this should be pub.
                         pub fn watch_inner(self: *@This(), deps: anytype, allocator: std.mem.Allocator) void {
                             // FIXME: Fuck this function. It needs to be broken up into, like, 8.
                             outer: while (@atomicLoad(bool, &self.should_run, .acquire)) {
@@ -831,11 +924,16 @@ pub fn DriverBuilder(
                             }
                         }
 
+                        /// Stop the driver.
+                        /// This will do it's best to wake up if they are asleep.
+                        /// Still, there is a chance that it takes a full cycle for the message to arrive.
                         pub fn stop(self: *@This()) void {
                             @atomicStore(bool, &self.should_run, false, .release);
                             self.cond.broadcast();
                         }
 
+                        /// Handle an event.
+                        /// This is techninally monomorphised to a direct call of the correct event handler.
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
                             const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
@@ -871,6 +969,7 @@ pub fn DriverBuilder(
                             };
                         }
 
+                        /// Handles a replay event.
                         fn replayEvent(
                             self: *@This(),
                             event: ReplayData,
@@ -910,6 +1009,7 @@ pub fn DriverBuilder(
                             std.log.info("Replay pass complete.", .{});
                         }
 
+                        /// Handles a publish event.
                         fn publish(
                             self: *@This(),
                             event: PublishData,
@@ -986,6 +1086,7 @@ pub fn DriverBuilder(
                             }, std.time.ns_per_ms * 1) catch unreachable;
                         }
 
+                        /// Handle an unrouted event.
                         fn unrouted(
                             self: *@This(),
                             event: UnroutedData,
@@ -1010,6 +1111,7 @@ pub fn DriverBuilder(
                             );
                         }
 
+                        /// Handle a consume event.
                         fn consume(
                             self: *@This(),
                             event: ConsumeData,
@@ -1047,12 +1149,18 @@ pub fn DriverBuilder(
     return H.AmqpHandler;
 }
 
+/// The capabilities of the routes.
+/// These are queryable and modifyable by middleware.
+/// An effort should be made to keep their naming consistent
+/// and types generic so that brave middleware may attempt to
+/// support multiple backends with one implementation.
 pub const CapabilityType = enum {
     method,
     routing_key,
     exchange,
 };
 
+/// The actual capability types
 pub fn Capability(comptime ET: type, comptime RT: type) type {
     return union(CapabilityType) {
         method: Method,
@@ -1061,6 +1169,7 @@ pub fn Capability(comptime ET: type, comptime RT: type) type {
     };
 }
 
+/// Parses a container into route, baking in `Context' for parameterized route lookups.
 pub fn From(comptime Container: type, comptime Context: type) []type {
     const routes = comptime blk: {
         var rp = RouteParser(Context){ .routes = &.{} };
@@ -1077,9 +1186,11 @@ pub fn From(comptime Container: type, comptime Context: type) []type {
 }
 
 /// Static, comptime-introspectable description of a route.
+/// FIXME: This does not belong here.
 pub const Meta = struct {
     /// The handler's full declaration name.
     raw: []const u8,
+    /// The event type.
     event: []const u8,
     /// Raw form; may contain `{param}` placeholders.
     exchange: []const u8,
@@ -1094,6 +1205,7 @@ pub const Meta = struct {
 
 /// The message payload schema behind a handler's result type: strips an optional
 /// and the `Message(T)` envelope (`{ schema, options }`); a bare schema passes through.
+/// FIXME: This does not belong here.
 fn MessagePayload(comptime T: type) type {
     const U = switch (@typeInfo(T)) {
         .optional => |o| o.child,
@@ -1112,6 +1224,10 @@ fn MessagePayload(comptime T: type) type {
     return U;
 }
 
+/// FIXME: This does not belong here? maybe?
+/// A generic instantiation of an AMQP route.
+/// It's a distinct shape from any other route
+/// whist inheriting the baseline Route contract.
 pub fn RouteBase(
     comptime m: Method,
     comptime exchange_template: anytype,
@@ -1125,10 +1241,12 @@ pub fn RouteBase(
     const RT = @TypeOf(routing_key_template);
     return struct {
         pub const Handler = HandlerFac(@This());
+        /// FIXME: This should be a capability?
         pub const event_id = ev_id;
         pub const method = m;
         pub var exchange = exchange_template;
         pub var routing_key = routing_key_template;
+        /// FIXME: This should be a capability?
         pub const id = parsed_id;
         /// FIXME: This should be a capability
         pub const meta = route_meta;
@@ -1155,7 +1273,7 @@ pub fn RouteBase(
                 m,
                 exchange_template,
                 routing_key_template,
-                NextHandlerFac(HandlerFac).make, // FIXME: This is very gross.
+                NextHandlerFac(HandlerFac).make, // NOTE: This is very gross but it gives us the flexibility we need.
                 parsed_id,
                 event_id,
                 route_meta,
@@ -1223,8 +1341,10 @@ pub fn RouteBase(
     };
 }
 
+/// FIXME: This might need to move into it's own file maybe?
 pub fn RouteParser(comptime Context: type) type {
     return struct {
+        /// FIXME: There is probably a lot of opportunity for deduplication here.
         routes: []type,
 
         fn extend(comptime self: @This(), comptime Other: type) @This() {
@@ -1355,6 +1475,8 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
+                        /// TODO: This is cute but I would really like to see it paired with a name or something that we can use to construct better error messages in the Graph Analyser
+                        /// Right now we now *something* wanted these but which exact one? God only knows.
                         pub const Dependencies = __Dependencies ++ .{mem.ScopedAllocator} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ *InternFmtCache, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
@@ -1919,6 +2041,8 @@ pub fn RouteParser(comptime Context: type) type {
             comptime fnname: []const u8,
         ) @This() {
             comptime {
+                // FIXME: This should depend on the amount of types we are parsing maybe?
+                // Or should this be hoisted one layer up?
                 @setEvalBranchQuota(100000);
                 var tmpl = AmqpTemplate.Template(Context).init(fnname);
                 const expression = tmpl.parseTokens();
@@ -1938,8 +2062,9 @@ pub fn RouteParser(comptime Context: type) type {
                         return self.withReply(expression, f, fnname);
                     },
                     .rejected => {
-                        unreachable;
+                        // FIXME: Implement this method
                         //return self.withRejected(expression, f);
+                        unreachable;
                     },
                     .unrouted => {
                         return self.withUnrouted(expression, f, fnname);
@@ -1953,6 +2078,7 @@ pub fn RouteParser(comptime Context: type) type {
 /// A shim for the amqp scheduler over a specific set of routes.
 /// Can be used by libraries to access the scheduler since the final type
 /// is not known until the end-user's application is contructed.
+/// FIXME: This does not belong here.
 pub fn AmqpSchedulerShim(comptime Routes: []const type) type {
     const PubRoutes = FilterRoutes(Routes, .publish);
     const ShimPD = shared.UniteCallContext(PubRoutes);
@@ -1971,6 +2097,7 @@ pub fn AmqpSchedulerShim(comptime Routes: []const type) type {
 }
 
 /// Bind a real scheduler to a shim
+/// FIXME: This does not belong here.
 pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
     // Extract the real PublishData type from the Scheduler's publish method signature.
     const RealPublishData = @typeInfo(@TypeOf(RealScheduler.publish)).@"fn".params[1].type.?;
@@ -1997,6 +2124,7 @@ pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
 }
 
 /// Register a shim scheduler with DI.
+/// FIXME: This does not belong here.
 pub fn BridgeShimCtx(comptime Shim: type, comptime RealScheduler: type) type {
     const BridgeType = SchedulerBridge(Shim, RealScheduler);
     return struct {

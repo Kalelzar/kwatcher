@@ -34,9 +34,7 @@ allocator: std.mem.Allocator,
 recording: ?*Recording = null,
 config_file: config.BaseConfig,
 
-/// One open recording: the client owns the file and its buffered writer;
-/// the recorder only serializes through the writer interface. The struct
-/// is heap-allocated so the writer's pointers into it stay stable.
+/// @owner client
 const Recording = struct {
     buffer: [4096]u8,
     file: std.fs.File,
@@ -46,7 +44,6 @@ const Recording = struct {
     temppath: []const u8,
 };
 
-/// Tracks one persistent DurableCacheClient per primary client id.
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     mutex: std.Thread.Mutex = .{},
@@ -65,8 +62,7 @@ pub const Registry = struct {
         self.clients.deinit(self.allocator);
     }
 
-    /// Returns the persistent fallback Client for `primary_id`, creating it
-    /// on first use.
+    ///FIXME: rename to getOrCreate
     pub fn get(self: *Registry, primary_id: []const u8, config_file: config.BaseConfig) !Client {
         self.mutex.lock();
         defer self.mutex.unlock();
