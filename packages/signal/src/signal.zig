@@ -34,6 +34,8 @@ const Root = @This();
 
 pub const Driver = shared.DriverBuilder(DriverBuilder, false);
 
+// TODO: This file is large and unfocused. It can really use tightening up and factoring out some parts into other files.
+
 // TODO: Support other os-es
 const SIG = std.os.linux.SIG;
 
@@ -59,7 +61,7 @@ pub const Signal = enum(u32) {
     USR2 = SIG.USR2,
     CHLD = SIG.CHLD,
     PWR = SIG.PWR,
-    STLFLT = SIG.STKFLT,
+    STKFLT = SIG.STKFLT,
     CONT = SIG.CONT,
     STOP = SIG.STOP,
     TSTP = SIG.TSTP,
@@ -74,6 +76,7 @@ pub const Signal = enum(u32) {
     POLL = SIG.POLL,
 };
 
+/// TODO: Support other OS's
 pub const SignalInfo = std.os.linux.siginfo_t;
 
 /// Pre-built signal route containers users can include (e.g. `default.Shutdown`).
@@ -110,15 +113,18 @@ pub fn ForSignal(comptime signum: Signal, comptime Rs: []const type) []const typ
 pub fn routedSigset(comptime Rs: []const type) std.posix.sigset_t {
     var mask = std.posix.sigemptyset();
     inline for (Rs) |R| switch (R.signum) {
+        // TODO: Trying to handle these should be a compile error IMO, maybe even the signals used by pthread on glibc/musl even if
+        // don't link with libc.
         .KILL, .STOP => {},
         else => |s| std.posix.sigaddset(&mask, @intCast(@intFromEnum(s))),
     };
     return mask;
 }
 
-/// Block every routed signal process-wide. Call before any thread spawns so all
-/// threads inherit the block and the driver's sigtimedwait thread is the sole
-/// consumer.
+/// Block every routed signal process-wide.
+/// TODO: We should figure out a way to have this automatically applied somehow. Maybe the DriverRegistry has a .init() we have to call.
+/// It wouldn't initialize anything per se but it would call into some prepare function on each comptime driver (at runtime) and we make
+/// it a compile error to pass a driver registry that hasn't been returned by init() to anywhere.
 pub fn blockRouted(comptime Rs: []const type) void {
     if (comptime builtin.os.tag != .linux) return;
     var mask = routedSigset(Rs);
@@ -143,6 +149,8 @@ pub fn DriverBuilder(
     const H = struct {
         pub fn SignalHandler(comptime block_start: u12) type {
             return struct {
+                // FIXME: We should apply AMQP's comments to this file too.
+                // FIXME: This file needs a bit of sorting.
                 pub const jobs = _jobs;
                 pub const key = driver_key;
                 pub const kind = Root.kind;
@@ -196,14 +204,6 @@ pub fn DriverBuilder(
                                 inline else => |rctx| {
                                     const R = comptime ForSignal(rctx, Routes);
                                     inline for (R, 0..) |Route, ri| {
-                                        // A signal fans out to every matching
-                                        // route but produces ONE recorded
-                                        // event, which can carry only one
-                                        // stamp: stamping per route would
-                                        // mint spans no record ever backs
-                                        // (phantom "?" parents in graphs).
-                                        // The first route's stamp wins; the
-                                        // siblings run under the same span.
                                         if (comptime ri == 0) {
                                             _ = try server.event.stampRoute(inj, Route.id);
                                         }
@@ -244,6 +244,8 @@ pub fn DriverBuilder(
                             pool.spawnWg(wg, watch_inner, .{self});
                         }
 
+                        // TODO: This should be in a linux.zig helper file with a platform.zig exporting a
+                        // os-agnostic version. (Probably just sigtimedwait for BSD/MacOS. Windows gets a compile error lol)
                         fn rt_sigtimedwait(
                             set: *const std.os.linux.sigset_t,
                             info: ?*std.os.linux.siginfo_t,
@@ -268,6 +270,7 @@ pub fn DriverBuilder(
                         }
 
                         pub fn watch_inner(self: *@This()) void {
+                            // TODO: Cross-platform
                             const sigmask = std.os.linux.sigfillset();
                             var siginfo: std.os.linux.siginfo_t = undefined;
                             const timeout: std.os.linux.timespec = .{ .sec = 2, .nsec = 0 };
@@ -357,7 +360,9 @@ pub fn RouteBase(
 ) type {
     return struct {
         pub const Handler = HandlerFac(@This());
+        /// FIXME: This needs to be a capability
         pub const id = parsed_id;
+        /// FIXME: This needs to be a capability
         pub const meta = route_meta;
 
         pub const CallContext = Handler.CallContext;
@@ -409,6 +414,7 @@ pub fn RouteBase(
     };
 }
 
+// TODO: This can probably be extracted out.
 pub fn RouteParser() type {
     return struct {
         routes: []type,
