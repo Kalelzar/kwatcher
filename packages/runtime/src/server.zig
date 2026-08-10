@@ -131,13 +131,31 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
 
         /// Pulls the server config out of the dependency graph the same way
         /// drivers get theirs. Apps that don't register it get defaults.
+        ///
+        /// The throwaway compile scales with everything registered at `.all`
+        /// (schedulers, provide caches, per-driver statics), so the buffer
+        /// is generous — and a compile/prepare failure is LOUD: it silently
+        /// redirected recordings to '.' once, when the buffer was 8KiB and
+        /// the `.all` surface outgrew it.
         fn resolveKwevBaseDir(context: _Deps) []const u8 {
             const default_dir = (Config{}).kwev.base_dir;
-            var buffer: [8 * 1024]u8 = undefined;
+            var buffer: [64 * 1024]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&buffer);
             var deps = context;
-            var ctx = deps.compile(.internal, .scoped, fba.allocator()) catch return default_dir;
-            deps.prepare(&ctx, .internal, .scoped, fba.allocator()) catch return default_dir;
+            var ctx = deps.compile(.internal, .scoped, fba.allocator()) catch |e| {
+                log.warn(
+                    "Failed to compile the config scope ({t}); kwev files go to '{s}'",
+                    .{ e, default_dir },
+                );
+                return default_dir;
+            };
+            deps.prepare(&ctx, .internal, .scoped, fba.allocator()) catch |e| {
+                log.warn(
+                    "Failed to prepare the config scope ({t}); kwev files go to '{s}'",
+                    .{ e, default_dir },
+                );
+                return default_dir;
+            };
             defer _Deps.reset(&ctx, .internal, .scoped, fba.allocator());
             const conf = ctx.require(*Root.Config) catch {
                 log.debug("No server config registered; kwev files go to '{s}'", .{default_dir});
