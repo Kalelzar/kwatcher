@@ -101,9 +101,16 @@ rec {
     amqp = {
       repo = "kw-amqp"; flake = "kw-amqp"; deps = [ "core" "cache" ];
       hasExternals = true; # klib, uuid
+      # zamqp's own .gitmodules pins rabbitmq-c via PRIVATE-forge https, so a
+      # ?submodules=1 fetch prompts for credentials; graft the two sources
+      # separately instead (parent path sorts first, so it lands first).
       grafts."vendor/zamqp" = {
         input = "zamqp";
-        url = "git+https://github.com/Kalelzar/zamqp?submodules=1";
+        url = "git+https://github.com/Kalelzar/zamqp";
+      };
+      grafts."vendor/zamqp/vendor/rabbitmq-c" = {
+        input = "rabbitmq-c";
+        url = "git+ssh://git@git.kalelzar.xyz/kalelzar/rabbitmq-c.git?ref=zig-build";
       };
     };
     http = {
