@@ -42,6 +42,9 @@ rec {
     pkgs.runCommandLocal "${name}-src" { } ''
       cp -r ${src} $out
       chmod -R u+w $out
+      # Flake files are irrelevant to the zig build; stripping them keeps
+      # lock-bump churn in a repo from invalidating its dependents' builds.
+      rm -f $out/flake.nix $out/flake.lock
       ${lib.concatStrings (lib.mapAttrsToList (path: graft: ''
         rm -rf "$out"/${lib.escapeShellArg path}
         mkdir -p "$(dirname "$out"/${lib.escapeShellArg path})"
@@ -66,6 +69,20 @@ rec {
       touch $out/.kw-workspace
       ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
         cp -r ${src} $out/packages/${dir}
+      '') closure)}
+    '';
+
+  # Downstream-app variant (kwatcher-secret and friends): the app's zon deps
+  # point at ../kwatcher/packages/<x>, i.e. it expects to sit NEXT TO an
+  # umbrella checkout. Reproduce exactly that: app source at app/, the
+  # package closure under kwatcher/packages/ with the workspace marker.
+  mkAppWorkspace = { name, srcFlat, closure }:
+    pkgs.runCommandLocal "${name}-workspace" { } ''
+      mkdir -p $out/kwatcher/packages
+      touch $out/kwatcher/.kw-workspace
+      cp -r ${srcFlat} $out/app
+      ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
+        cp -r ${src} $out/kwatcher/packages/${dir}
       '') closure)}
     '';
 
@@ -128,7 +145,7 @@ rec {
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         zig build --system ${zigDeps}/p \
-          -Doptimize=ReleaseSafe \
+          -Doptimize=ReleaseFast \
           ${lib.escapeShellArgs buildFlags} \
           --prefix "$out" -j"$NIX_BUILD_CORES"
         mkdir -p $out

@@ -19,7 +19,7 @@ stub; everything real lives here.
    the workspace; only zig's content-addressed package store `p/` is kept.
    One `depsHash` per repo, maintained by TOFU
    (`scripts/update-deps-hash.sh`).
-4. **build** — `zig build --system <zigDeps>/p -Doptimize=ReleaseSafe
+4. **build** — `zig build --system <zigDeps>/p -Doptimize=ReleaseFast
    [-Dlib|-Dall|...] --prefix $out` from a writable copy of the workspace.
    Libraries install a static lib as a build proof — Zig consumers consume
    *source* via the flake `kw` output, not the .a.

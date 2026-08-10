@@ -5,7 +5,8 @@
 , name ? "kwatcher-example"
 , deps                     # ALL root-zon package flakes, e.g. [ inputs.kw-core ... ]
 , depsHash ? null          # covers httpz + zmpl + all transitive externals
-, buildFlags ? [ "-Dall" ]
+, buildFlags ? [ "-Dall" "-Dui=false" ]   # lean default: no introspection UI
+, withUiFlags ? [ "-Dall" ]               # -Dui defaults to true upstream
 , mainProgram ? "kwatcher-example"
 , description ? "kwatcher example application"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -39,9 +40,16 @@ let
         pname = name;
         inherit version workspace relPath zigDeps buildFlags mainProgram description;
       };
+
+      packageWithUi = zb.mkZigBuild {
+        pname = "${name}-with-ui";
+        inherit version workspace relPath zigDeps mainProgram;
+        buildFlags = withUiFlags;
+        description = "${description} (with introspection UI)";
+      };
     in
     {
-      inherit closure workspace zigDeps package;
+      inherit closure workspace zigDeps package packageWithUi;
       check = zb.mkZigCheck {
         pname = name;
         inherit version workspace relPath zigDeps;
@@ -52,6 +60,7 @@ in
 {
   packages = lib.genAttrs systems (s: {
     default = perSys.${s}.package;
+    with-ui = perSys.${s}.packageWithUi;
     zigDeps = perSys.${s}.zigDeps;
     workspace = perSys.${s}.workspace;
   });
