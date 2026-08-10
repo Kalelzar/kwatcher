@@ -14,7 +14,6 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! kw-http-core: the shared HTTP route-string grammar — one lexer and
 //! parser serving both the ingress driver (kw-http) and the egress driver
 //! (kw-http-client); each side supplies its own generation stage on top of
