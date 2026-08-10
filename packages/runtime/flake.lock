@@ -1,0 +1,171 @@
+{
+  "nodes": {
+    "kw-core": {
+      "inputs": {
+        "kw-nix": [
+          "kw-nix"
+        ],
+        "kw-zettel": "kw-zettel"
+      },
+      "locked": {
+        "lastModified": 1786325840,
+        "narHash": "sha256-FmGyw2EHFwWbmrwP/zkSAIOtEDoV0wdW1J3TwmsfqGc=",
+        "ref": "refs/heads/master",
+        "rev": "59054d9345dcadd6e5740afe6d9e423d2d1911d6",
+        "revCount": 79,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
+      }
+    },
+    "kw-core_2": {
+      "inputs": {
+        "kw-nix": [
+          "kw-kwev",
+          "kw-nix"
+        ],
+        "kw-zettel": "kw-zettel_2"
+      },
+      "locked": {
+        "lastModified": 1786325840,
+        "narHash": "sha256-FmGyw2EHFwWbmrwP/zkSAIOtEDoV0wdW1J3TwmsfqGc=",
+        "ref": "refs/heads/master",
+        "rev": "59054d9345dcadd6e5740afe6d9e423d2d1911d6",
+        "revCount": 79,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
+      }
+    },
+    "kw-kwev": {
+      "inputs": {
+        "kw-core": "kw-core_2",
+        "kw-nix": [
+          "kw-nix"
+        ],
+        "zstd-wrapper": "zstd-wrapper"
+      },
+      "locked": {
+        "lastModified": 1786326053,
+        "narHash": "sha256-HYI/3yn409YKK4z6U9JnnQs/JiwV4/v3n4DXlZu0c28=",
+        "ref": "refs/heads/master",
+        "rev": "8896bc9aa111d4f12bf57cc540abde398b91ff2a",
+        "revCount": 25,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-kwev.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-kwev.git"
+      }
+    },
+    "kw-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1786325555,
+        "narHash": "sha256-Vw38kliKt1ZvDmj50C3YLqI+WfRJK6pW18yDIdnYdXI=",
+        "ref": "refs/heads/master",
+        "rev": "186de008c99cbaec68572c8fc2c043c546aa688c",
+        "revCount": 3,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      }
+    },
+    "kw-zettel": {
+      "inputs": {
+        "kw-nix": [
+          "kw-core",
+          "kw-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1786325639,
+        "narHash": "sha256-v3t5fhG9yIs0fNlazaENS0tLnyLmp2gvwi1ZBTgbPMg=",
+        "ref": "refs/heads/master",
+        "rev": "190602ee233a16a06df50002bb5115f338f9cecd",
+        "revCount": 36,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
+      }
+    },
+    "kw-zettel_2": {
+      "inputs": {
+        "kw-nix": [
+          "kw-kwev",
+          "kw-core",
+          "kw-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1786325639,
+        "narHash": "sha256-v3t5fhG9yIs0fNlazaENS0tLnyLmp2gvwi1ZBTgbPMg=",
+        "ref": "refs/heads/master",
+        "rev": "190602ee233a16a06df50002bb5115f338f9cecd",
+        "revCount": 36,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1786106723,
+        "narHash": "sha256-zDSUbpoeo/9ZmD2+wXnzxoo1+uhL8vxc0b8yuYMKYq0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f13ff45afd1bb73e640eaa08a7066dbed07e3238",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kw-core": "kw-core",
+        "kw-kwev": "kw-kwev",
+        "kw-nix": "kw-nix"
+      }
+    },
+    "zstd-wrapper": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1785005968,
+        "narHash": "sha256-EW40ogKrVCbpxRU/hFoAwdAfVR9AAkuIi8eJVv7M+50=",
+        "ref": "refs/heads/master",
+        "rev": "5ac562120abcecefee4e255a96fad9be0f0ae944",
+        "revCount": 1,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zstd.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/zstd.git"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
