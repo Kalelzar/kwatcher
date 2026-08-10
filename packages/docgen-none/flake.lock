@@ -1,0 +1,66 @@
+{
+  "nodes": {
+    "kw-docindex": {
+      "inputs": {
+        "kw-nix": [
+          "kw-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1786325668,
+        "narHash": "sha256-4uMKQlr+RMgjSLMWZoOKOk4osZkDIBdph6BVEl94EB8=",
+        "ref": "refs/heads/master",
+        "rev": "2f26cb323e9aa7edfa19e9327c94c174b494da2d",
+        "revCount": 9,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git"
+      }
+    },
+    "kw-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1786325555,
+        "narHash": "sha256-Vw38kliKt1ZvDmj50C3YLqI+WfRJK6pW18yDIdnYdXI=",
+        "ref": "refs/heads/master",
+        "rev": "186de008c99cbaec68572c8fc2c043c546aa688c",
+        "revCount": 3,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1786106723,
+        "narHash": "sha256-zDSUbpoeo/9ZmD2+wXnzxoo1+uhL8vxc0b8yuYMKYq0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f13ff45afd1bb73e640eaa08a7066dbed07e3238",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kw-docindex": "kw-docindex",
+        "kw-nix": "kw-nix"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
