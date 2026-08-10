@@ -1,0 +1,62 @@
+{
+  "nodes": {
+    "kw-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1786323854,
+        "narHash": "sha256-LEbptlROt0FSNgNysgsur23Ig2hKGiS4JV/BIgWRTCg=",
+        "ref": "refs/heads/master",
+        "rev": "f859788e34a79b97603f56c3287ed150fdc231cd",
+        "revCount": 2,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1786106723,
+        "narHash": "sha256-zDSUbpoeo/9ZmD2+wXnzxoo1+uhL8vxc0b8yuYMKYq0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f13ff45afd1bb73e640eaa08a7066dbed07e3238",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kw-nix": "kw-nix",
+        "sqlite3": "sqlite3"
+      }
+    },
+    "sqlite3": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1755892549,
+        "narHash": "sha256-SPuXTBY3HnJw6yQlIPOe6hkNXFYopqhkFpd3I5u7wRI=",
+        "ref": "refs/heads/master",
+        "rev": "ff8975665933f3d389dda0e64124bbd07e573393",
+        "revCount": 3,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/sqlite3.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/sqlite3.git"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
