@@ -1,0 +1,70 @@
+# kw-nix
+
+Shared Nix build logic for the kw-* Zig package fleet. Every package repo
+(and the kwatcher umbrella) carries only a ~20-line generated `flake.nix`
+stub; everything real lives here.
+
+## How a package builds
+
+1. **srcFlat** — the repo source with its physically-required vendor pieces
+   grafted in (C vendors: sqlite3/zamqp/zstd wrapper; `vendor/zettel` for
+   core/protocol whose `build.zig` imports it), and every other zon
+   `.path` target ensured to exist as an (empty, never-resolved) directory.
+2. **workspace** — a synthetic umbrella: `.kw-workspace` marker +
+   `packages/<dir>` deep-copied for the whole transitive closure (assembled
+   from the dep flakes' `kw.closure` outputs). Every build therefore takes
+   the same sibling-resolution path through `kwDependency` as the real
+   umbrella — the recursive vendor fallback is never used.
+3. **zigDeps** — a fixed-output derivation running `zig build --fetch` for
+   the workspace; only zig's content-addressed package store `p/` is kept.
+   One `depsHash` per repo, maintained by TOFU
+   (`scripts/update-deps-hash.sh`).
+4. **build** — `zig build --system <zigDeps>/p -Doptimize=ReleaseSafe
+   [-Dlib|-Dall|...] --prefix $out` from a writable copy of the workspace.
+   Libraries install a static lib as a build proof — Zig consumers consume
+   *source* via the flake `kw` output, not the .a.
+
+Flake outputs per repo: `packages.{default,zigDeps,workspace}`,
+`devShells.default` (zig 0.15.2), `checks.{build,test}`, and the non-standard
+`kw = { name, dirName, srcFlat.<sys>, closure.<sys> }` consumed by dependents.
+
+## Files
+
+- `lib/graph.nix` — THE source of truth: dep graph, repo names, bootstrap
+  layers, per-package deviations (buildFlags, grafts, mainProgram).
+- `lib/zig-build.nix` — the derivation builders described above.
+- `lib/mk-kw-flake.nix`, `lib/mk-kw-umbrella.nix` — flake-output assembly.
+- `scripts/gen-flakes.sh <umbrella-root>` — (re)generate all stubs from
+  graph.nix (preserves TOFU'd depsHash values). `--local <fleet>` variant
+  emits `path:` URLs for offline pre-push testing.
+- `scripts/update-deps-hash.sh [flake-ref]` — TOFU the zigDeps hash.
+
+In the umbrella repo: `nix/dev-build.sh <dir|umbrella>` (build from the local
+working tree, no pushes needed), `nix/bootstrap-layer.sh <n|umbrella>`
+(one-time lock+build+commit+push per dependency layer),
+`nix/update-all.sh` (fleet-wide lock refresh in dependency order).
+
+## Conventions
+
+- All inter-repo references are `git+ssh://git@git.kalelzar.xyz/kalelzar/...`
+  (repos are private; ssh matches the submodule remotes).
+- Package flakes pin no nixpkgs — this repo's flake.lock owns the only pin;
+  stubs declare `inputs.<dep>.inputs.kw-nix.follows = "kw-nix"` per direct
+  dep so any single evaluation uses one kw-nix/nixpkgs.
+- `nixpkgs#zig_0_15` (0.15.2) everywhere; the default `zig` attr is 0.16.
+- Lock skew between independently-updated repos is expected; run the
+  umbrella's `nix/update-all.sh` to converge.
+
+## Consuming (see infra repo `common/kw-registry.nix`)
+
+The system registry maps short names to the forge, so `nix run kw-example`,
+`nix shell kw-example`, `nix build kw-core#default` work anywhere the module
+is enabled. In the infra flake:
+
+```nix
+inputs.kwatcher.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kwatcher.git";
+# machines/<host>/apps.nix
+{ inputs, pkgs, ... }: {
+  environment.systemPackages = [ inputs.kwatcher.packages.${pkgs.system}.default ];
+}
+```

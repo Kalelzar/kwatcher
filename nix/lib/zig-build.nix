@@ -1,0 +1,149 @@
+# Low-level builders shared by mkKwFlake and mkKwUmbrella.
+#
+# The central trick is the "synthetic workspace": instead of letting a
+# standalone checkout fall back to its recursive vendor/ submodules, we
+# reassemble the umbrella layout (.kw-workspace marker + packages/<dir> for
+# the whole transitive closure) inside the sandbox, so kwDependency in every
+# build.zig takes the same sibling-resolution path it takes in the umbrella.
+# Trees are always deep-copied, never symlinked: `..` through a symlink
+# resolves into /nix/store and breaks sibling lookups.
+{ pkgs }:
+let
+  lib = pkgs.lib;
+  zig = pkgs.zig_0_15;
+
+  zigEnv = ''
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
+    export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+  '';
+
+  unpackWorkspace = workspace: relPath: ''
+    cp -r ${workspace} ws
+    chmod -R u+w ws
+    cd ws/${relPath}
+    ${zigEnv}
+  '';
+in
+rec {
+  inherit zig;
+
+  # Copy a repo source, graft vendored sources into it, and make sure every
+  # non-sibling zon path-dep target at least exists: zig tolerates an empty
+  # directory for a dependency that is never b.dependency()'d, but the entry
+  # must not point at nothing. Sibling (../) entries resolve against the
+  # workspace, not this tree, and are left alone.
+  mkSrcFlat = { name, src, vendorGrafts ? { } }:
+    pkgs.runCommandLocal "${name}-src" { } ''
+      cp -r ${src} $out
+      chmod -R u+w $out
+      ${lib.concatStrings (lib.mapAttrsToList (path: graft: ''
+        rm -rf "$out"/${lib.escapeShellArg path}
+        mkdir -p "$(dirname "$out"/${lib.escapeShellArg path})"
+        cp -r ${graft} "$out"/${lib.escapeShellArg path}
+        chmod -R u+w "$out"/${lib.escapeShellArg path}
+      '') vendorGrafts)}
+      if [ -f "$out/build.zig.zon" ]; then
+        paths="$(grep -o '\.path *= *"[^"]*"' "$out/build.zig.zon" | sed 's/^[^"]*"//; s/"$//' || true)"
+        for p in $paths; do
+          case "$p" in
+            ..*|/*) ;;
+            *) mkdir -p "$out/$p" ;;
+          esac
+        done
+      fi
+    '';
+
+  # closure: attrset dirName -> srcFlat for the full transitive kw closure.
+  mkWorkspace = { name, closure }:
+    pkgs.runCommandLocal "${name}-workspace" { } ''
+      mkdir -p $out/packages
+      touch $out/.kw-workspace
+      ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
+        cp -r ${src} $out/packages/${dir}
+      '') closure)}
+    '';
+
+  # Umbrella variant: the root repo source sits at the workspace root and its
+  # packages/ (empty submodule stubs when fetched without submodules) is
+  # replaced wholesale by the closure assembled from the flake inputs.
+  mkUmbrellaWorkspace = { name, srcFlat, closure }:
+    pkgs.runCommandLocal "${name}-workspace" { } ''
+      cp -r ${srcFlat} $out
+      chmod -R u+w $out
+      rm -rf $out/packages
+      mkdir -p $out/packages
+      touch $out/.kw-workspace
+      ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
+        cp -r ${src} $out/packages/${dir}
+      '') closure)}
+    '';
+
+  # Prefetched external zig dependencies for the whole workspace, as a
+  # fixed-output derivation: `zig build --fetch` resolves the entire tree
+  # (including externals of transitive sibling packages) into a fresh global
+  # cache, and only the content-addressed package store p/ is kept.
+  # Consumed with `zig build --system <out>/p`, which forbids any fetching.
+  emptyZigDeps = pkgs.runCommandLocal "zig-deps-empty" { } "mkdir -p $out/p";
+
+  mkZigDeps = { name, workspace, relPath, depsHash }:
+    if depsHash == null then emptyZigDeps
+    else
+      pkgs.stdenvNoCC.mkDerivation {
+        name = "${name}-zig-deps";
+        nativeBuildInputs = [ zig ];
+        outputHashAlgo = "sha256";
+        outputHashMode = "recursive";
+        outputHash = depsHash;
+        dontFixup = true;
+        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        buildCommand = ''
+          ${unpackWorkspace workspace relPath}
+          zig build --fetch
+          mkdir -p $out/p
+          if [ -d "$ZIG_GLOBAL_CACHE_DIR/p" ]; then
+            cp -r "$ZIG_GLOBAL_CACHE_DIR/p/." "$out/p/"
+          fi
+        '';
+      };
+
+  mkZigBuild =
+    { pname
+    , version
+    , workspace
+    , relPath
+    , zigDeps
+    , buildFlags ? [ ]
+    , mainProgram ? null
+    , description ? null
+    }:
+    pkgs.stdenvNoCC.mkDerivation {
+      inherit pname version;
+      nativeBuildInputs = [ zig ];
+      buildCommand = ''
+        ${unpackWorkspace workspace relPath}
+        zig build --system ${zigDeps}/p \
+          -Doptimize=ReleaseSafe \
+          ${lib.escapeShellArgs buildFlags} \
+          --prefix "$out" -j"$NIX_BUILD_CORES"
+        mkdir -p $out
+      '';
+      meta = lib.optionalAttrs (description != null) { inherit description; }
+        // lib.optionalAttrs (mainProgram != null) { inherit mainProgram; };
+    };
+
+  mkZigCheck = { pname, version, workspace, relPath, zigDeps }:
+    pkgs.stdenvNoCC.mkDerivation {
+      pname = "${pname}-test";
+      inherit version;
+      nativeBuildInputs = [ zig ];
+      buildCommand = ''
+        ${unpackWorkspace workspace relPath}
+        zig build test --system ${zigDeps}/p -j"$NIX_BUILD_CORES"
+        touch $out
+      '';
+    };
+
+  mkDevShell = pkgs.mkShellNoCC {
+    packages = [ zig ];
+  };
+}
