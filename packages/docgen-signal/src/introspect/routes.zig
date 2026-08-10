@@ -14,18 +14,6 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! The signal-specific introspection routes: the per-signal handler list and the
-//! Send action. They read the signal projection (`signal_documents`) that this
-//! package's `runtime.zig` emits into the docgen manifest — threaded in as the
-//! comptime `Docs` parameter (not `@import`ed) so this module carries no static
-//! edge to docgen's output (which would form a build cycle).
-//!
-//! Send fires a *real* signal at the process (`kill(getpid(), signum)`). This is
-//! reliable because the app blocks every routed signal process-wide before any
-//! thread spawns (see `signal.blockRouted`), making the driver's sigtimedwait
-//! thread the sole consumer — so the raised signal is queued and dispatched to
-//! all matching handlers instead of hitting a thread's default disposition.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("kw-core");
@@ -40,23 +28,23 @@ const HandlerVM = struct {
 };
 
 /// One signal group: the signal plus every handler that fans out from it.
-/// `signum` is preformatted — zmpl interpolation consumes strings.
+/// `signum` is preformatted.
 const GroupVM = struct {
     name: []const u8,
     signum: []const u8,
     handlers: []const HandlerVM,
 };
 
-/// The single static pane (no tab chrome needed for one pane).
+/// The single static pane.
 fn SignalView(comptime Docs: type) type {
     _ = Docs;
     return struct { key: []const u8 };
 }
 
-/// The signal list: `groups` are sendable; `blocked` are the uncatchable ones
-/// (KILL/STOP), rendered with a disabled Send — split into two lists so the
-/// template needs no conditional around the button (the cron jobs/cancelled
-/// pattern).
+/// The signal list:
+/// `groups` are sendable;
+/// `blocked` are the uncatchable ones (KILL/STOP), rendered with a disabled Send.
+// FIXME: `blocked` will no longer be needed after those signals are outlawed.
 fn SignalList(comptime Docs: type) type {
     _ = Docs;
     return struct {
@@ -66,8 +54,9 @@ fn SignalList(comptime Docs: type) type {
     };
 }
 
-/// Response of the Send action: empty `status` reloads the pane, non-empty
-/// renders as an error line.
+/// Response of the Send action:
+/// - empty `status` reloads the pane,
+/// - non-empty renders as an error line.
 fn SignalSend(comptime Docs: type) type {
     _ = Docs;
     return struct { key: []const u8, status: []const u8 };
@@ -82,13 +71,12 @@ fn findSignalDocument(comptime Docs: type, key: []const u8) ?Docs.SignalDocument
 
 /// KILL and STOP cannot be blocked or caught — they never reach the driver's
 /// sigtimedwait thread; sending them would just kill/freeze the process.
+// FIXME: Delete this.
 fn uncatchable(name: []const u8) bool {
     return std.mem.eql(u8, name, "KILL") or std.mem.eql(u8, name, "STOP");
 }
 
-/// Project one manifest group to its view model. `g` is `Docs.SignalGroup`
-/// (anytype: the manifest types are per-app generated, so they can't be named
-/// here).
+/// Project one manifest group to its view model.
 fn groupVM(g: anytype, allocator: std.mem.Allocator) !GroupVM {
     const handlers = try allocator.alloc(HandlerVM, g.handlers.len);
     for (g.handlers, 0..) |h, i| {
@@ -103,6 +91,7 @@ fn groupVM(g: anytype, allocator: std.mem.Allocator) !GroupVM {
 
 fn Routes(comptime Docs: type) type {
     return struct {
+        /// The baseline shell of the driver page
         pub fn @"GET _introspect/signal/{key}/view @signalView"(
             body: struct {
                 request: *http.Request,
@@ -110,9 +99,15 @@ fn Routes(comptime Docs: type) type {
                 captures: struct { key: []const u8 },
             },
         ) !http.data.Html(SignalView(Docs), &.{200}) {
-            return .{ .value = .{ .ok = .{ .key = body.captures.key } } };
+            return .{
+                .value = .{
+                    .ok = .{ .key = body.captures.key },
+                },
+            };
         }
 
+        /// The list of routes.
+        /// FIXME: This needs to also return JSON so it can be used as an API route.
         pub fn @"GET _introspect/signal/{key}/routes @signalRoutes"(
             body: struct {
                 request: *http.Request,
@@ -150,13 +145,20 @@ fn Routes(comptime Docs: type) type {
                 }
             }
 
-            return .{ .value = .{ .ok = .{
-                .key = doc.key,
-                .groups = groups,
-                .blocked = blocked,
-            } } };
+            return .{
+                .value = .{
+                    .ok = .{
+                        .key = doc.key,
+                        .groups = groups,
+                        .blocked = blocked,
+                    },
+                },
+            };
         }
 
+        /// Send a signal to the application.
+        /// FIXME; This needs to return Json as well, so that this also doubles
+        /// as an API route.
         pub fn @"POST _introspect/signal/{key}/sig/{signame}/send @signalSend"(
             body: struct {
                 request: *http.Request,
@@ -193,20 +195,19 @@ fn Routes(comptime Docs: type) type {
                 };
                 return .{ .value = .{ .ok = .{ .key = key, .status = "" } } };
             }
-            return .{ .value = .{ .ok = .{
-                .key = key,
-                .status = "No routed handler for that signal.",
-            } } };
+            return .{
+                .value = .{
+                    .ok = .{
+                        .key = key,
+                        .status = "No routed handler for that signal.",
+                    },
+                },
+            };
         }
     };
 }
 
-/// Build this backend's introspection routes. All are HTTP-served, so the result is keyed
-/// `http`; templates ship in this package under the `signal` prefix.
-///
-/// Routes pass `void` as their context: their captures are all string-typed and they never
-/// read a routing context, so `void` keeps them context-agnostic and out of the `*Context`
-/// dependency graph — they fold into any driver's routes regardless of its context type.
+/// Build this backend's introspection routes.
 pub fn generate(comptime Docs: type) struct { http: []const type } {
     return .{ .http = http_template.WithTemplates("signal", http.From(Routes(Docs), void), &.{}) };
 }

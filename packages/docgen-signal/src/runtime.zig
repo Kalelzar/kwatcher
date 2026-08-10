@@ -22,15 +22,14 @@
 //! doc comment (summary/description).
 //!
 //! The emitted Zig is self-contained — it defines its own `Signal*` types and a
-//! `pub const signal_documents` literal, importing nothing — matching how the
-//! manifest emits `DriverInfo`/`drivers` and the `Http*`/`Cron*` projections.
+//! `pub const signal_documents` literal, importing nothing.
 
 const std = @import("std");
 const docindex = @import("kw-docindex");
 
+/// Appends the runtime types + the `signal_documents` array to the manifest writer.
 /// Called once for the signal kind by the docgen framework, with every driver in
-/// the app (we filter to signal-kind ourselves). Appends the runtime types + the
-/// `signal_documents` array to the manifest writer.
+/// the app (we filter to signal-kind ourselves).
 pub fn emitRuntime(
     comptime Drivers: []const type,
     writer: *std.Io.Writer,
@@ -60,10 +59,11 @@ const runtime_types =
     \\
 ;
 
-/// The driver's distinct signals in first-seen route order, so the pane lists
-/// them in declaration order.
 fn uniqueSignals(comptime Rs: []const type) []const @TypeOf(Rs[0].signum) {
     comptime {
+        // FIXME: I think a user would reasonably expect for the signals to be in sorted order.
+        // Generally it's worth investing some time into making the experience consistent from
+        // project to project and signal definitions jumping around at random ain't it.
         var seen: []const @TypeOf(Rs[0].signum) = &.{};
         for (Rs) |R| {
             const found = for (seen) |s| {
@@ -106,8 +106,7 @@ fn emitDocument(
 fn emitHandler(w: *std.Io.Writer, comptime R: type, doc_index: *const docindex.DocIndex) !void {
     var summary: []const u8 = "";
     var description: []const u8 = "";
-    // The index is keyed by the full declaration name (the "SIG @identifier" fn
-    // name), not the parsed route id.
+    // The index is keyed by the full declaration name (the "SIG @identifier" fn name), not the parsed route id.
     if (doc_index.declDoc(R.meta.raw)) |doc| {
         summary = firstSentence(doc);
         description = if (doc.len > summary.len) doc else "";
@@ -123,7 +122,8 @@ fn emitHandler(w: *std.Io.Writer, comptime R: type, doc_index: *const docindex.D
 }
 
 /// The first sentence of a doc comment: up to the first sentence-ending period (or
-/// the first line break), trimmed. Used as the short `summary`.
+/// the first line break), trimmed.
+/// Used as the short `summary`.
 fn firstSentence(text: []const u8) []const u8 {
     var end = text.len;
     if (std.mem.indexOfScalar(u8, text, '\n')) |nl| end = nl;
@@ -140,8 +140,6 @@ fn firstSentence(text: []const u8) []const u8 {
     return std.mem.trimRight(u8, text[0..end], " \t");
 }
 
-/// Write `s` as a Zig string literal (with surrounding quotes), escaping the bytes
-/// that would break out of the literal.
 fn emitStr(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
     try std.zig.stringEscape(s, w);

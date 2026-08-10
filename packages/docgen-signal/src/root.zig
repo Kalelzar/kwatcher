@@ -16,9 +16,7 @@
 
 //! `kw-docgen--signal` — the build-time signal docgen backend.
 //!
-//! There is no on-disk document standard worth emitting for signal handlers, so
-//! `docgen` is a no-op; the real product is the runtime projection `runtime.zig`
-//! appends to the generated `manifest.zig` for the in-app introspection UI.
+//! There is no on-disk document standard worth emitting for signal handlers.
 
 const std = @import("std");
 const docindex = @import("kw-docindex");
