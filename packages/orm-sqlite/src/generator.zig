@@ -51,13 +51,29 @@ pub fn renderColumn(comptime col: ir.ColumnIr) []const u8 {
     return res;
 }
 
+/// Table-level constraint clauses, leading comma included ("" when none):
+/// ",UNIQUE(a,b),UNIQUE(c,d)". Shared by renderTable and the migration
+/// rebuild recipe, which builds its own CREATE TABLE body.
+pub fn renderUniqueClauses(comptime t: ir.TableIr) []const u8 {
+    comptime var res: []const u8 = "";
+    for (t.uniques) |g| {
+        res = res ++ ",UNIQUE(";
+        for (g, 0..) |c, i| {
+            if (i != 0) res = res ++ ",";
+            res = res ++ c;
+        }
+        res = res ++ ")";
+    }
+    return res;
+}
+
 pub fn renderTable(comptime t: ir.TableIr) []const u8 {
     comptime var res: []const u8 = "CREATE TABLE IF NOT EXISTS " ++ t.name ++ "(";
     for (t.columns, 0..) |col, i| {
         if (i != 0) res = res ++ ",";
         res = res ++ renderColumn(col);
     }
-    return res ++ ")";
+    return res ++ renderUniqueClauses(t) ++ ")";
 }
 
 pub fn TableGen(comptime Tbl: type) []const u8 {

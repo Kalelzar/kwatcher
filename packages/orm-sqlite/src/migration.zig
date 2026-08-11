@@ -77,6 +77,31 @@ fn alterable(comptime col: ir.ColumnIr) bool {
     return !col.pk and col.fk == null and !col.unique;
 }
 
+/// Order-sensitive: both sides come from the same declaration pipeline, so
+/// order is stable; a reordered decl produces a rebuild — safe, not minimal.
+fn uniquesEql(comptime a: []const []const []const u8, comptime b: []const []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ga, gb| {
+        if (ga.len != gb.len) return false;
+        for (ga, gb) |ca, cb| {
+            if (!std.mem.eql(u8, ca, cb)) return false;
+        }
+    }
+    return true;
+}
+
+/// True when `name` participates in any of `t`'s composite unique groups.
+/// Such a column is never cheap-alterable: ADD/DROP COLUMN would silently
+/// lose the table constraint.
+fn inUniqueGroup(comptime t: ir.TableIr, comptime name: []const u8) bool {
+    for (t.uniques) |g| {
+        for (g) |c| {
+            if (std.mem.eql(u8, c, name)) return true;
+        }
+    }
+    return false;
+}
+
 /// Backfill value for a NOT NULL column that has no source data.
 fn zeroDefault(comptime a: ir.Affinity) []const u8 {
     return switch (a) {
@@ -100,16 +125,16 @@ pub fn diff(comptime old: ir.Schema, comptime new: ir.Schema) []const MigrationO
             ops = ops ++ &[_]MigrationOp{.{ .create_table = nt }};
             continue;
         };
-        comptime var needs_rebuild = false;
+        comptime var needs_rebuild = !uniquesEql(ot.uniques, nt.uniques);
         for (nt.columns) |nc| {
             if (findColumn(ot, nc.name)) |oc| {
                 if (!columnEql(oc, nc)) needs_rebuild = true;
-            } else if (!alterable(nc)) {
+            } else if (!alterable(nc) or inUniqueGroup(nt, nc.name)) {
                 needs_rebuild = true;
             }
         }
         for (ot.columns) |oc| {
-            if (findColumn(nt, oc.name) == null and !alterable(oc)) needs_rebuild = true;
+            if (findColumn(nt, oc.name) == null and (!alterable(oc) or inUniqueGroup(ot, oc.name))) needs_rebuild = true;
         }
         if (needs_rebuild) {
             ops = ops ++ &[_]MigrationOp{.{ .rebuild = .{ .old = ot, .new = nt } }};
@@ -146,12 +171,18 @@ fn renderAddColumn(comptime table: []const u8, comptime col: ir.ColumnIr) []cons
 /// the column intersection over, swap. Columns missing a source get NULL
 /// (nullable) or a zero default; NOT NULL targets fed from nullable sources
 /// go through COALESCE so the copy can't violate the constraint.
+///
+/// When the target shape adds a composite UNIQUE that existing rows violate,
+/// the copy fails at runtime and the runner's transaction rolls back —
+/// deliberate: dedupe manually before migrating (an OR IGNORE copy here
+/// would silently drop rows).
 fn renderRebuild(comptime from: ir.TableIr, comptime to: ir.TableIr) []const u8 {
     comptime var res: []const u8 = "CREATE TABLE _mig_" ++ to.name ++ "(";
     for (to.columns, 0..) |col, i| {
         if (i != 0) res = res ++ ",";
         res = res ++ generator.renderColumn(col);
     }
+    res = res ++ generator.renderUniqueClauses(to);
     res = res ++ ");\nINSERT INTO _mig_" ++ to.name ++ " (";
     for (to.columns, 0..) |col, i| {
         if (i != 0) res = res ++ ",";

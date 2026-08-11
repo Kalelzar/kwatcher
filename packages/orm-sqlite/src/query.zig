@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const model = @import("model.zig");
+const ir = @import("ir.zig");
 const dbm = @import("db.zig");
 
 const Db = dbm.Db;
@@ -341,6 +342,9 @@ fn OrderedQuery(comptime s: QState, comptime where_frag: ?[]const u8, comptime o
 // Single-table, comptime column lists, typed binds, same typestate
 // style as the select chain:
 //   Query.insertInto(T).values(.{...}).exec(db)
+//   Query.insertInto(T).orIgnore().values(.{...}).exec(db)
+//   Query.insertInto(T).values(.{...}).onConflict(.key).doUpdate(.{ .col }).exec(db)
+//   Query.insertInto(T).values(.{...}).returning(.id).fetch(db, alloc)
 //   Query.update(T).set(.{...}).where(...).exec(db)
 //   Query.delete(T).where(...).exec(db)
 // DML where() takes raw column names (there is no projection to alias).
@@ -378,8 +382,8 @@ fn colTypes(comptime T: type, comptime cols: []const []const u8) []const type {
     return ts;
 }
 
-fn insertSql(comptime T: type, comptime cols: []const []const u8) []const u8 {
-    comptime var res: []const u8 = "INSERT INTO " ++ @tagName(T.name) ++ " (";
+fn insertSql(comptime T: type, comptime cols: []const []const u8, comptime or_ignore: bool) []const u8 {
+    comptime var res: []const u8 = (if (or_ignore) "INSERT OR IGNORE INTO " else "INSERT INTO ") ++ @tagName(T.name) ++ " (";
     for (cols, 0..) |c, i| {
         if (i != 0) res = res ++ ",";
         res = res ++ c;
@@ -408,25 +412,210 @@ fn deleteSql(comptime T: type, comptime where_frag: ?[]const u8) []const u8 {
     return res;
 }
 
-fn InsertQuery(comptime T: type, comptime cols: []const []const u8) type {
+/// The ON CONFLICT target's column name, validated to carry a uniqueness
+/// constraint (PK or UNIQUE) — sqlite requires the target to match a unique
+/// index, so a plain column would only fail at runtime.
+// TODO(later): tuple targets for composite unique keys.
+fn conflictTarget(comptime T: type, comptime target: @Type(.enum_literal)) []const u8 {
+    const name = @tagName(target);
+    _ = ColType(T, target); // existence + not-a-relation
+    const t = comptime ir.TableIrOf(T);
+    for (t.columns) |c| {
+        if (std.mem.eql(u8, c.name, name)) {
+            if (!(c.pk or c.unique)) {
+                @compileError("ON CONFLICT target '" ++ name ++ "' on table '" ++ @tagName(T.name) ++ "' has no uniqueness constraint (declare it Unique or PK).");
+            }
+            return name;
+        }
+    }
+    unreachable;
+}
+
+/// " ON CONFLICT(kid) DO UPDATE SET updated_at = excluded.updated_at"
+fn upsertFrag(comptime T: type, comptime cols: []const []const u8, comptime target: []const u8, comptime upd: anytype) []const u8 {
+    const U = @TypeOf(upd);
+    if (@typeInfo(U) != .@"struct" or !@typeInfo(U).@"struct".is_tuple or std.meta.fields(U).len == 0) {
+        @compileError("doUpdate takes a non-empty tuple of column names, e.g. .{ .updated_at }");
+    }
+    comptime var res: []const u8 = " ON CONFLICT(" ++ target ++ ") DO UPDATE SET ";
+    comptime var seen: []const []const u8 = &.{};
+    inline for (upd, 0..) |col, i| {
+        if (@TypeOf(col) != @Type(.enum_literal)) {
+            @compileError("doUpdate entries must be column enum literals.");
+        }
+        const name = @tagName(col);
+        _ = ColType(T, col);
+        if (std.mem.eql(u8, name, target)) {
+            @compileError("doUpdate column '" ++ name ++ "' is the conflict target; updating it from excluded is a bug.");
+        }
+        {
+            comptime var in_insert = false;
+            for (cols) |c| {
+                if (std.mem.eql(u8, c, name)) in_insert = true;
+            }
+            if (!in_insert) {
+                @compileError("doUpdate column '" ++ name ++ "' is not among the inserted values; excluded." ++ name ++ " would be its default/NULL.");
+            }
+        }
+        for (seen) |s| {
+            if (std.mem.eql(u8, s, name)) @compileError("Duplicate doUpdate column '" ++ name ++ "'.");
+        }
+        seen = seen ++ &[_][]const u8{name};
+        if (i != 0) res = res ++ ",";
+        res = res ++ name ++ " = excluded." ++ name;
+    }
+    return res;
+}
+
+/// The RETURNING column list: a bare enum literal (scalar result) or a
+/// non-empty tuple of them (row-struct result). Sentinel-terminated names
+/// feed RetRow's @Type fields directly.
+fn retColsOf(comptime T: type, comptime spec: anytype) []const [:0]const u8 {
+    if (@TypeOf(spec) == @Type(.enum_literal)) {
+        _ = ColType(T, spec);
+        return &.{@tagName(spec)};
+    }
+    const S = @TypeOf(spec);
+    if (@typeInfo(S) != .@"struct" or !@typeInfo(S).@"struct".is_tuple or std.meta.fields(S).len == 0) {
+        @compileError("returning takes a column enum literal or a non-empty tuple of them: .id or .{ .id, .updated_at }");
+    }
+    comptime var cols: []const [:0]const u8 = &.{};
+    inline for (spec) |col| {
+        if (@TypeOf(col) != @Type(.enum_literal)) {
+            @compileError("returning entries must be column enum literals.");
+        }
+        _ = ColType(T, col);
+        for (cols) |c| {
+            if (std.mem.eql(u8, c, @tagName(col))) @compileError("Duplicate returning column '" ++ @tagName(col) ++ "'.");
+        }
+        cols = cols ++ &[_][:0]const u8{@tagName(col)};
+    }
+    return cols;
+}
+
+/// The result-row struct for a RETURNING clause: field names are the column
+/// names, field types come from the underlying columns (same construction
+/// as RowType).
+fn RetRow(comptime T: type, comptime rcols: []const [:0]const u8) type {
+    comptime var fields: [rcols.len]std.builtin.Type.StructField = undefined;
+    for (rcols, 0..) |c, i| {
+        const CT = columnZigType(T, c);
+        fields[i] = .{
+            .name = c,
+            .type = CT,
+            .default_value_ptr = null,
+            .is_comptime = false,
+            .alignment = @alignOf(CT),
+        };
+    }
+    return @Type(.{ .@"struct" = .{
+        .layout = .auto,
+        .fields = &fields,
+        .decls = &.{},
+        .is_tuple = false,
+    } });
+}
+
+fn returningSql(comptime rcols: []const [:0]const u8) []const u8 {
+    comptime var res: []const u8 = " RETURNING ";
+    for (rcols, 0..) |c, i| {
+        if (i != 0) res = res ++ ",";
+        res = res ++ c;
+    }
+    return res;
+}
+
+fn ReturningFor(comptime T: type, comptime cols: []const []const u8, comptime base: []const u8, comptime spec: anytype) type {
+    return ReturningQuery(T, cols, base, retColsOf(T, spec), @TypeOf(spec) == @Type(.enum_literal));
+}
+
+fn ReturningQuery(comptime T: type, comptime cols: []const []const u8, comptime base: []const u8, comptime rcols: []const [:0]const u8, comptime scalar: bool) type {
+    return struct {
+        const Self = @This();
+        pub const Row = RetRow(T, rcols);
+        pub const Out = if (scalar) columnZigType(T, rcols[0]) else Row;
+        args: std.meta.Tuple(colTypes(T, cols)),
+        pub fn sql(self: Self) []const u8 {
+            _ = self;
+            return comptime base ++ returningSql(rcols);
+        }
+        /// Terminal executor. Text columns are duped with `allocator`
+        /// (caller-owned), mirroring the select chain's next(). Null when
+        /// OR IGNORE skipped the write — which, unlike last_insert_rowid(),
+        /// stays correct under OR IGNORE / DO UPDATE.
+        pub fn fetch(self: Self, db: *Db, allocator: std.mem.Allocator) !?Out {
+            const row = (try dbm.execDmlReturning(Row, self.sql(), self.args, db, allocator)) orelse return null;
+            return if (comptime scalar) @field(row, rcols[0]) else row;
+        }
+    };
+}
+
+fn UpsertDo(comptime T: type, comptime cols: []const []const u8, comptime target: []const u8) type {
+    return struct {
+        args: std.meta.Tuple(colTypes(T, cols)),
+        /// SET col = excluded.col for each listed column: the attempted
+        /// insert's values win on conflict; unlisted columns keep the
+        /// existing row's values.
+        pub fn doUpdate(self: @This(), comptime upd: anytype) UpsertQuery(T, cols, upsertFrag(T, cols, target, upd)) {
+            return .{ .args = self.args };
+        }
+    };
+}
+
+fn UpsertQuery(comptime T: type, comptime cols: []const []const u8, comptime frag: []const u8) type {
     return struct {
         const Self = @This();
         args: std.meta.Tuple(colTypes(T, cols)),
         pub fn sql(self: Self) []const u8 {
             _ = self;
-            return comptime insertSql(T, cols);
+            return comptime insertSql(T, cols, false) ++ frag;
         }
         pub fn exec(self: Self, db: *Db) !void {
             return dbm.execDml(db, self.sql(), self.args);
         }
+        pub fn returning(self: Self, comptime spec: anytype) ReturningFor(T, cols, insertSql(T, cols, false) ++ frag, spec) {
+            return .{ .args = self.args };
+        }
     };
 }
 
-fn InsertInto(comptime T: type) type {
+fn InsertQuery(comptime T: type, comptime cols: []const []const u8, comptime or_ignore: bool) type {
     return struct {
+        const Self = @This();
+        args: std.meta.Tuple(colTypes(T, cols)),
+        pub fn sql(self: Self) []const u8 {
+            _ = self;
+            return comptime insertSql(T, cols, or_ignore);
+        }
+        pub fn exec(self: Self, db: *Db) !void {
+            return dbm.execDml(db, self.sql(), self.args);
+        }
+        /// Upsert: insert, or update the chosen columns from excluded.* when
+        /// a row with the same unique key exists. Mutually exclusive with
+        /// orIgnore() — pick one conflict policy.
+        pub fn onConflict(self: Self, comptime target: @Type(.enum_literal)) UpsertDo(T, cols, conflictTarget(T, target)) {
+            comptime if (or_ignore) @compileError("onConflict() cannot follow orIgnore(): pick one conflict policy.");
+            return .{ .args = self.args };
+        }
+        pub fn returning(self: Self, comptime spec: anytype) ReturningFor(T, cols, insertSql(T, cols, or_ignore), spec) {
+            return .{ .args = self.args };
+        }
+    };
+}
+
+fn InsertInto(comptime T: type, comptime or_ignore: bool) type {
+    return struct {
+        const Self = @This();
+        /// INSERT OR IGNORE: a unique-constraint conflict becomes a silent
+        /// no-op. Stage order mirrors the SQL, so it comes before values().
+        pub fn orIgnore(self: Self) InsertInto(T, true) {
+            comptime if (or_ignore) @compileError("orIgnore() was already applied.");
+            _ = self;
+            return .{};
+        }
         /// Columns omitted from the literal fall back to sqlite's defaults
         /// (e.g. an omitted INTEGER PRIMARY KEY gets the next rowid).
-        pub fn values(self: @This(), vals: anytype) InsertQuery(T, dmlCols(T, @TypeOf(vals))) {
+        pub fn values(self: Self, vals: anytype) InsertQuery(T, dmlCols(T, @TypeOf(vals)), or_ignore) {
             _ = self;
             var args: std.meta.Tuple(colTypes(T, dmlCols(T, @TypeOf(vals)))) = undefined;
             inline for (std.meta.fields(@TypeOf(vals)), 0..) |f, i| {
@@ -545,7 +734,7 @@ pub const Query = struct {
     pub fn from(comptime alias: @Type(.enum_literal), comptime T: type) FromQuery(fromState(alias, T)) {
         return .{};
     }
-    pub fn insertInto(comptime T: type) InsertInto(T) {
+    pub fn insertInto(comptime T: type) InsertInto(T, false) {
         comptime model.assertTable(T);
         return .{};
     }

@@ -206,6 +206,74 @@ pub fn PrimaryOf(comptime T: type) []const u8 {
     @compileError("Table '" ++ @tagName(T.name) ++ "' has no primary key.");
 }
 
+/// Table-level constraint groups declared as `pub const constraints` on the
+/// payload struct:
+///
+///     pub const constraints = .{
+///         .unique = .{ .{ .wanted_id, .registration_id } },
+///     };
+///
+/// Returns the UNIQUE groups as column-name lists; empty when the decl is
+/// absent. The decl must be `pub` — a private decl is invisible to @hasDecl
+/// from here and gets silently ignored. Shape is validated here; column
+/// existence is checked in TableIrOf, where the real column list exists
+/// (relation-only fields emit no column).
+pub fn uniqueGroupsOf(comptime Tbl: type) []const []const []const u8 {
+    assertTable(Tbl);
+    const Data = @FieldType(Tbl, "data");
+    if (!@hasDecl(Data, "constraints")) return &.{};
+    const tbl = "Table '" ++ @tagName(Tbl.name) ++ "'";
+    const cons = Data.constraints;
+    const C = @TypeOf(cons);
+    if (@typeInfo(C) != .@"struct" or @typeInfo(C).@"struct".is_tuple) {
+        @compileError(tbl ++ ": constraints must be a struct literal like .{ .unique = .{ .{ .a, .b } } }");
+    }
+    inline for (std.meta.fields(C)) |f| {
+        if (!std.mem.eql(u8, f.name, "unique")) {
+            @compileError(tbl ++ ": unknown constraint '" ++ f.name ++ "' (supported: unique).");
+        }
+    }
+    if (!@hasField(C, "unique")) return &.{};
+    const list = cons.unique;
+    const L = @TypeOf(list);
+    if (@typeInfo(L) != .@"struct" or !@typeInfo(L).@"struct".is_tuple or std.meta.fields(L).len == 0) {
+        @compileError(tbl ++ ": constraints.unique must be a non-empty tuple of column groups, e.g. .{ .{ .a, .b } }");
+    }
+    comptime var groups: []const []const []const u8 = &.{};
+    inline for (list) |group| {
+        const G = @TypeOf(group);
+        if (@typeInfo(G) != .@"struct" or !@typeInfo(G).@"struct".is_tuple) {
+            @compileError(tbl ++ ": each unique group must be a tuple of column names, e.g. .{ .a, .b }");
+        }
+        comptime var names: []const []const u8 = &.{};
+        inline for (group) |el| {
+            if (@TypeOf(el) != @Type(.enum_literal)) {
+                @compileError(tbl ++ ": unique group entries must be column enum literals (e.g. .wanted_id).");
+            }
+            for (names) |n| {
+                if (std.mem.eql(u8, n, @tagName(el))) {
+                    @compileError(tbl ++ ": duplicate column '" ++ @tagName(el) ++ "' in a unique group.");
+                }
+            }
+            names = names ++ &[_][]const u8{@tagName(el)};
+        }
+        if (names.len < 2) {
+            @compileError(tbl ++ ": a unique group needs at least two columns; use Unique for single-column uniqueness.");
+        }
+        for (groups) |g| {
+            if (g.len == names.len) {
+                comptime var same = true;
+                for (g, names) |a, b| {
+                    if (!std.mem.eql(u8, a, b)) same = false;
+                }
+                if (same) @compileError(tbl ++ ": duplicate unique group.");
+            }
+        }
+        groups = groups ++ &[_][]const []const u8{names};
+    }
+    return groups;
+}
+
 // ==== Shape helpers ================================================
 // Marker-aware type surgery shared by the IR reflection and the query
 // builder.

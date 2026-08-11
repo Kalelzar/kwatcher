@@ -577,6 +577,259 @@ test "DML: insert/update/delete builders round-trip" {
     try std.testing.expectEqual(@as(i64, 2), try conn.scalarInt("SELECT COUNT(*) FROM other"));
 }
 
+// ==== Composite UNIQUE + conflict-policy fixtures ==================
+
+const Pair = Table(
+    .pair,
+    struct {
+        pub const constraints = .{
+            .unique = .{.{ .a_id, .b_id }},
+        };
+        id: PK(u64),
+        a_id: FK(User, u64),
+        b_id: FK(User, u64),
+        note: []const u8,
+    },
+);
+
+const Keyed = Table(
+    .keyed,
+    struct {
+        id: PK(u64),
+        identifier: Unique([]const u8),
+        payload: []const u8,
+        updated_at: i64,
+    },
+);
+
+fn openPairDb() !Db {
+    var conn = try Db.open(":memory:");
+    errdefer conn.close();
+    try conn.exec(TableGen(User));
+    try conn.exec(TableGen(Pair));
+    try conn.exec("INSERT INTO user (id, login) VALUES (1, 'a'), (2, 'b')");
+    return conn;
+}
+
+// Hand-built IR fixtures for the composite-unique differ tests.
+const cu_plain = Schema{ .tables = &.{.{ .name = "duo", .columns = &.{
+    .{ .name = "id", .affinity = .integer, .pk = true },
+    .{ .name = "a", .affinity = .integer },
+    .{ .name = "b", .affinity = .integer },
+} }} };
+const cu_uniqued = Schema{ .tables = &.{.{ .name = "duo", .columns = &.{
+    .{ .name = "id", .affinity = .integer, .pk = true },
+    .{ .name = "a", .affinity = .integer },
+    .{ .name = "b", .affinity = .integer },
+}, .uniques = &.{&.{ "a", "b" }} }} };
+// cu_uniqued plus a droppable plain column outside the group.
+const cu_extra = Schema{ .tables = &.{.{ .name = "duo", .columns = &.{
+    .{ .name = "id", .affinity = .integer, .pk = true },
+    .{ .name = "a", .affinity = .integer },
+    .{ .name = "b", .affinity = .integer },
+    .{ .name = "tmp", .affinity = .text, .nullable = true },
+}, .uniques = &.{&.{ "a", "b" }} }} };
+// cu_uniqued with a group member (and the group) removed.
+const cu_dropped = Schema{ .tables = &.{.{ .name = "duo", .columns = &.{
+    .{ .name = "id", .affinity = .integer, .pk = true },
+    .{ .name = "a", .affinity = .integer },
+} }} };
+
+test "composite unique: constraints decl flows into IR" {
+    const pair_ir = comptime TableIrOf(Pair);
+    try std.testing.expectEqual(@as(usize, 1), pair_ir.uniques.len);
+    try std.testing.expectEqual(@as(usize, 2), pair_ir.uniques[0].len);
+    try std.testing.expectEqualStrings("a_id", pair_ir.uniques[0][0]);
+    try std.testing.expectEqualStrings("b_id", pair_ir.uniques[0][1]);
+    // No decl: no groups.
+    try std.testing.expectEqual(@as(usize, 0), comptime TableIrOf(User).uniques.len);
+}
+
+test "composite unique: rendered DDL and live pair enforcement" {
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE IF NOT EXISTS pair(" ++
+            "id INTEGER PRIMARY KEY NOT NULL," ++
+            "a_id INTEGER REFERENCES user(id) NOT NULL," ++
+            "b_id INTEGER REFERENCES user(id) NOT NULL," ++
+            "note TEXT NOT NULL," ++
+            "UNIQUE(a_id,b_id))",
+        TableGen(Pair),
+    );
+
+    var conn = try openPairDb();
+    defer conn.close();
+    try Query.insertInto(Pair).values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 2), .note = "x" }).exec(&conn);
+    // The same pair is rejected; either column alone may repeat.
+    const dup = Query.insertInto(Pair).values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 2), .note = "y" });
+    try std.testing.expect(std.meta.isError(dup.exec(&conn)));
+    try Query.insertInto(Pair).values(.{ .a_id = @as(u64, 2), .b_id = @as(u64, 1), .note = "swapped" }).exec(&conn);
+    try Query.insertInto(Pair).values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 1), .note = "self" }).exec(&conn);
+    try std.testing.expectEqual(@as(i64, 3), try conn.scalarInt("SELECT COUNT(*) FROM pair"));
+}
+
+test "composite unique: adding a group forces a rebuild" {
+    const ops = comptime diff(cu_plain, cu_uniqued);
+    try std.testing.expectEqual(@as(usize, 1), ops.len);
+    try std.testing.expect(ops[0] == .rebuild);
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE _mig_duo(id INTEGER PRIMARY KEY NOT NULL,a INTEGER NOT NULL,b INTEGER NOT NULL,UNIQUE(a,b));\n" ++
+            "INSERT INTO _mig_duo (id,a,b) SELECT id,a,b FROM duo;\n" ++
+            "DROP TABLE duo;\n" ++
+            "ALTER TABLE _mig_duo RENAME TO duo;\n",
+        comptime renderMigration(ops, .up),
+    );
+    // The down direction recreates the unconstrained shape.
+    try std.testing.expect(std.mem.indexOf(u8, comptime renderMigration(ops, .down), "UNIQUE(") == null);
+}
+
+test "composite unique: unrelated column changes stay cheap; group members do not" {
+    // Dropping a plain column outside the group: still a cheap DROP COLUMN.
+    const ops_cheap = comptime diff(cu_extra, cu_uniqued);
+    try std.testing.expectEqual(@as(usize, 1), ops_cheap.len);
+    try std.testing.expect(ops_cheap[0] == .drop_column);
+
+    // Dropping a group member (and its group): a rebuild, never DROP COLUMN.
+    const ops_member = comptime diff(cu_uniqued, cu_dropped);
+    try std.testing.expectEqual(@as(usize, 1), ops_member.len);
+    try std.testing.expect(ops_member[0] == .rebuild);
+}
+
+test "composite unique: rebuild round-trips and rejects violating data" {
+    const ops = comptime diff(cu_plain, cu_uniqued);
+
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(comptime renderTable(cu_plain.tables[0]));
+    try conn.exec("INSERT INTO duo (id, a, b) VALUES (1, 1, 2), (2, 2, 1)");
+    try conn.execAll(comptime renderMigration(ops, .up));
+    try std.testing.expectEqual(@as(i64, 2), try conn.scalarInt("SELECT COUNT(*) FROM duo"));
+    // The pair constraint is live after the rebuild.
+    try std.testing.expect(std.meta.isError(conn.exec("INSERT INTO duo (id, a, b) VALUES (3, 1, 2)")));
+
+    // Data that already violates the new constraint refuses to migrate:
+    // the copy into the shadow table fails (under the runner this rolls
+    // the whole migration back).
+    var dirty = try Db.open(":memory:");
+    defer dirty.close();
+    try dirty.exec(comptime renderTable(cu_plain.tables[0]));
+    try dirty.exec("INSERT INTO duo (id, a, b) VALUES (1, 1, 2), (2, 1, 2)");
+    try std.testing.expect(std.meta.isError(dirty.execAll(comptime renderMigration(ops, .up))));
+}
+
+test "composite unique: ZON snapshot round-trips" {
+    const schema = comptime SchemaIr(.{ User, Pair });
+
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try std.zon.stringify.serialize(schema, .{}, &out.writer);
+    const text = try std.testing.allocator.dupeZ(u8, out.writer.buffered());
+    defer std.testing.allocator.free(text);
+
+    const parsed = try std.zon.parse.fromSlice(Schema, std.testing.allocator, text, null, .{});
+    defer std.zon.parse.free(std.testing.allocator, parsed);
+
+    try std.testing.expectEqual(schema.tables.len, parsed.tables.len);
+    const pt = parsed.tables[1];
+    try std.testing.expectEqualStrings("pair", pt.name);
+    try std.testing.expectEqual(@as(usize, 1), pt.uniques.len);
+    try std.testing.expectEqual(@as(usize, 2), pt.uniques[0].len);
+    try std.testing.expectEqualStrings("a_id", pt.uniques[0][0]);
+    try std.testing.expectEqualStrings("b_id", pt.uniques[0][1]);
+    // A pre-uniques snapshot (no .uniques field) still parses via the default.
+    try std.testing.expectEqual(@as(usize, 0), parsed.tables[0].uniques.len);
+}
+
+test "DML: INSERT OR IGNORE is a silent no-op on conflict" {
+    var conn = try openPairDb();
+    defer conn.close();
+
+    const ins = Query.insertInto(Pair).orIgnore().values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 2), .note = "first" });
+    try std.testing.expectEqualStrings(
+        "INSERT OR IGNORE INTO pair (a_id,b_id,note) VALUES (?,?,?)",
+        ins.sql(),
+    );
+    try ins.exec(&conn);
+    // The same pair again: silently ignored, not an error.
+    try Query.insertInto(Pair).orIgnore().values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 2), .note = "second" }).exec(&conn);
+    try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM pair"));
+    // The original row was kept.
+    try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM pair WHERE note = 'first'"));
+}
+
+test "DML: upsert inserts then updates the chosen subset" {
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Keyed));
+
+    const up = Query.insertInto(Keyed)
+        .values(.{ .identifier = "k", .payload = "v1", .updated_at = @as(i64, 1) })
+        .onConflict(.identifier)
+        .doUpdate(.{.updated_at});
+    try std.testing.expectEqualStrings(
+        "INSERT INTO keyed (identifier,payload,updated_at) VALUES (?,?,?) ON CONFLICT(identifier) DO UPDATE SET updated_at = excluded.updated_at",
+        up.sql(),
+    );
+    try up.exec(&conn);
+    try Query.insertInto(Keyed)
+        .values(.{ .identifier = "k", .payload = "v2", .updated_at = @as(i64, 7) })
+        .onConflict(.identifier)
+        .doUpdate(.{.updated_at})
+        .exec(&conn);
+    try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM keyed"));
+    // updated_at took the excluded value; payload kept the existing row's.
+    try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM keyed WHERE payload = 'v1' AND updated_at = 7"));
+}
+
+test "DML: returning a scalar id" {
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Keyed));
+
+    const q = Query.insertInto(Keyed)
+        .values(.{ .identifier = "k", .payload = "v", .updated_at = @as(i64, 0) })
+        .returning(.id);
+    try std.testing.expectEqualStrings(
+        "INSERT INTO keyed (identifier,payload,updated_at) VALUES (?,?,?) RETURNING id",
+        q.sql(),
+    );
+    const id = (try q.fetch(&conn, std.testing.allocator)).?;
+    try std.testing.expectEqual(@as(u64, @bitCast(try conn.scalarInt("SELECT last_insert_rowid()"))), id);
+}
+
+test "DML: returning a row struct; null after OR IGNORE" {
+    var conn = try openPairDb();
+    defer conn.close();
+
+    const first = try Query.insertInto(Pair).orIgnore()
+        .values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 2), .note = "n1" })
+        .returning(.{ .id, .note })
+        .fetch(&conn, std.testing.allocator);
+    try std.testing.expect(first != null);
+    defer std.testing.allocator.free(first.?.note);
+    try std.testing.expectEqualStrings("n1", first.?.note);
+
+    // The ignored duplicate produces no row — where last_insert_rowid()
+    // would still report the previous insert.
+    const second = try Query.insertInto(Pair).orIgnore()
+        .values(.{ .a_id = @as(u64, 1), .b_id = @as(u64, 2), .note = "n2" })
+        .returning(.{ .id, .note })
+        .fetch(&conn, std.testing.allocator);
+    try std.testing.expect(second == null);
+
+    // Upsert returning reports the post-update values.
+    var conn2 = try Db.open(":memory:");
+    defer conn2.close();
+    try conn2.exec(TableGen(Keyed));
+    try Query.insertInto(Keyed).values(.{ .identifier = "k", .payload = "v1", .updated_at = @as(i64, 1) }).exec(&conn2);
+    const upserted = (try Query.insertInto(Keyed)
+        .values(.{ .identifier = "k", .payload = "v2", .updated_at = @as(i64, 9) })
+        .onConflict(.identifier)
+        .doUpdate(.{.updated_at})
+        .returning(.{ .id, .updated_at })
+        .fetch(&conn2, std.testing.allocator)).?;
+    try std.testing.expectEqual(@as(i64, 9), upserted.updated_at);
+}
+
 // ==== Migration runner tests =======================================
 
 const mig_one = runner.Committed{

@@ -45,6 +45,10 @@ pub const ColumnIr = struct {
 pub const TableIr = struct {
     name: []const u8,
     columns: []const ColumnIr,
+    /// Table-level UNIQUE groups (each a list of column names). The default
+    /// is load-bearing: committed ZON snapshots written before this field
+    /// existed omit it and rely on default tolerance at typed import.
+    uniques: []const []const []const u8 = &.{},
 };
 
 pub const Schema = struct {
@@ -162,7 +166,20 @@ pub fn TableIrOf(comptime Tbl: type) TableIr {
     if (comptime cols.len == 0) {
         @compileError("Table '" ++ @tagName(Tbl.name) ++ "' has no columns.");
     }
-    return .{ .name = @tagName(Tbl.name), .columns = cols };
+    const uniques = model.uniqueGroupsOf(Tbl);
+    for (uniques, 0..) |g, gi| {
+        for (g) |cname| {
+            comptime var found = false;
+            for (cols) |c| {
+                if (std.mem.eql(u8, c.name, cname)) found = true;
+            }
+            if (!found) @compileError(std.fmt.comptimePrint(
+                "Table '{s}': unique group {d} names '{s}', which is not a column (relation-only fields emit no column).",
+                .{ @tagName(Tbl.name), gi, cname },
+            ));
+        }
+    }
+    return .{ .name = @tagName(Tbl.name), .columns = cols, .uniques = uniques };
 }
 
 pub fn SchemaIr(comptime tables: anytype) Schema {

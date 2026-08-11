@@ -32,9 +32,7 @@ rename rather than a replacement.
 | `INSERT` builder | `addRepository`, `addPackage`, `getOrCreateTag`, `getOrCreateTarget`, `installPackage` |
 | `UPDATE` builder | `updateRepositorySignature`, `addPackage` (update branch) |
 | `DELETE` builder | `removePackage` |
-| `INSERT OR IGNORE` | `addRepositoryTags`, `addPackageTags`, `addPackageTargets` |
-| `INSERT OR REPLACE` | `installPackage` |
-| `lastInsertedRowId()` | `addRepository`, `addPackage`, `getOrCreateTag`, `getOrCreateTarget` — each returns the new id to its caller |
+| `INSERT OR REPLACE` | `installPackage` — `onConflict(...).doUpdate(...)` covers the common cases, but true `OR REPLACE` (delete + reinsert) is not expressible |
 | Parameterized raw `exec` | `kalpack:migration.zig:85` (migration ledger insert) |
 | `transaction()` / `commit()` / `rollback()` | `kalpack:migration.zig:54-89` — the whole migration run is one transaction |
 
@@ -86,9 +84,10 @@ the query work.
 - **Composite primary keys.** All three junction tables use them.
   `model.PrimaryOf` returns the first `PK` field it finds, and `generator.zig:17`
   emits `PRIMARY KEY` per column.
-- **DDL the generator cannot emit:** `AUTOINCREMENT`, `UNIQUE` (column- and
-  table-level), `DEFAULT` (`_db_migrations.applied_at` needs
-  `DEFAULT CURRENT_TIMESTAMP`), and secondary `CREATE INDEX`.
+- **DDL the generator cannot emit:** `AUTOINCREMENT`, `DEFAULT`
+  (`_db_migrations.applied_at` needs `DEFAULT CURRENT_TIMESTAMP`), and
+  secondary `CREATE INDEX`. (`UNIQUE` now exists at both levels: the
+  `Unique` column marker and the table-level `constraints` decl.)
 - **No migration runner / differ.** kalpack owns its schema through versioned,
   CRC-tracked SQL files; this package owns it through
   `CREATE TABLE IF NOT EXISTS` generated from models. Two different

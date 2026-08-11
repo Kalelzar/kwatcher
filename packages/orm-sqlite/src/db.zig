@@ -138,6 +138,62 @@ pub fn execDml(db: *Db, sql_text: []const u8, args: anytype) !void {
     _ = try stmt.step();
 }
 
+/// Frees the allocator-owned text fields of a materialized row (error-path
+/// cleanup for execDmlReturning).
+fn freeRowText(comptime RowT: type, row: RowT, allocator: std.mem.Allocator) void {
+    inline for (std.meta.fields(RowT)) |f| {
+        switch (f.type) {
+            []const u8, []u8 => allocator.free(@field(row, f.name)),
+            else => switch (@typeInfo(f.type)) {
+                .optional => |o| switch (o.child) {
+                    []const u8, []u8 => {
+                        if (@field(row, f.name)) |s| allocator.free(s);
+                    },
+                    else => {},
+                },
+                else => {},
+            },
+        }
+    }
+}
+
+/// One-shot DML with a RETURNING clause. Stepping discipline: step once for
+/// the row and materialize it immediately (further stepping invalidates the
+/// row's text columns), then drive the statement to completion and finalize
+/// with deinitErr — sqlite defers some constraint/commit errors to the later
+/// steps and to finalize, so swallowing them would fake durability. Null when
+/// no row was produced (OR IGNORE skipped the write). Text is duped with
+/// `allocator` (caller-owned); an alloc failure mid-row leaks the earlier
+/// duped fields — same accepted behavior as execNext.
+pub fn execDmlReturning(
+    comptime RowT: type,
+    sql_text: []const u8,
+    args: anytype,
+    db: *Db,
+    allocator: std.mem.Allocator,
+) !?RowT {
+    var stmt = db.conn.prepare(sql_text) catch return error.PrepareFailed;
+    var finalized = false;
+    errdefer if (!finalized) stmt.deinit();
+    inline for (args, 0..) |a, i| try bindValue(stmt, i, a);
+
+    var result: ?RowT = null;
+    errdefer if (result) |r| freeRowText(RowT, r, allocator);
+    if (try stmt.step()) {
+        var row: RowT = undefined;
+        inline for (std.meta.fields(RowT), 0..) |f, i| {
+            @field(row, f.name) = try readColumn(f.type, stmt, i, allocator);
+        }
+        result = row;
+        // Single-row DML: the next step is DONE, but stepping there is what
+        // surfaces deferred constraint failures.
+        try stmt.stepToCompletion();
+    }
+    finalized = true;
+    try stmt.deinitErr();
+    return result;
+}
+
 /// Shared body of every stage's next(): lazily prepare + bind on first call,
 /// then step and materialize one Row (text duped with `allocator`,
 /// caller-owned).
