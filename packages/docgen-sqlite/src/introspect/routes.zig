@@ -59,7 +59,10 @@ const ColumnVM = struct {
     fk: []const u8,
 };
 
-const TableVM = struct { name: []const u8, columns: []const ColumnVM };
+/// `uniques` is one preformatted line of the table-level constraint groups
+/// ("UNIQUE(a, b) · UNIQUE(c, d)"), empty when there are none — an empty
+/// string renders invisibly, so the template needs no conditional.
+const TableVM = struct { name: []const u8, columns: []const ColumnVM, uniques: []const u8 };
 
 /// Console result cells, wrapped in structs so the template iterates proven
 /// territory (struct fields) rather than bare nested slices.
@@ -371,7 +374,14 @@ fn Routes(comptime Docs: type) type {
             for (doc.tables, 0..) |t, i| {
                 const columns = try a.alloc(ColumnVM, t.columns.len);
                 for (t.columns, 0..) |col, j| columns[j] = try columnVM(col, a);
-                tables[i] = .{ .name = t.name, .columns = columns };
+                var uline: std.ArrayList(u8) = .empty;
+                for (t.uniques) |g| {
+                    if (uline.items.len != 0) try uline.appendSlice(a, " · ");
+                    try uline.appendSlice(a, "UNIQUE(");
+                    try uline.appendSlice(a, g);
+                    try uline.appendSlice(a, ")");
+                }
+                tables[i] = .{ .name = t.name, .columns = columns, .uniques = uline.items };
             }
 
             return .{ .value = .{ .ok = .{

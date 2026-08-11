@@ -57,7 +57,7 @@ pub fn emitRuntime(
 
 const runtime_types =
     \\pub const SqliteColumn = struct { name: []const u8, affinity: []const u8, nullable: bool, pk: bool, unique: bool, fk_table: []const u8, fk_column: []const u8, on_delete: []const u8, on_update: []const u8 };
-    \\pub const SqliteTable = struct { name: []const u8, columns: []const SqliteColumn };
+    \\pub const SqliteTable = struct { name: []const u8, columns: []const SqliteColumn, uniques: []const []const u8 };
     \\pub const SqliteParam = struct { field: []const u8, type_name: []const u8 };
     \\pub const SqliteQuery = struct { id: []const u8, summary: []const u8, description: []const u8, params: []const SqliteParam, result: []const u8 };
     \\pub const SqliteMigration = struct { version: []const u8 };
@@ -87,7 +87,22 @@ fn emitDocument(
         inline for (t.columns) |col| {
             try emitColumn(w, col);
         }
-        try w.writeAll("        } },\n");
+        // Each composite UNIQUE group as one preformatted "a, b" list.
+        try w.writeAll("        }, .uniques = &.{");
+        inline for (t.uniques) |g| {
+            const joined = comptime blk: {
+                var s: []const u8 = "";
+                for (g, 0..) |c, i| {
+                    if (i != 0) s = s ++ ", ";
+                    s = s ++ c;
+                }
+                break :blk s;
+            };
+            try w.writeAll(" ");
+            try emitStr(w, joined);
+            try w.writeAll(",");
+        }
+        try w.writeAll(" } },\n");
     }
     try w.writeAll("    }, .queries = &.{\n");
     inline for (Drv.Routes) |R| {

@@ -29,6 +29,7 @@
     @html {
           </tbody>
         </table>
+        <p class="mt-2 font-mono text-xs text-zinc-400">{{t.uniques}}</p>
       </article>
     }
   }
