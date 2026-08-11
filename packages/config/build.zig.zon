@@ -1,0 +1,22 @@
+.{
+    .name = .kw_config,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.15.2",
+    .fingerprint = 0x2e7f84df9e37a4b1,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .kw_core_vendored = .{ .path = "vendor/core" },
+        .kw_protocol = .{
+            .path = "../protocol",
+        },
+        .kw_protocol_vendored = .{ .path = "vendor/protocol" },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
