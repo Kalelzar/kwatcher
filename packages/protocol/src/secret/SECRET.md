@@ -2,7 +2,7 @@
 
 **Version:** 0
 **Status:** Draft
-**Last Updated:** 2026-07-22
+**Last Updated:** 2026-08-11
 
 ---
 
@@ -91,9 +91,13 @@ v0 partitions them; every store hears every registration and request.
 | `secret.get` v0 | `amq.topic` | `secret.request` | client → store(s) |
 | `secret.response` v0 | `amq.topic` | `secret.v0.{client_id}` (from `reply_to`) | store → one client |
 | `secret.reannounce.request` v0 | `amq.topic` | `secret.registration.request` | store → all clients |
+| `secret.claim.query` v0 | `amq.topic` | `secret.claim` | store → store(s) |
+| `secret.claim.response` v0 | `amq.topic` | `secret.claim.v0.{client_id}` (from `reply_to`) | store → one store |
 
 `{client_id}` is the `client.id` the client presented in the `secret.get`
-being answered.
+being answered — or, for claim responses, the `store.id` the asking store
+presented in the `secret.claim.query` (a store asking about a secret acts
+as a client of its peers, §4.4).
 
 - A client MUST be consuming from a queue bound to `amq.topic` with binding
   key `secret.v0.<its client.id>` before publishing its first `secret.get`,
@@ -141,6 +145,34 @@ Store                                   Client 1        Client 2
   │◄───────────────────── secret.register │◄───────────────│
   │      (canonical route, §4.1)
 ```
+
+### 4.4 Wanted secrets / presence claim (optional store extension)
+
+A store MAY track *wanted* secrets: identifiers that were requested (by a
+requester the store's operator has permitted to inquire, §7.2) but that no
+store holds yet. To learn whether a wanted secret is provisioned somewhere,
+a store broadcasts a presence query carrying the identifier's **digest**
+(§5.7), never the identifier itself:
+
+```
+Store A (wants X)                       Store B         Store C (holds X)
+  │  secret.claim.query ─────────────────►│───────────────►│
+  │      (amq.topic/secret.claim)         │ doesn't hold X │ holds X
+  │                                       │ (silence)      │
+  │◄── secret.claim.response ─────────────────────────────│
+  │      (amq.topic/secret.claim.v0.{store A client id}, via reply_to)
+  │  drop the wanted entry
+```
+
+Silence follows the §8 rule: it is the only negative signal, and a store
+that receives no claim keeps its wanted entry. A store SHOULD re-query
+outstanding wanted entries periodically (interval unspecified) so entries
+converge once the secret is provisioned anywhere. A store's own query loops
+back to itself like any broadcast; answering (or ignoring) its own query is
+harmless and MUST NOT be treated as an error.
+
+The claim flow carries no secret material and never triggers delivery — a
+client that wants the secret still requests it via §4.2.
 
 ---
 
@@ -222,6 +254,18 @@ be replayed as a response for another, nor re-targeted to a different kid.
 Implementations SHOULD zeroize derived keys, shared secrets, and released
 plaintext when they are done with them.
 
+### 5.7 Identifier digest
+
+```
+identifier_digest = lowercase_hex( SHA-256( secret_identifier_bytes ) )
+```
+
+64 lowercase hex characters. Used by the claim flow (§4.4) so that the
+periodic re-query does not repeatedly broadcast wanted identifiers in
+plaintext. This is obfuscation, not secrecy: SHA-256 of a low-entropy
+identifier is dictionary-guessable, and the original `secret.get` carries
+the identifier in plaintext anyway (§9.7).
+
 ---
 
 ## 6. Message Schemas
@@ -290,6 +334,35 @@ Empty payload. A store MAY broadcast it when its key map is (partially)
 missing — typically after a restart. Clients answer by re-publishing
 `secret.register` on the canonical route (§4.1), **not** via `reply_to`.
 
+### 6.5 `secret.claim.query` v0
+
+| Field | Type | Encoding | Description |
+|---|---|---|---|
+| `schema_version` | int | `0` | |
+| `schema_name` | string | `"secret.claim.query"` | |
+| `scheme` | string | §5.3 | Scheme the wanted secret is served under. |
+| `secret_identifier_digest` | string | hex, 64 chars | §5.7. |
+| `store` | object | `client.v2` | Asking store. **Self-asserted; informational only.** |
+
+A `secret.claim.query` additionally carries the transport-level AMQP
+`reply_to` property, set to the asking store's claim-response route
+`secret.claim.v0.<store.id>` (§3). A store MAY ignore a query without it.
+
+### 6.6 `secret.claim.response` v0
+
+| Field | Type | Encoding | Description |
+|---|---|---|---|
+| `schema_version` | int | `0` | |
+| `schema_name` | string | `"secret.claim.response"` | |
+| `scheme` | string | §5.3 | Scheme the claimed secret is served under. |
+| `secret_identifier_digest` | string | hex, 64 chars | §5.7; echoes the query. |
+| `store` | object | `client.v2` | Claiming store. **Self-asserted; informational only.** |
+
+Sent only on the query's `reply_to` route. A store MUST send a claim only
+for a secret it actually holds and serves under `scheme` — a claim is a
+statement of presence, nothing more; it carries no secret material and
+promises no particular client any access.
+
 ---
 
 ## 7. Obligations
@@ -329,6 +402,18 @@ missing — typically after a restart. Clients answer by re-publishing
   declines. Silence is the only negative signal; error responses do not
   exist in v0.
 - MAY broadcast `secret.reannounce.request` at any time.
+
+A store implementing the wanted-secrets extension (§4.4) additionally:
+
+- MUST NOT record a wanted entry, or emit a claim query, for a request
+  whose requester the store's operator has not explicitly permitted to
+  inquire about secret presence. How that permission is granted is store
+  policy (§1.2) and never appears on the wire.
+- MUST answer a `secret.claim.query` only when it holds, and serves under
+  the query's `scheme`, a secret whose identifier digests (§5.7) to the
+  query's `secret_identifier_digest` — and MUST answer only on the query's
+  `reply_to` route.
+- MUST stay silent otherwise; a claim query never produces an error.
 
 ---
 
@@ -373,8 +458,18 @@ nothing about it appears on the wire.
    client. v1: targeted re-registration request carrying the kid(s).
 5. **No store↔store gossip.** Stores converge on registrations only by
    hearing them; nothing synchronizes key maps or secrets between stores.
+   (The claim flow of §4.4 signals *presence* of a secret, nothing more.)
 6. **No key rotation/revocation.** A new key is a new kid with no link to
    the old one.
+7. **Claims leak presence and are unauthenticated.** A claim response
+   tells every principal bound to the claim routes that *some* store holds
+   the secret behind a digest — and digests of low-entropy identifiers are
+   dictionary-guessable (§5.7). Worse, claims carry no proof: any principal
+   can falsely claim any digest, silently suppressing other stores' wanted
+   entries (denial of visibility; periodic re-query converges only if the
+   false claimer stops). The claim flow therefore assumes all stores on the
+   broker are trusted peers. v1 direction: store identities (gap 1) extend
+   naturally to signed claims and a peer whitelist.
 
 ---
 
@@ -394,6 +489,8 @@ nothing about it appears on the wire.
 | `secret.get` | 0 | §6.2 |
 | `secret.response` | 0 | §6.3 |
 | `secret.reannounce.request` | 0 | §6.4 |
+| `secret.claim.query` | 0 | §6.5 |
+| `secret.claim.response` | 0 | §6.6 |
 
 ### 10.3 Routing keys
 
@@ -403,6 +500,8 @@ nothing about it appears on the wire.
 | `amq.topic` | `secret.request` | §3 |
 | `amq.topic` | `secret.v0.{client_id}` | §3 |
 | `amq.topic` | `secret.registration.request` | §3 |
+| `amq.topic` | `secret.claim` | §3 |
+| `amq.topic` | `secret.claim.v0.{client_id}` | §3 |
 
 ---
 
