@@ -8,11 +8,11 @@
         "kw-zettel": "kw-zettel"
       },
       "locked": {
-        "lastModified": 1786410829,
-        "narHash": "sha256-Q7nakDhJs9bzxPTx39AqYWrAEw13MbhsBEXDrw22wqA=",
+        "lastModified": 1786459473,
+        "narHash": "sha256-RBAVZPWgTZQI0JYgrlo0rV7l1AEkjyfFO9yID9YaJOo=",
         "ref": "refs/heads/master",
-        "rev": "cba99eecb6dba670845ebd8615b535eca15d30da",
-        "revCount": 82,
+        "rev": "59814558621892a92dc89f6057389453ecbf10ec",
+        "revCount": 83,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -47,11 +47,11 @@
         "sqlite3": "sqlite3"
       },
       "locked": {
-        "lastModified": 1786410799,
-        "narHash": "sha256-+OX/QWlP07Gt9anwliv3yktPKrn0zn9Jv8CSg/AnD7A=",
+        "lastModified": 1786458948,
+        "narHash": "sha256-QaCNBpviyJB7DH4Xpze+gWlceV3yy43C8qFeg9bFfec=",
         "ref": "refs/heads/master",
-        "rev": "5e0c7a5148fb6cbcee0c8c820cac9238a34041ab",
-        "revCount": 12,
+        "rev": "3cdd97b190e70d5423d5e6295fee295b1461b276",
+        "revCount": 13,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-orm-sqlite.git"
       },
