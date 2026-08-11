@@ -72,17 +72,30 @@ rec {
       '') closure)}
     '';
 
-  # Downstream-app variant (kwatcher-secret and friends): the app's zon deps
-  # point at ../kwatcher/packages/<x>, i.e. it expects to sit NEXT TO an
-  # umbrella checkout. Reproduce exactly that: app source at app/, the
-  # package closure under kwatcher/packages/ with the workspace marker.
-  mkAppWorkspace = { name, srcFlat, closure }:
+  # Downstream-app variant (kwatcher-secret and friends). packagesDir is the
+  # directory the app's zon deps expect the kw packages in:
+  # "../kwatcher/packages" for the legacy sit-next-to-an-umbrella-checkout
+  # layout, or an in-tree dir like "vendor" when the app vendors the packages
+  # as flat submodules. Either way the closure assembled from the flake
+  # inputs replaces whatever the checkout carries (submodule stubs included),
+  # with app source at app/ and the .kw-workspace marker in packagesDir's
+  # parent — where kwDependency's sibling resolution looks for it.
+  mkAppWorkspace = { name, srcFlat, closure, packagesDir ? "../kwatcher/packages" }:
+    let
+      dest =
+        if lib.hasPrefix "../" packagesDir
+        then "$out/${lib.removePrefix "../" packagesDir}"
+        else "$out/app/${packagesDir}";
+    in
     pkgs.runCommandLocal "${name}-workspace" { } ''
-      mkdir -p $out/kwatcher/packages
-      touch $out/kwatcher/.kw-workspace
+      mkdir -p $out
       cp -r ${srcFlat} $out/app
+      chmod -R u+w $out/app
+      rm -rf ${dest}
+      mkdir -p ${dest}
+      touch "$(dirname ${dest})/.kw-workspace"
       ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
-        cp -r ${src} $out/kwatcher/packages/${dir}
+        cp -r ${src} ${dest}/${dir}
       '') closure)}
     '';
 

@@ -1,13 +1,15 @@
 # Builds the flake outputs for a standalone downstream kwatcher application
 # (kwatcher-secret and friends): a repo whose build.zig.zon references the
-# framework as ../kwatcher/packages/<x>, expecting to sit next to an umbrella
-# checkout. The synthetic workspace reproduces that sibling layout from the
-# package flake inputs' closures.
+# framework packages at packagesDir/<x> — either a sibling umbrella
+# checkout ("../kwatcher/packages") or an in-tree flat vendor dir of
+# submodules ("vendor"). The synthetic workspace reproduces that layout
+# from the package flake inputs' closures.
 { nixpkgs }:
 { self
 , name                     # pname / registry id, e.g. "kwatcher-secret"
 , deps                     # the kw package flakes named in the app's zon
 , depsHash ? null
+, packagesDir ? "../kwatcher/packages"     # where the zon expects the kw packages
 , buildFlags ? [ "-Dall" ]                 # -Dui defaults to Debug-only upstream
 , withUiFlags ? [ "-Dall" "-Dui=true" ]
 , mainProgram ? name
@@ -33,7 +35,7 @@ let
 
       closure = lib.foldl (acc: d: d.kw.closure.${system} // acc) { } deps;
 
-      workspace = zb.mkAppWorkspace { inherit name srcFlat closure; };
+      workspace = zb.mkAppWorkspace { inherit name srcFlat closure packagesDir; };
 
       relPath = "app";
 
