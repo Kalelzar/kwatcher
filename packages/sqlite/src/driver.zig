@@ -906,7 +906,7 @@ const TestRoutes = struct {
         // Also exercises the table-level constraint flowing through the
         // driver's schema/candidate pipeline.
         pub const constraints = .{
-            .unique = .{ .{ .id, .n } },
+            .unique = .{.{ .id, .n }},
         };
         id: orm.PK(u64),
         n: i64,
