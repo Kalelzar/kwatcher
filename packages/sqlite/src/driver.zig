@@ -903,6 +903,11 @@ comptime {
 // tests below.
 const TestRoutes = struct {
     pub const T = orm.Table(.t, struct {
+        // Also exercises the table-level constraint flowing through the
+        // driver's schema/candidate pipeline.
+        pub const constraints = .{
+            .unique = .{ .{ .id, .n } },
+        };
         id: orm.PK(u64),
         n: i64,
     });
@@ -1005,6 +1010,8 @@ test "MigrationSource carrier is partitioned out and publishes decls" {
     // Empty snapshot -> the candidate is the full schema create.
     try std.testing.expect(std.mem.indexOf(u8, Built.candidate_up, "CREATE TABLE IF NOT EXISTS t(") != null);
     try std.testing.expect(std.mem.indexOf(u8, Built.candidate_down, "DROP TABLE t") != null);
+    // The table-level constraint made it into the candidate DDL.
+    try std.testing.expect(std.mem.indexOf(u8, Built.candidate_up, ",UNIQUE(id,n)") != null);
     // The legacy driver publishes no source and an equivalent candidate.
     try std.testing.expect(TestDriver(100).migration_source == null);
 }
