@@ -11,11 +11,11 @@
         "zamqp": "zamqp"
       },
       "locked": {
-        "lastModified": 1786411140,
-        "narHash": "sha256-XBy4WGCte1BAr+3xHDqmy9Q18E+CLtZZN9SRejhzam4=",
+        "lastModified": 1786463700,
+        "narHash": "sha256-q3UWuVh62cms47OmyD4j+mcQrbIU4gEzwUHizQi/bR4=",
         "ref": "refs/heads/master",
-        "rev": "eeb018d3b2289f8fc4d89b981a2937fb224f7392",
-        "revCount": 51,
+        "rev": "188b45cd4e4862f39cca453795e50e11d3667b54",
+        "revCount": 53,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-amqp.git"
       },
@@ -33,11 +33,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1786410858,
-        "narHash": "sha256-kgz15rJWPxkMFasXkA+UbwoRD2u9DlzJNQ1XHgvg2js=",
+        "lastModified": 1786463570,
+        "narHash": "sha256-9DeBNHY380jITb9h85E5a8Q38BmU31ude4SzoT/Mzzo=",
         "ref": "refs/heads/master",
-        "rev": "d13170ff4f27739478947b95c8a07aadc544b965",
-        "revCount": 27,
+        "rev": "846b680bd592581a6364af1ccde0e55b60e89de5",
+        "revCount": 29,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-cache.git"
       },
@@ -56,11 +56,11 @@
         "kw-zettel": "kw-zettel"
       },
       "locked": {
-        "lastModified": 1786410829,
-        "narHash": "sha256-Q7nakDhJs9bzxPTx39AqYWrAEw13MbhsBEXDrw22wqA=",
+        "lastModified": 1786459473,
+        "narHash": "sha256-RBAVZPWgTZQI0JYgrlo0rV7l1AEkjyfFO9yID9YaJOo=",
         "ref": "refs/heads/master",
-        "rev": "cba99eecb6dba670845ebd8615b535eca15d30da",
-        "revCount": 82,
+        "rev": "59814558621892a92dc89f6057389453ecbf10ec",
+        "revCount": 83,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -78,11 +78,11 @@
         "kw-zettel": "kw-zettel_2"
       },
       "locked": {
-        "lastModified": 1786410829,
-        "narHash": "sha256-Q7nakDhJs9bzxPTx39AqYWrAEw13MbhsBEXDrw22wqA=",
+        "lastModified": 1786459473,
+        "narHash": "sha256-RBAVZPWgTZQI0JYgrlo0rV7l1AEkjyfFO9yID9YaJOo=",
         "ref": "refs/heads/master",
-        "rev": "cba99eecb6dba670845ebd8615b535eca15d30da",
-        "revCount": 82,
+        "rev": "59814558621892a92dc89f6057389453ecbf10ec",
+        "revCount": 83,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -99,11 +99,11 @@
         "kw-zettel": "kw-zettel_3"
       },
       "locked": {
-        "lastModified": 1786410829,
-        "narHash": "sha256-Q7nakDhJs9bzxPTx39AqYWrAEw13MbhsBEXDrw22wqA=",
+        "lastModified": 1786459473,
+        "narHash": "sha256-RBAVZPWgTZQI0JYgrlo0rV7l1AEkjyfFO9yID9YaJOo=",
         "ref": "refs/heads/master",
-        "rev": "cba99eecb6dba670845ebd8615b535eca15d30da",
-        "revCount": 82,
+        "rev": "59814558621892a92dc89f6057389453ecbf10ec",
+        "revCount": 83,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -121,11 +121,11 @@
         "kw-zettel": "kw-zettel_4"
       },
       "locked": {
-        "lastModified": 1786410829,
-        "narHash": "sha256-Q7nakDhJs9bzxPTx39AqYWrAEw13MbhsBEXDrw22wqA=",
+        "lastModified": 1786459473,
+        "narHash": "sha256-RBAVZPWgTZQI0JYgrlo0rV7l1AEkjyfFO9yID9YaJOo=",
         "ref": "refs/heads/master",
-        "rev": "cba99eecb6dba670845ebd8615b535eca15d30da",
-        "revCount": 82,
+        "rev": "59814558621892a92dc89f6057389453ecbf10ec",
+        "revCount": 83,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -142,11 +142,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1786410888,
-        "narHash": "sha256-vStJSegBTxpa6GuycP/KvkFytNDjj1Ja//v8RiUH+48=",
+        "lastModified": 1786463558,
+        "narHash": "sha256-Cj0m7er1HYzL5CZR3Js9DIsBx/h4lqauyKDCiCQXnXA=",
         "ref": "refs/heads/master",
-        "rev": "6b65fd4673a0b890430674ff6d55439c309adbb7",
-        "revCount": 31,
+        "rev": "46aa0a55708687e79f68366e1d00a8c857a3ddbf",
+        "revCount": 33,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-cron.git"
       },
