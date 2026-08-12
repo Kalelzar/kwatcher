@@ -57,6 +57,13 @@ pub const AnnounceState = enum {
 };
 
 state: AnnounceState = .unannounced,
+/// Serializes every map access and the lazy key load: the registry is one
+/// shared instance injectable from every driver scope, so consume threads,
+/// cron ticks, and event workers all reach it concurrently. NOTE: a slice
+/// returned by `get`/`getOrRequest` is still registry-owned — a concurrent
+/// re-delivery for the same identifier frees and zeroizes it. Consumers
+/// that hold a secret across scheduling boundaries must copy it.
+mutex: std.Thread.Mutex = .{},
 /// Lazily loaded so a plain `.{}` default works in ProtocolContext.
 keypair: ?Ed25519.KeyPair = null,
 /// Wire forms cached alongside the keypair; valid once keypair != null.
@@ -78,6 +85,8 @@ pub fn ensureKeys(
     allocator: std.mem.Allocator,
     key_path: ?[]const u8,
 ) !*const Ed25519.KeyPair {
+    self.mutex.lock();
+    defer self.mutex.unlock();
     if (self.keypair != null) return &self.keypair.?;
 
     const path = if (key_path) |p|
@@ -107,6 +116,8 @@ pub fn put(
     identifier: []const u8,
     plaintext: []u8,
 ) !void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
     if (self.secrets.getEntry(identifier)) |entry| {
         std.crypto.secureZero(u8, entry.value_ptr.*);
         allocator.free(entry.value_ptr.*);
@@ -119,7 +130,9 @@ pub fn put(
 }
 
 /// The app-facing read API. Null until a store has answered.
-pub fn get(self: *const SecretRegistry, identifier: []const u8) ?[]const u8 {
+pub fn get(self: *SecretRegistry, identifier: []const u8) ?[]const u8 {
+    self.mutex.lock();
+    defer self.mutex.unlock();
     return self.secrets.get(identifier);
 }
 
@@ -143,7 +156,11 @@ pub fn getOrRequest(
     scheduler: anytype,
     extra: RequestExtra,
 ) !?[]const u8 {
-    if (self.secrets.get(identifier)) |secret| return secret;
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.secrets.get(identifier)) |secret| return secret;
+    }
     try self.request(allocator, identifier, ev, scheduler, extra);
     return null;
 }
@@ -161,9 +178,19 @@ pub fn request(
     extra: RequestExtra,
 ) !void {
     // Pending before publish: the response must never be able to overtake
-    // the callback registration.
-    try self.addPending(allocator, identifier, ev);
-    errdefer self.rollbackPending(allocator, identifier);
+    // the callback registration. The lock is NOT held across the publish —
+    // a response sneaking in between the two only fires the callback early
+    // and turns the publish into a redundant re-request.
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.addPending(allocator, identifier, ev);
+    }
+    errdefer {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.rollbackPending(allocator, identifier);
+    }
     try scheduler.publish(.{ .@"secret-get" = .{identifier} }, .{ .inj = extra.inj });
 }
 
@@ -178,7 +205,14 @@ pub fn dispatchPending(
     identifier: []const u8,
     scheduler: InternalSchedulerShim,
 ) void {
-    var kv = self.pending.fetchRemove(identifier) orelse return;
+    // fetchRemove under the lock takes sole ownership of the list; the
+    // enqueueing (which can briefly block on a full queue) happens outside
+    // it so other registry users are not stalled behind the event queue.
+    var kv = blk: {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        break :blk self.pending.fetchRemove(identifier) orelse return;
+    };
     for (kv.value.items) |ptr| {
         scheduler.enqueueIndirect(ptr, .{ .allocator = allocator });
     }
