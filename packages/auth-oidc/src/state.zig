@@ -51,8 +51,10 @@ pub const AuthState = struct {
 ///
 /// The verification path is deliberately network-free: before the first
 /// successful refresh (`wellKnown()`/`latestKeys()` return null) requests
-/// fail their auth challenge; the refresh schedule bounds both the cold
-/// window and key-rotation recovery.
+/// fail their auth challenge. The middleware may *schedule* a key refresh
+/// through the egress queue on a miss (unknown kid / empty key set, gated
+/// by `shouldKickRefresh`), but it never fetches inline; the cron schedule
+/// bounds the cold window and remains the backstop.
 ///
 /// Refreshes are change-detected: a payload byte-identical to the previous
 /// one is discarded, so superseded parses are retained (never freed — a
@@ -68,6 +70,8 @@ pub const DiscoveryStore = struct {
     keysets: std.ArrayList(std.json.Parsed(jwk.KeySet)) = .empty,
     keyset_raw: []const u8 = "",
     retired_well_known: std.ArrayList(std.json.Parsed(discovery.WellKnown)) = .empty,
+    /// Wall-clock ms of the last demand-driven refresh kick.
+    last_kick_ms: i64 = 0,
 
     pub fn installWellKnown(self: *DiscoveryStore, bytes: []const u8) !void {
         self.mutex.lock();
@@ -116,6 +120,17 @@ pub const DiscoveryStore = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         return if (self.well_known) |p| p.value else null;
+    }
+
+    /// Demand-driven-refresh gate: returns true at most once per cooldown
+    /// window, so a burst of rejected tokens (or a bogus-kid flood) cannot
+    /// hammer the IdP through the middleware.
+    pub fn shouldKickRefresh(self: *DiscoveryStore, now_ms: i64, cooldown_ms: i64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (now_ms - self.last_kick_ms < cooldown_ms) return false;
+        self.last_kick_ms = now_ms;
+        return true;
     }
 
     pub fn latestKeys(self: *DiscoveryStore) ?jwk.KeySet {

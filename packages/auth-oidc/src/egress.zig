@@ -43,9 +43,12 @@
 //! // the provider documents do not):
 //! .static(.all, &discovery_store_ctx)
 //!
-//! // and a cron schedule keeps it warm:
-//! try sched.request(.{ .oidcDiscovery = .{} }, .{ .inj = inj });
-//! try sched.request(.{ .oidcJwks = .{} }, .{ .inj = inj });
+//! // the scheduler shim bridge (lets the packaged refresh timer — and any
+//! // handler — inject `egress.Scheduler` without knowing the driver key):
+//! .with(.oidc, auth_oidc.egress.deps(drivers.drivers), allocator)
+//!
+//! // and the packaged cron schedule keeps it warm:
+//! .routes(... ++ cron.From(auth_oidc.Timers))
 //! ```
 //!
 //! Introspect-time and docgen-time fetches (token exchanges, host-graph
@@ -55,6 +58,7 @@
 const std = @import("std");
 const client = @import("kw-http-client");
 const dep = @import("kw-core").deps;
+const Drivers = @import("kw-core").driver.Drivers;
 
 const state_mod = @import("state.zig");
 const DiscoveryStore = state_mod.DiscoveryStore;
@@ -83,9 +87,23 @@ pub const Routes = struct {
     pub const @"GET /[...oidc.well_known_path] @oidcDiscovery" = struct {
         pub fn request() void {}
 
-        pub fn ok(rctx: struct { body: []const u8 }, store: *DiscoveryStore) !void {
+        pub fn ok(
+            rctx: struct { body: []const u8 },
+            store: *DiscoveryStore,
+            inj: *dep.DepCtx,
+        ) !void {
             try store.installWellKnown(rctx.body);
             log.debug("oidc discovery document refreshed", .{});
+            // A JWKS fetch scheduled alongside this discovery (cold start)
+            // cancelled silently — there was no jwks_uri to aim it at yet.
+            // Now there is: chain the fetch instead of leaving bearer
+            // verification keyless until the next scheduled tick.
+            // Body-required (not a param): `Scheduler` is built from these
+            // very routes, so naming it in the signature is a type loop.
+            if (store.latestKeys() == null) {
+                const sched = try inj.require(Scheduler);
+                try sched.request(.{ .oidcJwks = .{} }, .{ .inj = inj });
+            }
         }
 
         pub fn @"error"(rctx: struct { status: std.http.Status }) void {
@@ -127,6 +145,53 @@ pub const Routes = struct {
         }
     };
 };
+
+/// Minimal context with just the fields our route templates reference —
+/// enough to parse the routes for the shim without the app's full context.
+const ShimContext = struct { oidc: Context = .{} };
+
+/// Type-erased scheduler over the egress routes: the packaged refresh timer
+/// (and any handler in this package) injects this type via DI, since the
+/// app-chosen driver key — and thus the real scheduler type — is unknown
+/// here. Apps bind it to the real scheduler with `deps(...)` below.
+pub const Scheduler = client.ClientSchedulerShim(client.From(Routes, ShimContext));
+
+/// DepHub extension binding `Scheduler` to the real scheduler of the egress
+/// driver the app mounted `Routes` on: apply it in that driver's category —
+/// `.with(.oidc, auth_oidc.egress.deps(drivers.drivers), allocator)`. The
+/// shim itself registers at `.all` so cron-scope handlers (the refresh
+/// timer) can resolve it.
+pub fn deps(comptime drv: Drivers) type {
+    return struct {
+        pub fn apply(
+            dephub: anytype,
+            comptime category: anytype,
+            allocator: std.mem.Allocator,
+            comptime Config: type,
+        ) Return(category, Config, @TypeOf(dephub)) {
+            _ = allocator;
+            const drk: drv.DriverKeys() = category;
+            const Shim = client.BridgeShimCtx(
+                Scheduler,
+                drv.Schedulers()[@intFromEnum(drk)],
+            );
+            const H = struct {
+                var shim = Shim{};
+            };
+            return dephub.static(.all, &H.shim);
+        }
+
+        pub fn Return(comptime category: anytype, comptime Config: type, comptime DH: type) type {
+            _ = Config;
+            const drk: drv.DriverKeys() = category;
+            const Shim = client.BridgeShimCtx(
+                Scheduler,
+                drv.Schedulers()[@intFromEnum(drk)],
+            );
+            return DH.Static(.all, *Shim);
+        }
+    };
+}
 
 test "pathOf extracts the path portion" {
     try std.testing.expectEqualStrings(

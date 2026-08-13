@@ -27,11 +27,29 @@ const http = @import("kw-http");
 const dep = core.deps;
 const EventPropertiesEx = core.event.ExtendedProperties;
 
+const egress = @import("egress.zig");
 const jwt = @import("jwt.zig");
 const state_mod = @import("state.zig");
 const Settings = @import("settings.zig").Settings;
 const identity_mod = @import("identity.zig");
 const Identity = identity_mod.Identity;
+
+/// Cooldown between demand-driven refresh kicks.
+const kick_cooldown_ms = 30 * std.time.ms_per_s;
+
+/// Schedule a JWKS refresh through the egress queue, debounced by the
+/// store. ONLY the key set is requested — the discovery document stays on
+/// the cron cadence. The JWKS request needs the discovery document (it
+/// cancels silently without one), so the kick only helps once discovery
+/// has landed; before that the cron tick remains the sole warm-up path.
+/// Best-effort: a missing shim binding (the app registered no
+/// `egress.deps`) or a full queue just skips the kick — the cron schedule
+/// remains the backstop.
+fn kickKeysRefresh(inj: *dep.DepCtx, store: *state_mod.DiscoveryStore) void {
+    if (!store.shouldKickRefresh(std.time.milliTimestamp(), kick_cooldown_ms)) return;
+    const sched = inj.require(egress.Scheduler) catch return;
+    sched.request(.{ .oidcJwks = .{} }, .{ .inj = inj }) catch {};
+}
 
 pub const Opts = struct {
     /// Scheme name used in OpenAPI `securitySchemes` and matched against the
@@ -117,14 +135,22 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             // Verification is deliberately network-free: the
                             // egress driver keeps the store warm through the
                             // event queue (every IdP fetch is a recorded
-                            // event). Cold store => challenge; the refresh
-                            // schedule bounds both the cold window and, on an
-                            // unknown kid, key-rotation recovery — no inline
-                            // refetch here anymore.
-                            var keyset = store.latestKeys() orelse
+                            // event). A key-set miss — no keys yet, or a
+                            // token signed with an unknown kid (rotation) —
+                            // still challenges, but also kicks a debounced
+                            // JWKS refresh onto the queue so recovery is
+                            // request-driven instead of waiting out the cron
+                            // cadence.
+                            var keyset = store.latestKeys() orelse {
+                                kickKeysRefresh(inj, store);
                                 return fail(res, null);
+                            };
                             const parsed = jwt.parse(arena, token, &keyset) catch |e| switch (e) {
                                 error.OutOfMemory => return error.OutOfMemory,
+                                error.InvalidKid => {
+                                    kickKeysRefresh(inj, store);
+                                    return fail(res, "invalid_token");
+                                },
                                 else => return fail(res, "invalid_token"),
                             };
 

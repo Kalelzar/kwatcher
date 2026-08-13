@@ -49,6 +49,10 @@ pub const DiscoveryStoreCtx = @import("state.zig").DiscoveryStoreCtx;
 
 /// OIDC discovery/JWKS as egress-driver routes (recorded IdP traffic).
 pub const egress = @import("egress.zig");
+/// The packaged discovery/JWKS refresh schedule (`cron.From(auth.Timers)`).
+pub const Timers = @import("timers.zig");
+/// The packaged startup warm-up (`.lifecycle(core.lifecycle.From(auth.Lifecycle))`).
+pub const Lifecycle = @import("timers.zig").Lifecycle;
 
 pub const WithAuth = @import("middleware.zig").WithAuth;
 pub const Opts = @import("middleware.zig").Opts;
