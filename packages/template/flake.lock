@@ -8,11 +8,11 @@
         "kw-zettel": "kw-zettel"
       },
       "locked": {
-        "lastModified": 1786601787,
-        "narHash": "sha256-yuqjYtUqIVyDojJmBFmZxOk5XcvL73v0537yiEva2XI=",
+        "lastModified": 1786611656,
+        "narHash": "sha256-irn98RUnWuGUdJyEdQ3JrKeOXO5HATIeoYCYc1vmXAM=",
         "ref": "refs/heads/master",
-        "rev": "5be4ec2b6219c9f0e80dc5c5b28f934d180b8de3",
-        "revCount": 84,
+        "rev": "87b7df0705a7db21353e14a29706c3bc4f5feb8e",
+        "revCount": 85,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
