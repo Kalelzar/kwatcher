@@ -124,6 +124,17 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
             }
         };
 
+        /// Startup surface: stitch
+        /// `.lifecycle(core.lifecycle.From(<Resolver>.Lifecycle))` into the
+        /// driver registry. Kicks the first resolution round the moment the
+        /// drivers are up instead of waiting out the first cron period; the
+        /// timer remains the backoff/retry and re-resolution engine.
+        pub const Lifecycle = struct {
+            pub fn @"START @kw-config-resolve"(inj: *dep.DepCtx) !void {
+                try tick(inj);
+            }
+        };
+
         /// Action surface: stitch `action.From(<Resolver>.Actions)` into the
         /// action driver's routes (required only when `options.schedulers`
         /// is set — it is the callback the registry fires on delivery).
