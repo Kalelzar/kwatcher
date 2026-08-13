@@ -524,6 +524,70 @@ pub fn DriverBuilder(
     return H.HttpClientHandler;
 }
 
+/// A shim for the egress scheduler over a specific set of routes.
+/// Can be used by libraries to access the scheduler since the final type
+/// is not known until the end-user's application is constructed (the driver
+/// key — and thus `Scheduler(.key)` — is app-chosen).
+/// FIXME: This does not belong here (same as the amqp trio).
+pub fn ClientSchedulerShim(comptime Routes: []const type) type {
+    const ShimCC = shared.UniteCallContext(Routes);
+
+    return struct {
+        pub const CallContext = ShimCC;
+        pub const RequestExtra = struct { inj: ?*dep.DepCtx = null };
+
+        _requestFn: *const fn (*anyopaque, ShimCC, RequestExtra) anyerror!void,
+        _ctx: *anyopaque,
+
+        pub fn request(self: @This(), data: ShimCC, extra: RequestExtra) !void {
+            return self._requestFn(self._ctx, data, extra);
+        }
+    };
+}
+
+/// Bind a real scheduler to a shim.
+/// FIXME: This does not belong here.
+pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
+    // Extract the real CallContext type from the Scheduler's request method signature.
+    const RealCallContext = @typeInfo(@TypeOf(RealScheduler.request)).@"fn".params[1].type.?;
+
+    return struct {
+        real: RealScheduler,
+
+        fn requestImpl(ctx: *anyopaque, data: Shim.CallContext, extra: Shim.RequestExtra) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (data) {
+                inline else => |val, tag| {
+                    try self.real.request(
+                        @unionInit(RealCallContext, @tagName(tag), val),
+                        .{ .inj = extra.inj },
+                    );
+                },
+            }
+        }
+
+        pub fn toShim(self: *@This()) Shim {
+            return .{ ._requestFn = &requestImpl, ._ctx = @ptrCast(self) };
+        }
+    };
+}
+
+/// Register a shim scheduler with DI.
+/// FIXME: This does not belong here.
+pub fn BridgeShimCtx(comptime Shim: type, comptime RealScheduler: type) type {
+    const BridgeType = SchedulerBridge(Shim, RealScheduler);
+    return struct {
+        bridge: ?BridgeType = null,
+
+        pub fn shimSchedulerFac(self: *@This(), real_sched: RealScheduler) Shim {
+            if (self.bridge == null) {
+                self.bridge = .{ .real = real_sched };
+            }
+            return self.bridge.?.toShim();
+        }
+    };
+}
+
 comptime {
     const Drv = Driver
         .new(.http_client)
@@ -674,7 +738,16 @@ comptime {
 
     _ = Ds.Handlers(ET, EV)[0];
     const Sch = Ds.SchedulerMap();
-    _ = Sch(.http_client);
+    const RealSched = Sch(.http_client);
+
+    // Scheduler shim/bridge.
+    const Shim = ClientSchedulerShim(Rts);
+    _ = &Shim.request;
+    const Bridge = SchedulerBridge(Shim, RealSched);
+    _ = &Bridge.requestImpl;
+    _ = &Bridge.toShim;
+    const BSC = BridgeShimCtx(Shim, RealSched);
+    _ = &BSC.shimSchedulerFac;
 
     _ = E;
 }

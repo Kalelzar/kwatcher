@@ -91,6 +91,14 @@ pub const Meta = struct {
     responses: []const ResponseMeta,
 };
 
+/// The ctx type of ctx-less routes (a simple declaration, or an operation
+/// whose `request` takes no context). One shared type — not a per-site
+/// `struct {}` literal — so a route's `CallContext` is the SAME type across
+/// `From(Routes, Context)` instantiations with different contexts; the
+/// scheduler shim bridge (driver.zig) maps call-context unions by tag name
+/// and relies on this identity.
+const EmptyCtx = struct {};
+
 /// The driver-resource fold handed to `call` (the sqlite `CallCtx` pattern):
 /// the schedulable payload is just `ctx`; the transport and config are folded
 /// in at call time by whoever holds them (the driver's dispatch, or the
@@ -579,7 +587,7 @@ pub fn SimpleRoute(
     // contract stays small and middleware never re-exports engine internals.
     const M = struct {
         pub const form: Form = .simple;
-        pub const Ctx = struct {};
+        pub const Ctx = EmptyCtx;
         pub const Result = Schema;
         pub const ResponseSchema = Schema;
         pub const RContext = Context;
@@ -639,7 +647,7 @@ pub fn OperationRoute(
     // -- request anchor ----------------------------------------------------
     const req_params = @typeInfo(@TypeOf(Op.request)).@"fn".params;
     const has_req_ctx = req_params.len > 0 and comptime isCtxStruct(req_params[0].type.?);
-    const ReqCtx = if (has_req_ctx) req_params[0].type.? else struct {};
+    const ReqCtx = if (has_req_ctx) req_params[0].type.? else EmptyCtx;
 
     comptime {
         checkAllowedFields(ReqCtx, &.{ "captures", "query", "body" }, where ++ ": request context");
