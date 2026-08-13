@@ -345,6 +345,19 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                         return error.Shutdown;
                     }
                 },
+                .record => {
+                    // Pure transport: record the carried event in place of
+                    // this one, then discard. Runs during drain too, so
+                    // records relayed by END routes still land. A `.record`
+                    // still queued when a consumer exits without draining
+                    // leaks its heap event — same accepted class as
+                    // scheduled event payload ownership.
+                    const payload = @field(maybe_next.event_data, "internal").record;
+                    const ev: *E = @ptrCast(@alignCast(payload.ptr));
+                    defer payload.allocator.destroy(ev);
+                    rec.append(ev.*) catch |e|
+                        log.warn("Failed to record a relayed event: {t}", .{e});
+                },
                 inline else => |ev| {
                     const err: anyerror!void = fail: {
                         const Handler = comptime EventOf(ev);
@@ -429,7 +442,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 cm.parent = inj_ctx;
                 defer @TypeOf(v).deactualize(&cm, Driver.key, .scoped);
 
-                self.handlers[internal_idx].runEnd(&cm) catch |e| {
+                self.handlers[internal_idx].runEnd(ev.*, &cm) catch |e| {
                     ev.properties = prop_ctx.props;
                     break :fail e;
                 };
