@@ -199,15 +199,31 @@ pub fn DriverBuilder(
                             parent: *Self,
                         };
 
-                        fn dispatch(data: SignalData, inj: *dep.DepCtx) anyerror!void {
+                        /// One signal fans out to every matching route; each route
+                        /// is stamped as its own trace (the pre-dispatch correlation
+                        /// is restored before every stamp so siblings never chain).
+                        /// The queue event is recorded once with the LAST stamp, so
+                        /// every earlier stamp is relayed as a `.record` copy —
+                        /// otherwise sibling spans would have no backing record.
+                        fn dispatch(data: SignalData, ev: E, inj: *dep.DepCtx) anyerror!void {
                             switch (data.signum) {
                                 inline else => |rctx| {
                                     const R = comptime ForSignal(rctx, Routes);
+                                    if (comptime R.len == 0) return;
+                                    const props = try inj.require(*server.event.Properties);
+                                    const origin = props.correlation_id;
                                     inline for (R, 0..) |Route, ri| {
-                                        if (comptime ri == 0) {
-                                            _ = try server.event.stampRoute(inj, Route.id);
-                                        }
+                                        props.correlation_id = origin;
+                                        _ = try server.event.stampRoute(inj, Route.id);
                                         try Route.call(inj, data.signal_info);
+                                        if (comptime ri != R.len - 1) {
+                                            const allocator = try inj.require(std.mem.Allocator);
+                                            const shim = try inj.require(server.scheduler.InternalSchedulerShim);
+                                            const heap = try allocator.create(E);
+                                            heap.* = ev;
+                                            heap.properties = props.*;
+                                            shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                        }
                                     }
                                 },
                             }
@@ -323,7 +339,7 @@ pub fn DriverBuilder(
                             _ = self;
 
                             switch (et) {
-                                inline .signal => try dispatch(ev.signal, inj),
+                                inline .signal => try dispatch(ev.signal, event, inj),
                             }
                         }
                     };
