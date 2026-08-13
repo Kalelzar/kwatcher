@@ -305,10 +305,12 @@ pub fn DriverBuilder(
                             /// thread and returns its result. The route tag is
                             /// comptime so the result type flows through —
                             /// unlike the queued paths, which discard results.
-                            /// Runs inside the CURRENT event's scope: no
-                            /// stamp — the event record can only carry
-                            /// one, and re-stamping here would orphan
-                            /// anything the outer route already scheduled.
+                            /// Runs as its own correlation hop: the caller's
+                            /// correlation is saved and restored around the
+                            /// call (so nothing the outer route scheduled is
+                            /// orphaned), and the hop is relayed to the
+                            /// recorder through the internal driver's
+                            /// `.record` event.
                             pub fn callImmediate(
                                 self: @This(),
                                 comptime tag: std.meta.Tag(CallContext),
@@ -321,7 +323,24 @@ pub fn DriverBuilder(
                                 inj: *dep.DepCtx,
                             ) anyerror!Routes[@intFromEnum(tag)].Result {
                                 const R = Routes[@intFromEnum(tag)];
-                                return R.call(inj, .{ .db = &self.parent.db, .ctx = args });
+                                const props = try inj.require(*EventProperties);
+                                const saved = props.*;
+                                defer props.* = saved;
+                                // The stamp lands before the route runs, so a
+                                // failing route still gets its record — same
+                                // as the queued path.
+                                _ = try server.event.stampRoute(inj, R.id);
+                                const result = R.call(inj, .{ .db = &self.parent.db, .ctx = args });
+                                const ev = try self.callLater(
+                                    @unionInit(CallContext, @tagName(tag), args),
+                                    .{ .inj = inj },
+                                );
+                                const allocator = try inj.require(std.mem.Allocator);
+                                const heap = try allocator.create(E);
+                                heap.* = ev;
+                                const shim = try inj.require(server.scheduler.InternalSchedulerShim);
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                return result;
                             }
                         };
 
@@ -1035,19 +1054,65 @@ test "From partitions tables from routes" {
     try std.testing.expectEqual(5, @typeInfo(Built.RouteKeys).@"enum".fields.len);
 }
 
+const InternalTestHandler = TestRegistry.Handlers(TestET, TestEV)[0];
+
+/// Minimal injector context for the immediate paths: props (stamping),
+/// allocator + internal scheduler shim (the `.record` relay), and UserInfo
+/// so stampOp's user probe doesn't log a missing-dependency error.
+const ImmediateTestCtx = struct {
+    props: EventProperties = .{},
+    alloc: std.mem.Allocator = std.testing.allocator,
+    user: server.schema.UserInfo = .{
+        .hostname = "test",
+        .username = "test",
+        .id = "test",
+        .allocator = std.testing.allocator,
+    },
+    shim: server.scheduler.InternalSchedulerShim,
+};
+
 test "init migrates the collected tables and callImmediate hits the db" {
     var conf: Config = .{ .path = ":memory:" };
     var h = try TestHandler.init(&conf, std.testing.allocator);
     defer h.deinit(std.testing.allocator);
 
-    // Never dereferenced: the exercised routes have no DI deps and the
-    // immediate path does not stamp.
-    var inj: dep.DepCtx = undefined;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ibuf: [8]TestEvent = undefined;
+    var iocc: [8]MPMCQueue(TestEvent).Occupancy = undefined;
+    var iq = MPMCQueue(TestEvent).init(&ibuf, &iocc);
+    var internal = InternalTestHandler.init();
+    internal.bind(&iq);
+    var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
+    var ctx = ImmediateTestCtx{ .shim = bridge.toShim() };
+    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, arena).static(.all, &ctx);
+    var inj = try hub.compile(.sqlite, .scoped, arena);
+    try hub.prepare(&inj, .sqlite, .scoped, arena);
+    try hub.actualize(.sqlite, .scoped, &inj);
 
     try h.scheduler().callImmediate(.insert, .{42}, &inj);
     try h.scheduler().callImmediate(.insert, .{7}, &inj);
     // A result-returning route hands its value back through callImmediate.
     try std.testing.expectEqual(@as(i64, 2), try h.scheduler().callImmediate(.count, .{}, &inj));
+
+    // Each immediate call relayed a `.record` wrapping the queued-shape
+    // `.call` event, stamped as a fresh root of ITS route.
+    inline for (.{ "insert", "insert", "count" }) |id| {
+        const w = iq.pop();
+        try std.testing.expectEqual(@field(TestET, "record"), w.event_type);
+        const payload = w.event_data.internal.record;
+        const carried: *TestEvent = @ptrCast(@alignCast(payload.ptr));
+        defer payload.allocator.destroy(carried);
+        try std.testing.expectEqual(@field(TestET, "sqlite_call"), carried.event_type);
+        const op = comptime server.correlation.CorrelationID.hash(id);
+        try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
+        try std.testing.expectEqual(@as(u24, 0), carried.properties.correlation_id.parent_span_id);
+    }
+    try std.testing.expect(iq.empty());
+    // The caller's own correlation is untouched by the immediate hops.
+    try std.testing.expect(ctx.props.correlation_id.isUnset());
 
     var q = orm.Query
         .from(.t, TestRoutes.T)
@@ -1118,11 +1183,27 @@ test "DbShim runs named routes with string args and arbitrary SQL" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Never dereferenced: the exercised routes have no DI deps and the
-    // immediate path does not stamp.
-    var inj: dep.DepCtx = undefined;
+    // The immediate path underneath stamps + relays records, so it needs a
+    // real (if minimal) injector.
+    var ibuf: [8]TestEvent = undefined;
+    var iocc: [8]MPMCQueue(TestEvent).Occupancy = undefined;
+    var iq = MPMCQueue(TestEvent).init(&ibuf, &iocc);
+    var internal = InternalTestHandler.init();
+    internal.bind(&iq);
+    var ibridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
+    var ctx = ImmediateTestCtx{ .shim = ibridge.toShim() };
+    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, arena).static(.all, &ctx);
+    var inj = try hub.compile(.sqlite, .scoped, arena);
+    try hub.prepare(&inj, .sqlite, .scoped, arena);
+    try hub.actualize(.sqlite, .scoped, &inj);
+
     var bridge = DbBridge(@TypeOf(h.scheduler())){ .real = h.scheduler() };
     const shim = bridge.toShim();
+    // Successful runs relay `.record`s onto the internal queue; free them.
+    defer while (iq.tryPop(std.time.ns_per_ms)) |w| {
+        const payload = w.event_data.internal.record;
+        payload.allocator.destroy(@as(*TestEvent, @ptrCast(@alignCast(payload.ptr))));
+    };
 
     // insert takes (i64) — one converted string arg, void result.
     const ins = try shim.runNamed("insert", &.{"42"}, &inj, arena);
