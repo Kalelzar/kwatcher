@@ -332,6 +332,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                     log.debug("Noop :)", .{});
                 },
                 .shutdown => {
+                    self.dispatchEnd(&maybe_next, injmap, rec);
                     self.stop();
                 },
                 .shutdownImminent => {
@@ -402,8 +403,52 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             }
         }
 
+        /// Fan out the internal driver's END lifecycle routes, then record
+        /// the `.shutdown` event. Runs on the consumer thread that observed
+        /// `.shutdown`, before `stop()` — every driver is still live, so END
+        /// routes can still publish and their events drain normally.
+        /// Every failure is logged and swallowed: shutdown proceeds regardless.
+        fn dispatchEnd(self: *Self, ev: *E, injmap: []dep.DepCtx, rec: *recorder.Recorder) void {
+            const internal_idx = comptime @intFromEnum(@as(D.DriverKeys(), .internal));
+            const Driver = comptime D.drivers[internal_idx];
+            const inj_ctx = &injmap[internal_idx];
+
+            const err: anyerror!void = fail: {
+                self.deps.actualize(Driver.key, .scoped, inj_ctx) catch |e| break :fail e;
+                defer Deps.deactualize(inj_ctx, Driver.key, .scoped);
+
+                var prop_ctx = PropCtx{ .props = ev.properties };
+                const o = inj_ctx.require(ScopedAllocator) catch |e| break :fail e;
+                var v = dep.DependencyContainer(struct {}).newBlank(D, o.value).static(
+                    .all,
+                    &prop_ctx,
+                );
+                var cm = v.compile(Driver.key, .scoped, o.value) catch |e| break :fail e;
+                v.prepare(&cm, Driver.key, .scoped, o.value) catch |e| break :fail e;
+                v.actualize(Driver.key, .scoped, &cm) catch |e| break :fail e;
+                cm.parent = inj_ctx;
+                defer @TypeOf(v).deactualize(&cm, Driver.key, .scoped);
+
+                self.handlers[internal_idx].runEnd(&cm) catch |e| {
+                    ev.properties = prop_ctx.props;
+                    break :fail e;
+                };
+                ev.properties = prop_ctx.props;
+            };
+            err catch |e| log.warn("END dispatch failed ({t}); shutting down regardless", .{e});
+            rec.append(ev.*) catch |e| log.warn("Failed to record the shutdown event: {t}", .{e});
+        }
+
         pub fn start(self: *@This()) !void {
             try self.bind();
+
+            // The queue is empty here, so `.start` is guaranteed to be the
+            // first event any consumer pops. Driver listeners spawn
+            // concurrently below — this is first-in-queue, not a barrier.
+            _ = self.queue.push(.{
+                .event_type = .start,
+                .event_data = .{ .internal = .{ .start = .{} } },
+            });
 
             const thread = try std.Thread.spawn(
                 .{ .allocator = self.allocator },
