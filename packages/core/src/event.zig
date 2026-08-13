@@ -17,7 +17,8 @@
 const std = @import("std");
 const klib = @import("klib");
 const schema = @import("schema_companion.zig");
-const DepCtx = @import("dep/ctx.zig").DepCtx;
+const dep_ctx = @import("dep/ctx.zig");
+const DepCtx = dep_ctx.DepCtx;
 
 pub const CorrelationID = @import("correlation.zig").CorrelationID;
 
@@ -119,6 +120,40 @@ pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
     }
     return props.*;
 }
+
+/// A stack-pinned overlay scope carrying event `Properties` on top of an
+/// existing context — the pool-worker equivalent of the server's per-event
+/// PropCtx child container. Work dispatched off the queue onto a driver's
+/// own pool (e.g. egress response handlers) runs in a scope compiled from
+/// the hub, which has no event to take Properties from; overlaying the
+/// originating event's stamped properties here lets those handlers require
+/// `Properties`/`*Properties` — and thus continue the trace when they
+/// schedule follow-up work — exactly like queued handlers.
+pub const PropertiesScope = struct {
+    props: Properties = .{},
+    binder: [1]dep_ctx.StaticBinder = undefined,
+    buf: [512]u8 = undefined,
+    fba: std.heap.FixedBufferAllocator = undefined,
+    ctx: DepCtx = undefined,
+
+    /// Pinned init: `self` must not move afterwards (the context points
+    /// into it). Layers `props` over `parent`; everything else falls
+    /// through to the parent scope.
+    pub fn initPinned(self: *PropertiesScope, parent: *DepCtx, props: Properties) !void {
+        self.props = props;
+        self.binder = .{.{ .ptr = @ptrCast(&self.props), .tag = "all" }};
+        self.fba = std.heap.FixedBufferAllocator.init(&self.buf);
+        var cache: dep_ctx.Cache = .{};
+        try cache.put(self.fba.allocator(), klib.meta.typeId(Properties), .{ .static_ctx = 0 });
+        try cache.put(self.fba.allocator(), klib.meta.typeId(*Properties), .{ .static_ctx = 0 });
+        self.ctx = .{
+            .parent = parent,
+            .cache = cache,
+            .static = &self.binder,
+            .value = &.{},
+        };
+    }
+};
 
 /// Extended properties.
 /// These contain the base properties + some useful metadata
