@@ -28,6 +28,18 @@ pub const Replay = struct {
     }
 };
 
+/// The startup half of the replay schedule
+/// (`.lifecycle(core.lifecycle.From(amqp.ReplayLifecycle))`): recordings
+/// left behind by a previous run are scanned as soon as the server is up
+/// instead of waiting out the first timer period. Still a noop if the
+/// broker isn't reachable yet — the cron tick remains the retry.
+pub const ReplayLifecycle = struct {
+    pub fn @"START @amqp-replay"(inj: *dep.DepCtx) !void {
+        const scheduler = try inj.require(ReplayShim);
+        try scheduler.replay(.{ .inj = inj });
+    }
+};
+
 comptime {
     std.testing.refAllDecls(@This());
 }

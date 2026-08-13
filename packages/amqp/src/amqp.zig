@@ -47,6 +47,7 @@ pub const ReplayShim = @import("replay/shim.zig").ReplayShim;
 pub const ReplayBridge = @import("replay/shim.zig").ReplayBridge;
 pub const ReplayShimCtx = @import("replay/shim.zig").ReplayShimCtx;
 pub const Replay = @import("replay/timers.zig").Replay;
+pub const ReplayLifecycle = @import("replay/timers.zig").ReplayLifecycle;
 const BreakerRegistry = @import("client/breaker_registry.zig");
 const ReplayManager = @import("recording/replay.zig").ReplayManager;
 
