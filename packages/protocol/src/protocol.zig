@@ -106,6 +106,9 @@ comptime {
     _ = use(struct {
         pub const kind = .cron;
     }, &.{.client_registration}, Ctx);
+    _ = use(struct {
+        pub const kind = .internal;
+    }, &.{.client_registration}, Ctx);
 
     // secret.ProtocolContext carries both the `client` and `secrets`
     // fields, so it doubles as the combined-protocol context here.
@@ -115,5 +118,8 @@ comptime {
     }, &.{ .client_registration, .secret }, SecretCtx);
     _ = use(struct {
         pub const kind = .cron;
+    }, &.{ .client_registration, .secret }, SecretCtx);
+    _ = use(struct {
+        pub const kind = .internal;
     }, &.{ .client_registration, .secret }, SecretCtx);
 }

@@ -17,6 +17,7 @@
 pub const schema = @import("kw-secret-schema").kwatcher.protocol.secret;
 pub const route = @import("route.zig");
 pub const timers = @import("timers.zig");
+pub const lifecycle = @import("lifecycle.zig");
 pub const registry = @import("registry.zig");
 pub const crypto = @import("crypto.zig");
 pub const deps = @import("deps.zig");
@@ -24,6 +25,7 @@ pub const Config = @import("config.zig");
 
 const amqp = @import("kw-amqp");
 const cron = @import("kw-cron");
+const core_lifecycle = @import("kw-core").lifecycle;
 const client_registry = @import("../../client-registration/registry.zig");
 
 /// Minimal context with just the fields our route templates reference.
@@ -47,16 +49,18 @@ pub const Scheduler = amqp.AmqpSchedulerShim(protocol_routes);
 pub const SupportedKinds = enum {
     amqp,
     cron,
+    internal,
 };
 
 pub fn supports(comptime kind: SupportedKinds) bool {
-    return comptime kind == .amqp or kind == .cron;
+    return comptime kind == .amqp or kind == .cron or kind == .internal;
 }
 
 pub fn forKind(comptime Context: type, comptime kind: SupportedKinds) []const type {
     switch (kind) {
         .amqp => return amqp.From(route, Context),
         .cron => return cron.From(timers),
+        .internal => return core_lifecycle.From(lifecycle),
     }
 }
 
