@@ -462,17 +462,27 @@ pub fn DriverBuilder(
                         /// threads).
                         pub fn dispatchPooled(self: *@This(), pending: Pending, inj: *dep.DepCtx) void {
                             if (comptime Routes.len == 0) return;
+                            // The pool scope is compiled from the hub and has
+                            // no event to take Properties from; overlay the
+                            // originating event's stamped properties so
+                            // response handlers can require them — and so
+                            // follow-up work they schedule continues the
+                            // trace instead of dying on DependencyNotFound.
+                            var pscope: server.event.PropertiesScope = undefined;
+                            // The overlay's FBA holds two fixed cache
+                            // entries; it cannot actually run out.
+                            pscope.initPinned(inj, pending.properties) catch unreachable;
                             switch (pending.data) {
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@intFromEnum(tag)];
-                                    _ = R.call(inj, .{
+                                    _ = R.call(&pscope.ctx, .{
                                         .transport = self.transport,
                                         .conf = self.conf,
                                         .ctx = rctx,
                                         .correlation = pending.properties.correlation_id,
                                     }) catch |e| {
                                         if (error_handler.phaseOf(e)) |phase| {
-                                            EH.onError(R.id, phase, e, inj);
+                                            EH.onError(R.id, phase, e, &pscope.ctx);
                                         } else {
                                             log.debug("{s}: {t} (signalling, dropped)", .{ R.id, e });
                                         }
