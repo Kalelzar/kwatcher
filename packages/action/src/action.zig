@@ -146,18 +146,28 @@ pub fn DriverBuilder(
                                 return ev;
                             }
 
+                            /// Runs the routed action synchronously on the
+                            /// caller's thread, as its own correlation hop:
+                            /// the caller's correlation is saved and restored
+                            /// around the call, and the hop is relayed to the
+                            /// recorder through the internal driver's
+                            /// `.record` event — the immediate path leaves
+                            /// the same trace shape as the queued one.
                             pub fn callImmediate(self: @This(), data: CallContext, inj: *dep.DepCtx) anyerror!void {
-                                _ = self;
-                                // TODO: Ideally this is also tracked as a separata correlation hop.
-                                // the reason it is not, is that as-is, it won't ever be kwev'ed and that means
-                                // correlation traces will miss a point forever.
-                                // The possible fix is:
-                                // Have an event in the Internal driver called record
-                                // We inject the Internal scheduler here construct an event via callLater for the given data
-                                // and we shove it into the queue as the payload to a record event.
-                                // That event is special cased in the server wherein it records the payload (instead of itself)
-                                // and does nothing else.
-                                return dispatch(data, inj, false);
+                                const props = try inj.require(*EventProperties);
+                                const saved = props.*;
+                                defer props.* = saved;
+                                // The stamp lands before the route runs
+                                // (inside dispatch), so a failing route still
+                                // gets its record — same as the queued path.
+                                const result = dispatch(data, inj, true);
+                                const ev = try self.callLater(data, .{ .inj = inj });
+                                const allocator = try inj.require(std.mem.Allocator);
+                                const heap = try allocator.create(E);
+                                heap.* = ev;
+                                const shim = try inj.require(server.scheduler.InternalSchedulerShim);
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                return result;
                             }
                         };
 
