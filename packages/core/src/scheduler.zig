@@ -111,6 +111,48 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                             std.log.warn("Event queue full; pending event dropped.", .{});
                         };
                     }
+
+                    /// Ask the server to record `ev` as though it had been
+                    /// dispatched off the queue — the `.record` wrapper is
+                    /// pure transport and is never recorded itself. This is
+                    /// how work that runs outside the queued dispatch path
+                    /// (fan-out siblings, *Immediate calls) leaves a record
+                    /// backing its correlation span.
+                    /// `ev` is copied to the heap with `extra.allocator`
+                    /// (persistent — the wrapper outlives the caller's
+                    /// scope) and freed by the server after recording. On a
+                    /// full queue the record is warned and dropped; the
+                    /// caller's route never fails over it.
+                    pub fn record(
+                        self: @This(),
+                        ev: E,
+                        extra: struct { allocator: std.mem.Allocator },
+                    ) !void {
+                        const heap = try extra.allocator.create(E);
+                        heap.* = ev;
+                        self.recordIndirect(@ptrCast(heap), .{ .allocator = extra.allocator });
+                    }
+
+                    /// `record` for an already-heap-allocated, type-erased
+                    /// event. Ownership transfers unconditionally: on a
+                    /// full queue the event is warned, dropped and freed.
+                    pub fn recordIndirect(
+                        self: @This(),
+                        ptr: *anyopaque,
+                        extra: struct { allocator: std.mem.Allocator },
+                    ) void {
+                        const wrapper = E{
+                            .event_type = .record,
+                            .event_data = @unionInit(EV, @tagName(key), .{
+                                .record = .{ .ptr = ptr, .allocator = extra.allocator },
+                            }),
+                        };
+                        _ = self.parent.queue.?.tryPush(wrapper, std.time.ns_per_ms) catch {
+                            const ev: *E = @ptrCast(@alignCast(ptr));
+                            extra.allocator.destroy(ev);
+                            std.log.warn("Event queue full; record dropped.", .{});
+                        };
+                    }
                 };
 
                 pub fn scheduler(self: *@This()) Scheduler {
@@ -149,7 +191,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                         const base_e: event.Base = @enumFromInt(v);
                         return switch (base_e) {
                             // These remain special-cased inside the server itself.
-                            .noop, .shutdown, .shutdownImminent => false,
+                            .noop, .shutdown, .shutdownImminent, .record => false,
                             .start => true,
                         };
                     }
@@ -161,13 +203,23 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                 /// independent trace: the pre-dispatch correlation id is restored
                 /// before every stamp so route N never hops off route N-1.
                 /// A failing route is logged and the fan-out continues.
-                fn dispatch(comptime phase: lifecycle.Phase, inj: *dep.DepCtx) anyerror!void {
+                /// Every stamp gets a backing record: the caller records the
+                /// fan-out event once after the dispatch (carrying the LAST
+                /// stamp), so every earlier stamp is relayed as a copy of the
+                /// event through a `.record` — otherwise downstream traces
+                /// would reference spans no record ever carried.
+                fn dispatch(
+                    self: *Self,
+                    comptime phase: lifecycle.Phase,
+                    ev: E,
+                    inj: *dep.DepCtx,
+                ) anyerror!void {
                     const Rs = comptime lifecycle.ForPhase(phase, Routes);
                     if (comptime Rs.len == 0) return;
 
                     const props = try inj.require(*event.Properties);
                     const origin = props.correlation_id;
-                    inline for (Rs) |Route| {
+                    inline for (Rs, 0..) |Route, ri| {
                         props.correlation_id = origin;
                         _ = try event.stampRoute(inj, Route.id);
                         Route.call(inj, .{}) catch |e| {
@@ -176,23 +228,33 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                                 .{e},
                             );
                         };
+                        // The stamp is set before the route runs, so a failed
+                        // route still gets its record — same as the queued path.
+                        if (comptime ri != Rs.len - 1) {
+                            var copy = ev;
+                            copy.properties = props.*;
+                            const allocator = try inj.require(std.mem.Allocator);
+                            self.scheduler().record(copy, .{ .allocator = allocator }) catch |e| {
+                                std.log.warn(
+                                    "lifecycle: failed to relay a record for '" ++ Route.id ++ "': {t}",
+                                    .{e},
+                                );
+                            };
+                        }
                     }
                 }
 
                 pub fn handle(self: *@This(), comptime ehint: ET, ev: E, inj: *dep.DepCtx) anyerror!void {
-                    _ = self;
-                    _ = ev;
                     const et: event.Base = comptime @enumFromInt(@intFromEnum(ehint));
                     // accepts() admits nothing else.
                     comptime std.debug.assert(et == .start);
-                    try dispatch(.start, inj);
+                    try self.dispatch(.start, ev, inj);
                 }
 
                 /// Server-invoked END fan-out: runs on the consumer thread that
                 /// observed `.shutdown`, before the shutdown sequence begins.
-                pub fn runEnd(self: *@This(), inj: *dep.DepCtx) anyerror!void {
-                    _ = self;
-                    try dispatch(.end, inj);
+                pub fn runEnd(self: *@This(), ev: E, inj: *dep.DepCtx) anyerror!void {
+                    try self.dispatch(.end, ev, inj);
                 }
 
                 pub fn watch(
@@ -229,6 +291,7 @@ pub const InternalSchedulerShim = struct {
 
     _shutdownFn: *const fn (*anyopaque, ShutdownExtra) anyerror!void,
     _enqueueIndirectFn: *const fn (*anyopaque, *anyopaque, EnqueueExtra) void,
+    _recordIndirectFn: *const fn (*anyopaque, *anyopaque, EnqueueExtra) void,
     _ctx: *anyopaque,
 
     pub fn shutdown(self: @This(), extra: ShutdownExtra) !void {
@@ -240,6 +303,14 @@ pub const InternalSchedulerShim = struct {
     /// event is warned and dropped, but the pointer is still freed.
     pub fn enqueueIndirect(self: @This(), ptr: *anyopaque, extra: EnqueueExtra) void {
         return self._enqueueIndirectFn(self._ctx, ptr, extra);
+    }
+
+    /// Ask the server to record the pointed-to composed event as though it
+    /// had been dispatched off the queue. Ownership of the pointer
+    /// transfers unconditionally: the server frees it after recording, and
+    /// on a full queue it is warned, dropped and freed.
+    pub fn recordIndirect(self: @This(), ptr: *anyopaque, extra: EnqueueExtra) void {
+        return self._recordIndirectFn(self._ctx, ptr, extra);
     }
 };
 
@@ -263,10 +334,20 @@ pub fn SchedulerBridge(comptime RealScheduler: type) type {
             self.real.enqueueIndirect(ptr, .{ .allocator = extra.allocator });
         }
 
+        fn recordIndirectImpl(
+            ctx: *anyopaque,
+            ptr: *anyopaque,
+            extra: InternalSchedulerShim.EnqueueExtra,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.real.recordIndirect(ptr, .{ .allocator = extra.allocator });
+        }
+
         pub fn toShim(self: *@This()) InternalSchedulerShim {
             return .{
                 ._shutdownFn = &shutdownImpl,
                 ._enqueueIndirectFn = &enqueueIndirectImpl,
+                ._recordIndirectFn = &recordIndirectImpl,
                 ._ctx = @ptrCast(self),
             };
         }
@@ -367,6 +448,46 @@ test "accepts admits only the lifecycle start event" {
     try std.testing.expect(!TestYield.accepts(.noop));
     try std.testing.expect(!TestYield.accepts(.shutdown));
     try std.testing.expect(!TestYield.accepts(.shutdownImminent));
+    try std.testing.expect(!TestYield.accepts(.record));
+}
+
+test "record wraps a heap copy the consumer owns" {
+    var buf: [2]TestE = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
+    var q = testQueue(&buf, &occ);
+    var yield = TestYield.init();
+    yield.bind(&q);
+
+    var original = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
+    original.properties.attempts = 7;
+    try yield.scheduler().record(original, .{ .allocator = std.testing.allocator });
+
+    const wrapper = q.pop();
+    try std.testing.expectEqual(event.Base.record, wrapper.event_type);
+    const payload = wrapper.event_data.internal.record;
+    const carried: *TestE = @ptrCast(@alignCast(payload.ptr));
+    defer payload.allocator.destroy(carried);
+    try std.testing.expectEqual(original, carried.*);
+    try std.testing.expect(q.empty());
+}
+
+test "record on a full queue drops the copy but still frees it" {
+    var buf: [2]TestE = undefined;
+    var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
+    var q = testQueue(&buf, &occ);
+    var yield = TestYield.init();
+    yield.bind(&q);
+
+    const filler = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
+    try yield.scheduler().enqueue(filler);
+    try yield.scheduler().enqueue(filler);
+
+    // std.testing.allocator's leak check proves the dropped copy was freed.
+    try yield.scheduler().record(filler, .{ .allocator = std.testing.allocator });
+
+    try std.testing.expectEqual(filler, q.pop());
+    try std.testing.expectEqual(filler, q.pop());
+    try std.testing.expect(q.empty());
 }
 
 var lifecycle_marks_buf: [8]u8 = undefined;
@@ -403,9 +524,10 @@ const LifecycleTestYield = lifecycle_test_registry.Handlers(LifecycleTestET, Lif
 /// The one static context of the test hub; its fields are the providers,
 /// mirroring the server's PropCtx pattern. UserInfo is present so
 /// stampOp's user probe doesn't log a (test-failing) missing-dependency
-/// error.
+/// error; the allocator backs the `.record` relays of non-final stamps.
 const LifecycleTestCtx = struct {
     props: event.Properties = .{},
+    alloc: std.mem.Allocator = std.testing.allocator,
     user: @import("schema_companion.zig").UserInfo = .{
         .hostname = "test",
         .username = "test",
@@ -427,6 +549,13 @@ fn lifecycleTestInjector(
     return cm;
 }
 
+const LifecycleTestE = event.Event(LifecycleTestET, LifecycleTestEV);
+
+const lifecycle_test_start = LifecycleTestE{
+    .event_type = .start,
+    .event_data = .{ .internal = .{ .start = .{} } },
+};
+
 test "lifecycle dispatch runs routes in order and continues past a failing route" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -435,13 +564,31 @@ test "lifecycle dispatch runs routes in order and continues past a failing route
     var ctx = LifecycleTestCtx{};
     var cm = try lifecycleTestInjector(&ctx, arena.allocator());
 
+    var buf: [4]LifecycleTestE = undefined;
+    var occ: [4]MPMCQueue(LifecycleTestE).Occupancy = undefined;
+    var q = MPMCQueue(LifecycleTestE).init(&buf, &occ);
+    var yield = LifecycleTestYield.init();
+    yield.bind(&q);
+
     // '@boom' fails in the middle of the fan-out; '@second' must still run,
     // and END routes must not cross-fire into the start phase.
-    try LifecycleTestYield.dispatch(.start, &cm);
+    try yield.dispatch(.start, lifecycle_test_start, &cm);
     try std.testing.expectEqualStrings("abc", lifecycle_marks_buf[0..lifecycle_marks_len]);
 
-    try LifecycleTestYield.dispatch(.end, &cm);
+    // The two non-final stamps were relayed as `.record`s.
+    var records: usize = 0;
+    while (q.tryPop(std.time.ns_per_ms)) |w| {
+        try std.testing.expectEqual(@field(LifecycleTestET, "record"), w.event_type);
+        const payload = w.event_data.internal.record;
+        payload.allocator.destroy(@as(*LifecycleTestE, @ptrCast(@alignCast(payload.ptr))));
+        records += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), records);
+
+    try yield.dispatch(.end, lifecycle_test_start, &cm);
     try std.testing.expectEqualStrings("abcz", lifecycle_marks_buf[0..lifecycle_marks_len]);
+    // A single-route phase has no non-final stamps to relay.
+    try std.testing.expect(q.empty());
 }
 
 test "lifecycle dispatch stamps each route as an independent trace root" {
@@ -452,13 +599,35 @@ test "lifecycle dispatch stamps each route as an independent trace root" {
     var ctx = LifecycleTestCtx{};
     var cm = try lifecycleTestInjector(&ctx, arena.allocator());
 
-    try LifecycleTestYield.dispatch(.start, &cm);
+    var buf: [4]LifecycleTestE = undefined;
+    var occ: [4]MPMCQueue(LifecycleTestE).Occupancy = undefined;
+    var q = MPMCQueue(LifecycleTestE).init(&buf, &occ);
+    var yield = LifecycleTestYield.init();
+    yield.bind(&q);
+
+    try yield.dispatch(.start, lifecycle_test_start, &cm);
+
+    const correlation = @import("correlation.zig");
+    const first_op = comptime correlation.CorrelationID.hash("first");
+    const boom_op = comptime correlation.CorrelationID.hash("boom");
+    const second_op = comptime correlation.CorrelationID.hash("second");
+
+    // Every non-final stamp is backed by a relayed record carrying a fresh
+    // root of ITS route — not a hop off a sibling.
+    inline for (.{ first_op, boom_op }) |op| {
+        const w = q.pop();
+        try std.testing.expectEqual(@field(LifecycleTestET, "record"), w.event_type);
+        const payload = w.event_data.internal.record;
+        const carried: *LifecycleTestE = @ptrCast(@alignCast(payload.ptr));
+        defer payload.allocator.destroy(carried);
+        try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
+        try std.testing.expectEqual(op, carried.properties.correlation_id.current_op_id);
+        try std.testing.expectEqual(@as(u24, 0), carried.properties.correlation_id.parent_span_id);
+    }
 
     // The final stamp belongs to the LAST start route and must be a fresh
     // root: had the fan-out hop-chained, root_op_id would still be @first's.
-    const correlation = @import("correlation.zig");
     const cid = ctx.props.correlation_id;
-    const second_op = comptime correlation.CorrelationID.hash("second");
     try std.testing.expectEqual(second_op, cid.root_op_id);
     try std.testing.expectEqual(second_op, cid.current_op_id);
     try std.testing.expectEqual(@as(u24, 0), cid.parent_span_id);

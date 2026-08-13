@@ -58,6 +58,29 @@ pub const Base = enum(u12) {
     /// Fired once by the server after all drivers are initialized.
     /// Fans out to the internal driver's lifecycle START routes.
     start,
+    /// Carries a type-erased event the server records in place of this
+    /// one, then discards. Pure transport — never recorded itself. This
+    /// is how anything that runs outside the queued dispatch path (fan-out
+    /// siblings, the *Immediate scheduler variants) still leaves a record
+    /// backing its correlation span.
+    record,
+};
+
+/// The type-erased payload of a `.record` event. `ptr` is a heap event of
+/// the app's (unnameable) composed event type, allocated by the producer
+/// with `allocator`; ownership rides the queue and the server frees it
+/// after recording.
+pub const RecordPayload = struct {
+    ptr: *anyopaque,
+    allocator: std.mem.Allocator,
+
+    /// `.record` wrappers are transport and are never recorded, so this is
+    /// never called at runtime — it exists so the recorder's serializer
+    /// dispatch never instantiates ZON over the type-erased pointer.
+    pub fn write(self: RecordPayload, w: *std.Io.Writer) !void {
+        _ = self;
+        try w.writeAll(".{}");
+    }
 };
 
 /// The base internal event values.
@@ -66,6 +89,7 @@ pub const BaseValues = union(Base) {
     shutdown: struct {},
     shutdownImminent: struct {},
     start: struct {},
+    record: RecordPayload,
 };
 
 /// The properties that each event has.
