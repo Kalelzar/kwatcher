@@ -165,13 +165,28 @@ pub fn DriverBuilder(
                                 return ev;
                             }
 
+                            /// Runs the route synchronously on the caller's
+                            /// thread, as its own correlation hop: the
+                            /// caller's correlation is saved and restored
+                            /// around the call, and the hop is relayed to the
+                            /// recorder through the internal driver's
+                            /// `.record` event — the immediate path leaves
+                            /// the same trace shape as the queued one.
                             pub fn callImmediate(self: @This(), data: CallContext, inj: *dep.DepCtx) anyerror!void {
-                                _ = self;
-                                // Runs inside the CURRENT event's scope: no
-                                // stamp — the event record can only carry
-                                // one, and re-stamping here would orphan
-                                // anything the outer route already scheduled.
-                                return dispatch(data, inj, false);
+                                const props = try inj.require(*EventProperties);
+                                const saved = props.*;
+                                defer props.* = saved;
+                                // The stamp lands before the route runs
+                                // (inside dispatch), so a failing route still
+                                // gets its record — same as the queued path.
+                                const result = dispatch(data, inj, true);
+                                const ev = try self.callLater(data, .{ .inj = inj });
+                                const allocator = try inj.require(std.mem.Allocator);
+                                const heap = try allocator.create(E);
+                                heap.* = ev;
+                                const shim = try inj.require(server.scheduler.InternalSchedulerShim);
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                return result;
                             }
                         };
 
