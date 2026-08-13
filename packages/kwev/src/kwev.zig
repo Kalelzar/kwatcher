@@ -171,7 +171,8 @@ pub fn inscribe(kwev: *KWEV, driver: drivers.Drivers) !usize {
 
             // Route op hashes: RouteKeys' enum field names ARE the route ids
             // stampRoute hashes into correlation ids, so mapping and stamp
-            // cannot disagree. The internal driver has no routes.
+            // cannot disagree. The internal driver's routes are the app's
+            // lifecycle (START/END) routes, which may be none.
             if (@hasDecl(drv, "RouteKeys")) {
                 var ops: []const structures.RouteOpHash.Mapping = &.{};
                 for (@typeInfo(drv.RouteKeys).@"enum".fields) |f| {
