@@ -24,6 +24,7 @@ pub const correlation = @import("correlation.zig");
 pub const deps = @import("dep.zig");
 pub const driver = @import("driver.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const lifecycle = @import("lifecycle.zig");
 pub const DriverRegistry = @import("driver.zig").Drivers;
 pub const mem = @import("mem/mem.zig");
 

@@ -55,6 +55,9 @@ pub const Base = enum(u12) {
     /// Shuts down individual threads as they encounter it.
     /// Serves as a poison pill.
     shutdownImminent,
+    /// Fired once by the server after all drivers are initialized.
+    /// Fans out to the internal driver's lifecycle START routes.
+    start,
 };
 
 /// The base internal event values.
@@ -62,6 +65,7 @@ pub const BaseValues = union(Base) {
     noop: struct {},
     shutdown: struct {},
     shutdownImminent: struct {},
+    start: struct {},
 };
 
 /// The properties that each event has.

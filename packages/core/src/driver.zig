@@ -18,6 +18,7 @@ const std = @import("std");
 const meta = @import("utils/meta.zig");
 const event = @import("event.zig");
 const Internal = @import("scheduler.zig").Internal;
+const InternalDriver = @import("scheduler.zig").InternalDriver;
 
 /// The driver registry that constructs much of the type machinery related to drivers.
 /// This is *comptime* only. You may not extend the list of drivers and/or routes at runtime.
@@ -30,6 +31,20 @@ pub const Drivers = struct {
     pub fn new() Drivers {
         return .{
             .drivers = &.{Internal},
+        };
+    }
+
+    /// Merge lifecycle route containers (see `lifecycle.zig`) into the
+    /// always-seeded internal driver. Callable anywhere in the chain and
+    /// more than once; routes accumulate — which is how apps compose
+    /// containers exported by library packages.
+    /// Note: a lifecycle route requiring an unregistered dependency
+    /// surfaces through `Deps.verify()` with the usual (unhelpful)
+    /// merged-dependency error, not at the route itself.
+    pub fn lifecycle(comptime self: Drivers, comptime routes: []const type) Drivers {
+        return .{
+            .block_start = self.block_start,
+            .drivers = &[_]type{InternalDriver(self.drivers[0].Routes ++ routes)} ++ self.drivers[1..],
         };
     }
 
