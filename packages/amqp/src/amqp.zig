@@ -248,9 +248,62 @@ pub fn DriverBuilder(
                 pub const key = driver_key;
                 /// The entire list of routes that were provided to this driver.
                 pub const Routes = _Routes;
-                const Uniq = ConsRoutes ++ PubRoutes;
+                const Uniq = ConsRoutes ++ PubRoutes ++ .{ReplayRoute};
                 /// A key enum generated from the ids of all provided routes.
                 pub const RouteKeys = shared.EnumerateRoutes(Uniq);
+
+                /// The driver's own replay pass, shaped like a route so replay
+                /// stays on the route path end to end: the id lands in
+                /// `RouteKeys` (and thus the kwev ROPH mapping), the dispatch
+                /// stamp derives from the route id, and the handler resolves
+                /// its dependencies through the injector like any user route.
+                /// Driver-internal: not part of `Routes`, so the pub/consume
+                /// filters and docgen never see it.
+                pub const ReplayRoute = struct {
+                    pub const id = "replay";
+                    pub const CallContext = struct {};
+                    pub const Dependencies: []const type = &.{
+                        Client,
+                        *BreakerRegistry,
+                        *conftype,
+                        std.mem.Allocator,
+                    };
+
+                    pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {
+                        _ = context;
+                        return inj.call_first(run, .{});
+                    }
+
+                    fn run(
+                        client: Client,
+                        breakers: *BreakerRegistry,
+                        conf: *conftype,
+                        allocator: std.mem.Allocator,
+                    ) anyerror!void {
+                        const breaker = breakers.breakerOf(client) orelse {
+                            std.log.warn("Replay skipped: injected client is not breaker-wrapped.", .{});
+                            return;
+                        };
+                        if (breaker.currentState() != .closed) {
+                            std.log.info("Replay skipped: circuit breaker is not closed.", .{});
+                            return;
+                        }
+
+                        const replay_client = breaker.main_client;
+
+                        var manager = try ReplayManager.init(
+                            allocator,
+                            conf.config.recording_dir,
+                            replay_client,
+                        );
+                        defer manager.deinit();
+                        manager.replay() catch |e| {
+                            std.log.warn("Replay aborted: {t}", .{e});
+                            return;
+                        };
+                        std.log.info("Replay pass complete.", .{});
+                    }
+                };
                 /// The list of routes for the `publish` method.
                 pub const PubRoutes = FilterRoutes(Routes, .publish);
                 /// The route keys for the `publish` method.
@@ -277,18 +330,13 @@ pub fn DriverBuilder(
                 /// dependencies of each route.
                 /// Verification is comptime. If any of these cannot be provided by the DepHub compilation fails.
                 pub const Dependencies = shared.MergeDeps(
-                    Routes,
+                    Routes ++ .{ReplayRoute},
                     &.{
                         // We need a client to make AMQP requests.
                         // It's a vtable so the implementation is swappable.
                         Client,
                         // We need a persistent allocator.
                         std.mem.Allocator,
-                        // We need access to a breaker registry for replays.
-                        // FIXME: Find a way to eliminate this if possible.
-                        *BreakerRegistry,
-                        // We need to access our own config file.
-                        *conftype,
                     },
                 );
 
@@ -380,7 +428,7 @@ pub fn DriverBuilder(
 
                 /// Construct a type-safe closure around the entire event set.
                 /// This is the runtime handler.
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         /// The same queue used by the server.
@@ -970,44 +1018,19 @@ pub fn DriverBuilder(
                             };
                         }
 
-                        /// Handles a replay event.
+                        /// Handles a replay event by dispatching the driver's
+                        /// internal replay route.
                         fn replayEvent(
                             self: *@This(),
                             event: ReplayData,
                             evprop: EventPropertiesEx,
                             inj: *dep.DepCtx,
-                            client: Client,
-                            breakers: *BreakerRegistry,
-                            conf: *conftype,
-                            allocator: std.mem.Allocator,
                         ) anyerror!void {
                             _ = self;
                             _ = event;
                             _ = evprop;
-                            _ = try core.event.stampRoute(inj, "amqp:replay");
-
-                            const breaker = breakers.breakerOf(client) orelse {
-                                std.log.warn("Replay skipped: injected client is not breaker-wrapped.", .{});
-                                return;
-                            };
-                            if (breaker.currentState() != .closed) {
-                                std.log.info("Replay skipped: circuit breaker is not closed.", .{});
-                                return;
-                            }
-
-                            const replay_client = breaker.main_client;
-
-                            var manager = try ReplayManager.init(
-                                allocator,
-                                conf.config.recording_dir,
-                                replay_client,
-                            );
-                            defer manager.deinit();
-                            manager.replay() catch |e| {
-                                std.log.warn("Replay aborted: {t}", .{e});
-                                return;
-                            };
-                            std.log.info("Replay pass complete.", .{});
+                            _ = try core.event.stampRoute(inj, client_name, @tagName(key), ReplayRoute.id);
+                            try ReplayRoute.call(inj, .{});
                         }
 
                         /// Handles a publish event.
@@ -1023,7 +1046,7 @@ pub fn DriverBuilder(
                             switch (route) {
                                 inline else => |e| {
                                     const R = comptime PubRoutes[@intFromEnum(e)];
-                                    evp.correlation_id = (try core.event.stampRoute(inj, R.id)).correlation_id;
+                                    evp.correlation_id = (try core.event.stampRoute(inj, client_name, @tagName(key), R.id)).correlation_id;
                                 },
                             }
                             var h = try dispatchPublish(
@@ -1100,7 +1123,7 @@ pub fn DriverBuilder(
                                 switch (event.publisher_tag) {
                                     inline else => |e| {
                                         const R = comptime UnroutedRoutes[@intFromEnum(e)];
-                                        evp.correlation_id = (try core.event.stampRoute(injector, R.id)).correlation_id;
+                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
@@ -1128,7 +1151,7 @@ pub fn DriverBuilder(
                                 switch (route) {
                                     inline else => |e| {
                                         const R = comptime ConsRoutes[@intFromEnum(e)];
-                                        evp.correlation_id = (try core.event.stampRoute(injector, R.id)).correlation_id;
+                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
@@ -2196,7 +2219,7 @@ comptime {
         .routes(Rts)
         .build();
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
