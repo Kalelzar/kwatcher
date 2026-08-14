@@ -130,7 +130,7 @@ pub fn DriverBuilder(
                     }
                 }
 
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         queue: ?*MPMCQueue(E) = null,
@@ -379,7 +379,7 @@ pub fn DriverBuilder(
                                 switch (route) {
                                     inline else => |e| {
                                         const R = comptime Routes[@intFromEnum(e)];
-                                        evp.correlation_id = (try core.event.stampRoute(injector, R.id)).correlation_id;
+                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
@@ -1074,7 +1074,7 @@ comptime {
         .routes(Rts)
         .build();
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
