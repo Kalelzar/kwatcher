@@ -88,7 +88,7 @@ pub fn DriverBuilder(
                     }
                 }
 
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         const Self = @This();
@@ -195,7 +195,7 @@ pub fn DriverBuilder(
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@intFromEnum(tag)];
                                     if (comptime stamp) {
-                                        _ = try server.event.stampRoute(inj, R.id);
+                                        _ = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
                                     }
                                     try R.call(inj, rctx);
                                 },
@@ -462,7 +462,7 @@ comptime {
         .routes(Rts)
         .build();
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
@@ -491,7 +491,7 @@ const TestDriver = Driver
     .routes(From(TestRoutes))
     .build();
 
-const TestRegistry = @import("kw-core").driver.Drivers.new().registerHandler(TestDriver);
+const TestRegistry = @import("kw-core").driver.Drivers.new().client(.{ .name = "test" }).registerHandler(TestDriver);
 const TestET = TestRegistry.EventList();
 const TestEV = TestRegistry.EventValues();
 const TestHandler = TestRegistry.Handlers(TestET, TestEV)[1];
