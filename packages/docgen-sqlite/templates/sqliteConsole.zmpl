@@ -22,6 +22,8 @@
         var headers = { "Content-Type": "application/json" };
         var token = sessionStorage.getItem("kw:introspect:token");
         if (token) headers["Authorization"] = "Bearer " + token;
+        var cid = window.kwCorrelationId ? window.kwCorrelationId() : null;
+        if (cid) headers["X-Correlation-Id"] = cid;
         try {
           var res = await fetch("/_introspect/sqlite/" + key + "/console/exec", {
             method: "POST",
