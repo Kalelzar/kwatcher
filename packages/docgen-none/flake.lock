@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1786410701,
-        "narHash": "sha256-Ns3369a1A+Cf+fYMbylOxqgn+WKlESMtliS2fSX/bQ8=",
+        "lastModified": 1786750046,
+        "narHash": "sha256-a/KGvLAVt2VsS31E6leVmcoAG/GGjdx0yMs8yq0VoKo=",
         "ref": "refs/heads/master",
-        "rev": "56b9199fa9e077636805ae949f0a4faad6e875aa",
-        "revCount": 11,
+        "rev": "34a4915257394b1423a74c84eb8e4d44617f6e98",
+        "revCount": 12,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git"
       },
@@ -25,11 +25,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1786410561,
-        "narHash": "sha256-zszGSBT+oUtAWg5djp+VVbgZq1SIA2Nz/ePJwWAd6dw=",
+        "lastModified": 1786749922,
+        "narHash": "sha256-ba6t+hTGcdar/IDGRlZHmcQX3G5Am5S2D12iNjSt8y4=",
         "ref": "refs/heads/master",
-        "rev": "3bd55fa3c5d64200298c72bab7c1eb3a1c91a337",
-        "revCount": 5,
+        "rev": "301f7e74707b800577086bdc066da8a65bdf5c00",
+        "revCount": 6,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
       },
