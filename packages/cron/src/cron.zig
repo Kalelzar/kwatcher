@@ -252,7 +252,7 @@ pub fn DriverBuilder(
                         return block_start + meta.count(EventType);
                     }
                 }
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         const Self = @This();
@@ -680,7 +680,7 @@ pub fn DriverBuilder(
                                     switch (ev.trigger_job.route) {
                                         inline else => |r| {
                                             const R = comptime Routes[@intFromEnum(r)];
-                                            _ = try core.event.stampRoute(inj, R.id);
+                                            _ = try core.event.stampRoute(inj, client_name, @tagName(key), R.id);
                                             try R.call(inj, .{});
                                         },
                                     }
@@ -1126,7 +1126,7 @@ comptime {
         .routes(Rts)
         .build();
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
@@ -1161,7 +1161,7 @@ test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
         .routes(From(Rs))
         .build();
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
     // Index 0 is the auto-seeded internal driver; our cron handler is at 1.
     const Handler = Ds.Handlers(Ds.EventList(), Ds.EventValues())[1];
     const a = std.testing.allocator;
