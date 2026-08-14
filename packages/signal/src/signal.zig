@@ -185,7 +185,7 @@ pub fn DriverBuilder(
                     }
                 }
 
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         const Self = @This();
@@ -214,7 +214,7 @@ pub fn DriverBuilder(
                                     const origin = props.correlation_id;
                                     inline for (R, 0..) |Route, ri| {
                                         props.correlation_id = origin;
-                                        _ = try server.event.stampRoute(inj, Route.id);
+                                        _ = try server.event.stampRoute(inj, client_name, @tagName(key), Route.id);
                                         try Route.call(inj, data.signal_info);
                                         if (comptime ri != R.len - 1) {
                                             const allocator = try inj.require(std.mem.Allocator);
@@ -616,7 +616,7 @@ comptime {
 
     if (Drv(0).Routes.len != Rts.len) @compileError("BUG: Routes re-export lost routes");
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
