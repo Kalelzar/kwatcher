@@ -52,9 +52,30 @@ let
         buildFlags = withUiFlags;
         description = "${description} (with introspection UI)";
       };
+
+      # Cross builds: zig is a native cross-compiler, so building for the
+      # other fleet arches from this host skips binfmt/qemu entirely (an
+      # emulated aarch64 compile of an app takes ~30 min where the native
+      # cross build takes ~1). musl target → fully static binary, so the
+      # result has no interpreter/glibc coupling to the target host. The
+      # host's zigDeps/workspace are reused: both are pure content-addressed
+      # sources, identical across systems.
+      crossPackages = lib.listToAttrs (map
+        (targetSystem:
+          let arch = builtins.head (lib.splitString "-" targetSystem);
+          in {
+            name = "cross-${arch}";
+            value = zb.mkZigBuild {
+              pname = "${name}-cross-${arch}";
+              inherit version workspace relPath zigDeps mainProgram;
+              buildFlags = buildFlags ++ [ "-Dtarget=${arch}-linux-musl" ];
+              description = "${description} (cross-built for ${targetSystem})";
+            };
+          })
+        (lib.filter (s: s != system) systems));
     in
     {
-      inherit closure workspace zigDeps package packageWithUi;
+      inherit closure workspace zigDeps package packageWithUi crossPackages;
       check = zb.mkZigCheck {
         pname = name;
         inherit version workspace relPath zigDeps;
@@ -68,7 +89,8 @@ in
     with-ui = perSys.${s}.packageWithUi;
     zigDeps = perSys.${s}.zigDeps;
     workspace = perSys.${s}.workspace;
-  });
+  }
+  // perSys.${s}.crossPackages);
 
   devShells = lib.genAttrs systems (s: { default = perSys.${s}.devShell; });
 

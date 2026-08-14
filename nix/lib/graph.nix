@@ -25,7 +25,7 @@ rec {
     [ "cache" "cron" "action" "signal" "template" "kwev" "sqlite" ]
     [ "amqp" "http" "http-client" "runtime" ]
     [ "protocol" "kw-http-template" "auth-oidc" ]
-    [ "docgen" "docgen-http-client" "docgen-none" ]
+    [ "docgen" "docgen-http-client" "docgen-none" "config" ]
     [ "asyncapi" "docgen-http" "docgen-cron" "docgen-signal" "docgen-sqlite" ]
     [ "docgen-amqp" ]
   ];
@@ -37,7 +37,7 @@ rec {
     "core" "runtime" "amqp" "protocol" "http" "cron" "action" "signal"
     "kwev" "docgen" "docgen-http" "docgen-amqp" "docgen-cron" "docgen-signal"
     "docgen-http-client" "docgen-sqlite" "asyncapi" "kw-http-template"
-    "sqlite" "http-client" "auth-oidc"
+    "sqlite" "http-client" "auth-oidc" "config"
   ];
 
   packages = {
@@ -132,6 +132,11 @@ rec {
       deps = [ "core" "amqp" "cron" "zettel" ];
       hasExternals = true;
       grafts."vendor/zettel" = { dep = "zettel"; };
+    };
+    config = {
+      repo = "kw-config"; flake = "kw-config";
+      deps = [ "core" "protocol" ];
+      hasExternals = true; # klib etc. via the core/protocol closure
     };
     kw-http-template = {
       repo = "kw-http-template"; flake = "kw-http-template";

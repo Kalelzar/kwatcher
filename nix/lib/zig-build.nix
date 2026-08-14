@@ -154,7 +154,7 @@ rec {
     }:
     pkgs.stdenvNoCC.mkDerivation {
       inherit pname version;
-      nativeBuildInputs = [ zig ];
+      nativeBuildInputs = [ zig pkgs.binutils ];
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         zig build --system ${zigDeps}/p \
@@ -162,6 +162,15 @@ rec {
           ${lib.escapeShellArgs buildFlags} \
           --prefix "$out" -j"$NIX_BUILD_CORES"
         mkdir -p $out
+        # buildCommand bypasses the stdenv fixup phase, so nothing strips
+        # for us — and zig keeps full debug info in ReleaseFast (the
+        # umbrella even forces dwarf64). Strip installed executables only;
+        # static libs in $out/lib keep their symbol tables for linking.
+        if [ -d "$out/bin" ]; then
+          for f in "$out"/bin/*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && strip "$f" || true
+          done
+        fi
       '';
       meta = lib.optionalAttrs (description != null) { inherit description; }
         // lib.optionalAttrs (mainProgram != null) { inherit mainProgram; };
