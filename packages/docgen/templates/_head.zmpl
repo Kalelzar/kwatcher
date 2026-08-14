@@ -37,9 +37,18 @@
       // call bounces to the login page (guarded against looping there).
       // On an unprotected mount no token exists and this is inert.
       (function () {
+        // The page's server-stamped correlation id, embedded by the ok driver
+        // shell (#kw-current-driver; absent on login/auth/404 pages) — echoed
+        // on every request this page spawns so one page view forms one trace.
+        window.kwCorrelationId = function () {
+          var el = document.getElementById("kw-current-driver");
+          return (el && el.dataset.correlation) || null;
+        };
         document.addEventListener("htmx:configRequest", function (evt) {
           var t = sessionStorage.getItem("kw:introspect:token");
           if (t) evt.detail.headers["Authorization"] = "Bearer " + t;
+          var cid = window.kwCorrelationId();
+          if (cid) evt.detail.headers["X-Correlation-Id"] = cid;
         });
         document.addEventListener("htmx:responseError", function (evt) {
           var status = evt.detail.xhr ? evt.detail.xhr.status : 0;

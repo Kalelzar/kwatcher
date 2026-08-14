@@ -59,6 +59,15 @@ fn findDriver(comptime Docs: type, kind: []const u8, key: []const u8) bool {
 /// `.zmpl` files.
 fn Shell(comptime Docs: type) type {
     return struct {
+        /// The driver shell's payload: the kind/key plus the request's stamped
+        /// correlation id (hex-64), which the template embeds so the browser
+        /// echoes it on every fragment/fetch this page spawns.
+        const DriverPage = struct {
+            kind: []const u8,
+            key: []const u8,
+            correlation: []const u8,
+        };
+
         pub fn @"GET _introspect @introspectIndex"(_: http.data.Request(null)) http.data.Html(
             struct { title: []const u8 },
             &.{200},
@@ -74,18 +83,22 @@ fn Shell(comptime Docs: type) type {
             },
             depctx: *core.deps.DepCtx,
             allocator: core.mem.ScopedAllocator,
-        ) !http.data.Html(Docs.DriverInfo, &.{ 200, 404 }) {
-            if (findDriver(Docs, body.captures.kind, body.captures.key)) {
-                return .{ .value = .{ .ok = .{ .kind = body.captures.kind, .key = body.captures.key } } };
-            }
-
+        ) !http.data.Html(DriverPage, &.{ 200, 404 }) {
             const properties = try depctx.require(core.event.Properties);
-            const instance = try std.fmt.allocPrint(allocator.value, "{f}", .{properties.correlation_id});
+            const correlation = try std.fmt.allocPrint(allocator.value, "{f}", .{properties.correlation_id});
+
+            if (findDriver(Docs, body.captures.kind, body.captures.key)) {
+                return .{ .value = .{ .ok = .{
+                    .kind = body.captures.kind,
+                    .key = body.captures.key,
+                    .correlation = correlation,
+                } } };
+            }
 
             return .{
                 .value = .{
                     .not_found = .{
-                        .instance = instance,
+                        .instance = correlation,
                         .type = error.NotFound,
                         .title = "Driver not found",
                         .details = "No driver matches the given kind and key.",
