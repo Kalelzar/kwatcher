@@ -217,6 +217,12 @@ pub fn DriverBuilder(
                 /// markers — never an opaque stub for the whole payload.
                 pub const CallPayload = struct {
                     data: CallContext,
+                    /// Set on records relayed by a sync `invoke` for its wire
+                    /// hop: the args live in the caller's (often request-
+                    /// scoped) memory and are gone by the time the record is
+                    /// written asynchronously, so `write` emits only the
+                    /// comptime-static route id for them.
+                    invoked: bool = false,
 
                     pub fn write(self: CallPayload, w: *std.Io.Writer) !void {
                         if (comptime Routes.len == 0) {
@@ -229,6 +235,10 @@ pub fn DriverBuilder(
                                 try w.writeAll(".{ .route = \"");
                                 try w.writeAll(R.id);
                                 try w.writeAll("\"");
+                                if (self.invoked) {
+                                    try w.writeAll(", .invoked = true }");
+                                    return;
+                                }
                                 inline for (std.meta.fields(@TypeOf(rctx))) |f| {
                                     try w.writeAll(", ." ++ f.name ++ " = ");
                                     if (comptime zonSerializable(f.type)) {
@@ -361,11 +371,15 @@ pub fn DriverBuilder(
                             /// route key.
                             ///
                             /// Runs inside the CURRENT event's scope: no
-                            /// stamp — the event record can only carry one,
-                            /// and re-stamping here would orphan anything the
-                            /// outer route already scheduled. The outgoing
-                            /// x-correlation-id header carries a locally
-                            /// hopped copy instead (wire-only).
+                            /// stamp — mutating the shared properties here
+                            /// would orphan anything the outer route already
+                            /// scheduled. The outgoing x-correlation-id header
+                            /// carries a locally hopped copy instead, and that
+                            /// hop is relayed to the recorder as its own
+                            /// record (through the internal driver, like
+                            /// sqlite's callImmediate) so downstream services'
+                            /// traces have a recorded parent span instead of a
+                            /// hole.
                             pub fn invoke(
                                 self: @This(),
                                 comptime tag: std.meta.Tag(CallContext),
@@ -386,13 +400,58 @@ pub fn DriverBuilder(
                                 // Through R.call, like the async path: any
                                 // middleware wrapped around the route
                                 // intercepts sync invokes too.
-                                return R.call(extra.inj, .{
+                                const result = R.call(extra.inj, .{
                                     .transport = self.parent.transport,
                                     .conf = self.parent.conf,
                                     .ctx = args,
                                     .correlation = hopped,
                                     .mode = .invoke,
                                 });
+                                // After the call, like sqlite: a failed
+                                // exchange still put the hop on the wire, so
+                                // it still gets its record. Best-effort — the
+                                // caller's result never fails over the relay.
+                                if (!hopped.isUnset()) relayInvokeRecord(tag, args, hopped, extra.inj);
+                                return result;
+                            }
+
+                            /// Relay a record backing a sync invoke's wire
+                            /// hop. The event carries the args only to name
+                            /// the route — `CallPayload.invoked` keeps the
+                            /// recorder from serializing them (they live in
+                            /// the caller's scope, which is gone by the time
+                            /// the record is written).
+                            fn relayInvokeRecord(
+                                comptime tag: std.meta.Tag(CallContext),
+                                args: @FieldType(CallContext, @tagName(tag)),
+                                hopped: CorrelationID,
+                                inj: *dep.DepCtx,
+                            ) void {
+                                var ev = E{
+                                    .event_data = @unionInit(EV, @tagName(key), .{
+                                        .call = .{
+                                            .data = @unionInit(CallContext, @tagName(tag), args),
+                                            .invoked = true,
+                                        },
+                                    }),
+                                    .event_type = @field(ET, @tagName(key) ++ "_call"),
+                                };
+                                ev.properties.correlation_id = hopped;
+                                const allocator = inj.require(std.mem.Allocator) catch |e| {
+                                    log.warn("invoke: no allocator for the hop record; dropped: {t}", .{e});
+                                    return;
+                                };
+                                const heap = allocator.create(E) catch |e| {
+                                    log.warn("invoke: could not allocate the hop record; dropped: {t}", .{e});
+                                    return;
+                                };
+                                heap.* = ev;
+                                const shim = inj.require(server.scheduler.InternalSchedulerShim) catch |e| {
+                                    allocator.destroy(heap);
+                                    log.warn("invoke: no internal scheduler shim; hop record dropped: {t}", .{e});
+                                    return;
+                                };
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
                             }
                         };
 
@@ -923,6 +982,9 @@ const TestInjector = struct {
         // Body arena (normally scoped via defaultFor; static here — the
         // fixture's backing arena reclaims it wholesale).
         req_arena: engine.RequestArena = .{},
+        // The internal driver's record relay, faked so invoke's hop-record
+        // relay lands somewhere observable (test_relayed).
+        internal_shim: server.scheduler.InternalSchedulerShim = undefined,
     };
 
     const Builder = TestRegistry.drivers[1];
@@ -942,6 +1004,7 @@ const TestInjector = struct {
             .alloc = arena,
             .user = .{ .hostname = "test", .username = "test", .id = "test", .allocator = arena },
             .pool = server.mem.PoolAllocator.init(arena),
+            .internal_shim = FakeInternalShim.shim(),
         };
         self.hub = dep.DependencyContainer(HubConfig)
             .newBlank(TestRegistry, arena)
@@ -953,12 +1016,43 @@ const TestInjector = struct {
     }
 };
 
+/// The event most recently relayed through the fake internal shim's
+/// record path (invoke hop records land here).
+var test_relayed: ?TestEvent = null;
+
+const FakeInternalShim = struct {
+    var token: u8 = 0;
+
+    fn shutdownImpl(_: *anyopaque, _: server.scheduler.InternalSchedulerShim.ShutdownExtra) anyerror!void {}
+
+    fn enqueueIndirectImpl(_: *anyopaque, ptr: *anyopaque, extra: server.scheduler.InternalSchedulerShim.EnqueueExtra) void {
+        const ev: *TestEvent = @ptrCast(@alignCast(ptr));
+        extra.allocator.destroy(ev);
+    }
+
+    fn recordIndirectImpl(_: *anyopaque, ptr: *anyopaque, extra: server.scheduler.InternalSchedulerShim.EnqueueExtra) void {
+        const ev: *TestEvent = @ptrCast(@alignCast(ptr));
+        test_relayed = ev.*;
+        extra.allocator.destroy(ev);
+    }
+
+    fn shim() server.scheduler.InternalSchedulerShim {
+        return .{
+            ._shutdownFn = &shutdownImpl,
+            ._enqueueIndirectFn = &enqueueIndirectImpl,
+            ._recordIndirectFn = &recordIndirectImpl,
+            ._ctx = @ptrCast(&token),
+        };
+    }
+};
+
 fn resetObservations() void {
     observed_ok = null;
     observed_status = null;
     observed_failed = null;
     test_eh_hits = 0;
     test_eh_phase = null;
+    test_relayed = null;
 }
 
 test "request pushes onto the bound queue with the driver-prefixed event type" {
@@ -1267,6 +1361,79 @@ test "CallPayload.write serializes zon-able ctx fields and marks the rest" {
     const out2 = w2.written();
     try std.testing.expect(std.mem.indexOf(u8, out2, ".route = \"upload\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out2, ".body = .unserializable") != null);
+}
+
+test "CallPayload.write on an invoked record emits only the route id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const CallPayload = TestRegistry.drivers[1].CallPayload;
+
+    var w = std.Io.Writer.Allocating.init(arena.allocator());
+    const hop = CallPayload{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "kalelzar", .id = 7 },
+    } }, .invoked = true };
+    try hop.write(&w.writer);
+    const out = w.written();
+    try std.testing.expect(std.mem.indexOf(u8, out, ".route = \"getThing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".invoked = true") != null);
+    // The args are never serialized — their lifetime ended with the caller.
+    try std.testing.expect(std.mem.indexOf(u8, out, "kalelzar") == null);
+}
+
+test "invoke relays a redacted record backing its wire hop" {
+    resetObservations();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+    ti.ctx.props.correlation_id = CorrelationID.newRoot(1, 0xcafe);
+
+    var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
+    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    defer h.deinit(std.testing.allocator);
+
+    const res = try h.scheduler().invoke(.getThing, .{
+        .captures = .{ .owner = "kalelzar", .id = 42 },
+    }, .{ .inj = &ti.cm });
+    try std.testing.expect(res == .ok);
+
+    const relayed = test_relayed orelse return error.NoRecordRelayed;
+    try std.testing.expectEqual(@field(TestET, "http_client_call"), relayed.event_type);
+    const data = @field(relayed.event_data, "http_client");
+    try std.testing.expect(data.call.invoked);
+    try std.testing.expect(data.call.data == .getThing);
+    // The record backs the same span the wire header carried: a child of
+    // the caller's span, within the caller's trace.
+    const caller = ti.ctx.props.correlation_id;
+    try std.testing.expect(relayed.properties.correlation_id.sameTrace(caller));
+    try std.testing.expectEqual(caller.span_id, relayed.properties.correlation_id.parent_span_id);
+    // The caller's shared properties were never mutated.
+    try std.testing.expectEqual(@as(u24, 0), caller.parent_span_id);
+
+    // A transport failure still leaves its record — the hop was made.
+    resetObservations();
+    canned.fail_with = error.ConnectionRefused;
+    try std.testing.expectError(error.ConnectionRefused, h.scheduler().invoke(.getThing, .{
+        .captures = .{ .owner = "kalelzar", .id = 42 },
+    }, .{ .inj = &ti.cm }));
+    try std.testing.expect(test_relayed != null);
+}
+
+test "invoke without a correlation id relays no record" {
+    resetObservations();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+
+    var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
+    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    defer h.deinit(std.testing.allocator);
+
+    _ = try h.scheduler().invoke(.getThing, .{
+        .captures = .{ .owner = "kalelzar", .id = 42 },
+    }, .{ .inj = &ti.cm });
+    try std.testing.expect(test_relayed == null);
 }
 
 test "[param] segments resolve from the injected route context" {
