@@ -50,6 +50,17 @@ pub const CorrelationID = packed struct(u256) {
         return std.hash.Fnv1a_32.hash(op);
     }
 
+    /// Globally-unique operation identity: route ids are only unique within
+    /// one driver, so the client name and driver key must be part of the
+    /// hash or same-named routes in different drivers (or apps) collide.
+    pub fn opHash(
+        comptime client: []const u8,
+        comptime driver_key: []const u8,
+        comptime route_id: []const u8,
+    ) u32 {
+        return comptime hash(client ++ ":" ++ driver_key ++ ":" ++ route_id);
+    }
+
     /// Start a new trace rooted at the given (pre-hashed) operation.
     pub fn newRoot(user_id: u32, op_id: u32) CorrelationID {
         return .{
@@ -190,6 +201,15 @@ test "hash is comptime-callable and matches runtime" {
     var buf: [32]u8 = undefined;
     const runtime_op = try std.fmt.bufPrint(&buf, "{s}", .{"GET /api/users"});
     try std.testing.expectEqual(at_comptime, CorrelationID.hash(runtime_op));
+}
+
+test "opHash pins the client:driver:route formula" {
+    const qualified = comptime CorrelationID.opHash("example", "sqlite", "insert");
+    try std.testing.expectEqual(CorrelationID.hash("example:sqlite:insert"), qualified);
+    // Same route id under two drivers must no longer collide.
+    try std.testing.expect(qualified != comptime CorrelationID.opHash("example", "public", "insert"));
+    // Golden value: locks the joined-string format itself.
+    try std.testing.expectEqual(0x5824a3a4, qualified);
 }
 
 test "newRoot and hop preserve the trace identity and chain spans" {

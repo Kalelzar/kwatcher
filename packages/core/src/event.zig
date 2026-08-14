@@ -101,9 +101,17 @@ pub const Properties = struct {
     correlation_id: CorrelationID = .unset,
 };
 
-/// Stamp the route id into the correlation id. Comptime-known routes only.
-pub fn stampRoute(inj: *DepCtx, comptime route_id: []const u8) !Properties {
-    return stampOp(inj, comptime CorrelationID.hash(route_id));
+/// Stamp the route's operation identity into the correlation id.
+/// Comptime-known routes only. The client name and driver key are part of
+/// the hash: route ids are only unique within one driver, so bare route
+/// hashes collide across drivers (and across apps in consolidated traces).
+pub fn stampRoute(
+    inj: *DepCtx,
+    comptime client: []const u8,
+    comptime driver_key: []const u8,
+    comptime route_id: []const u8,
+) !Properties {
+    return stampOp(inj, comptime CorrelationID.opHash(client, driver_key, route_id));
 }
 
 /// `stampRoute` for the rare runtime-known operation.

@@ -41,7 +41,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
         // TODO: This needs to accept a DepHub.
         /// A concrete instance of the driver closed over
         /// the actual event set.
-        pub fn Yield(comptime ET: type, comptime EV: type) type {
+        pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
             const E = comptime event.Event(ET, EV);
             return struct {
                 const Self = @This();
@@ -221,7 +221,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                     const origin = props.correlation_id;
                     inline for (Rs, 0..) |Route, ri| {
                         props.correlation_id = origin;
-                        _ = try event.stampRoute(inj, Route.id);
+                        _ = try event.stampRoute(inj, client_name, @tagName(key), Route.id);
                         Route.call(inj, .{}) catch |e| {
                             std.log.warn(
                                 "lifecycle: " ++ @tagName(phase) ++ " route '" ++ Route.id ++ "' failed: {t}",
@@ -370,7 +370,7 @@ pub fn BridgeShimCtx(comptime RealScheduler: type) type {
 }
 
 const TestEV = union(enum) { internal: event.BaseValues };
-const TestYield = Internal.Yield(event.Base, TestEV);
+const TestYield = Internal.Yield(event.Base, TestEV, "test");
 const TestE = event.Event(event.Base, TestEV);
 
 fn testQueue(buffer: []TestE, occupancy: []MPMCQueue(TestE).Occupancy) MPMCQueue(TestE) {
@@ -516,6 +516,7 @@ const LifecycleTestRoutes = struct {
 
 const lifecycle_test_registry = @import("driver.zig").Drivers
     .new()
+    .client(.{ .name = "test" })
     .lifecycle(lifecycle.From(LifecycleTestRoutes));
 const LifecycleTestET = lifecycle_test_registry.EventList();
 const LifecycleTestEV = lifecycle_test_registry.EventValues();
@@ -608,9 +609,9 @@ test "lifecycle dispatch stamps each route as an independent trace root" {
     try yield.dispatch(.start, lifecycle_test_start, &cm);
 
     const correlation = @import("correlation.zig");
-    const first_op = comptime correlation.CorrelationID.hash("first");
-    const boom_op = comptime correlation.CorrelationID.hash("boom");
-    const second_op = comptime correlation.CorrelationID.hash("second");
+    const first_op = comptime correlation.CorrelationID.opHash("test", "internal", "first");
+    const boom_op = comptime correlation.CorrelationID.opHash("test", "internal", "boom");
+    const second_op = comptime correlation.CorrelationID.opHash("test", "internal", "second");
 
     // Every non-final stamp is backed by a relayed record carrying a fresh
     // root of ITS route — not a hop off a sibling.

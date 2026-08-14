@@ -27,10 +27,27 @@ pub const Drivers = struct {
     /// The first 100 slots are reserved for the framework.
     block_start: u12 = 100,
     drivers: []const type,
+    /// The application's client name (see `schema.Client`). Part of every
+    /// route's operation-id hash, so it must be set (via `client`) before
+    /// the handlers are constructed.
+    client_name: ?[]const u8 = null,
 
     pub fn new() Drivers {
         return .{
             .drivers = &.{Internal},
+        };
+    }
+
+    /// Declare the application's client identity. Required before
+    /// `Handlers` (and thus the server) can be built: the client name is
+    /// hashed into every operation id so that traces from different apps
+    /// never collide. Accepts anything with a `.name` field
+    /// (e.g. `schema.Client.V1`).
+    pub fn client(comptime self: Drivers, comptime clinfo: anytype) Drivers {
+        return .{
+            .block_start = self.block_start,
+            .drivers = self.drivers,
+            .client_name = clinfo.name,
         };
     }
 
@@ -45,6 +62,7 @@ pub const Drivers = struct {
         return .{
             .block_start = self.block_start,
             .drivers = &[_]type{InternalDriver(self.drivers[0].Routes ++ routes)} ++ self.drivers[1..],
+            .client_name = self.client_name,
         };
     }
 
@@ -62,6 +80,7 @@ pub const Drivers = struct {
         return .{
             .block_start = next_start,
             .drivers = self.drivers ++ .{T},
+            .client_name = self.client_name,
         };
     }
 
@@ -266,9 +285,13 @@ pub const Drivers = struct {
     /// This freezes the event types and lets the drivers actually know the type.
     // TODO: This needs to accept a DepHub
     pub fn Handlers(comptime self: Drivers, comptime ET: type, comptime EV: type) [self.drivers.len]type {
+        const client_name = self.client_name orelse @compileError(
+            "The driver registry has no client identity: call .client(...) on it " ++
+                "(the client name is part of every route's operation-id hash).",
+        );
         var handlers: [self.drivers.len]type = undefined;
         for (self.drivers, 0..) |D, i| {
-            handlers[i] = D.Yield(ET, EV);
+            handlers[i] = D.Yield(ET, EV, client_name);
         }
         return handlers;
     }
@@ -358,7 +381,7 @@ pub fn AssertDriver(comptime Drv: anytype, comptime expected_key: @Type(.enum_li
         }
     }
 
-    const Handler = Builder.Yield(Builder.EventType, Builder.EventValues);
+    const Handler = Builder.Yield(Builder.EventType, Builder.EventValues, "test");
 
     inline for (.{
         "Scheduler",
