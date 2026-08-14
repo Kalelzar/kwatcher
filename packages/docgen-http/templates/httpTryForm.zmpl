@@ -173,6 +173,12 @@
 
         if (this.scheme && this.hasToken()) headers["Authorization"] = "Bearer " + this.token();
 
+        // Join the page's trace (see _head): the target mount hops the id, so
+        // the tried request shows up as a child of this page view. CORS-safe:
+        // WithCors preflights answer Access-Control-Allow-Headers: *.
+        var cid = window.kwCorrelationId ? window.kwCorrelationId() : null;
+        if (cid) headers["X-Correlation-Id"] = cid;
+
         var opts = { method: this.method, headers: headers };
         var bodyEl = this.$root.querySelector("[data-body]");
         if (bodyEl && bodyEl.value.trim()) {
@@ -210,6 +216,7 @@
             var render_headers = { "Content-Type": "text/plain" };
             var ui_token = sessionStorage.getItem("kw:introspect:token");
             if (ui_token) render_headers["Authorization"] = "Bearer " + ui_token;
+            if (cid) render_headers["X-Correlation-Id"] = cid;
             var r = await fetch(endpoint, {
               method: "POST",
               headers: render_headers,
