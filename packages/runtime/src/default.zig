@@ -23,6 +23,10 @@ const dep = core.deps;
 
 pub fn Static(comptime Config: type, comptime clinfo: schema.Client.V1) type {
     return struct {
+        /// The comptime client identity, exposed so code holding the hub
+        /// type can read it without reflecting over the factories.
+        pub const client = clinfo;
+
         persistent: std.mem.Allocator,
         pool: mem.PoolAllocator,
         user_info: ?schema.UserInfo = null,
