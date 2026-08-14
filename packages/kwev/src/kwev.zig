@@ -83,6 +83,21 @@ pub fn append(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     return error.Full;
 }
 
+// Properties are a third of a busy archive's bytes, and almost all of that
+// is the correlation id: emit it in its canonical hex-64 big-endian wire
+// form (`CorrelationID.format`, the same form headers and AMQP properties
+// carry) instead of letting zon expand the packed struct field by field.
+// An unset id is omitted entirely, `attempts` only when non-zero — the
+// readers' defaults reconstruct both.
+fn writeRecordProperties(w: *std.Io.Writer, props: anytype) !void {
+    const unset = props.correlation_id.isUnset();
+    try w.writeAll(".{");
+    if (props.attempts != 0) try w.print(".attempts={d}", .{props.attempts});
+    if (props.attempts != 0 and !unset) try w.writeAll(",");
+    if (!unset) try w.print(".correlation_id=\"{f}\"", .{props.correlation_id});
+    try w.writeAll("}");
+}
+
 // The record body has the same structure as one EVNT event: u16 event id,
 // u16 data length, u16 properties length, data, properties. See
 // structures.StreamedEvent.parseRecord for the inverse.
@@ -112,11 +127,7 @@ fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     }
     std.mem.writeInt(u16, data_len_target, @intCast(w.end - data_start), .big);
     const prop_start = w.end;
-    try std.zon.stringify.serialize(
-        evt.properties,
-        .{ .whitespace = false, .emit_default_optional_fields = false },
-        w,
-    );
+    try writeRecordProperties(w, evt.properties);
     std.mem.writeInt(u16, prop_len_target, @intCast(w.end - prop_start), .big);
     std.mem.writeInt(u32, size_target, @intCast(w.end - body_start), .big);
     var crc = Crc32c.init();
@@ -130,13 +141,18 @@ pub fn inscribe(kwev: *KWEV, driver: drivers.Drivers) !usize {
     var io_writer = kwev.file.writer();
     var writer = Writer{ .writer = &io_writer };
     const chunks = comptime blk: {
+        const client_name = driver.client_name orelse @compileError(
+            "The driver registry has no client identity: call .client(...) on it.",
+        );
         var chunks: []const structures.ChunkData = &.{};
         chunks = chunks ++ .{structures.ChunkData{
             .header_a = .{
-                .version = 0,
-                .min_version = 0,
+                // Version 1: record properties carry the correlation id in
+                // its hex-64 big-endian wire form, not as a zon struct.
+                .version = 1,
+                .min_version = 1,
                 .conf_by = .{ 'H', 'D', 'R', 'A' },
-                .client_name = "test",
+                .client_name = client_name,
                 .client_version = 0,
                 .min_client_version = 0,
             },
@@ -170,14 +186,17 @@ pub fn inscribe(kwev: *KWEV, driver: drivers.Drivers) !usize {
             } }};
 
             // Route op hashes: RouteKeys' enum field names ARE the route ids
-            // stampRoute hashes into correlation ids, so mapping and stamp
-            // cannot disagree. The internal driver's routes are the app's
-            // lifecycle (START/END) routes, which may be none.
+            // stampRoute hashes into correlation ids, and both sides derive
+            // the hash through CorrelationID.opHash over the same
+            // client/key/route triple, so mapping and stamp agree. The
+            // identifier stays the bare route id — the chunk is already
+            // scoped to one driver. The internal driver's routes are the
+            // app's lifecycle (START/END) routes, which may be none.
             if (@hasDecl(drv, "RouteKeys")) {
                 var ops: []const structures.RouteOpHash.Mapping = &.{};
                 for (@typeInfo(drv.RouteKeys).@"enum".fields) |f| {
                     ops = ops ++ .{structures.RouteOpHash.Mapping{
-                        .hash = correlation.CorrelationID.hash(f.name),
+                        .hash = correlation.CorrelationID.opHash(client_name, @tagName(drv.key), f.name),
                         .identifier = f.name,
                     }};
                 }
@@ -206,13 +225,31 @@ const TestEvent = struct {
     event_data: union(enum) {
         fake: union(enum) { ping: struct { a: u32 } },
     },
-    properties: struct { correlation_id: u64 },
+    properties: struct {
+        attempts: u8 = 0,
+        correlation_id: correlation.CorrelationID,
+    },
 };
+
+const test_cid = correlation.CorrelationID{
+    .timestamp = 0x0102030405060708,
+    .version = 0x01,
+    .root_op_id = 0xAABBCCDD,
+    .user_id = 0x11223344,
+    .flags = 0x02,
+    .entropy = 0xDEADBEEF,
+    .parent_span_id = 0x0A0B0C,
+    .current_op_id = 0x55667788,
+    .span_id = 0x0D0E0F,
+};
+
+const test_cid_hex = "0102030405060708" ++ "01" ++ "aabbccdd" ++ "11223344" ++
+    "02" ++ "deadbeef" ++ "0a0b0c" ++ "55667788" ++ "0d0e0f";
 
 const test_event = TestEvent{
     .event_type = .ping,
     .event_data = .{ .fake = .{ .ping = .{ .a = 1 } } },
-    .properties = .{ .correlation_id = 7 },
+    .properties = .{ .correlation_id = test_cid },
 };
 
 // What test_event serializes to: the record body shares the structure of one
@@ -220,7 +257,37 @@ const test_event = TestEvent{
 fn expectTestEventRecord(record: structures.Event.EventData) !void {
     try std.testing.expectEqual(100, record.event_id);
     try std.testing.expectEqualStrings(".{.a=1}", record.data);
-    try std.testing.expectEqualStrings(".{.correlation_id=7}", record.properties);
+    try std.testing.expectEqualStrings(
+        ".{.correlation_id=\"" ++ test_cid_hex ++ "\"}",
+        record.properties,
+    );
+}
+
+test "writeRecordProperties: compact forms" {
+    var buf: [128]u8 = undefined;
+
+    var w = std.Io.Writer.fixed(&buf);
+    try writeRecordProperties(&w, test_event.properties);
+    try std.testing.expectEqualStrings(
+        ".{.correlation_id=\"" ++ test_cid_hex ++ "\"}",
+        w.buffered(),
+    );
+
+    // An unset id vanishes; zero attempts vanish.
+    w = std.Io.Writer.fixed(&buf);
+    try writeRecordProperties(&w, .{ .attempts = @as(u8, 0), .correlation_id = correlation.CorrelationID.unset });
+    try std.testing.expectEqualStrings(".{}", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try writeRecordProperties(&w, .{ .attempts = @as(u8, 2), .correlation_id = correlation.CorrelationID.unset });
+    try std.testing.expectEqualStrings(".{.attempts=2}", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try writeRecordProperties(&w, .{ .attempts = @as(u8, 2), .correlation_id = test_cid });
+    try std.testing.expectEqualStrings(
+        ".{.attempts=2,.correlation_id=\"" ++ test_cid_hex ++ "\"}",
+        w.buffered(),
+    );
 }
 
 fn readStream(bytes: []const u8, allocator: std.mem.Allocator) !structures.StreamedEvent {
@@ -254,9 +321,10 @@ test "next/append: the file parses sealed after every append" {
 }
 
 test "append: rolls back the record and reseals the file when full" {
-    // next() needs 115 bytes and each append 41 more, so the second
-    // append overflows and must leave the first file state intact.
-    var buf: [160]u8 = undefined;
+    // next() needs 115 bytes and each append 106 more (7 data + 85
+    // properties + 14 framing), so the second append overflows and must
+    // leave the first file state intact.
+    var buf: [260]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const salt = @as([32]u8, @splat(0xAB));
 
