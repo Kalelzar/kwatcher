@@ -229,7 +229,7 @@ pub fn DriverBuilder(
                     }
                 }
 
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         const Self = @This();
@@ -329,7 +329,7 @@ pub fn DriverBuilder(
                                 // The stamp lands before the route runs, so a
                                 // failing route still gets its record — same
                                 // as the queued path.
-                                _ = try server.event.stampRoute(inj, R.id);
+                                _ = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
                                 const result = R.call(inj, .{ .db = &self.parent.db, .ctx = args });
                                 const ev = try self.callLater(
                                     @unionInit(CallContext, @tagName(tag), args),
@@ -350,7 +350,7 @@ pub fn DriverBuilder(
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@intFromEnum(tag)];
                                     if (comptime stamp) {
-                                        _ = try server.event.stampRoute(inj, R.id);
+                                        _ = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
                                     }
                                     // Queued events have no receiver: discard.
                                     _ = try R.call(inj, .{ .db = db, .ctx = rctx });
@@ -984,7 +984,7 @@ comptime {
     const R2 = R1.mod(.{ .name = "new" });
     if (!std.mem.eql(u8, R2.query(.name), "new")) @compileError("BUG: Wrong name - " ++ R2.query(.name));
 
-    const Ds = core.driver.Drivers.new().registerHandler(TestDriver);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(TestDriver);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
@@ -997,7 +997,7 @@ comptime {
     _ = E;
 }
 
-const TestRegistry = @import("kw-core").driver.Drivers.new().registerHandler(TestDriver);
+const TestRegistry = @import("kw-core").driver.Drivers.new().client(.{ .name = "test" }).registerHandler(TestDriver);
 const TestET = TestRegistry.EventList();
 const TestEV = TestRegistry.EventValues();
 const TestHandler = TestRegistry.Handlers(TestET, TestEV)[1];
@@ -1016,7 +1016,7 @@ const TestMigDriver = Driver
     .routes(From(TestRoutes) ++ Migrations(.{ .tables = &.{} }, EmptyEmbedded))
     .build();
 
-const TestMigRegistry = @import("kw-core").driver.Drivers.new().registerHandler(TestMigDriver);
+const TestMigRegistry = @import("kw-core").driver.Drivers.new().client(.{ .name = "test" }).registerHandler(TestMigDriver);
 const TestMigHandler = TestMigRegistry.Handlers(TestMigRegistry.EventList(), TestMigRegistry.EventValues())[1];
 
 test "MigrationSource carrier is partitioned out and publishes decls" {
@@ -1106,7 +1106,7 @@ test "init migrates the collected tables and callImmediate hits the db" {
         const carried: *TestEvent = @ptrCast(@alignCast(payload.ptr));
         defer payload.allocator.destroy(carried);
         try std.testing.expectEqual(@field(TestET, "sqlite_call"), carried.event_type);
-        const op = comptime server.correlation.CorrelationID.hash(id);
+        const op = comptime server.correlation.CorrelationID.opHash("test", "sqlite", id);
         try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
         try std.testing.expectEqual(@as(u24, 0), carried.properties.correlation_id.parent_span_id);
     }
