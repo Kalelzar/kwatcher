@@ -257,7 +257,7 @@ pub fn DriverBuilder(
                     }
                 }
 
-                pub fn Yield(comptime ET: type, comptime EV: type) type {
+                pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
                     const E = Event(ET, EV);
                     return struct {
                         const Self = @This();
@@ -382,7 +382,7 @@ pub fn DriverBuilder(
                                 const hopped = if (props.correlation_id.isUnset())
                                     CorrelationID.unset
                                 else
-                                    props.correlation_id.hop(comptime CorrelationID.hash(R.id));
+                                    props.correlation_id.hop(comptime CorrelationID.opHash(client_name, @tagName(key), R.id));
                                 // Through R.call, like the async path: any
                                 // middleware wrapped around the route
                                 // intercepts sync invokes too.
@@ -509,7 +509,7 @@ pub fn DriverBuilder(
                                             // scope, so the kwev record
                                             // carries the route hop; the pool
                                             // worker gets a copy.
-                                            const props = try server.event.stampRoute(inj, R.id);
+                                            const props = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
                                             _ = self.req_queue.tryPush(.{
                                                 .data = ev.call.data,
                                                 .properties = props,
@@ -740,7 +740,7 @@ comptime {
         .routes(Rts)
         .build();
 
-    const Ds = core.driver.Drivers.new().registerHandler(Drv);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
@@ -899,7 +899,7 @@ const TestDriver = Driver
     .error_handler(TestEH)
     .build();
 
-const TestRegistry = @import("kw-core").driver.Drivers.new().registerHandler(TestDriver);
+const TestRegistry = @import("kw-core").driver.Drivers.new().client(.{ .name = "test" }).registerHandler(TestDriver);
 const TestET = TestRegistry.EventList();
 const TestEV = TestRegistry.EventValues();
 const TestHandler = TestRegistry.Handlers(TestET, TestEV)[1];
