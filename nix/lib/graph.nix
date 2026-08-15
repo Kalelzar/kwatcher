@@ -89,6 +89,7 @@ rec {
     kwev = {
       repo = "kw-kwev"; flake = "kw-kwev"; deps = [ "core" ];
       hasExternals = true; # facebook/zstd via the vendored wrapper
+      mainProgram = "kwev";
       grafts."vendor/zstd" = {
         input = "zstd-wrapper";
         url = "git+ssh://git@git.kalelzar.xyz/kalelzar/zstd.git";

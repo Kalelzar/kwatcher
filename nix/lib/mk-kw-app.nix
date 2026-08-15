@@ -60,6 +60,13 @@ let
       # result has no interpreter/glibc coupling to the target host. The
       # host's zigDeps/workspace are reused: both are pure content-addressed
       # sources, identical across systems.
+      #
+      # The host's own arch is included: an explicit -Dtarget pins the CPU
+      # baseline, where a native build bakes in the build host's CPU features
+      # (`zig build` native = -mcpu=native) — a `default` package built on a
+      # modern desktop SIGILLs on older fleet x86 boxes. Deploy the
+      # cross-<arch> outputs, not `default`, whenever builder and runtime
+      # hosts differ.
       crossPackages = lib.listToAttrs (map
         (targetSystem:
           let arch = builtins.head (lib.splitString "-" targetSystem);
@@ -72,7 +79,7 @@ let
               description = "${description} (cross-built for ${targetSystem})";
             };
           })
-        (lib.filter (s: s != system) systems));
+        systems);
     in
     {
       inherit closure workspace zigDeps package packageWithUi crossPackages;
