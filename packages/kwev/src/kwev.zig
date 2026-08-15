@@ -22,6 +22,7 @@ pub const MappedFile = @import("mapped_file.zig").MappedFile;
 pub const structures = @import("structure.zig");
 pub const recorder = @import("recorder.zig");
 pub const compress = @import("compress.zig");
+pub const tools = @import("tools.zig");
 const drivers = @import("kw-core").driver;
 const correlation = @import("kw-core").correlation;
 
