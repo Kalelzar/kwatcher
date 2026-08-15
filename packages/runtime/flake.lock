@@ -52,11 +52,11 @@
         "zstd-wrapper": "zstd-wrapper"
       },
       "locked": {
-        "lastModified": 1786750103,
-        "narHash": "sha256-VXdzeJ1E90NaoHx+sBVQbFQp3ZtAfcIkK6pthk/Hl/o=",
+        "lastModified": 1786826684,
+        "narHash": "sha256-N6Cnl8VyExHICsc8fY3+XUXepWlsho0tNgZs19M0Yw0=",
         "ref": "refs/heads/master",
-        "rev": "c195812c7883b03b504bc58c46fcf12dad79ed9b",
-        "revCount": 42,
+        "rev": "cf2778e72016db55ed7e0180fc70d215827cbec6",
+        "revCount": 43,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-kwev.git"
       },
