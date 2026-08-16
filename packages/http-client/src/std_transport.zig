@@ -160,11 +160,31 @@ pub const StdTransport = struct {
         for (wire.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
 
         while (true) {
+            // Acquire any pooled keep-alive connection ourselves (instead of
+            // letting `request` do it) so a mid-exchange failure can be
+            // classified: dying on a *reused* connection usually means the
+            // server silently closed it while idle — retryable on a fresh
+            // connection — whereas a fresh connection failing is a real error.
+            const protocol = std.http.Client.Protocol.fromUri(uri) orelse
+                return error.UnsupportedUriScheme;
+            var host_buf: [std.Uri.host_name_max]u8 = undefined;
+            const conn_host = try uri.getHost(&host_buf);
+            const conn_port: u16 = uri.port orelse switch (protocol) {
+                .plain => 80,
+                .tls => 443,
+            };
+            const pooled = self.client.connection_pool.findConnection(.{
+                .host = conn_host,
+                .port = conn_port,
+                .protocol = protocol,
+            });
+
             const holder = try self.allocator.create(Holder);
             holder.gpa = self.allocator;
             errdefer self.allocator.destroy(holder);
-            holder.req = try self.client.request(method, uri, .{
+            holder.req = self.client.request(method, uri, .{
                 .redirect_behavior = .unhandled,
+                .connection = pooled,
                 .headers = .{
                     .content_type = if (content_type != null and body != .none)
                         .{ .override = content_type.? }
@@ -173,7 +193,15 @@ pub const StdTransport = struct {
                     .accept_encoding = .{ .override = "gzip, deflate" },
                 },
                 .extra_headers = extra,
-            });
+            }) catch |err| {
+                // `request` never took ownership; the acquired connection
+                // would otherwise be stranded on the pool's used list.
+                if (pooled) |conn| {
+                    conn.closing = true;
+                    self.client.connection_pool.release(conn);
+                }
+                return err;
+            };
             var req_alive = true;
             errdefer if (req_alive) holder.req.deinit();
 
@@ -184,29 +212,59 @@ pub const StdTransport = struct {
                 if (holder.req.connection) |conn| setSocketTimeouts(conn, wire.timeout_ms);
             }
 
-            switch (body) {
-                .none => try holder.req.sendBodiless(),
-                .buffered => |b| {
-                    if (!method.requestHasBody()) return error.BodyNotAllowedForMethod;
-                    try holder.req.sendBodyComplete(b.bytes);
-                },
-                .stream => |s| {
-                    if (!method.requestHasBody()) return error.BodyNotAllowedForMethod;
-                    holder.req.transfer_encoding = if (s.content_length) |len|
-                        .{ .content_length = len }
-                    else
-                        .chunked;
-                    var bw = try holder.req.sendBody(&holder.transfer_buf);
-                    _ = s.reader.streamRemaining(&bw.writer) catch return error.StreamBodyFailed;
-                    try bw.end();
-                    try holder.req.connection.?.flush();
-                },
-            }
-
             // The aux buffer is only touched by receiveHead's internal
             // redirect handling, which `.unhandled` never enters.
             var no_redirect_buf: [0]u8 = .{};
-            holder.response = try holder.req.receiveHead(&no_redirect_buf);
+
+            const exchange_err: ?anyerror = exchange: {
+                switch (body) {
+                    .none => holder.req.sendBodiless() catch |e| break :exchange e,
+                    .buffered => |b| {
+                        if (!method.requestHasBody()) return error.BodyNotAllowedForMethod;
+                        holder.req.sendBodyComplete(b.bytes) catch |e| break :exchange e;
+                    },
+                    .stream => |s| {
+                        if (!method.requestHasBody()) return error.BodyNotAllowedForMethod;
+                        holder.req.transfer_encoding = if (s.content_length) |len|
+                            .{ .content_length = len }
+                        else
+                            .chunked;
+                        var bw = holder.req.sendBody(&holder.transfer_buf) catch |e| break :exchange e;
+                        _ = s.reader.streamRemaining(&bw.writer) catch break :exchange error.StreamBodyFailed;
+                        bw.end() catch |e| break :exchange e;
+                        holder.req.connection.?.flush() catch |e| break :exchange e;
+                    },
+                }
+                holder.response = holder.req.receiveHead(&no_redirect_buf) catch |e| break :exchange e;
+                break :exchange null;
+            };
+            if (exchange_err) |err| {
+                // The connection died mid-exchange; its protocol state is
+                // indeterminate. Request.deinit trusts reader.state, and a
+                // pre-response failure leaves that at `.ready` — without this
+                // mark the corpse would return to the pool and poison every
+                // future request to this host:port.
+                if (holder.req.connection) |conn| conn.closing = true;
+                const stale_reuse = pooled != null and switch (err) {
+                    error.WriteFailed,
+                    error.ReadFailed,
+                    error.HttpConnectionClosing,
+                    error.HttpRequestTruncated,
+                    => true,
+                    else => false,
+                };
+                if (stale_reuse and body != .stream) {
+                    // The server closed the idle connection under us. Drop it
+                    // and go again: each pass consumes one pooled connection,
+                    // so this bottoms out at a fresh connect. Streamed bodies
+                    // can't re-send (their reader is drained) and surface the
+                    // error instead.
+                    holder.req.deinit();
+                    self.allocator.destroy(holder);
+                    continue;
+                }
+                return err;
+            }
             const status = holder.response.head.status;
 
             if (status.class() == .redirect and !wire.redirects.claims(@intFromEnum(status))) {
@@ -317,6 +375,26 @@ fn serveN(listener: *std.net.Server, total: usize, handler: TestHandlerFn, port:
     }
 }
 
+/// Serve exactly `total` requests, one per connection, closing each
+/// connection right after its response WITHOUT a `connection: close` header —
+/// the silent idle-close a reverse proxy's keepalive timeout produces. The
+/// client pools such a connection believing it is still alive.
+fn serveOnePerConn(listener: *std.net.Server, total: usize, handler: TestHandlerFn, port: u16) void {
+    var served: usize = 0;
+    while (served < total) {
+        const conn = listener.accept() catch return;
+        defer conn.stream.close();
+        var recv_buf: [8192]u8 = undefined;
+        var send_buf: [8192]u8 = undefined;
+        var reader = conn.stream.reader(&recv_buf);
+        var writer = conn.stream.writer(&send_buf);
+        var server = std.http.Server.init(reader.interface(), &writer.interface);
+        var req = server.receiveHead() catch continue;
+        served += 1;
+        handler(&req, port) catch return;
+    }
+}
+
 const Upstream = struct {
     listener: std.net.Server,
     thread: std.Thread,
@@ -329,6 +407,16 @@ const Upstream = struct {
         self.listener = try addr.listen(.{ .reuse_address = true });
         self.port = self.listener.listen_address.in.getPort();
         self.thread = try std.Thread.spawn(.{}, serveN, .{ &self.listener, total, handler, self.port });
+        return self;
+    }
+
+    fn startSilentClose(total: usize, handler: TestHandlerFn) !*Upstream {
+        const self = try t.allocator.create(Upstream);
+        errdefer t.allocator.destroy(self);
+        const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+        self.listener = try addr.listen(.{ .reuse_address = true });
+        self.port = self.listener.listen_address.in.getPort();
+        self.thread = try std.Thread.spawn(.{}, serveOnePerConn, .{ &self.listener, total, handler, self.port });
         return self;
     }
 
@@ -382,6 +470,57 @@ test "plain 200 with body and headers" {
     const body = try readAllBody(&ex, arena.allocator());
     try t.expectEqualStrings("{\"total\":1}", body);
     ex.release();
+}
+
+test "stale pooled connection is destroyed and retried, not re-pooled" {
+    // Regression: a keep-alive connection the server silently closed while
+    // idle used to fail the next request in ~µs AND return to the pool with
+    // reader.state == .ready, permanently poisoning the host:port until
+    // process restart. Every request after the first must transparently
+    // retry on a fresh connection and succeed.
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("ok", .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.startSilentClose(3, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    // On failure the serve thread would block in accept() and deadlock
+    // up.stop(); feed it the requests the client never made.
+    var completed = false;
+    defer if (!completed) {
+        for (0..3) |_| {
+            const conn = std.net.tcpConnectToHost(t.allocator, "127.0.0.1", up.port) catch break;
+            var send_buf: [128]u8 = undefined;
+            var w = conn.writer(&send_buf);
+            w.interface.writeAll("GET / HTTP/1.1\r\nhost: x\r\n\r\n") catch {};
+            w.interface.flush() catch {};
+            // No read: a connect that lands after the serve thread exits is
+            // never accepted, and reading it would block forever.
+            conn.close();
+        }
+    };
+
+    const target = try up.url(arena.allocator(), "/probe");
+    const policy = transport_mod.RedirectPolicy{ .max = 3, .cross_origin = false };
+    // Request 1: fresh connection; released back to the pool, then the
+    // server closes it behind our back. Requests 2 and 3 each land on a
+    // corpse first and must recover.
+    for (0..3) |_| {
+        const ex = try tp.transport().open(testWire(target, .none, policy), arena.allocator());
+        try t.expectEqual(std.http.Status.ok, ex.status);
+        const body = try readAllBody(&ex, arena.allocator());
+        try t.expectEqualStrings("ok", body);
+        ex.release();
+    }
+    completed = true;
 }
 
 test "unclaimed redirect is followed transparently" {
