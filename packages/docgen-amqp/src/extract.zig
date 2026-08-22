@@ -121,8 +121,18 @@ fn addMessage(
 ) ![]const u8 {
     const payload = try reflect.schemaFor(Payload, ctx);
     const name = if (payload.ref) |ref| basename(ref) else event;
+    // Mirrors the driver's egress default: zpack for schema types that
+    // support it, JSON for everything else.
+    const content_type = if (comptime @typeInfo(Payload) == .@"struct" and @hasDecl(Payload, "pack"))
+        "application/zpack"
+    else
+        "application/json";
     if (!components.messages.contains(name)) {
-        try components.messages.put(arena, name, .{ .name = name, .payload = payload });
+        try components.messages.put(arena, name, .{
+            .name = name,
+            .content_type = content_type,
+            .payload = payload,
+        });
     }
     return name;
 }
