@@ -139,6 +139,15 @@ pub fn build(b: *std.Build) !void {
     });
     kw_core.addImport("kw-core-schema", kw_core_schema);
     b.addNamedLazyPath("schema-dir", b.path("schema"));
+
+    // ZPack layout locking (zettel's ZPACK.md §9): ztl-lock-all / ztl-lock
+    // -Dschema=name:version / ztl-verify. The last is the pre-push gate —
+    // it fails when a locked schema's wire layout drifts from zettel.lock
+    // or a schema version is unlocked.
+    zettel.addLockSteps(b, zettel_dep, .{
+        .source_dir = b.path("schema"),
+        .root_module = "kwatcher:core",
+    });
 }
 
 // FIXME: This should be reused from somewhere

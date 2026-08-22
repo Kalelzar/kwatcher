@@ -14,6 +14,8 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+// NOTE: CONDEMENED FOR DELETION. THIS IS NOT A MERE DEPRECATION. NO FUTURE CODE
+// SHOULD EVER USE THIS.
 // FIXME: Worth noting that these metrics and the system here was designed for V1.
 // V2 will initialize this for the remaining callers so they do not OOM but
 // realistically nothing emits this data.

@@ -1,0 +1,6 @@
+(zettel-lock 1
+  (schema "client"
+    (v 1 "a9f8e1ad713fb068b83469433f268f65f80a5fffeaa78112f4a297c6a34d6426")
+    (v 2 "e3468de5910795e75b628602a6cbf72021107c3f135eaf8fa23230da42a4281e"))
+  (schema "user"
+    (v 1 "2dafa7038e54e62af6aa1347cfb169b246673d0eb1943347cf9d205aa1636343")))
