@@ -19,6 +19,7 @@ const klib = @import("klib");
 const core = @import("kw-core");
 
 pub const Client = @import("client/client.zig");
+pub const codec = @import("codec.zig");
 const schema = core.schema;
 const conftype = core.config.BaseConfig;
 const cache = @import("kw-cache");
@@ -611,23 +612,12 @@ pub fn DriverBuilder(
                                     const R = comptime UnroutedRoutes[idx];
                                     const RCtx = comptime @FieldType(UnroutedCallContext, @tagName(e));
                                     const allocator = try inj.require(std.mem.Allocator);
-                                    const rctx = std.json.parseFromSlice(
+                                    const rctx = try codec.decodePayload(
                                         RCtx,
                                         allocator,
                                         event.body,
-                                        .{},
-                                    ) catch |er| blk: {
-                                        std.log.warn("Error encountered while parsing schema {s}: {} (body: {s})", .{ @typeName(RCtx), er, event.body });
-                                        break :blk try std.json.parseFromSlice(
-                                            RCtx,
-                                            allocator,
-                                            event.body,
-                                            .{
-                                                .duplicate_field_behavior = .use_last,
-                                                .ignore_unknown_fields = true,
-                                            },
-                                        );
-                                    };
+                                        event.internal.message.basic_properties.content_type,
+                                    );
                                     defer rctx.deinit();
                                     return @call(
                                         .auto,
@@ -654,23 +644,12 @@ pub fn DriverBuilder(
                                     const R = comptime ConsRoutes[idx];
                                     const RCtx = comptime @FieldType(ConsCallContext, @tagName(e));
                                     const allocator = try inj.require(std.mem.Allocator);
-                                    const rctx = std.json.parseFromSlice(
+                                    const rctx = try codec.decodePayload(
                                         RCtx,
                                         allocator,
                                         ctx,
-                                        .{},
-                                    ) catch |er| blk: {
-                                        std.log.warn("Error encountered while parsing schema {s}: {} (body: {s})", .{ @typeName(RCtx), er, ctx });
-                                        break :blk try std.json.parseFromSlice(
-                                            RCtx,
-                                            allocator,
-                                            ctx,
-                                            .{
-                                                .duplicate_field_behavior = .use_last,
-                                                .ignore_unknown_fields = true,
-                                            },
-                                        );
-                                    };
+                                        event.internal.incoming.message.basic_properties.content_type,
+                                    );
                                     defer rctx.deinit();
 
                                     if (comptime R.method == .reply) {
@@ -1413,13 +1392,9 @@ pub fn RouteParser(comptime Context: type) type {
                 @FieldType(ActualResultType, "options") == schema.ConfigurableMessageOptions)
             {
                 const opts: schema.ConfigurableMessageOptions = actual_result.options;
-                const fmt = std.json.fmt(actual_result.schema, .{});
-                var writer = std.io.Writer.Allocating.init(alloc);
-                defer writer.deinit();
-                const interface = &writer.writer;
-                try fmt.format(interface);
+                const encoded = try codec.encodePayload(actual_result.schema, alloc, opts.encoding);
                 return .{
-                    .body = try writer.toOwnedSlice(),
+                    .body = encoded.body,
                     .options = .{
                         .exchange = exchange,
                         .routing_key = route,
@@ -1428,22 +1403,19 @@ pub fn RouteParser(comptime Context: type) type {
                         .expiration = opts.expiration,
                         .norecord = norecord,
                         .publisher_key = pub_key,
+                        .content_type = encoded.content_type,
                     },
                 };
             } else {
-                const fmt = std.json.fmt(actual_result, .{});
-                var writer = std.io.Writer.Allocating.init(alloc);
-                defer writer.deinit();
-                const interface = &writer.writer;
-                try fmt.format(interface);
-
+                const encoded = try codec.encodePayload(actual_result, alloc, null);
                 return .{
-                    .body = try writer.toOwnedSlice(),
+                    .body = encoded.body,
                     .options = .{
                         .exchange = exchange,
                         .routing_key = route,
                         .norecord = norecord,
                         .publisher_key = pub_key,
+                        .content_type = encoded.content_type,
                     },
                 };
             }

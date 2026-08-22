@@ -247,8 +247,8 @@ pub const Player = struct {
     client: *Client,
     reader: *OpsReader,
     allocator: std.mem.Allocator,
-    /// Version 1 is deprecated.
-    /// Version 2 is the only format that is produced.
+    /// Versions 1 and 2 are deprecated.
+    /// Version 3 is the only format that is produced.
     version: u8 = 0,
 
     string_cache: std.StringArrayHashMapUnmanaged([]const u8),
@@ -343,6 +343,7 @@ pub const Player = struct {
         const correlation_id = try self.reader.strOpt();
         const expires_at = try self.reader.byteOpt(u64);
         const publisher_key = if (self.version >= 2) try self.reader.str() else "";
+        const content_type = if (self.version >= 3) try self.reader.str() else schema.content_type_json;
         if (!resuming) {
             const message: schema.SendMessage = .{
                 .body = body,
@@ -354,6 +355,7 @@ pub const Player = struct {
                     .correlation_id = correlation_id,
                     .expiration = expires_at,
                     .publisher_key = publisher_key,
+                    .content_type = content_type,
                 },
             };
 
@@ -398,7 +400,7 @@ pub const Player = struct {
 const LoggingClient = @import("../client/logging_client.zig");
 const Recorder = core.recorder.Recorder;
 
-fn writeRecording(dir: std.fs.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, truncate_by: usize) !void {
+fn writeRecording(dir: std.fs.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize) !void {
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     var rec = try Recorder(AmqpOps).init(std.testing.allocator, &w);
@@ -425,6 +427,7 @@ fn writeRecording(dir: std.fs.Dir, name: []const u8, patch_version: ?u8, include
     try rec.strOpt("cafebabe"); // correlation_id
     try rec.byteOpt(u64, null); // expiration
     if (include_publisher_key) try rec.str("test-publisher");
+    if (include_content_type) try rec.str("application/json");
 
     try rec.op(.unbind);
     try rec.str("anchor #1");
@@ -447,13 +450,13 @@ fn runReplay(dir_path: []const u8, out: []u8) !usize {
     return w.end;
 }
 
-test "replay round-trips a v2 recording and deletes it" {
+test "replay round-trips a v3 recording and deletes it" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_aa.rcd", null, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_aa.rcd", null, true, true, 0);
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
@@ -477,12 +480,27 @@ test "replay accepts v1 recordings without a publisher key" {
     const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_v1.rcd", 1, false, 0);
+    try writeRecording(tmp.dir, "1000_dcc_v1.rcd", 1, false, false, 0);
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
     try std.testing.expect(std.mem.indexOf(u8, out[0..n], "publish(test.route)") != null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_v1.rcd"));
+}
+
+test "replay accepts v2 recordings without a content type" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_path);
+
+    try writeRecording(tmp.dir, "1000_dcc_v2.rcd", 2, true, false, 0);
+
+    var out: [4096]u8 = undefined;
+    const n = try runReplay(dir_path, &out);
+    // The missing field defaults to JSON, matching what a v2 build published.
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n], "content_type(application/json)") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_v2.rcd"));
 }
 
 test "corrupt recordings are quarantined and later files still replay" {
@@ -492,8 +510,8 @@ test "corrupt recordings are quarantined and later files still replay" {
     defer std.testing.allocator.free(dir_path);
 
     // Oldest file is truncated mid-record; the newer one is fine.
-    try writeRecording(tmp.dir, "1000_dcc_bad.rcd", null, true, 7);
-    try writeRecording(tmp.dir, "2000_dcc_ok.rcd", null, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_bad.rcd", null, true, true, 7);
+    try writeRecording(tmp.dir, "2000_dcc_ok.rcd", null, true, true, 0);
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
@@ -510,8 +528,8 @@ test "a live claim skips the file; other files still replay" {
     const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_claimed.rcd", null, true, 0);
-    try writeRecording(tmp.dir, "2000_dcc_free.rcd", null, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_claimed.rcd", null, true, true, 0);
+    try writeRecording(tmp.dir, "2000_dcc_free.rcd", null, true, true, 0);
     // Another replayer holds a fresh claim on the oldest file.
     try tmp.dir.writeFile(.{ .sub_path = "1000_dcc_claimed.rcd.lock", .data = "" });
 
@@ -530,7 +548,7 @@ test "a stale claim is broken and the file replays" {
     const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_stale.rcd", null, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_stale.rcd", null, true, true, 0);
     const stale_lock = try tmp.dir.createFile("1000_dcc_stale.rcd.lock", .{});
     const past = std.time.nanoTimestamp() - 10 * std.time.ns_per_min;
     try stale_lock.updateTimes(@intCast(past), @intCast(past));
@@ -549,8 +567,8 @@ test "replay skips part, checkpoint, and bad files and orders by timestamp" {
     const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "50_dcc_b.rcd", null, true, 0);
-    try writeRecording(tmp.dir, "9_dcc_a.rcd", null, true, 0);
+    try writeRecording(tmp.dir, "50_dcc_b.rcd", null, true, true, 0);
+    try writeRecording(tmp.dir, "9_dcc_a.rcd", null, true, true, 0);
     // Distractors that must never be touched.
     try tmp.dir.writeFile(.{ .sub_path = "77_dcc_c.rcd.part", .data = "garbage" });
     try tmp.dir.writeFile(.{ .sub_path = "50_dcc_b.rcd.bad", .data = "garbage" });

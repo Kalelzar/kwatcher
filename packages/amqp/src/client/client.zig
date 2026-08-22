@@ -63,6 +63,7 @@ pub const Response = union(enum) {
 pub const Properties = struct {
     correlation_id: ?[]const u8 = null,
     reply_to: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
     headers: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn deinit(self: *Properties, alloc: std.mem.Allocator) void {
@@ -70,6 +71,9 @@ pub const Properties = struct {
             alloc.free(i.*);
         }
         if (self.reply_to) |*i| {
+            alloc.free(i.*);
+        }
+        if (self.content_type) |*i| {
             alloc.free(i.*);
         }
 

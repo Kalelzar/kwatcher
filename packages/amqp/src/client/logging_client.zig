@@ -160,7 +160,7 @@ fn publish(
 ) anyerror!void {
     const self = getSelf(ptr);
     _ = try self.writer.print(
-        "publish({s}): exchange({s}) reply_to({s}) correlation_id({s}) expiration({}) norecord({}) opts.channel({s})\n\t{s}\n",
+        "publish({s}): exchange({s}) reply_to({s}) correlation_id({s}) expiration({}) norecord({}) content_type({s}) opts.channel({s})\n\t",
         .{
             message.options.routing_key,
             message.options.exchange,
@@ -168,10 +168,15 @@ fn publish(
             message.options.correlation_id orelse "default",
             message.options.expiration orelse 0,
             message.options.norecord,
+            message.options.content_type,
             opts.channel_name orelse "default",
-            message.body,
         },
     );
+    if (std.mem.startsWith(u8, message.body, "ZPCK")) {
+        _ = try self.writer.print("<zpack {d} bytes>\n", .{message.body.len});
+    } else {
+        _ = try self.writer.print("{s}\n", .{message.body});
+    }
 }
 
 /// This is a NOOP.

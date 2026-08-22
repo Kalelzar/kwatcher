@@ -1,0 +1,265 @@
+#+TITLE: AMQP Driver Dependencies
+#+AUTHOR: Kalelzar
+
+* Overview
+
+The AMQP driver resolves everything it needs — the broker client, the config,
+the registries behind the failover machinery — through kwatcher's dependency
+injector rather than constructing them itself. This document lists what the
+driver requires, what the bundled default fixture provides, and what you are
+expected to bring yourself.
+
+The short version:
+
+#+begin_src zig
+.with(.amqp, amqp.defaultFor(drivers.drivers, RouteContext), allocator)
+#+end_src
+
+That single registration satisfies every dependency in the "provided by
+=defaultFor=" table below. What remains is =*RouteContext= and the framework
+defaults that kw-core's own fixture registers.
+
+* What the driver requires
+
+** Driver level
+
+Every AMQP driver declares:
+
+#+begin_src zig
+pub const Dependencies = shared.MergeDeps(
+    Routes,
+    &.{ Client, std.mem.Allocator, *BreakerRegistry, *BaseConfig },
+);
+#+end_src
+
+| Dependency          | Used for                                                            |
+|---------------------+---------------------------------------------------------------------|
+| =Client=            | Every broker operation: bind, consume, ack, publish                 |
+| =std.mem.Allocator= | Consumer-tag duplication, JSON payload parsing. This is a long-lived allocator. |
+| =*BreakerRegistry=  | Resolving the injected client back to its breaker during replay     |
+| =*BaseConfig=       | Reading =config.recording_dir= during replay                        |
+
+=MergeDeps= then folds in the union of every route's own dependencies, so the
+effective set is driver-level ∪ route-level.
+
+** Route level
+
+On top of whatever your handler signature asks for, each method contributes
+implicit dependencies:
+
+| Method     | Always adds            | Adds when the exchange or key is dynamic |
+|------------+------------------------+------------------------------------------|
+| =publish=  | =mem.ScopedAllocator=  | =*InternFmtCache=, =Context=             |
+| =reply=    | =mem.ScopedAllocator=  | =std.mem.Allocator=, =Context=           |
+| =consume=  | —                      | =std.mem.Allocator=, =Context=           |
+| =provide=  | =cache.Cache(Provided(CallContext))=, =*mem.PoolAllocator= | =std.mem.Allocator=, =Context= |
+| =unrouted= | —                      | (n/a — no templates)                     |
+
+Notes:
+
+- "Dynamic" means the route string contains at least one =\{param\}=. The
+  =Context= requirement comes from parameter resolution, which needs
+  =*Context= to read fields off.
+- =publish= needs =*InternFmtCache= because it formats through the intern
+  cache (=FreeTemplate=); the consuming methods use revisioned templates
+  (=DependantTemplate=) and need a plain allocator instead.
+- =mem.ScopedAllocator= is where the serialized JSON body is allocated. It is
+  an arena tied to the handler's scope, so the body is freed when the scope
+  ends — after the publish has been handed to the client.
+- =*mem.PoolAllocator= is resolved inside =provide='s call body rather than
+  declared, so it must be injectable even though it does not appear in the
+  table's "declared dependencies" sense.
+
+* What =defaultFor= provides
+
+=amqp.defaultFor(drivers, Context)= applies =amqp.default= and additionally
+registers the replay shim. =amqp.default= installs two contexts.
+
+** Static context
+
+One instance per driver, created lazily on first request under a mutex, torn
+down when the container is deconstructed. Every factory is double-checked
+locked.
+
+| Factory                 | Provides                        | Lifetime  |
+|-------------------------+---------------------------------+-----------|
+| =ourConfig=             | =*OurConfig=                    | transient |
+| =clientPool=            | =*Pool=                         | static    |
+| =breakerRegistry=       | =*BreakerRegistry=              | static    |
+| =durableCacheRegistry=  | =*DurableCacheClient.Registry=  | static    |
+| =fmtCache=              | =*InternFmtCache=               | static    |
+| (field)                 | =Context=                       | static    |
+
+=ourConfig= narrows the application config down to this driver's subtree using
+the path from =.config()=. =OurConfig= is =BaseConfig=-shaped; see
+[[file:configuration.org][configuration.org]].
+
+The =Context= is embedded as a field of the static container, default-
+initialized (=Context\{\}=). If your route context needs construction
+arguments, register it yourself with =.static(.amqp, &my_ctx)= instead of
+relying on this. If it declares a =deinit=, the container calls it.
+
+** Scoped context
+
+Created per dependency scope — which in practice means once per job thread
+for the consume loop, and once per handled event.
+
+| Provides   | How                                                          |
+|------------+--------------------------------------------------------------|
+| =Client=   | A pool lease wrapped by the breaker, with a recording fallback |
+
+Construction order:
+
+1. =pool.leaseNow()= — take a lease *without* pre-faulting the connection.
+2. =caches.get(lease.id(), conf)= — fetch (or create) the persistent
+   durable-cache client keyed to that lease's id.
+3. =breakers.wrap(lease, fallback)= — fetch (or create) the persistent circuit
+   breaker keyed to that lease's id, and swap in the fallback.
+4. If the underlying client is not connected, call =connect()= *through the
+   breaker*, so a broker that is already down fails over immediately instead
+   of erroring the scope.
+
+Deconstruction releases the lease back to the pool. It does not disconnect —
+the connection belongs to the pool and is reused.
+
+** Replay shim
+
+=defaultFor= also registers =ReplayShimCtx(Scheduler)= under the =.all=
+category, which provides a type-erased =ReplayShim=. This exists so the cron
+package can trigger an AMQP replay without naming the AMQP scheduler type,
+which is not known until the whole application is assembled.
+
+This is what makes =cron.From(amqp.Replay)= resolvable. Registering the AMQP
+driver with =default= instead of =defaultFor= omits it, and the cron job will
+fail to resolve its dependency.
+
+* What you must provide
+
+| Dependency        | Who registers it                                        |
+|-------------------+---------------------------------------------------------|
+| =*Context=        | You — =.static(.amqp, &ctx)=, unless the default-initialized copy in the static container suffices |
+| =std.mem.Allocator=, =mem.ScopedAllocator=, =*mem.PoolAllocator= | kw-core's =default.withDefault= |
+| =EventProperties= | kw-core's event machinery                               |
+| =cache.Cache(Provided(T))= | The driver's own =DependencyContext=, automatically |
+
+=DependencyContext= is generated from =ProviderRoutes=: for each =provide=
+route it installs an unlimited, never-evicting memory cache of
+=Provided(CallContext)= keyed by that route's handler return type. You do not
+register these; the driver does it when it is applied.
+
+* The client stack
+
+=Client= is a vtable interface (=src/client/client.zig=). What gets injected
+is not a bare AMQP connection but a composed stack:
+
+#+begin_example
+  injected Client
+        │
+        ▼
+  CircuitBreakingClient        ← persistent, keyed by pool-client id
+    ├── main:     AmqpClient   ← the pool lease, real broker I/O
+    └── fallback: DurableCacheClient  ← appends to a .rcd recording
+#+end_example
+
+** Why the registries exist
+
+Both the breaker and the durable-cache client are held in registries rather
+than being created per scope, and the reason is the same in both cases:
+*breaker state has to outlive the scope*. Scopes are short — one per event —
+so a per-scope breaker would reset its failure count constantly and could
+never reach the threshold of 3. The registry keys on the pool client's id, so
+failures accumulate across scopes against the same underlying connection.
+
+=BreakerRegistry.wrap= swaps the fallback on every call, so callers may pass a
+scope-local fallback safely; the old one is never referenced again.
+k
+=BreakerRegistry.breakerOf= resolves a wrapped client back to its breaker by
+scanning for pointer identity (a key lookup cannot work — the map is keyed by
+the *primary's* id while a wrapped client reports the *breaker's* id). The
+scan is bounded by the pool size.
+
+** Circuit breaker behaviour
+
+| State       | Requests go to | Transition                                          |
+|-------------+----------------+-----------------------------------------------------|
+| =closed=    | main           | 3 consecutive connectivity failures → =open=        |
+| =open=      | fallback       | 30 s since last failure → =half_open=               |
+| =half_open= | main           | 3 successes → =closed=; any failure → =open=        |
+
+Only *connectivity* errors count. Concretely, =isConnectivityError= matches
+=error.Disconnected= and nothing else. The AMQP client produces that by
+recategorizing =ConnectionClosed=, =SocketClosed=, =SocketError=,
+=HostnameResolutionFailed=, =InvalidState=, =HeartbeatTimeout=, =Timeout= and
+=UnexpectedState=. Application errors — a malformed payload, a handler error —
+never trip the breaker.
+
+When an operation fails on the main client with a connectivity error, it is
+*immediately retried on the fallback* rather than being returned to the
+caller. Without that, the first three failures after an outage would be lost
+while the counter climbed to its threshold.
+
+On recovery (=half_open= → =closed=) the breaker disconnects the fallback,
+which finalizes the open recording so a later replay pass can pick it up.
+
+** Behaviour while the breaker is open
+
+This is the part with user-visible consequences:
+
+- =publish= is written to a recording and *reports success*. Messages with the
+  =norecord= flag (=publish!:=) are silently dropped instead.
+- =consume= returns =null= after sleeping out its timeout. *Your consuming
+  routes stop firing entirely.*
+- =ack= and =reject= are no-ops.
+- =bind=, =unbind=, =declareEphemeralQueue= and =declareDurableQueue= are
+  recorded and return synthetic /anchor/ strings; the real names are resolved
+  when the recording is replayed.
+
+Recordings land in =config.recording_dir= as =<unix_ts>_<client_id>.rcd=,
+rotating once they pass =config.recording_max_bytes=. Replay is at-least-once:
+a pass interrupted by a disconnect writes a checkpoint and resumes from it,
+and publishes before the checkpoint are skipped — but a crash between the
+publish and the checkpoint write means the message is sent twice.
+
+* The bundled client implementations
+
+All four satisfy the same =Client= vtable and can be composed freely.
+
+| Implementation             | Purpose                                                  |
+|----------------------------+----------------------------------------------------------|
+| =clients.Amqp=             | Real broker I/O over rabbitmq-c                          |
+| =clients.CircuitBreaker=   | Routes between a main and a fallback client              |
+| =clients.DurableCache=     | Serializes operations to a replayable recording          |
+| =clients.Logging=          | Writes a human-readable trace to a =std.io.Writer=       |
+
+=clients.Logging= is what the replay tests run against and is the easiest way
+to assert on what a handler would have published without touching a broker.
+
+** Facts about the real client worth knowing
+
+- It opens exactly three channels on connect: =__rpc=, =__publish= and
+  =__consume=. Operations pick one by name via =ChannelOpts.channel_name=,
+  defaulting to =__consume= for consumption and =__publish= for publishing.
+- It declares a durable headers exchange named =kw.grave= on connect, and
+  every ephemeral queue is declared with =x-dead-letter-exchange: kw.grave=.
+- Prefetch is =basic_qos(0, 200, false)= per channel.
+- The connection is guarded by a mutex so several threads may share one
+  client, but the underlying library is not thread-safe and one connection per
+  thread is the better arrangement.
+- The vhost is hardcoded to =/=.
+
+* The pool
+
+=amqp.Pool= is a fixed-size object pool of =Client= vtables over concrete
+=AmqpClient= instances, named =amqp-0= … =amqp-N=. The default fixture creates
+it with *4 clients and a 1 ms lease timeout*, both hardcoded with =TODO=
+markers in =src/amqp/default.zig=.
+
+- =lease()= pre-faults the connection — it connects the client if needed and
+  can therefore fail when the broker is unreachable.
+- =leaseNow()= skips that, which is what the scoped context uses so the
+  breaker can handle the failure instead.
+- =release()= calls =reset()= on the client (freeing non-essential buffers)
+  and returns it to the pool.
+
+Since each consumer job holds its lease for its entire lifetime, the pool size
+is an effective ceiling on concurrent consumers per driver.

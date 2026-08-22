@@ -888,8 +888,7 @@ pub fn publish(
 
     const correlation_id = amqp.bytes_t.init(message.options.correlation_id orelse &uuid.urn.serialize(uuid.v7.new()));
 
-    // There might be value in allowing the user to alter this.
-    const content_type = amqp.bytes_t.init("application/json");
+    const content_type = amqp.bytes_t.init(message.options.content_type);
 
     var props = amqp.BasicProperties.init(.{
         .correlation_id = correlation_id,
@@ -937,17 +936,31 @@ pub fn publish(
         opts,
     ) catch |e| try self.handleDisconnect(e, conn);
 
-    log.debug(
-        "[{s}] Publishing to <{s}>{s}/{s}:\n\t{s}",
-        .{
-            correlation_id.slice().?,
-            message.options.publisher_key,
-            message.options.exchange,
+    if (std.mem.startsWith(u8, message.body, "ZPCK")) {
+        log.debug(
+            "[{s}] Publishing to <{s}>{s}/{s}:\n\t<zpack {d} bytes>",
+            .{
+                correlation_id.slice().?,
+                message.options.publisher_key,
+                message.options.exchange,
 
-            message.options.routing_key,
-            message.body,
-        },
-    );
+                message.options.routing_key,
+                message.body.len,
+            },
+        );
+    } else {
+        log.debug(
+            "[{s}] Publishing to <{s}>{s}/{s}:\n\t{s}",
+            .{
+                correlation_id.slice().?,
+                message.options.publisher_key,
+                message.options.exchange,
+
+                message.options.routing_key,
+                message.body,
+            },
+        );
+    }
 }
 
 fn recategorizeError(err: anyerror) anyerror {
@@ -997,6 +1010,7 @@ fn dupeProperties(allocator: std.mem.Allocator, bp: *amqp.BasicProperties) !Clie
 
     props.correlation_id = try tryDupe(allocator, bp.get(.correlation_id));
     props.reply_to = try tryDupe(allocator, bp.get(.reply_to));
+    props.content_type = try tryDupe(allocator, bp.get(.content_type));
 
     const headers: ?amqp.table_t = bp.get(.headers);
     if (headers) |h| out: {

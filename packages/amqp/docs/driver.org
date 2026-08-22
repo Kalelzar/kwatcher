@@ -1,0 +1,227 @@
+#+TITLE: AMQP Driver Configuration
+#+AUTHOR: Kalelzar
+
+* Overview
+
+A driver bundles a set of routes, a config path, and a listening policy into a
+handler type that the kwatcher runtime can register. You build one with the
+=amqp.Driver= builder:
+
+#+begin_src zig
+const amqp = @import("kw-amqp");
+
+const amqp_driver = amqp.Driver
+    .new(.amqp)                    // driver key
+    .config("driver.amqp")         // config subpath
+    .listen(true)                  // run consumer threads
+    .jobs(1)                       // how many
+    .routes(amqp.From(MyRoutes, RouteContext))
+    .build();
+#+end_src
+
+=build()= returns =*const fn (comptime u12) type= — a handler factory that the
+runtime instantiates with an event-id block offset. You never call it
+yourself; you hand the result to the driver registry.
+
+Registering the built driver with the runtime is out of scope here; see the
+kw-core / kw-runtime documentation.
+
+* Builder methods
+
+** =new(key)= — required
+
+#+begin_src zig
+amqp.Driver.new(.amqp)
+#+end_src
+
+An enum literal identifying this driver. It becomes:
+
+- the dependency-injection *category* — dependencies registered with
+  =.with(.amqp, ...)= are visible to this driver and no other;
+- the tag under which this driver's events live in the runtime event union;
+- the name in log lines emitted by the consume loop.
+
+Omitting it is the compile error "A driver always needs a key!".
+
+Two AMQP drivers in one application must use different keys, and each needs
+its own dependency registration.
+
+** =config(path)= — required
+
+#+begin_src zig
+.config("driver.amqp")
+#+end_src
+
+A dotted path into the application's config type. The subtree at that path
+supplies this driver's broker connection settings. AMQP drivers *must* set
+this — omitting it is the compile error "A driver requires a config."
+
+The path is resolved by =Resolver=, so each segment is either a field or a
+declaration on the type it is resolved against. See
+[[file:configuration.org][configuration.org]] for the shape of the subtree and
+the keys it accepts.
+
+Because the key and the config path are independent, two drivers may share
+one config subtree or use different ones.
+
+** =listen(bool)= and =jobs(n)=
+
+#+begin_src zig
+.listen(true).jobs(1)
+#+end_src
+
+=listen= decides whether this driver runs consumer threads at all; =jobs= is
+how many. They are validated against each other at compile time:
+
+| =listen= | =jobs= | Result                                             |
+|----------+--------+----------------------------------------------------|
+| =true=   | ≥ 1    | OK — =jobs= watcher threads spawn                  |
+| =true=   | 0      | Compile error: "Cannot listen with 0 or less jobs." |
+| =false=  | 0      | OK — publish-only driver                           |
+| =false=  | ≥ 1    | Compile error: "Cannot have 1 or more jobs if not listening" |
+
+A =listen(false)= driver can still publish. What it loses is the consume loop,
+which means: no =consume=/=reply=/=provide= routes will ever fire, and returned
+messages are only observed on the publish path.
+
+*** What a job actually does
+
+Each job thread runs the same loop independently:
+
+1. Open a fresh dependency scope. On failure, log and retry after 500 ms.
+2. Take the injected =Client= (a breaker-wrapped pool lease).
+3. Bind *every* consuming route, using the route's event name as the
+   =consumer_tag=. Each bind declares its own ephemeral queue.
+4. Poll =consume(1s)= in a loop; on each iteration, first re-check every
+   dynamic routing key/exchange and rebind any that changed.
+5. Dispatch each delivery onto the shared event queue and ack it.
+
+Consequences of running =jobs(n)= with n > 1:
+
+- Each job binds its own queue for each route, so *every job receives its own
+  copy* of a fanout-style message. For a topic/direct exchange with the same
+  binding key, the broker round-robins between the queues.
+- Each job holds a pool lease for its entire lifetime. The pool is fixed at 4
+  clients, so =jobs(4)= exhausts it and a fifth consumer anywhere in the
+  application will block on lease acquisition.
+  In the future the pool size will be derived from the number of jobs + consumers.
+- There is no ordering guarantee across jobs.
+
+Start with =jobs(1)= unless you have measured a need.
+
+** =routes(list)=
+
+#+begin_src zig
+.routes(core.meta.flatten(&.{
+    amqp.From(AmqpRoutes, RouteContext),
+    protocol.use(struct { pub const kind = .amqp; }, protocols, RouteContext),
+}))
+#+end_src
+
+A =[]const type= of parsed routes. Call it multiple times and the lists
+concatenate rather than replace, which is how library-provided routes are
+merged with your own.
+
+An empty route list is currently allowed, producing a driver that does nothing.
+
+** =error_handler(T)=
+
+Accepted by the builder and threaded through =DriverBuilder=, but the AMQP
+driver discards it (=_ = ErrorHandler=). Setting it has no effect today.
+This will change in the future.
+
+* The scheduler
+
+The runtime hands your handlers a scheduler for the driver. It has three
+methods:
+
+#+begin_src zig
+// Queue a publish. The route body runs later, on a job thread.
+try scheduler.publish(.{ .my_event = .{ arg } }, .{ .inj = inj });
+
+// Build the event without queueing it.
+const ev = try scheduler.publishLater(.{ .my_event = .{ arg } }, .{ .inj = inj });
+
+// Queue a replay pass over the recording directory.
+try scheduler.replay(.{ .inj = inj });
+#+end_src
+
+- The union tag is the route's *event name*; the payload is that route's
+  =CallContext= (the tuple first parameter, or an empty struct if it has none).
+- Passing =.inj= propagates the current correlation id onto the new event. If
+  you call =publish= from inside a handler without it, you get an error log
+  about a missing correlation id.
+- =publish= will *panic* ("Preemptive execution is not implemented!") if the
+  event queue is full and stays full for 1 ms. =replay= degrades gracefully in
+  the same situation — it logs and drops the trigger, since the next pass will
+  pick the work up anyway.
+
+** Shims for library code
+
+A library that ships routes cannot name the final scheduler type, because it
+does not exist until the application assembles every driver. Two shims solve
+this:
+
+#+begin_src zig
+// Type-erased publish over a known route subset.
+const Shim = amqp.AmqpSchedulerShim(MyLibraryRoutes);
+
+// Bind the real scheduler to it (done by the application).
+const Bridge = amqp.SchedulerBridge(Shim, RealScheduler);
+
+// Or register the bridge as a lazily-constructed DI factory.
+const Ctx = amqp.BridgeShimCtx(Shim, RealScheduler);
+#+end_src
+
+=ReplayShim= / =ReplayBridge= / =ReplayShimCtx= are the same pattern for the
+replay trigger. =defaultFor= registers the replay one for you.
+
+* Wiring the replay job
+
+The driver knows how to run a replay pass, but nothing triggers it on its
+own. The default trigger is a cron route shipped as =amqp.Replay=, which must be
+registered on a *cron* driver:
+
+#+begin_src zig
+const cron_driver = cron.Driver
+    .new(.cron)
+    .listen(true)
+    .jobs(1)
+    .routes(cron.From(CronRoutes) ++ cron.From(amqp.Replay))
+    .build();
+#+end_src
+
+=amqp.Replay= declares a single job, =amqp_replay 0 */15 * * * *= — every 15
+minutes. It resolves the =ReplayShim= and asks it to queue a =.replay= event
+on the AMQP driver.
+
+Anyhthing that can call .reply on the scheduler directly or through a shim can be a trigger.
+You should *probably* register at least one.
+
+*If you omit this, recordings accumulate in the recording directory forever
+and are never delivered.* Nothing will warn you: the circuit breaker is
+working as designed, publishes appear to succeed, and the only symptom is a
+growing directory. This is the single most common way to misconfigure the
+driver.
+
+When the replay event is handled it:
+
+1. Resolves the injected client back to its circuit breaker; if the client is
+   not breaker-wrapped it logs a warning and does nothing.
+2. Skips the pass entirely unless the breaker is =closed= — there is no point
+   replaying into a broker that is still down.
+3. Replays against the breaker's *main* client directly, bypassing the
+   breaker, so a failure mid-replay does not re-trip it.
+
+* Multiple drivers
+
+Each AMQP driver needs its own dependency registration keyed to its own
+category:
+
+#+begin_src zig
+.with(.amqp,      amqp.defaultFor(drivers.drivers, RouteContext), allocator)
+.with(.amqp_alt,  amqp.defaultFor(drivers.drivers, AltContext),   allocator)
+#+end_src
+
+Each gets an independent client pool, breaker registry, durable-cache registry
+and intern cache. They share nothing but the process.

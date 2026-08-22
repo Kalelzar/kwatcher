@@ -1,0 +1,390 @@
+#+TITLE: AMQP Routes
+#+AUTHOR: Kalelzar
+
+* Overview
+
+A route is an ordinary =pub fn= whose /name/ is a route string. You collect
+them by handing a container type to =amqp.From=:
+
+#+begin_src zig
+const amqp = @import("kw-amqp");
+
+const MyRoutes = struct {
+    pub fn @"publish:tick amq.direct/service.tick"() TickV1 {
+        return .{ .at = std.time.timestamp() };
+    }
+};
+
+const routes = amqp.From(MyRoutes, RouteContext);
+#+end_src
+
+=From= walks every declaration of the container, skips non-functions, and
+parses the remaining names at compile time. A declaration whose name is not
+a valid route string is a compile error, not a skip — there is no way to keep
+a plain helper =pub fn= in a route container. Put helpers in another struct.
+
+The second argument, =Context=, is the type that =\{param\}= placeholders are
+resolved against. See [[#dynamic-parameters][Dynamic parameters]].
+
+* Route string grammar
+
+The authoritative grammar lives in the module docstring of =src/Amqp.zig=.
+Reproduced here:
+
+#+begin_src ebnf
+RouteString       ::= MethodDeclaration
+MethodDeclaration ::= PublishDeclaration | ConsumeDeclaration | ReplyDeclaration
+                    | ProvideDeclaration | UnroutedDeclaration | RejectedDeclaration
+
+PublishDeclaration  ::= "publish" [ Modifier ] ":" EventName " " ExchangeName "/" RoutingKey
+ConsumeDeclaration  ::= "consume" [ Modifier ] ":" EventName " " ExchangeName "/" BindingKey [ "/" QueueName ]
+ReplyDeclaration    ::= "reply"   [ Modifier ] ":" EventName " " ExchangeName "/" BindingKey [ "/" QueueName ]
+ProvideDeclaration  ::= "provide" [ Modifier ] ":" EventName " " ExchangeName "/" BindingKey [ "/" QueueName ]
+UnroutedDeclaration ::= "unrouted" ":" EventName
+RejectedDeclaration ::= "rejected" ":" EventName
+
+EventName      ::= Identifier
+ExchangeName   ::= PathExpression
+RoutingKey     ::= PathExpression
+BindingKey     ::= PathExpression
+QueueName      ::= PathExpression
+
+PathExpression ::= ( Identifier | Parameter )+
+Parameter      ::= "{" Identifier ( "." Identifier )* "}"
+Modifier       ::= "!"
+Identifier     ::= ( Letter | Digit | "_" | "-" | "." )+
+#+end_src
+
+Notes the grammar does not capture:
+
+- Method keywords are matched *case-insensitively* (=reply=, =rEpLy= and
+  =REPLY= all scan identically).
+- Runs of the same separator collapse into one token, so =consume::x= and
+  =consume:x= parse the same. Do not rely on this.
+- The scanner rejects reserved words only at the start of an identifier. An
+  exchange literally named =publish.events= will misparse. Avoid method
+  keywords as the first segment of any name. This limitation will be liften in
+  future versions.
+- =\{= must be closed before any =' '=, ='/'= or =':'=, or you get a
+  "Unclosed parameter" compile error.
+
+* The event name
+
+The =EventName= after the colon is the route's identity. It is *not*
+decorative — it is used for four distinct things:
+
+1. The variant name in the driver's event union and call-context union.
+2. The AMQP =consumer_tag= for consuming routes, which is how an inbound
+   delivery is matched back to its handler.
+3. The value of the =x-publisher-key= header stamped on every published
+   message, which is how a returned (unroutable) message finds its
+   =unrouted:= handler.
+4. The key used when scheduling a publish (=scheduler.publish(.\{ .tick = ... \})=).
+
+Event names must be unique per driver and must be comptime-known — they may
+not contain parameters.
+
+* Methods
+
+** =publish= — send a message
+
+#+begin_src zig
+pub fn @"publish:client-heartbeat amq.direct/client.heartbeat"(
+    client_info: base_schema.ClientInfo,   // injected
+    reg: *ClientRegistry,                  // injected
+) HeartbeatV1 { ... }
+#+end_src
+
+Signature rules:
+
+- If the *first* parameter is a tuple type (e.g. =ctx: struct \{ i64 \}=), it is
+  the route's =CallContext= — the caller supplies it at publish time. It is not
+  injected.
+- Every other parameter is resolved from the dependency injector by type.
+- The return type is the message body. It may be:
+  - a bare schema struct — serialized as-is;
+  - =Message(T)= (=.\{ .schema, .options \}=) — serialized, and the
+    =ConfigurableMessageOptions= (=reply_to=, =correlation_id=, =expiration=,
+    =encoding=) are applied to the outgoing message;
+  - either of the above wrapped in an error union and/or an optional.
+- Returning =null= from an optional return type aborts the publish with
+  =error.Cancelled=. This is the supported way to say "nothing to send".
+
+Publishing is asynchronous: a publish route body runs when the scheduled
+=send= event is handled, not when =scheduler.publish= is called.
+
+Payloads default to ZPack (=content_type = application/zpack=) when the
+schema type supports it (zettel-generated types with a =pack= decl) and to
+JSON (=content_type = application/json=) otherwise — handwritten
+=Schema(version, name, T)= types like the heartbeat and metrics schemas stay
+JSON. Set =options.encoding = .json= on a =Message(T)= to pin a route to
+JSON, e.g. for peers that have not been rebuilt yet.
+
+Every published message gets =delivery_mode = 2= (persistent), the content
+type chosen above, the =x-publisher-key= header, and =mandatory = true=.
+Because =mandatory= is set, a message the broker cannot route comes back as
+a return — see [[#unrouted][=unrouted=]].
+
+If =options.correlation_id= is not set, the framework fills it from the
+event's correlation id; failing that the client generates a UUIDv7 URN.
+
+*** The =!= modifier
+
+=publish!:= sets the route's =norecord= flag. A =norecord= publish is dropped
+by the durable-cache client instead of being written to a recording, so it is
+lost rather than replayed when the broker is unreachable. Use it for messages
+whose value expires immediately — heartbeats, liveness pings, metrics.
+
+The modifier is only consumed by the publish parser. Writing =consume!:= will
+not do what you want.
+
+** =consume= — receive a message
+
+#+begin_src zig
+pub fn @"consume:client-ack amq.direct/client.ack.{client.id}"(
+    ack: schema.Client.Ack.V1,  // the decoded payload
+    allocator: std.mem.Allocator,
+    reg: *ClientRegistry,
+) !void { ... }
+#+end_src
+
+Signature rules:
+
+- The first parameter is *required* and is the decoded message payload. Its
+  type must have both a =schema_name= and a =schema_version= field, or you get
+  the compile error "The first parameter of a consumer route has to be a
+  schema." Use =Zettel= schemas or failing that =core.schema.Schema(version, name, T)= to build one.
+- Every other parameter is injected.
+- The return type must be =void= or =!void=. The dispatcher calls the handler as
+  a statement, so returning a value is a compile error about an ignored value —
+  not a silent discard.
+
+The body is deserialized according to the message's content type:
+
+- =application/json= — parsed with =std.json=. If strict parsing fails, the
+  framework logs a warning and *retries once* with
+  =ignore_unknown_fields = true= and =duplicate_field_behavior = .use_last=.
+  Only if that also fails does the handler error out. In practice this means
+  unknown fields are tolerated but noisy.
+- =application/zpack= — decoded through the schema's registry: any published
+  schema version decodes and is migrated to the declared payload type along
+  the migration graph (=unpackCompatBytes=). A payload type without ZPack
+  support fails with =error.UnsupportedContentType=.
+- missing or unknown — sniffed: a body starting with the =ZPCK= magic (never
+  valid JSON) decodes as ZPack when the payload type supports it; everything
+  else falls back to the JSON path.
+
+** =reply= — receive a message and answer it
+
+#+begin_src zig
+pub fn @"reply:client-reannounce amq.topic/client.requests.reannounce"(
+    req: schema.Client.Reannounce.Request.V1,
+    client_info: base_schema.ClientInfo,
+) !base_schema.Message(schema.Client.Announce.V1) { ... }
+#+end_src
+
+=reply= is =consume= plus a response. Same first-parameter schema rule, same
+injection rule, but the return type is treated exactly like a =publish=
+return.
+
+Response addressing, which is *not* taken from the route string:
+
+- The routing key is the incoming message's =reply_to= property; if that is
+  absent, the incoming message's own routing key is used.
+- The exchange /is/ taken from the route string.
+- If the handler does not set =correlation_id=, the incoming correlation id is
+  propagated.
+
+Returning =null= from an optional return type is a deliberate decline: the
+framework logs at debug level and sends nothing. This is distinct from
+returning an error, which propagates.
+
+** =provide= — receive a message and cache it as a dependency
+
+#+begin_src zig
+pub fn @"provide:secret amq.topic/secret.v0.{client.id}"(
+    msg: SecretV1,
+) u64 { ... }
+#+end_src
+
+=provide= consumes like =consume=, but instead of just running for effect it
+stores the decoded payload in a cache so other handlers can inject it.
+
+- The first parameter is the payload (same schema rule).
+- The *return value is the cache invariant* — the key under which the payload
+  is stored. Returning the same invariant twice recycles the previous
+  allocation; returning a new one allocates a new slot. It may be any type that is cachable.
+- The payload is deep-copied via ZON serialization into a suballocator before
+  being cached, so it outlives the message. The scratch buffer for that copy is
+  a fixed *4 KiB* stack buffer; payloads that do not fit will fail.
+- Consumers of the provided value inject =cache.Cache(Provided(T))=.
+
+The cache is registered automatically by the driver's =DependencyContext=; you
+do not wire it up yourself.
+
+** =unrouted= — handle a message the broker could not deliver
+:PROPERTIES:
+:CUSTOM_ID: unrouted
+:END:
+
+#+begin_src zig
+pub fn @"unrouted:client-heartbeat"(msg: HeartbeatV1) void { ... }
+#+end_src
+
+Because all publishes are =mandatory=, a message with no matching binding is
+returned by the broker. The framework reads the returned message's
+=x-publisher-key= header and dispatches to the =unrouted:= route whose event
+name matches.
+
+- The event name must match the *publishing* route's event name — that is the
+  whole linkage. There is no exchange or routing key in the declaration.
+- The first parameter is the returned payload, subject to the same schema rule.
+- A returned message with no =x-publisher-key= header, or with a key that
+  matches no =unrouted:= route, is logged and dropped.
+
+Returns are picked up in two places: immediately after each publish
+(=getReturns(0)=), and opportunistically in the consume loop. A service that
+only publishes and never listens will still see returns from the first path,
+but only if =listen= is enabled so the handler can run.
+
+** =rejected= — not implemented
+
+=rejected:= scans and parses, and =Method.rejected= exists, but
+=RouteParser.parse= hits =unreachable= for it. *Declaring a =rejected:= route
+will crash the compiler or produce undefined behaviour.* Do not use it.
+
+In the future, messages sent by us that expire, or are otherwise dead-lettered will be accepted here.
+
+* Dynamic parameters
+:PROPERTIES:
+:CUSTOM_ID: dynamic-parameters
+:END:
+
+A =\{path\}= placeholder in an exchange or routing key is resolved at runtime
+against the =Context= type passed to =From=. The path is a field path:
+=\{client.id\}= reads =context.client.id=. Intermediate path segments may also
+be declarations (methods) on the context, which are then called through the
+injector.
+
+The format specifier is chosen from the resolved type:
+
+| Resolved type                         | Specifier |
+|---------------------------------------+-----------|
+| =[]const u8=, =[N]u8=                 | ={s}=     |
+| integers, floats                      | ={d}=     |
+| =bool=, enums, error sets             | ={}=      |
+
+A type that is not formattable is a compile error naming the offending path.
+
+Resolution requires =*Context= to be injectable. Any route with at least one
+parameter therefore gains extra implicit dependencies — see
+[[file:dependencies.org][dependencies.org]].
+
+** Static vs. dynamic vs. linked templates
+
+Which template implementation backs a route depends on the method, and the
+difference is observable:
+
+| Method                        | No parameters      | With parameters       |
+|-------------------------------+--------------------+-----------------------|
+| =publish=                     | =ComptimeTemplate= | =FreeTemplate=        |
+| =consume=, =reply=, =provide= | =ComptimeTemplate= | =DependantTemplate=   |
+| =unrouted=                    | =LinkedTemplate=   | (n/a)                 |
+
+- =ComptimeTemplate= returns the literal string. Free.
+- =FreeTemplate= formats into an =InternFmtCache= on every use. The previous
+  value may be freed immediately, because a publish uses the string and
+  discards it.
+- =DependantTemplate= is reference-counted and revisioned. It hashes the
+  resolved parameter values into an /invariant/; a new revision is only minted
+  when the invariant changes. Consumers hold a reference to the revision they
+  bound with.
+
+** Rebinding
+
+Because consuming routes hold a revision, the consume loop can notice when a
+dynamic key changes. On each poll iteration it re-resolves every dynamic
+exchange and routing key; if an invariant differs from the one it bound with,
+it issues =unbind= for the old consumer tag and =bind= for the new value.
+
+This is what makes =consume:client-ack amq.direct/client.ack.\{client.id\}=
+work when the client is assigned a new id at runtime: the binding follows the
+id without a restart.
+
+Costs to be aware of: the check runs on every poll (once per second per job),
+and a rebind is two synchronous broker round-trips. Keep dynamic parameters to
+values that actually change.
+
+* The queue segment is parsed but ignored
+
+=ConsumeDeclaration=, =ReplyDeclaration= and =ProvideDeclaration= all accept a
+third path segment for a queue name, and it is parsed and stored on the
+route's =Meta=. *It is not used to bind.* The consume loop calls
+=client.bind(null, ...)= unconditionally, and a =null= queue always means "declare a
+fresh ephemeral queue".
+
+This will be respected in the future.
+
+Every consuming route therefore binds to an *exclusive, auto-delete,
+non-durable, broker-named* queue with =x-dead-letter-exchange: kw.grave=. Messages
+published while your service is down are not held for it.
+
+If you need a durable queue, you currently have to declare and bind it
+yourself against the injected =Client=.
+
+* Delivery, acking and ordering
+
+- Consuming uses =basic_consume= with =no_ack = false= and a prefetch of 200
+  per channel.
+- The message is *acked as soon as it is pushed onto the internal event
+  queue*, before the handler runs.
+  Consequence: a handler that errors, panics, or is still running at shutdown
+  has already acked its message. Delivery is effectively at-most-once from the
+  handler's perspective, even though the broker sees a normal ack.
+  This will change in the future.
+- If the internal queue is full, the message is instead rejected with
+  =requeue = true=.
+- Handlers run on the driver's job threads. With =jobs(n)= above 1 there is no
+  ordering guarantee between messages.
+
+* Compile-error reference
+
+| Message                                                       | Cause                                                       |
+|---------------------------------------------------------------+-------------------------------------------------------------|
+| "A route must begin with a method (...)"                      | Declaration name does not start with a method keyword       |
+| "Expected a colon after the method"                           | Missing =:= after the method                                |
+| "Expected a whitespace after the event"                       | Missing space between event name and exchange               |
+| "Expected a slash after the exchange"                         | Missing =/= between exchange and key                        |
+| "Expected end of file."                                       | Trailing junk — e.g. a queue segment on a =publish=         |
+| "Unclosed parameter here: ..."                                | =\{= followed by a separator before =\}=                    |
+| "Unexpected EOF in parameter: ..."                            | =\{= never closed                                           |
+| "Parameters are not allowed in constants."                    | =\{param\}= used in an event name                           |
+| "The first parameter of a X route has to be a schema."        | Payload type lacks =schema_name= / =schema_version=         |
+| "X routes need at least one parameter for the ... message"    | Consuming route declared with no parameters                 |
+| "Never use varargs again."                                    | A parameter with no concrete type                           |
+| "The type 'T' of 'path' is not formattable."                  | =\{path\}= resolves to a type with no format specifier      |
+| "'x' is not a valid field in 'Context'."                      | =\{path\}= does not exist on the route context              |
+
+* Introspection
+
+Each generated route exposes a comptime =Meta=:
+
+#+begin_src zig
+pub const Meta = struct {
+    raw: []const u8,          // the full declaration name
+    event: []const u8,
+    exchange: []const u8,     // raw form, may contain {param}
+    routing_key: []const u8,  // raw form, may contain {param}
+    queue: ?[]const u8 = null,
+    PayloadIn: ?type = null,  // consume / provide / unrouted / reply
+    PayloadOut: ?type = null, // publish / reply
+};
+#+end_src
+
+=PayloadOut= is unwrapped: an optional is stripped, and a =Message(T)=
+envelope is reduced to =T=. This is what the docgen packages consume to emit
+AsyncAPI documents.
+
+Routes also support capability queries — =R.query(.method)=, =R.mod(.\{ .exchange = ... \})=,
+=R.requires(.routing_key)= — used by libraries that need to retarget a route
+they did not declare and by middleware

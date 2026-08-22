@@ -298,6 +298,7 @@ fn publish(
     try rec.recorder.strOpt(message.options.correlation_id);
     try rec.recorder.byteOpt(u64, message.options.expiration);
     try rec.recorder.str(message.options.publisher_key);
+    try rec.recorder.str(message.options.content_type);
     try self.recordFlushed(rec);
 }
 
