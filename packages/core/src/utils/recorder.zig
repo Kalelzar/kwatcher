@@ -19,8 +19,9 @@ const std = @import("std");
 pub const RecordingHeader = struct {
     /// Record layouts are consumer-defined; producers bump this when a
     /// layout changes. v1: master-era layouts. v2: amqp publish records
-    /// carry the publisher key after the expiration.
-    version: u8 = 2,
+    /// carry the publisher key after the expiration. v3: amqp publish
+    /// records carry the content type after the publisher key.
+    version: u8 = 3,
     timestamp: i64,
 };
 
@@ -111,7 +112,7 @@ test "recorder writes the KWRC header and records through the given writer" {
     try r.op(.ping);
     try r.str("hi");
     try std.testing.expectEqualStrings("KWRC", buf[0..4]);
-    try std.testing.expectEqual(@as(u8, 2), buf[4]);
+    try std.testing.expectEqual(@as(u8, 3), buf[4]);
     // 4 magic + 1 version + 8 timestamp, then 1 op byte
     try std.testing.expectEqual(@as(u8, @intFromEnum(TestOps.ping)), buf[13]);
     // usize length prefix + payload

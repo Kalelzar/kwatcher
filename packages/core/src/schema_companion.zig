@@ -47,6 +47,12 @@ pub const ClientInfo = core.ClientInfo;
 
 // --- transport framework ---------------------------------------------------
 
+/// The wire encoding of a message payload.
+pub const Encoding = enum { json, zpack };
+
+pub const content_type_json = "application/json";
+pub const content_type_zpack = "application/zpack";
+
 /// Message options that can be configured from a publishing route (publish/reply)
 pub const ConfigurableMessageOptions = struct {
     /// An optional route to which the consumer is expected to respond to.
@@ -57,6 +63,10 @@ pub const ConfigurableMessageOptions = struct {
 
     /// An optional expiration timer for the message.
     expiration: ?u64 = null,
+
+    /// The wire encoding of the payload. Left null, the driver picks:
+    /// zpack for schema types that support it, JSON otherwise.
+    encoding: ?Encoding = null,
 };
 
 /// Message options including non-configurable options defined by the framework.
@@ -72,6 +82,9 @@ pub const MessageOptions = meta.MergeStructs(ConfigurableMessageOptions, struct 
 
     /// The publisher key of the message
     publisher_key: []const u8,
+
+    /// The content type of the serialized body.
+    content_type: []const u8 = content_type_json,
 });
 
 /// A message with configurable options that can be returned from a publishing route.
@@ -93,6 +106,7 @@ pub fn Message(comptime SchemaT: type) type {
             opts.reply_to = self.options.reply_to;
             opts.correlation_id = self.options.correlation_id;
             opts.expiration = self.options.expiration;
+            opts.content_type = content_type_json;
 
             const body = try allocating.toOwnedSlice();
             return .{

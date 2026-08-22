@@ -127,7 +127,7 @@ test "reader round-trips recorder output" {
         .allocator = std.testing.allocator,
     };
     const h = try r.header();
-    try std.testing.expectEqual(@as(u8, 2), h.version);
+    try std.testing.expectEqual(@as(u8, 3), h.version);
     try std.testing.expectEqual(TestOps.ping, try r.op());
     try std.testing.expectEqualStrings("hello", try r.str());
     try std.testing.expectEqual(@as(?[]const u8, null), try r.strOpt());
