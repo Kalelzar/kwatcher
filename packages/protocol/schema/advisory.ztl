@@ -1,0 +1,177 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+(module kwatcher:protocol:advisory)
+(require kwatcher:core)
+(require kwatcher:protocol:secret)
+(require std:traits:url)
+(require std:units:time)
+
+(deftrait key-p (s string)
+  "Ensure that S is a valid advisory key.
+An advisory key has the following shape 'authority:entity:identity'.
+AUTHORITY is typically the service name that is authoritative for the ENTITY
+or an agreed upon group name when multiple clients can be considered
+authoritative ex. client, secret, advisory-hub OR event_collector (a group of
+spotify, afk, window, etc.).
+ENTITY is the identifier for the specific sort of advisory or rather the
+topic thereof. For example, secret:wanted would be an advisory sent when a
+secret is wanted by a client but no secret registry has it.
+IDENTITY is the specific instance of the topic. secret:wanted:koreader.api_key
+would describe an advisory where a client has requested koreader.api_key
+specifically but it is not available anywhere."
+  (string:match "[^\s:]+:[^\s:]+:[^\s:]+" s))
+
+(defenum severity u3
+  "A severity assigned to an advisory."
+  debug
+  info
+  warning
+  error
+  critical)
+
+(defstruct auth-token-exchange
+  "The token exchange auth scheme.
+This will use the existing user credentials to perform token exchange for the
+target token. The user must have at least one role in the target service's
+client and must be on the same IdP."
+  (audience string "The audience to narrow the token to."))
+
+(defstruct auth-direct
+  "The direct auth scheme.
+This just reuses the existing token by sending it to the target directly.
+WARNING: Please use something else. This is not very secure and leaks a lot
+more than you would expect.")
+
+(defstruct auth-client-credentials
+  "The client credentials auth scheme.
+This performs a client credentials flow for the token with the given secrets.
+The inputs are SECRET identifiers not the actual values. Please do NOT put
+your client secret in the message body.
+Secrets are retrieved via the Secret.V0 protocol; the ref trait is
+defined there."
+  (client-id-ref kwatcher:protocol:secret:ref "The secret reference of the target client id.")
+  (client-secret-ref kwatcher:protocol:secret:ref "The secret reference of the target client secret."))
+
+(defstruct auth-api-key
+  "The api key auth scheme.
+This sends an api key along as the request authentication.
+The input is a SECRET identifier not the actual value. Please do NOT put
+your api key in the message body.
+Secrets are retrieved via the Secret.V0 protocol."
+  (api-key-ref kwatcher:protocol:secret:ref "The secret reference of the target api key."))
+
+(defstruct auth-none
+  "The none auth scheme.
+This just skips auth entirely.")
+
+(defunion advisory-auth-scheme
+  "The auth scheme of an advisory"
+  (api-key auth-api-key "The api key scheme")
+  (none auth-none "No auth scheme")
+  (direct auth-direct "Reuse the token.")
+  (client-credentials auth-client-credentials "Mint a new token for just this.")
+  (token-exchange auth-token-exchange "Exchange an existing token for a narrower one."))
+
+(defunion advisory-content-type
+  "The content of an advisory"
+  (url (or std:traits:url:https-p std:traits:url:http-p) "A URL that can be used to request the content")
+  (html string "Raw html"))
+
+(defstruct advisory-content
+  "The content wrapper."
+  (target advisory-content-type "The actual source of the content")
+  (auth-scheme advisory-auth-scheme "The authorization scheme used by the advisor for content delivery.
+FIXME: This should be moved to url content only."))
+
+(defschema content advisory-content "advisory.content"
+  "The content of an advisory."
+  (1 "The initial version" target auth-scheme))
+
+(defstruct advisory-expiration-policy
+  "An expiration policy for an advisory"
+  (allow-dismissal bool "Allow an admin to dismiss the advisory.")
+  (allow-revocation bool "Allow advisors to revoke their advisory. For an
+advisory delivered by multiple advisors ALL must revoke the advisory before
+it is removed. Otherwise just their contribution is retracted.")
+  (ttl std:units:time:milliseconds "Sliding TTL. Automatically revoke the advisory TTL
+milliseconds after issuance. A ttl of 0 means 'never expire'."))
+
+(defschema expiration-policy advisory-expiration-policy "advisory.expiration.policy"
+  "An expiration policy for an advisory"
+  (1 "Initial version" allow-dismissal allow-revocation ttl))
+
+(defstruct create-advisory-request
+  "The backing data of an advisory-creation-request"
+  (advisory-key key-p "The identifier key of the advisory.")
+  (metadata string "An opaque object. It's a json-serialized zettel schema.")
+  (title string "The title of the advisory")
+  (summary (or string nil) "A short summary or description of the advisory.")
+  (severity severity "The severity of the advisory")
+  (tags (alist string string) "A map of additional tags assigned by the advisor.")
+  (client kwatcher:core:client:v2 "The advisor that initiated this advisory")
+  (content content:v1 "The content of the advisory")
+  (timestamp-ms std:units:time:milliseconds "The time of issue in milliseconds.")
+  (expiration expiration-policy:v1 "The expiration policy of the advisory."))
+
+(defschema advisory-create create-advisory-request "advisory.create"
+  "A request to create a new advisory."
+  :kind (advisory)
+  (1 "Initial version" advisory-key metadata title summary severity tags
+    client content timestamp-ms expiration))
+
+(defstruct revoke-advisory-request
+  "The backing data of an advisory-revocation-request"
+  (advisory-key key-p "The identifier key of the advisory.")
+  (client kwatcher:core:client:v2 "The advisor that initiated this advisory revocation")
+  (timestamp-ms std:units:time:milliseconds "The time of revocation in milliseconds."))
+
+(defschema advisory-revoke revoke-advisory-request "advisory.revoke"
+  "A request to revoke an existing advisory."
+  :kind (advisory)
+  (1 "Initial version" advisory-key client timestamp-ms))
+
+(defstruct advisory-entry-data
+  "The backing data for an advisory-entry.
+One advisor's contribution to an advisory; the hub POSTs the aggregate of
+these to an advisor's content URL when rendering."
+  (metadata string "An opaque object. It's a json-serialized zettel schema.")
+  (title string "The title of the advisory")
+  (summary (or string nil) "A short summary or description of the advisory.")
+  (severity severity "The severity of the advisory")
+  (tags (alist string string) "A map of additional tags assigned by the advisor.")
+  (client kwatcher:core:client:v2 "The advisor that initiated this advisory")
+  (timestamp-ms std:units:time:milliseconds "The time of issue in milliseconds."))
+
+(defschema advisory-entry advisory-entry-data "advisory.entry"
+  "An entry representing a single advisor's view into an advisory."
+  (1 "The initial version" metadata title summary severity tags client timestamp-ms))
+
+(defstruct advisory-data-list
+  "The list of advisories"
+  (entries (list advisory-entry-data) "The list of advisories.")
+  (advisory-key key-p "The identifier key of the advisory."))
+
+(defschema advisory-list advisory-data-list "advisory.data"
+  "The list of advisory entry data.
+The POST body a hub sends to an advisor's content URL: the latest advisory
+entry per client, aggregated."
+  (1 "Initial version"
+    advisory-key
+    (:computed entries (list advisory-entry:v1) "The advisory entry list."
+      (mapcar #'advisory-entry:v1:from (advisory-data-list:entries it)))))
+
+(export advisory-create advisory-revoke expiration-policy content advisory-entry advisory-list)

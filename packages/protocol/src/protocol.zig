@@ -19,10 +19,12 @@ const Drivers = @import("kw-core").driver.Drivers;
 
 pub const client_registration = @import("client-registration/client_registration.zig");
 pub const secret = @import("secret/v0/secret.zig");
+pub const advisory = @import("advisory/v1/advisory.zig");
 
 pub const Kind = enum {
     client_registration,
     secret,
+    advisory,
 };
 
 const Self = @This();
@@ -110,16 +112,28 @@ comptime {
         pub const kind = .internal;
     }, &.{.client_registration}, Ctx);
 
+    const AdvisoryCtx = advisory.ProtocolContext;
+    _ = use(struct {
+        pub const kind = .amqp;
+    }, &.{.advisory}, AdvisoryCtx);
+    _ = use(struct {
+        pub const kind = .cron;
+    }, &.{.advisory}, AdvisoryCtx);
+    _ = use(struct {
+        pub const kind = .internal;
+    }, &.{.advisory}, AdvisoryCtx);
+
     // secret.ProtocolContext carries both the `client` and `secrets`
-    // fields, so it doubles as the combined-protocol context here.
+    // fields, so it doubles as the combined-protocol context here
+    // (advisory's context is empty and adds no fields).
     const SecretCtx = secret.ProtocolContext;
     _ = use(struct {
         pub const kind = .amqp;
-    }, &.{ .client_registration, .secret }, SecretCtx);
+    }, &.{ .client_registration, .secret, .advisory }, SecretCtx);
     _ = use(struct {
         pub const kind = .cron;
-    }, &.{ .client_registration, .secret }, SecretCtx);
+    }, &.{ .client_registration, .secret, .advisory }, SecretCtx);
     _ = use(struct {
         pub const kind = .internal;
-    }, &.{ .client_registration, .secret }, SecretCtx);
+    }, &.{ .client_registration, .secret, .advisory }, SecretCtx);
 }

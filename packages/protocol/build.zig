@@ -121,6 +121,7 @@ pub fn build(b: *std.Build) !void {
     for ([_][2][]const u8{
         .{ "kwatcher:protocol:client-registration", "kw-cr-schema" },
         .{ "kwatcher:protocol:secret", "kw-secret-schema" },
+        .{ "kwatcher:protocol:advisory", "kw-advisory-schema" },
     }) |domain| {
         kw_protocol.addImport(domain[1], zettel.schemaModule(b, zettel_dep, .{
             .source_dir = b.path("schema"),
@@ -131,6 +132,16 @@ pub fn build(b: *std.Build) !void {
             .optimize = optimize,
         }));
     }
+
+    // ZPack layout locking (zettel's ZPACK.md §9) over the whole package:
+    // schema/all.ztl requires every domain, so one zettel.lock covers both.
+    // kw-core's schemas are foreign here and stay kw-core's to lock.
+    // ztl-verify is the pre-push gate.
+    zettel.addLockSteps(b, zettel_dep, .{
+        .source_dir = b.path("schema"),
+        .root_module = "kwatcher:protocol",
+        .imports = &.{core_schema},
+    });
 }
 
 fn kwWorkspace(b: *std.Build) bool {

@@ -1,0 +1,35 @@
+(zettel-lock 1
+  (schema "advisory.content"
+    (v 1 "b8e193b2d0ef9068e4b7b10b1e8a0f527a7df50d241dd0af56e4dc385fc8d85e"))
+  (schema "advisory.create"
+    (v 1 "70b707efe3d832288a7938f2d492b4f73ff97f4cc73dc72d50c4b3461756241a"))
+  (schema "advisory.data"
+    (v 1 "7237b405194c0d4d09683b289f5c899c60c7e45efb91955bdebe82673b214ad2"))
+  (schema "advisory.entry"
+    (v 1 "633a568beb241f9b114c0ab14e2e6b06616637b88a52e55b50241403ba07b603"))
+  (schema "advisory.expiration.policy"
+    (v 1 "8ccc9b46a79c192753f04d15be7a7bc762b1268681e6af3846d000c205a6963d"))
+  (schema "advisory.revoke"
+    (v 1 "8955ff488dbebb48a841689873f73161dd57f06a13bc0fcd9680b714a70e12d3"))
+  (schema "client.ack"
+    (v 1 "7841312cd83c0e30d104adf65f4af7a4a328789af1b59b7b16dc58ccb7664172"))
+  (schema "client.announce"
+    (v 1 "3f04101e88b9336fe94336ead72cdaa36415e3b19167298de3d8a7ab0bee0552"))
+  (schema "client.heartbeat"
+    (v 1 "566f56af48a2107ba18663798ba9dd38c02cc5eda8af72bdac6ccc0dda10f8b5"))
+  (schema "client.reannounce.request"
+    (v 1 "7bc6b54b86f01373318aef0e5cdf5a62f4211465287c003bf7447d07ef7f99ae"))
+  (schema "client.status"
+    (v 1 "c2080e611f897d1a5d43c8a48492a0ee2f0f877e3772ab0921105146fdbc7c98"))
+  (schema "secret.claim.query"
+    (v 0 "bc242116fd66e2213c3a70a7e78cfedb3abf8728b5785d0c01788a66f4c5e626"))
+  (schema "secret.claim.response"
+    (v 0 "205e108af6973a91e94c166b0dc01eb1333f4f2e65c83792a115168a2461feb7"))
+  (schema "secret.get"
+    (v 0 "1c0aa5757eac76f61548ca4b93d9fc737c741a7425c00dcaeaf92f6eebc0183c"))
+  (schema "secret.reannounce.request"
+    (v 0 "806df83fcdd329ee134f49bb9440130f7b3c014c28c429098ca8667d0d4d810a"))
+  (schema "secret.register"
+    (v 0 "18843dd8d1b1fd00c692eff166a641923222695852eefab354a6112d0262fe4c"))
+  (schema "secret.response"
+    (v 0 "98090ea482e0a735634dbc9de250c8237f5548f2db7d53ae5bb7f9ec0cc9355d")))

@@ -387,10 +387,19 @@ const FakeInternal = struct {
         extra.allocator.destroy(@as(*TestEvent, @ptrCast(@alignCast(ptr))));
     }
 
+    fn recordIndirectImpl(
+        _: *anyopaque,
+        _: *anyopaque,
+        _: InternalSchedulerShim.EnqueueExtra,
+    ) void {
+        @panic("recordIndirect is unused by the secret protocol");
+    }
+
     fn shim(self: *FakeInternal) InternalSchedulerShim {
         return .{
             ._shutdownFn = &shutdownImpl,
             ._enqueueIndirectFn = &enqueueIndirectImpl,
+            ._recordIndirectFn = &recordIndirectImpl,
             ._ctx = @ptrCast(self),
         };
     }
