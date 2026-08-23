@@ -42,14 +42,6 @@ pub fn Static(comptime Config: type, comptime clinfo: schema.Client.V1) type {
             };
         }
 
-        pub fn clientInfoFac() schema.ClientInfo {
-            return .{
-                .id = "TODO",
-                .name = clinfo.name,
-                .version = clinfo.version,
-            };
-        }
-
         pub fn userInfoFac(self: *@This(), persistent: std.mem.Allocator) !*schema.UserInfo {
             if (self.user_info) |*u| {
                 return u;
@@ -146,6 +138,57 @@ pub fn withDefault(
             comptime DH: type,
         ) type {
             return DH.Static(category, *Static(Config, clinfo)).Scoped(category, Scoped);
+        }
+    };
+}
+
+pub fn PlaceholderClientInfo(comptime clinfo: schema.Client.V1) type {
+    return struct {
+        /// Placeholder identity for apps that do not wire an id-assigning
+        /// protocol. The id matches the zettel v1->v2 migration fallback.
+        pub fn clientInfoFac() schema.ClientInfo {
+            return .{
+                .id = "unknown",
+                .name = clinfo.name,
+                .version = clinfo.version,
+            };
+        }
+    };
+}
+
+pub fn defaultClientInfo(
+    comptime category: anytype,
+    dephub: anytype,
+    comptime clinfo: schema.Client.V1,
+) @TypeOf(dephub)
+    .Static(category, *PlaceholderClientInfo(clinfo)) {
+    const H = struct {
+        var fixme_move_elsewhere_cache: PlaceholderClientInfo(clinfo) = .{};
+    };
+
+    return dephub
+        .static(category, &H.fixme_move_elsewhere_cache);
+}
+
+/// Fallback `schema.ClientInfo` provider for apps that do not wire the
+/// client-registration protocol (which supplies a registry-aware factory
+/// of its own). Last-one-wins: register this before any helper that
+/// should override it.
+pub fn clientInfo(comptime clinfo: schema.Client.V1) type {
+    return struct {
+        pub fn apply(
+            dephub: anytype,
+            comptime category: anytype,
+            allocator: std.mem.Allocator,
+            comptime Config: type,
+        ) Return(category, Config, @TypeOf(dephub)) {
+            _ = allocator;
+            return defaultClientInfo(category, dephub, clinfo);
+        }
+
+        pub fn Return(comptime category: anytype, comptime Config: type, comptime DH: type) type {
+            _ = Config;
+            return DH.Static(category, *PlaceholderClientInfo(clinfo));
         }
     };
 }
