@@ -26,6 +26,29 @@ const DepCtx = @import("kw-core").deps.DepCtx;
 
 const amqp = @import("kw-amqp");
 
+const base_schema = @import("kw-core").schema;
+
+pub fn ClientInfoCtx(comptime Context: type) type {
+    const ContextResolver = resolver.Resolver(Context);
+    return struct {
+        /// ClientInfo that respects the registry-assigned id. Pre-ack it
+        /// falls back to "unknown" (the zettel v1->v2 migration fallback),
+        /// which keeps the announce reply_to and the
+        /// `client.ack.{client.id}` consumer binding in agreement in every
+        /// state.
+        /// NOTE: `id` aliases registry-owned memory that is freed and
+        /// replaced on re-ack (same lifetime `Registry.id()` already had).
+        pub fn clientInfoFac(inj: *DepCtx, context: *Context, base: base_schema.Client.V1) !base_schema.ClientInfo {
+            const reg = try ContextResolver.resolveRef(inj, "client", context);
+            return .{
+                .id = reg.assigned_id orelse "unknown",
+                .name = base.name,
+                .version = base.version,
+            };
+        }
+    };
+}
+
 pub fn Static(comptime Context: type, comptime Config: type) type {
     const path = "protocols.client_registration";
     const ConfigResolver = resolver.Resolver(Config);
@@ -62,10 +85,15 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
             const H = struct {
                 var fixme_move_elsewhere_cache = Static(Context, Config){};
                 var shim = Shim{};
+                var client_info = ClientInfoCtx(Context){};
             };
 
+            // The ClientInfo context goes on .all: app routes on other
+            // drivers read the client identity too, and last-one-wins lets
+            // it override any placeholder registered earlier.
             return dephub.static(category, &H.fixme_move_elsewhere_cache)
-                .static(.all, &H.shim);
+                .static(.all, &H.shim)
+                .static(.all, &H.client_info);
         }
 
         pub fn Return(
@@ -79,7 +107,8 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
                 drv.Schedulers()[@intFromEnum(drk)],
             );
             return DH.Static(category, *Static(Context, Config))
-                .Static(.all, *Shim);
+                .Static(.all, *Shim)
+                .Static(.all, *ClientInfoCtx(Context));
         }
     };
 }

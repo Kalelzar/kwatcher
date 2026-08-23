@@ -21,7 +21,6 @@ const base_schema = @import("kw-core").schema;
 
 const Config = @import("config.zig");
 const schema = @import("kw-advisory-schema").kwatcher.protocol.advisory;
-const ClientRegistry = @import("../../client-registration/registry.zig");
 
 /// The caller-supplied portion of an advisory.create body: everything
 /// except client (injected) and timestamp_ms (stamped at publish).
@@ -55,7 +54,6 @@ pub const RevokeRequest = struct {
 pub fn @"publish:advisory-create amq.topic/advisory.create"(
     request: struct { CreateRequest },
     client_info: base_schema.ClientInfo,
-    creg: *ClientRegistry,
     config: *Config,
 ) !base_schema.Message(schema.Advisory.Create.V1) {
     const req = request[0];
@@ -74,7 +72,7 @@ pub fn @"publish:advisory-create amq.topic/advisory.create"(
             .severity = req.severity,
             .tags = req.tags,
             .client = .{
-                .id = creg.id(client_info),
+                .id = client_info.id,
                 .name = client_info.name,
                 .version = client_info.version,
             },
@@ -97,7 +95,6 @@ pub fn @"publish:advisory-create amq.topic/advisory.create"(
 pub fn @"publish:advisory-revoke amq.topic/advisory.revoke"(
     request: struct { RevokeRequest },
     client_info: base_schema.ClientInfo,
-    creg: *ClientRegistry,
     config: *Config,
 ) !base_schema.Message(schema.Advisory.Revoke.V1) {
     const req = request[0];
@@ -108,7 +105,7 @@ pub fn @"publish:advisory-revoke amq.topic/advisory.revoke"(
         .schema = .{
             .advisory_key = req.advisory_key,
             .client = .{
-                .id = creg.id(client_info),
+                .id = client_info.id,
                 .name = client_info.name,
                 .version = client_info.version,
             },

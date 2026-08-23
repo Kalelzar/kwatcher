@@ -25,7 +25,6 @@ const InternFmtCache = @import("kw-core").InternFmtCache;
 const crypto = @import("crypto.zig");
 const schema = @import("kw-secret-schema").kwatcher.protocol.secret;
 const SecretRegistry = @import("registry.zig");
-const ClientRegistry = @import("../../client-registration/registry.zig");
 
 /// Broadcasts our public key to any listening secret store.
 /// Fire-and-forget: v0 has no acknowledgement. Registration is idempotent
@@ -34,7 +33,6 @@ pub fn @"publish!:secret-register amq.topic/secret.registration"(
     client_info: base_schema.ClientInfo,
     allocator: std.mem.Allocator,
     reg: *SecretRegistry,
-    creg: *ClientRegistry,
     config: *Config,
 ) !base_schema.Message(schema.Secret.Register.V0) {
     _ = try reg.ensureKeys(allocator, config.key_path);
@@ -51,7 +49,7 @@ pub fn @"publish!:secret-register amq.topic/secret.registration"(
             .public_key = &reg.public_key_b64,
             .kid = &reg.kid_hex,
             .client = .{
-                .id = creg.id(client_info),
+                .id = client_info.id,
                 .name = client_info.name,
                 .version = client_info.version,
             },
@@ -75,7 +73,6 @@ pub fn @"publish!:secret-get amq.topic/secret.request"(
     allocator: std.mem.Allocator,
     strings: *InternFmtCache,
     reg: *SecretRegistry,
-    creg: *ClientRegistry,
     config: *Config,
     inj: *dep.DepCtx,
 ) !base_schema.Message(schema.Secret.Get.V0) {
@@ -87,7 +84,7 @@ pub fn @"publish!:secret-get amq.topic/secret.request"(
         try scheduler.publish(.{ .@"secret-register" = .{} }, .{ .inj = inj });
     }
 
-    const id = creg.id(client_info);
+    const id = client_info.id;
     const reply_to = try strings.internFmt("secret_response_route", "secret.v0.{s}", .{id});
 
     log.info("Requesting secret '{s}' for key '{s}'.", .{ secret_identifier, reg.kid_hex });

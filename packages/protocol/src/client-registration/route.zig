@@ -111,7 +111,7 @@ pub fn @"reply:client-reannounce amq.topic/client.requests.reannounce"(
     _ = req;
     reg.state = .announcing;
 
-    const id = reg.id(client_info);
+    const id = client_info.id;
     const reply_to = try strings.internFmt("client_ack_id", "client.ack.{s}", .{id});
 
     // TODO: Include registry client in the client.reannounce.request
