@@ -13,6 +13,7 @@
         },
     },
     .paths = .{
+        "KWEV.md",
         "LICENSE",
         "build.zig",
         "build.zig.zon",
