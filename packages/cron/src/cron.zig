@@ -628,12 +628,12 @@ pub fn DriverBuilder(
                                         if (!sch.oneshot) {
                                             var next = sch;
                                             next.run_at = calcNext(@max(now, sch.run_at), sch.source);
-                                            log.info("Scheduling job '{s}' to fire in {d} seconds.", .{ jobName(sch), @max(0, next.run_at - now) });
+                                            log.debug("Scheduling job '{s}' to fire in {d} seconds.", .{ jobName(sch), @max(0, next.run_at - now) });
                                             self.schedules.add(next) catch unreachable;
                                         }
                                         break :blk sch;
                                     }
-                                    log.info("Job '{s}' to fire in {d} seconds.", .{ jobName(head), head.run_at - now });
+                                    log.debug("Job '{s}' to fire in {d} seconds.", .{ jobName(head), head.run_at - now });
                                     self.cond.timedWait(&self.mutex, @as(u64, @intCast(head.run_at - now)) * std.time.ns_per_s) catch {
                                         // We are using timeout to signal when we should run next rather than an error condition
                                     };
@@ -656,11 +656,11 @@ pub fn DriverBuilder(
                                         .event_type = @field(ET, @tagName(key) ++ "_trigger_job"),
                                         .event_data = data,
                                     });
-                                    log.info("Job {s} queued successfully.", .{name});
+                                    log.debug("Job {s} queued successfully.", .{name});
                                 },
                                 .event => |event| {
                                     _ = self.queue.?.push(event);
-                                    log.info("Event {s} queued successfully.", .{name});
+                                    log.debug("Event {s} queued successfully.", .{name});
                                 },
                             }
                         }
