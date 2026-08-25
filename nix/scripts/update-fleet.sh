@@ -100,6 +100,41 @@ repo_branch() { # $1 = repo dir; checked-out branch, else remote default, else m
   if [ -n "$h" ]; then printf '%s\n' "${h#origin/}"; else echo master; fi
 }
 
+reattach_head() { # cwd = repo, $1 = branch; move a detached HEAD back onto $1
+  local branch="$1"
+  git symbolic-ref -q HEAD >/dev/null && return 0
+  if ! git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+    git checkout -q -b "$branch"
+  elif git merge-base --is-ancestor "refs/heads/$branch" HEAD; then
+    git checkout -q -B "$branch" HEAD # the branch keeps any detached-ahead commits
+  elif git merge-base --is-ancestor HEAD "refs/heads/$branch"; then
+    git checkout -q "$branch" # detached at an old pin; the branch is already past it
+  else
+    die "$PWD: detached HEAD and $branch have diverged; reconcile manually"
+  fi
+  echo "    reattached HEAD to $branch"
+}
+
+checkout_pin() { # $1 = repo dir, $2 = sha; check out sha without detaching when sane
+  local dir="$1" sha="$2" branch ref attach=true
+  branch="$(repo_branch "$dir")"
+  # The fleet only ever pins branch tips, so normally the branch and its
+  # remote-tracking ref (which may lag a just-pushed rev) are ancestors of the
+  # target and the branch can simply move there. A pin off the branch line
+  # gets an honest detached checkout instead.
+  for ref in "refs/heads/$branch" "refs/remotes/origin/$branch"; do
+    if git -C "$dir" rev-parse -q --verify "$ref" >/dev/null \
+       && ! git -C "$dir" merge-base --is-ancestor "$ref" "$sha"; then
+      attach=false
+    fi
+  done
+  if $attach; then
+    git -C "$dir" checkout -q -B "$branch" "$sha"
+  else
+    git -C "$dir" checkout -q "$sha"
+  fi
+}
+
 # Submodule discovery: everything is keyed by normalized URL because path and
 # repo name diverge (packages/template -> kw-placeholder, packages/zettel ->
 # zettel), while nested vendor/<dir> names match the top-level <dir> only by
@@ -142,14 +177,18 @@ bump_pin() { # $1 = repo dir, $2 = submodule path within it, $3 = target sha
   echo "    pin $path: ${cur:0:10} -> ${sha:0:10}"
   if $DRY_RUN; then return 0; fi
   if [ -e "$dir/$path/.git" ]; then
-    # initialized checkout: move the worktree, then record the gitlink. When
-    # it already sits at the target (top-level pins after the sync pass),
-    # don't checkout — that would needlessly detach an on-branch HEAD.
+    # initialized checkout: move the worktree, then record the gitlink —
+    # via checkout_pin, which keeps HEAD attached to the branch whenever the
+    # target sits on it instead of detaching.
     if [ "$(git -C "$dir/$path" rev-parse HEAD)" != "$sha" ]; then
       git -C "$dir/$path" cat-file -e "$sha^{commit}" 2>/dev/null \
         || git -C "$dir/$path" fetch -q origin "$sha" \
         || git -C "$dir/$path" fetch -q origin
-      git -C "$dir/$path" checkout -q "$sha"
+      checkout_pin "$dir/$path" "$sha"
+    elif ! git -C "$dir/$path" symbolic-ref -q HEAD >/dev/null; then
+      # already at the target but detached (e.g. a past `submodule update`):
+      # reattach when the branch agrees
+      checkout_pin "$dir/$path" "$sha"
     fi
     git -C "$dir" add -- "$path"
   else
@@ -195,7 +234,14 @@ sync_repo() { # cwd = repo
       if [ "$ahead" -gt 0 ]; then
         echo "    note: $ahead local commit(s) would be rebased and PUBLISHED"
       fi
+      if ! git symbolic-ref -q HEAD >/dev/null; then
+        echo "    note: detached HEAD (a real run reattaches it to $branch)"
+      fi
     else
+      # a detached HEAD (submodule-update fallout) is reattached first, so the
+      # rebase — and everything committed later in the run — lands on the
+      # branch instead of perpetuating the detachment
+      reattach_head "$branch"
       git rebase --autostash "origin/$branch"
     fi
   else

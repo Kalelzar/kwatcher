@@ -55,9 +55,29 @@ let
           then "${description} (static lib is a build proof; Zig consumers use the flake's kw.closure sources)"
           else description;
       };
+
+      # Same cross story as mk-kw-app.nix: -Dtarget pins the CPU baseline
+      # (native builds bake in the build host's features and SIGILL on older
+      # fleet machines) and musl gives a static binary. Emitted for every
+      # listed system, the host's own included — deploy cross-<arch>, not
+      # `default`, whenever builder and runtime hosts differ. Mostly useful
+      # for repos whose package is a real CLI (kw-kwev's `kwev`).
+      crossPackages = lib.listToAttrs (map
+        (targetSystem:
+          let arch = builtins.head (lib.splitString "-" targetSystem);
+          in {
+            name = "cross-${arch}";
+            value = zb.mkZigBuild {
+              pname = "${name}-cross-${arch}";
+              inherit version workspace relPath zigDeps mainProgram;
+              buildFlags = buildFlags ++ [ "-Dtarget=${arch}-linux-musl" ];
+              description = "${description} (cross-built for ${targetSystem})";
+            };
+          })
+        systems);
     in
     {
-      inherit srcFlat closure workspace zigDeps package;
+      inherit srcFlat closure workspace zigDeps package crossPackages;
       check = zb.mkZigCheck {
         pname = name;
         inherit version workspace relPath zigDeps;
@@ -70,7 +90,8 @@ in
     default = perSys.${s}.package;
     zigDeps = perSys.${s}.zigDeps;
     workspace = perSys.${s}.workspace;
-  });
+  }
+  // perSys.${s}.crossPackages);
 
   devShells = lib.genAttrs systems (s: { default = perSys.${s}.devShell; });
 

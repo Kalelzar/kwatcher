@@ -8,6 +8,7 @@
 { self
 , name                     # pname / registry id, e.g. "kwatcher-secret"
 , deps                     # the kw package flakes named in the app's zon
+, vendorGrafts ? { }       # "vendor/<x>" -> kw flake OR non-flake source input
 , depsHash ? null
 , packagesDir ? "../kwatcher/packages"     # where the zon expects the kw packages
 , buildFlags ? [ "-Dall" ]                 # -Dui defaults to Debug-only upstream
@@ -31,7 +32,13 @@ let
       pkgs = nixpkgs.legacyPackages.${system};
       zb = import ./zig-build.nix { inherit pkgs; };
 
-      srcFlat = zb.mkSrcFlat { inherit name; src = self; };
+      srcFlat = zb.mkSrcFlat {
+        inherit name;
+        src = self;
+        vendorGrafts = lib.mapAttrs
+          (_: graft: if graft ? kw then graft.kw.srcFlat.${system} else graft)
+          vendorGrafts;
+      };
 
       closure = lib.foldl (acc: d: d.kw.closure.${system} // acc) { } deps;
 
