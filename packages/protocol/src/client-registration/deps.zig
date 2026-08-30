@@ -32,16 +32,17 @@ pub fn ClientInfoCtx(comptime Context: type) type {
     const ContextResolver = resolver.Resolver(Context);
     return struct {
         /// ClientInfo that respects the registry-assigned id. Pre-ack it
-        /// falls back to "unknown" (the zettel v1->v2 migration fallback),
-        /// which keeps the announce reply_to and the
-        /// `client.ack.{client.id}` consumer binding in agreement in every
-        /// state.
+        /// falls back to the registry's unique fixed-width placeholder
+        /// ("anon_{name}_{hex}", generated once per registry), which keeps
+        /// the announce reply_to and the `client.ack.{client.id}` consumer
+        /// binding in agreement in every state without colliding with
+        /// other unregistered clients.
         /// NOTE: `id` aliases registry-owned memory that is freed and
         /// replaced on re-ack (same lifetime `Registry.id()` already had).
         pub fn clientInfoFac(inj: *DepCtx, context: *Context, base: base_schema.Client.V1) !base_schema.ClientInfo {
             const reg = try ContextResolver.resolveRef(inj, "client", context);
             return .{
-                .id = reg.assigned_id orelse "unknown",
+                .id = reg.assigned_id orelse reg.placeholder(base.name),
                 .name = base.name,
                 .version = base.version,
             };
