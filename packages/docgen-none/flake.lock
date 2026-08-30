@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1787667373,
-        "narHash": "sha256-sqM6GpVTTMfweAqVD6ThCat8OdRs0maFsn8wvBtDM28=",
+        "lastModified": 1788125294,
+        "narHash": "sha256-Yi3IBx9G/XuwWdZ3xmHyCKlc2LQ9KsXNghUQScLefns=",
         "ref": "refs/heads/master",
-        "rev": "9dfd5b0f5bea4c4832cd195c0cad99914aa0c0bc",
-        "revCount": 14,
+        "rev": "c948afc9bc2320295f1c19bef97b951eb095341e",
+        "revCount": 15,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git"
       },
