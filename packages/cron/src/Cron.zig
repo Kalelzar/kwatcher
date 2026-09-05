@@ -888,7 +888,7 @@ pub const VM = struct {
         const hours = eval(u24, 0, node.toplevel.hours.*);
         const daysOfMonth = eval(u31, 1, node.toplevel.daysOfMonth.*);
         const months = eval(u12, 1, node.toplevel.month.*);
-        const daysOfWeek = eval(u8, 1, node.toplevel.daysOfWeek.*);
+        const daysOfWeek = eval(u8, 0, node.toplevel.daysOfWeek.*);
 
         return .{
             .name = name,
@@ -909,7 +909,7 @@ pub const VM = struct {
         switch (node) {
             .number => |n| {
                 const b: bitfield = 1;
-                return (b << n) >> offset;
+                return b << (n - offset);
             },
             .list => |n| {
                 const l = eval(bitfield, offset, n.lhs.*);
@@ -960,6 +960,39 @@ pub const VM = struct {
             .name => @compileError("Name isn't part of a schedule"),
             .toplevel => @compileError("Incorrect toplevel placement"),
         }
+    }
+
+    test "parse numeric field boundaries" {
+        const first = comptime parse("first 0 0 0 1 1 0");
+        try std.testing.expectEqual(@as(u60, 1), first.seconds);
+        try std.testing.expectEqual(@as(u60, 1), first.minutes);
+        try std.testing.expectEqual(@as(u24, 1), first.hours);
+        try std.testing.expectEqual(@as(u31, 1), first.daysOfMonth);
+        try std.testing.expectEqual(@as(u12, 1), first.months);
+        try std.testing.expectEqual(@as(u8, 1), first.daysOfWeek);
+
+        const last = comptime parse("last 59 59 23 31 12 7");
+        try std.testing.expectEqual(@as(u60, 1) << 59, last.seconds);
+        try std.testing.expectEqual(@as(u60, 1) << 59, last.minutes);
+        try std.testing.expectEqual(@as(u24, 1) << 23, last.hours);
+        try std.testing.expectEqual(@as(u31, 1) << 30, last.daysOfMonth);
+        try std.testing.expectEqual(@as(u12, 1) << 11, last.months);
+        try std.testing.expectEqual(@as(u8, 1) << 7, last.daysOfWeek);
+    }
+
+    test "parse boundary lists and equivalent ranges and steps" {
+        @setEvalBranchQuota(10000);
+        const list = comptime parse("0 0 0 1,31 1,12 0,7");
+        try std.testing.expectEqual(@as(u31, 1) | (@as(u31, 1) << 30), list.daysOfMonth);
+        try std.testing.expectEqual(@as(u12, 0x801), list.months);
+        try std.testing.expectEqual(@as(u8, 0x81), list.daysOfWeek);
+
+        const range = comptime parse("0 0 0 31-31 12-12 0-7");
+        const step = comptime parse("0 0 0 31/1 12/1 0/1");
+        try std.testing.expectEqual(@as(u31, 1) << 30, range.daysOfMonth);
+        try std.testing.expectEqual(@as(u12, 1) << 11, range.months);
+        try std.testing.expectEqual(@as(u8, 0xff), range.daysOfWeek);
+        try std.testing.expectEqual(range, step);
     }
 
     test "exactSecond" {
