@@ -344,6 +344,12 @@ pub fn RouteParser() type {
                 );
 
                 const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                for (fargs, 0..) |arg, i| {
+                    if (arg.type == null) @compileError(std.fmt.comptimePrint(
+                        "action: Route '{s}' parameter {d} must have an explicit type; anytype is not supported",
+                        .{ fnname, i + 1 },
+                    ));
+                }
                 const has_context = fargs.len > 0 and blk: {
                     const ti = @typeInfo(fargs[0].type.?);
                     switch (ti) {
