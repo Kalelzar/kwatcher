@@ -263,7 +263,7 @@ pub fn DriverBuilder(
                         // TODO: This should be in a linux.zig helper file with a platform.zig exporting a
                         // os-agnostic version. (Probably just sigtimedwait for BSD/MacOS. Windows gets a compile error lol)
                         fn rt_sigtimedwait(
-                            set: *const std.os.linux.sigset_t,
+                            set: *const std.posix.sigset_t,
                             info: ?*std.os.linux.siginfo_t,
                             timeout: *const std.os.linux.timespec,
                         ) error{ WouldBlock, Invalid, Interrupted, Unexpected }!u64 {
@@ -272,6 +272,8 @@ pub fn DriverBuilder(
                                 @intFromPtr(set),
                                 if (info) |i| @intFromPtr(i) else 0,
                                 @intFromPtr(timeout),
+                                // libc's sigset_t can be larger; the kernel reads
+                                // only its own sigset_t-sized prefix.
                                 @sizeOf(std.os.linux.sigset_t),
                             );
 
@@ -287,7 +289,7 @@ pub fn DriverBuilder(
 
                         pub fn watch_inner(self: *@This()) void {
                             // TODO: Cross-platform
-                            const sigmask = std.os.linux.sigfillset();
+                            const sigmask = routedSigset(Routes);
                             var siginfo: std.os.linux.siginfo_t = undefined;
                             const timeout: std.os.linux.timespec = .{ .sec = 2, .nsec = 0 };
 
@@ -558,6 +560,81 @@ comptime {
         .build();
 
     @import("kw-core").driver.AssertDriver(Drv, .signal);
+}
+
+test "listener leaves unrelated standard and real-time signals pending" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const Rs = struct {
+        pub fn @"USR1 @routed"(info: SignalInfo) void {
+            _ = info;
+        }
+    };
+    const Drv = Driver.new(.signal).listen(true).jobs(1).routes(From(Rs)).build();
+    const Ds = server.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const ET = Ds.EventList();
+    const EV = Ds.EventValues();
+    const E = Event(ET, EV);
+    const Handler = Ds.Handlers(ET, EV)[1];
+    const Queue = MPMCQueue(E);
+    var buffer: [4]E = undefined;
+    var occupancy: [4]Queue.Occupancy = undefined;
+    var queue = Queue.init(&buffer, &occupancy);
+    var handler = Handler.init();
+    handler.bind(&queue);
+
+    const Worker = struct {
+        handler: *Handler,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.check() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn check(self: *@This()) !void {
+            // Keep the signals thread-local so neither the test runner nor
+            // other tests can receive them. Pending signals die with this thread.
+            const unrelated = [_]u6{ SIG.USR2, 34 };
+            var mask = std.posix.sigemptyset();
+            std.posix.sigaddset(&mask, SIG.USR1);
+            for (unrelated) |sig| std.posix.sigaddset(&mask, sig);
+            std.posix.sigprocmask(SIG.BLOCK, &mask, null);
+            for (unrelated) |sig| {
+                try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.E.init(
+                    std.os.linux.tkill(std.os.linux.gettid(), sig),
+                ));
+            }
+            try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.E.init(
+                std.os.linux.tkill(std.os.linux.gettid(), SIG.USR1),
+            ));
+
+            self.handler.watch_inner();
+
+            // A zero timeout proves each unrelated signal is still pending;
+            // the listener must not consume it or convert it to Signal.
+            const timeout: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+            for (unrelated) |sig| {
+                var pending = std.posix.sigemptyset();
+                std.posix.sigaddset(&pending, sig);
+                try std.testing.expectEqual(@as(u64, sig), try Handler.rt_sigtimedwait(&pending, null, &timeout));
+            }
+        }
+    };
+    var worker = Worker{ .handler = &handler };
+    {
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        defer thread.join();
+        defer handler.stop();
+
+        const event = queue.tryPop(5 * std.time.ns_per_s) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(ET.signal_signal, event.event_type);
+        try std.testing.expectEqual(Signal.USR1, event.event_data.signal.signal.signum);
+        // Leave the listener running long enough to attempt another wait.
+        try std.testing.expect(queue.tryPop(50 * std.time.ns_per_ms) == null);
+    }
+    if (worker.failure) |err| return err;
 }
 
 test routedSigset {
