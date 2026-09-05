@@ -334,6 +334,14 @@ pub fn RouteParser() type {
         ) @This() {
             comptime {
                 const f = @field(Container, fnname);
+                const Return = klib.meta.Return(f);
+                const Payload = switch (@typeInfo(Return)) {
+                    .error_union => |eu| eu.payload,
+                    else => Return,
+                };
+                if (Payload != void) @compileError(
+                    "action: Route '" ++ fnname ++ "' must return void or !void; found " ++ @typeName(Return),
+                );
 
                 const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
                 const has_context = fargs.len > 0 and blk: {
