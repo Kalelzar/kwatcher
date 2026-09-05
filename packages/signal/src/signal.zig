@@ -478,6 +478,9 @@ pub fn RouteParser() type {
                 const signal: Signal = @enumFromInt(@field(SIG, signame));
 
                 const identifier = blk: {
+                    if (raw_identifier.len == 0) {
+                        @compileError("signal: Empty identifier in route '" ++ fnname ++ "'");
+                    }
                     if (!std.mem.startsWith(u8, raw_identifier, "@")) {
                         @compileError("signal: Expected identifier to begin with '@'. Found: " ++ raw_identifier[0..1]);
                     }
@@ -490,6 +493,12 @@ pub fn RouteParser() type {
                 };
 
                 const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                for (fargs, 0..) |arg, i| {
+                    if (arg.type == null) @compileError(std.fmt.comptimePrint(
+                        "signal: Route '{s}' parameter {d} must have an explicit type; anytype is not supported",
+                        .{ fnname, i + 1 },
+                    ));
+                }
 
                 if (fargs.len == 0) {
                     @compileError("signal: Expected first parameter to be SignalInfo");
