@@ -280,7 +280,7 @@ pub fn DriverBuilder(
                                     .target = .{
                                         .event = event,
                                     },
-                                    .run_at = calcNext(std.time.timestamp() + 1, .{ .schedule = parsed }),
+                                    .run_at = calcNext(std.time.timestamp(), .{ .schedule = parsed }),
                                     .source = .{ .schedule = parsed },
                                 };
                                 try self.parent.schedules.add(sch);
@@ -1144,6 +1144,39 @@ comptime {
     _ = &Ctx.shimSchedulerFac;
 
     _ = E;
+}
+
+test "once schedules the next matching second" {
+    const Rs = struct {
+        pub fn @"tick * * * * * *"() void {}
+    };
+    const Drv = Driver.new(.cron).listen(false).jobs(0).routes(From(Rs)).build();
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const ET = Ds.EventList();
+    const EV = Ds.EventValues();
+    const Handler = Ds.Handlers(ET, EV)[1];
+    var h = try Handler.init(std.testing.allocator);
+    defer h.deinit(std.testing.allocator);
+    const scheduler = h.scheduler();
+    const event = Event(ET, EV){
+        .event_type = .cron_trigger_job,
+        .event_data = .{ .cron = .{ .trigger_job = .{ .route = .tick } } },
+    };
+
+    // Retry if the wall clock crosses a second during the call, so the
+    // assertion compares against the same second that once observed.
+    for (0..10) |_| {
+        const before = std.time.timestamp();
+        const id = try scheduler.once("* * * * * *", event);
+        const after = std.time.timestamp();
+        var scheduled = scheduler.detach(id) orelse return error.TestUnexpectedResult;
+        defer scheduled.deinit(std.testing.allocator);
+        if (before != after) continue;
+        try std.testing.expectEqual(before + 1, scheduled.run_at);
+        try std.testing.expect(scheduled.oneshot);
+        return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
