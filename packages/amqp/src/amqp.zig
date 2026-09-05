@@ -434,9 +434,11 @@ pub fn DriverBuilder(
                     return struct {
                         /// The same queue used by the server.
                         queue: ?*MPMCQueue(E) = null,
-                        /// FIXME: Document this. I assume this has something to do with shutdown? I do not remember.
+                        /// Interrupts the consumer's 500 ms retry wait after dependency scope
+                        /// creation fails. `stop` broadcasts to wake waiting consumers.
                         cond: std.Thread.Condition = .{},
-                        /// FIXME: Document this.
+                        /// Mutex used for `cond` waits and held during route template cleanup.
+                        /// The shutdown flag is accessed atomically, independently of this mutex.
                         mutex: std.Thread.Mutex = .{},
                         should_run: bool = true,
 
@@ -483,15 +485,13 @@ pub fn DriverBuilder(
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
                                     error.WouldBlock => {
-                                        // FIXME: Words
-                                        // Ideally we would want to be able to do:
-                                        // But we can't get an injector for our handler at the
-                                        // moment.
-                                        // We could accept an injector from outside but there
-                                        // is no gurantee that it was built for our invariant.
-                                        // The dependency system should allow us to request injectors for other uses.
-                                        // That's the fix.
-                                        // self.parent.handle(.trigger_job, ev, ???);
+                                        // The queue did not gain a free slot within 1 ms.
+                                        // Executing the send handler inline would require an
+                                        // injector for this AMQP driver's dependency scope;
+                                        // extra.inj belongs to the caller and may have a
+                                        // different scope. Until the dependency system can
+                                        // provide the target scope here, queue saturation
+                                        // remains fatal.
                                         @panic("Preemptive execution is not implemented!");
                                     },
                                     else => return e,
