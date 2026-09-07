@@ -17,6 +17,8 @@
 //! FIXME: Same general complaints as amqp. This file is huge and unfocused and can be split apart.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
 
 const log = std.log.scoped(.cron);
@@ -194,7 +196,7 @@ pub fn defaultFor(comptime drv: core.DriverRegistry) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
@@ -233,7 +235,7 @@ pub fn DriverBuilder(
                 pub const Routes = _Routes;
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
                 pub const CallContext = shared.UniteCallContext(Routes);
-                pub const Dependencies = shared.MergeDeps(Routes, &.{std.mem.Allocator});
+                pub const Dependencies = shared.MergeDeps(Routes, &.{*PersistentAllocator});
                 pub const map = shared.RouteMap(Routes);
                 pub const EventType = enum(u12) {
                     trigger_job = block_start,
@@ -265,7 +267,7 @@ pub fn DriverBuilder(
                                 };
 
                                 const parsed = comptime CronTemplate.VM.Schedule.init(schedule);
-                                const alloc = self.parent.schedules.allocator;
+                                const alloc = self.parent.once_allocator;
                                 const id = try std.fmt.allocPrint(alloc, "{t}_{s}once_{d}", .{
                                     event.event_type,
                                     (if (parsed.name) |name| name ++ "_" else ""),
@@ -276,6 +278,7 @@ pub fn DriverBuilder(
                                 defer self.parent.mutex.unlock();
                                 const sch = Schedule{
                                     .id = .{ .anonymous = id },
+                                    .alloc = alloc,
                                     .oneshot = true,
                                     .target = .{
                                         .event = event,
@@ -292,7 +295,7 @@ pub fn DriverBuilder(
                                 const H = struct {
                                     var seq: u64 = 0;
                                 };
-                                const alloc = self.parent.schedules.allocator;
+                                const alloc = self.parent.after_allocator;
                                 const id = try std.fmt.allocPrint(alloc, "{t}_after_{d}", .{
                                     event.event_type,
                                     @atomicRmw(u64, &H.seq, .Add, 1, .monotonic),
@@ -325,7 +328,7 @@ pub fn DriverBuilder(
 
                             pub fn cancel(self: @This(), target: Id) ?void {
                                 var schedule = self.detach(target) orelse return null;
-                                schedule.deinit(self.parent.schedules.allocator);
+                                schedule.deinit();
                                 return {};
                             }
 
@@ -509,6 +512,8 @@ pub fn DriverBuilder(
 
                         const Schedule = struct {
                             id: Id,
+                            /// Set for anonymous ids; route ids own nothing.
+                            alloc: ?std.mem.Allocator = null,
                             oneshot: bool = false,
                             run_at: i64,
                             target: union(enum) {
@@ -517,8 +522,8 @@ pub fn DriverBuilder(
                             },
                             source: TimingSource,
 
-                            pub fn deinit(self: *Schedule, allocator: std.mem.Allocator) void {
-                                self.id.deinit(allocator);
+                            pub fn deinit(self: *Schedule) void {
+                                if (self.alloc) |a| self.id.deinit(a);
                             }
                         };
 
@@ -526,6 +531,8 @@ pub fn DriverBuilder(
 
                         queue: ?*MPMCQueue(E) = null,
                         schedules: std.PriorityQueue(Schedule, SchCtx, compareSchedule),
+                        once_allocator: std.mem.Allocator,
+                        after_allocator: std.mem.Allocator,
                         cond: std.Thread.Condition = .{},
                         mutex: std.Thread.Mutex = .{},
                         should_run: bool = true,
@@ -540,8 +547,8 @@ pub fn DriverBuilder(
                             return .gt;
                         }
 
-                        pub fn init(allocator: std.mem.Allocator) !@This() {
-                            var q = std.PriorityQueue(Schedule, SchCtx, compareSchedule).init(allocator, .{});
+                        pub fn init(allocator: TaggedAllocator, persistent_owner: *PersistentAllocator) !@This() {
+                            var q = std.PriorityQueue(Schedule, SchCtx, compareSchedule).init(allocator.allocator(), .{});
 
                             const now = std.time.timestamp();
                             inline for (Routes, 0..) |R, i| {
@@ -555,6 +562,8 @@ pub fn DriverBuilder(
                             }
                             return .{
                                 .schedules = q,
+                                .once_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":once"),
+                                .after_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":after"),
                             };
                         }
 
@@ -565,7 +574,7 @@ pub fn DriverBuilder(
                             var iter = self.schedules.iterator();
                             while (iter.next()) |*n| {
                                 // HACK: Const
-                                @constCast(n).deinit(self.schedules.allocator);
+                                @constCast(n).deinit();
                             }
                             self.schedules.deinit();
                         }
@@ -585,7 +594,7 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = deps;
                             _ = allocator;
@@ -643,7 +652,7 @@ pub fn DriverBuilder(
                             const name = jobName(fired);
                             defer if (fired.oneshot) {
                                 var sch = fired;
-                                sch.deinit(self.schedules.allocator);
+                                sch.deinit();
                             };
                             switch (fired.target) {
                                 .route => |route| {
@@ -680,7 +689,7 @@ pub fn DriverBuilder(
                                     switch (ev.trigger_job.route) {
                                         inline else => |r| {
                                             const R = comptime Routes[@intFromEnum(r)];
-                                            _ = try core.event.stampRoute(inj, client_name, @tagName(key), R.id);
+                                            _ = try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                             try R.call(inj, .{});
                                         },
                                     }
@@ -851,7 +860,7 @@ pub fn RouteParser() type {
                             pub const Dependencies = __Dependencies;
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = (try inj.require(TaggedAllocator)).allocator();
                                 return std.fmt.allocPrint(allocator, "cron: {s}", .{job_name});
                             }
 
@@ -1146,6 +1155,12 @@ comptime {
     _ = E;
 }
 
+var test_persistent: PersistentAllocator = undefined;
+fn testTagged(backing: std.mem.Allocator) TaggedAllocator {
+    test_persistent = .init(backing);
+    return test_persistent.suballocator("test") catch unreachable;
+}
+
 test "once schedules the next matching second" {
     const Rs = struct {
         pub fn @"tick * * * * * *"() void {}
@@ -1155,7 +1170,7 @@ test "once schedules the next matching second" {
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
     const Handler = Ds.Handlers(ET, EV)[1];
-    var h = try Handler.init(std.testing.allocator);
+    var h = try Handler.init(testTagged(std.testing.allocator), &test_persistent);
     defer h.deinit(std.testing.allocator);
     const scheduler = h.scheduler();
     const event = Event(ET, EV){
@@ -1170,7 +1185,7 @@ test "once schedules the next matching second" {
         const id = try scheduler.once("* * * * * *", event);
         const after = std.time.timestamp();
         var scheduled = scheduler.detach(id) orelse return error.TestUnexpectedResult;
-        defer scheduled.deinit(std.testing.allocator);
+        defer scheduled.deinit();
         if (before != after) continue;
         try std.testing.expectEqual(before + 1, scheduled.run_at);
         try std.testing.expect(scheduled.oneshot);
@@ -1199,7 +1214,7 @@ test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
     const Handler = Ds.Handlers(Ds.EventList(), Ds.EventValues())[1];
     const a = std.testing.allocator;
 
-    var h = try Handler.init(a);
+    var h = try Handler.init(testTagged(a), &test_persistent);
     defer h.deinit(a);
 
     var bridge = SchedulerBridge(@TypeOf(h.scheduler())){ .real = h.scheduler() };
