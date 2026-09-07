@@ -34,6 +34,8 @@
 //! when no store is listening at all).
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const log = std.log.scoped(.kw_config);
 
 const core = @import("kw-core");
@@ -150,7 +152,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
             if (comptime bs.len == 0) return;
             const conf = try inj.require(*Config);
             const reg = try inj.require(*SecretRegistry);
-            const persistent = try inj.require(std.mem.Allocator);
+            const persistent = try (try inj.require(*PersistentAllocator)).allocatorFor("kwatcher:protocol:secret:tick");
             const now = std.time.milliTimestamp();
             inline for (bs, 0..) |b, i| {
                 const slot = secret_field.fieldAt(Config, b.path, conf);
@@ -244,7 +246,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
             if (comptime bs.len == 0) return;
             const conf = try inj.require(*Config);
             const reg = try inj.require(*SecretRegistry);
-            const persistent = try inj.require(std.mem.Allocator);
+            const persistent = try (try inj.require(*PersistentAllocator)).allocatorFor("kwatcher:protocol:secret:apply");
             inline for (bs, 0..) |b, i| {
                 if (i == idx) {
                     const slot = secret_field.fieldAt(Config, b.path, conf);
@@ -319,7 +321,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
                 pub fn apply(
                     dephub: anytype,
                     comptime category: anytype,
-                    allocator: std.mem.Allocator,
+                    allocator: TaggedAllocator,
                     comptime C: type,
                 ) Return(category, C, @TypeOf(dephub)) {
                     comptime {
@@ -394,7 +396,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
                 pub fn apply(
                     dephub: anytype,
                     comptime category: anytype,
-                    allocator: std.mem.Allocator,
+                    allocator: TaggedAllocator,
                     comptime C: type,
                 ) Return(category, C, @TypeOf(dephub)) {
                     comptime {

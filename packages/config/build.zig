@@ -17,6 +17,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
 
@@ -29,9 +30,9 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
 
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     kw_config.addImport("kw-core", kw_core);
-    const kw_protocol = kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .target = target, .optimize = optimize }).module("kw-protocol");
+    const kw_protocol = kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-protocol");
     kw_config.addImport("kw-protocol", kw_protocol);
 
     const tests = b.addTest(.{
