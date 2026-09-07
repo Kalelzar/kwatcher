@@ -40,14 +40,14 @@ pub fn extension(comptime config_path: []const u8) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: core.mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             const H = struct {
                 var state_ctx: state_mod.AuthStateCtx = .{};
                 var settings_ctx: ResolvedSettings(Config, config_path) = .{};
             };
-            H.state_ctx.state.alloc = allocator;
+            H.state_ctx.state.alloc = allocator.allocatorFor("oidc:" ++ config_path) catch @panic("auth-oidc: could not tag the state allocator");
             return dephub
                 .static(category, &H.settings_ctx)
                 .static(category, &H.state_ctx)

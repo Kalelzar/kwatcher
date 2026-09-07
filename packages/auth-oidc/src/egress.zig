@@ -166,7 +166,7 @@ pub fn deps(comptime drv: Drivers) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: @import("kw-core").mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
