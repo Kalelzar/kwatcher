@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
 
 const log = std.log.scoped(.action);
@@ -52,7 +54,7 @@ pub fn DriverBuilder(
                 pub const key = driver_key;
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
                 pub const CallContext = shared.UniteCallContext(Routes);
-                pub const Dependencies = shared.MergeDeps(Routes, &.{std.mem.Allocator});
+                pub const Dependencies = shared.MergeDeps(Routes, &.{*PersistentAllocator});
                 pub const map = shared.RouteMap(Routes);
 
                 pub const EventType = enum(u12) {
@@ -162,7 +164,7 @@ pub fn DriverBuilder(
                                 // gets its record — same as the queued path.
                                 const result = dispatch(data, inj, true);
                                 const ev = try self.callLater(data, .{ .inj = inj });
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate");
                                 const heap = try allocator.create(E);
                                 heap.* = ev;
                                 const shim = try inj.require(server.scheduler.InternalSchedulerShim);
@@ -176,7 +178,7 @@ pub fn DriverBuilder(
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@intFromEnum(tag)];
                                     if (comptime stamp) {
-                                        _ = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
+                                        _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                     }
                                     try R.call(inj, rctx);
                                 },
@@ -207,7 +209,7 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = self;
                             _ = wg;
@@ -377,7 +379,7 @@ pub fn RouteParser() type {
                             pub const Dependencies = __Dependencies;
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = (try inj.require(TaggedAllocator)).allocator();
                                 return std.fmt.allocPrint(allocator, "action: {s}", .{fnname});
                             }
 
