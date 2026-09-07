@@ -44,6 +44,7 @@ pub const ChannelOpts = struct {
 /// Optional parameters for bind operations.
 pub const BindOpts = struct {
     channel_name: ?[]const u8 = null,
+    /// Borrowed for the call; the client owns any retained copy.
     consumer_tag: ?[]const u8 = null,
 };
 

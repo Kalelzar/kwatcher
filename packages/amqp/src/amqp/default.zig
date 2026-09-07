@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 
 const dep = @import("kw-core").deps;
 const DriverRegistry = @import("kw-core").driver.Drivers;
@@ -30,12 +32,13 @@ const Pool = @import("pool.zig").ClientPool;
 const ReplayShimCtx = @import("../replay/shim.zig").ReplayShimCtx;
 
 /// The default static dependency context
-pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8) type {
+pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8, comptime key_name: []const u8) type {
     const OurConfig = Resolver(Config).resolveType(subpath);
     return struct {
         const Lock = struct { mutex: std.Thread.Mutex = .{} };
         lock: Lock = .{},
         client_pool: ?Pool = null,
+        pool_allocator: ?std.mem.Allocator = null,
         fmt: ?InternFmtCache = null,
         breakers: ?BreakerRegistry = null,
         caches: ?DurableCacheClient.Registry = null,
@@ -49,7 +52,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
         /// A factory producing a client pool.
         /// @lifetime static
-        pub fn clientPool(self: *@This(), allocator: std.mem.Allocator, config: *OurConfig) !*Pool {
+        pub fn clientPool(self: *@This(), persistent_owner: *PersistentAllocator, config: *OurConfig) !*Pool {
             if (self.client_pool) |*p| {
                 @branchHint(.likely);
                 return p;
@@ -63,6 +66,8 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 return p;
             }
 
+            const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":clientPool");
+            self.pool_allocator = allocator;
             self.client_pool = try .init(
                 allocator,
                 config,
@@ -75,7 +80,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
         /// A factory producing the circuit breaker registry.
         /// @lifetime static
-        pub fn breakerRegistry(self: *@This(), allocator: std.mem.Allocator) *BreakerRegistry {
+        pub fn breakerRegistry(self: *@This(), persistent_owner: *PersistentAllocator) !*BreakerRegistry {
             if (self.breakers) |*b| {
                 @branchHint(.likely);
                 return b;
@@ -89,6 +94,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 return b;
             }
 
+            const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":breakerRegistry");
             self.breakers = .init(allocator);
 
             return &self.breakers.?;
@@ -96,7 +102,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
         /// A factory producing the durable cache client registry
         /// @lifetime static
-        pub fn durableCacheRegistry(self: *@This(), allocator: std.mem.Allocator) *DurableCacheClient.Registry {
+        pub fn durableCacheRegistry(self: *@This(), persistent_owner: *PersistentAllocator) !*DurableCacheClient.Registry {
             if (self.caches) |*c| {
                 @branchHint(.likely);
                 return c;
@@ -110,6 +116,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 return c;
             }
 
+            const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":durableCacheRegistry");
             self.caches = .init(allocator);
 
             return &self.caches.?;
@@ -117,7 +124,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
         /// A string intern table.
         /// @lifetime static
-        pub fn fmtCache(self: *@This(), allocator: std.mem.Allocator) *InternFmtCache {
+        pub fn fmtCache(self: *@This(), persistent_owner: *PersistentAllocator) !*InternFmtCache {
             if (self.fmt) |*p| {
                 @branchHint(.likely);
                 return p;
@@ -130,6 +137,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 return p;
             }
 
+            const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":fmtCache");
             self.fmt = .init(
                 allocator,
             );
@@ -138,7 +146,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         }
 
         /// Deconstructs the container when it goes out of "scope".
-        pub fn deconstruct(self: *@This(), allocator: std.mem.Allocator) void {
+        pub fn deconstruct(self: *@This(), persistent_owner: *PersistentAllocator) void {
             //self.lock.mutex.lock();
             //defer self.lock.mutex.unlock();
             if (self.caches) |*c| {
@@ -152,7 +160,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             }
 
             if (self.client_pool) |*p| {
-                p.deinit(allocator);
+                p.deinit(self.pool_allocator.?);
                 self.client_pool = null;
             }
 
@@ -162,6 +170,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             }
 
             if (comptime @hasDecl(Context, "deinit")) {
+                const allocator = persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":context") catch return;
                 self.context.deinit(allocator);
             }
         }
@@ -210,15 +219,15 @@ pub fn default(
     comptime Context: type,
     comptime Config: type,
     comptime subpath: []const u8,
-    allocator: std.mem.Allocator,
+    allocator: TaggedAllocator,
 ) @TypeOf(dephub)
-    .Static(category, *Static(Context, Config, subpath))
+    .Static(category, *Static(Context, Config, subpath, @tagName(category)))
     .Scoped(category, Scoped) {
-    _ = allocator;
     const H = struct {
-        var fixme_move_elsewhere_cache = Static(Context, Config, subpath){};
+        var fixme_move_elsewhere_cache = Static(Context, Config, subpath, @tagName(category)){};
     };
 
+    _ = allocator;
     return dephub
         .static(category, &H.fixme_move_elsewhere_cache)
         .scoped(category, Scoped);
@@ -233,7 +242,7 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             const Us = drv.get(category);
@@ -253,7 +262,7 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
             const path = Us.config_path;
             const drk: drv.DriverKeys() = category;
             const Shim = ReplayShimCtx(drv.Schedulers()[@intFromEnum(drk)]);
-            return DH.Static(category, *Static(Context, Config, path)).Scoped(category, Scoped).Static(.all, *Shim);
+            return DH.Static(category, *Static(Context, Config, path, @tagName(category))).Scoped(category, Scoped).Static(.all, *Shim);
         }
     };
 }

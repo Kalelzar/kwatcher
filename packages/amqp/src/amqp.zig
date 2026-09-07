@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const core = @import("kw-core");
 
@@ -152,12 +153,13 @@ fn EnsureProvider(comptime key: @Type(.enum_literal), comptime R: type, comptime
                 .evict(.none)
                 .residency(.{ .unlimited = {} })
                 .expiration(.{ .unlimited = {} }),
+            "amqp:" ++ @tagName(key) ++ ":cache:" ++ @typeName(R),
         );
 
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
@@ -181,7 +183,7 @@ fn ProvideAll(comptime Rs: []const struct { type, type }) type {
         fn applyNext(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime i: comptime_int,
         ) ReturnNext(category, @TypeOf(dephub), i) {
             if (comptime i >= Rs.len) {
@@ -201,7 +203,7 @@ fn ProvideAll(comptime Rs: []const struct { type, type }) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             return applyNext(dephub, category, allocator, 0);
@@ -267,7 +269,7 @@ pub fn DriverBuilder(
                         Client,
                         *BreakerRegistry,
                         *conftype,
-                        std.mem.Allocator,
+                        mem.TaggedAllocator,
                     };
 
                     pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {
@@ -279,8 +281,9 @@ pub fn DriverBuilder(
                         client: Client,
                         breakers: *BreakerRegistry,
                         conf: *conftype,
-                        allocator: std.mem.Allocator,
+                        persistent: mem.TaggedAllocator,
                     ) anyerror!void {
+                        const allocator = persistent.allocator();
                         const breaker = breakers.breakerOf(client) orelse {
                             std.log.warn("Replay skipped: injected client is not breaker-wrapped.", .{});
                             return;
@@ -337,7 +340,7 @@ pub fn DriverBuilder(
                         // It's a vtable so the implementation is swappable.
                         Client,
                         // We need a persistent allocator.
-                        std.mem.Allocator,
+                        *PersistentAllocator,
                     },
                 );
 
@@ -611,7 +614,7 @@ pub fn DriverBuilder(
                                     const idx = comptime @intFromEnum(e);
                                     const R = comptime UnroutedRoutes[idx];
                                     const RCtx = comptime @FieldType(UnroutedCallContext, @tagName(e));
-                                    const allocator = try inj.require(std.mem.Allocator);
+                                    const allocator = try (try inj.require(mem.TaggedAllocator)).allocatorFor("payload");
                                     const rctx = try codec.decodePayload(
                                         RCtx,
                                         allocator,
@@ -643,7 +646,7 @@ pub fn DriverBuilder(
                                     const idx = comptime @intFromEnum(e);
                                     const R = comptime ConsRoutes[idx];
                                     const RCtx = comptime @FieldType(ConsCallContext, @tagName(e));
-                                    const allocator = try inj.require(std.mem.Allocator);
+                                    const allocator = try (try inj.require(mem.TaggedAllocator)).allocatorFor("payload");
                                     const rctx = try codec.decodePayload(
                                         RCtx,
                                         allocator,
@@ -709,7 +712,7 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: mem.TaggedAllocator,
                         ) anyerror!void {
                             if (!listen or jobs == 0) return;
 
@@ -719,10 +722,10 @@ pub fn DriverBuilder(
                         }
 
                         /// FIXME: Should this be pub? I don't think this should be pub.
-                        pub fn watch_inner(self: *@This(), deps: anytype, allocator: std.mem.Allocator) void {
+                        pub fn watch_inner(self: *@This(), deps: anytype, allocator: mem.TaggedAllocator) void {
                             // FIXME: Fuck this function. It needs to be broken up into, like, 8.
                             outer: while (@atomicLoad(bool, &self.should_run, .acquire)) {
-                                var sc = dep.scope(deps, key, allocator) catch |e| {
+                                var sc = dep.scope(deps, key, allocator.allocator()) catch |e| {
                                     std.log.warn(
                                         "[{s},{d}] Failed to actualize scoped context: {t}; retrying.",
                                         .{ @tagName(key), std.Thread.getCurrentId(), e },
@@ -743,7 +746,9 @@ pub fn DriverBuilder(
                                     );
                                     continue :outer;
                                 };
-                                const alloc = inj.require(std.mem.Allocator) catch unreachable;
+                                const persistent = inj.require(*PersistentAllocator) catch unreachable;
+                                const alloc = allocator.allocator();
+                                const template_alloc = persistent.allocatorFor(comptime @tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":template") catch unreachable;
                                 var dependant_bindings = std.ArrayList(*shared.DTValue){};
                                 defer {
                                     for (dependant_bindings.items) |arcval| {
@@ -752,12 +757,12 @@ pub fn DriverBuilder(
                                     dependant_bindings.deinit(alloc);
                                 }
                                 inline for (ConsRoutes, 0..) |CR, i| {
-                                    const r = CR.routing_key.get(inj) catch unreachable;
+                                    const r = CR.routing_key.get(inj, template_alloc) catch unreachable;
                                     const rstr = if (@TypeOf(r) == *shared.DTValue) blk: {
                                         dependant_bindings.append(alloc, r) catch unreachable;
                                         break :blk r.ref().data.value;
                                     } else r;
-                                    const e = CR.exchange.get(inj) catch unreachable;
+                                    const e = CR.exchange.get(inj, template_alloc) catch unreachable;
                                     const estr = if (@TypeOf(e) == *shared.DTValue) blk: {
                                         dependant_bindings.append(alloc, e) catch unreachable;
                                         break :blk e.ref().data.value;
@@ -765,7 +770,7 @@ pub fn DriverBuilder(
 
                                     const tag: ConsRouteKeys = comptime @enumFromInt(i);
                                     const static = comptime @tagName(tag);
-                                    const dyn = alloc.dupe(u8, static) catch unreachable;
+                                    const dyn = static;
                                     std.log.info("[{d},{d}] Binding {s}({s}): {s},{s}", .{
                                         i,
                                         std.Thread.getCurrentId(),
@@ -790,8 +795,8 @@ pub fn DriverBuilder(
                                 inner: while (@atomicLoad(bool, &self.should_run, .acquire)) {
                                     var u: usize = 0;
                                     inline for (ConsRoutes, 0..) |CR, i| {
-                                        const r = CR.routing_key.get(inj) catch unreachable;
-                                        const e = CR.exchange.get(inj) catch unreachable;
+                                        const r = CR.routing_key.get(inj, template_alloc) catch unreachable;
+                                        const e = CR.exchange.get(inj, template_alloc) catch unreachable;
                                         const RRT = @TypeOf(r);
                                         const RET = @TypeOf(e);
                                         if (RRT == []const u8 and RET == []const u8) continue;
@@ -829,7 +834,7 @@ pub fn DriverBuilder(
                                         if (should_update_e or should_update_r) {
                                             const tag: ConsRouteKeys = comptime @enumFromInt(i);
                                             const static = comptime @tagName(tag);
-                                            const dyn = alloc.dupe(u8, static) catch unreachable;
+                                            const dyn = static;
                                             client.unbind(dyn, .{ .channel_name = null }) catch {};
                                             _ = client.bind(
                                                 null,
@@ -1008,7 +1013,7 @@ pub fn DriverBuilder(
                             _ = self;
                             _ = event;
                             _ = evprop;
-                            _ = try core.event.stampRoute(inj, client_name, @tagName(key), ReplayRoute.id);
+                            _ = try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), ReplayRoute.id);
                             try ReplayRoute.call(inj, .{});
                         }
 
@@ -1025,7 +1030,7 @@ pub fn DriverBuilder(
                             switch (route) {
                                 inline else => |e| {
                                     const R = comptime PubRoutes[@intFromEnum(e)];
-                                    evp.correlation_id = (try core.event.stampRoute(inj, client_name, @tagName(key), R.id)).correlation_id;
+                                    evp.correlation_id = (try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                 },
                             }
                             var h = try dispatchPublish(
@@ -1102,7 +1107,7 @@ pub fn DriverBuilder(
                                 switch (event.publisher_tag) {
                                     inline else => |e| {
                                         const R = comptime UnroutedRoutes[@intFromEnum(e)];
-                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(key), R.id)).correlation_id;
+                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
@@ -1130,7 +1135,7 @@ pub fn DriverBuilder(
                                 switch (route) {
                                     inline else => |e| {
                                         const R = comptime ConsRoutes[@intFromEnum(e)];
-                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(key), R.id)).correlation_id;
+                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
@@ -1476,14 +1481,14 @@ pub fn RouteParser(comptime Context: type) type {
                         pub const Dependencies = __Dependencies ++ .{mem.ScopedAllocator} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ *InternFmtCache, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
                             return std.fmt.allocPrint(
                                 allocator,
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
-                                    try Base.exchange.get(inj),
-                                    try Base.routing_key.get(inj),
+                                    try Base.exchange.get(inj, allocator),
+                                    try Base.routing_key.get(inj, allocator),
                                 },
                             );
                         }
@@ -1526,12 +1531,13 @@ pub fn RouteParser(comptime Context: type) type {
                             // FIXME: Ideally we don't need this
                             const arena = try inj.require(mem.ScopedAllocator);
                             const alloc = arena.value;
+                            const template_alloc = try (try inj.require(mem.TaggedAllocator)).allocatorFor("template");
                             return handlePublish(
                                 ReturnType,
                                 result,
                                 alloc,
-                                try Base.exchange.get(inj),
-                                try Base.routing_key.get(inj),
+                                try Base.exchange.get(inj, template_alloc),
+                                try Base.routing_key.get(inj, template_alloc),
                                 pubexpr.norecord,
                                 pubexpr.event.raw,
                             );
@@ -1601,17 +1607,17 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
-                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ std.mem.Allocator, Context } else .{};
+                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
                             return std.fmt.allocPrint(
                                 allocator,
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
-                                    try Base.exchange.get(inj),
-                                    try Base.routing_key.get(inj),
+                                    try Base.exchange.get(inj, allocator),
+                                    try Base.routing_key.get(inj, allocator),
                                 },
                             );
                         }
@@ -1697,14 +1703,14 @@ pub fn RouteParser(comptime Context: type) type {
                         pub const Dependencies = __Dependencies;
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
                             return std.fmt.allocPrint(
                                 allocator,
                                 "ampq: {t} depends on {s},{s}",
                                 .{
                                     Base.method,
-                                    try Base.exchange.get(inj),
-                                    try Base.routing_key.get(inj),
+                                    try Base.exchange.get(inj, allocator),
+                                    try Base.routing_key.get(inj, allocator),
                                 },
                             );
                         }
@@ -1807,17 +1813,17 @@ pub fn RouteParser(comptime Context: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
                         pub const Invariant = klib.meta.Result(f);
-                        pub const Dependencies = __Dependencies ++ .{cache.Cache(Provided(CallContext))} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ std.mem.Allocator, Context } else .{};
+                        pub const Dependencies = __Dependencies ++ .{cache.Cache(Provided(CallContext))} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
                             return std.fmt.allocPrint(
                                 allocator,
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
-                                    try Base.exchange.get(inj),
-                                    try Base.routing_key.get(inj),
+                                    try Base.exchange.get(inj, allocator),
+                                    try Base.routing_key.get(inj, allocator),
                                 },
                             );
                         }
@@ -1866,6 +1872,8 @@ pub fn RouteParser(comptime Context: type) type {
                                 try palloc.recycle(old.allocator)
                             else |_|
                                 try palloc.suballocator();
+                            if (core.event.currentOperation(inj)) |operation|
+                                try palloc.identify(tiny_allocator, operation);
 
                             const copy = try std.zon.parse.fromSlice(
                                 CallContext,
@@ -1943,17 +1951,17 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
-                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ std.mem.Allocator, Context } else .{};
+                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
                             return std.fmt.allocPrint(
                                 allocator,
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
-                                    try Base.exchange.get(inj),
-                                    try Base.routing_key.get(inj),
+                                    try Base.exchange.get(inj, allocator),
+                                    try Base.routing_key.get(inj, allocator),
                                 },
                             );
                         }
@@ -1996,11 +2004,12 @@ pub fn RouteParser(comptime Context: type) type {
                             // FIXME: Ideally we don't need this
                             const arena = try inj.require(mem.ScopedAllocator);
                             const alloc = arena.value;
+                            const template_alloc = try (try inj.require(mem.TaggedAllocator)).allocatorFor("template");
                             return handlePublish(
                                 ReturnType,
                                 result,
                                 alloc,
-                                try Base.exchange.get(inj),
+                                try Base.exchange.get(inj, template_alloc),
                                 "__placeholder__",
                                 false,
                                 consexpr.event.raw,
