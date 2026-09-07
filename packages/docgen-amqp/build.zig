@@ -17,6 +17,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
     const asyncapi_version = b.option([]const u8, "asyncapi_version", "Target AsyncAPI version to emit.") orelse "3.0.0";
@@ -39,9 +40,9 @@ pub fn build(b: *std.Build) !void {
     kw_docgen_amqp.addImport("kw-docindex", kw_docindex);
 
     // The shared JSON-Schema kernel and the reusable AsyncAPI core.
-    const kw_docschema = kwDependency(b, "kw_docgen", "kw_docgen_vendored", "docgen", .{ .target = target, .optimize = optimize }).module("kw-docschema");
+    const kw_docschema = kwDependency(b, "kw_docgen", "kw_docgen_vendored", "docgen", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-docschema");
     kw_docgen_amqp.addImport("kw-docschema", kw_docschema);
-    const kw_asyncapi = kwDependency(b, "kw_asyncapi", "kw_asyncapi_vendored", "asyncapi", .{ .target = target, .optimize = optimize }).module("kw-asyncapi");
+    const kw_asyncapi = kwDependency(b, "kw_asyncapi", "kw_asyncapi_vendored", "asyncapi", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-asyncapi");
     kw_docgen_amqp.addImport("kw-asyncapi", kw_asyncapi);
 
     const tests = b.addTest(.{
