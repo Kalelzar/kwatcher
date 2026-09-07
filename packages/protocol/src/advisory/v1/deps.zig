@@ -42,7 +42,7 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
             comptime category: anytype,
             dephub: anytype,
             comptime Config: type,
-            allocator: std.mem.Allocator,
+            allocator: @import("kw-core").mem.TaggedAllocator,
         ) Return(
             category,
             Config,

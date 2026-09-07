@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const log = std.log.scoped(.client);
 const metrics = @import("kw-core").metrics;
 const dep = @import("kw-core").deps;
@@ -72,10 +73,11 @@ pub fn @"publish!:client-announce amq.direct/client.announce"(
 /// This overwrites the previously assigned id.
 pub fn @"consume:client-ack amq.direct/client.ack.{client.id}"(
     ack: schema.Client.Ack.V1,
-    allocator: std.mem.Allocator,
+    persistent: TaggedAllocator,
     reg: *ClientRegistry,
     client_info: base_schema.ClientInfo,
 ) !void {
+    const allocator = persistent.allocator();
     if (reg.assigned_id) |existing| {
         allocator.free(existing);
     }

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const log = std.log.scoped(.secret);
 const dep = @import("kw-core").deps;
 
@@ -31,10 +32,11 @@ const SecretRegistry = @import("registry.zig");
 /// (stores upsert on kid), so re-broadcasts are harmless and expected.
 pub fn @"publish!:secret-register amq.topic/secret.registration"(
     client_info: base_schema.ClientInfo,
-    allocator: std.mem.Allocator,
+    persistent: TaggedAllocator,
     reg: *SecretRegistry,
     config: *Config,
 ) !base_schema.Message(schema.Secret.Register.V0) {
+    const allocator = persistent.allocator();
     _ = try reg.ensureKeys(allocator, config.key_path);
     reg.state = .announced;
 
@@ -70,12 +72,13 @@ pub fn @"publish!:secret-register amq.topic/secret.registration"(
 pub fn @"publish!:secret-get amq.topic/secret.request"(
     request: struct { []const u8 },
     client_info: base_schema.ClientInfo,
-    allocator: std.mem.Allocator,
+    persistent: TaggedAllocator,
     strings: *InternFmtCache,
     reg: *SecretRegistry,
     config: *Config,
     inj: *dep.DepCtx,
 ) !base_schema.Message(schema.Secret.Get.V0) {
+    const allocator = persistent.allocator();
     const secret_identifier = request[0];
     _ = try reg.ensureKeys(allocator, config.key_path);
 
@@ -114,11 +117,12 @@ pub fn @"publish!:secret-get amq.topic/secret.request"(
 /// so a bad envelope proves nothing beyond "not for us / not authentic".
 pub fn @"consume:secret-response amq.topic/secret.v0.{client.id}"(
     res: schema.Secret.Response.V0,
-    allocator: std.mem.Allocator,
+    persistent: TaggedAllocator,
     reg: *SecretRegistry,
     config: *Config,
     inj: *dep.DepCtx,
 ) !void {
+    const allocator = persistent.allocator();
     const keypair = try reg.ensureKeys(allocator, config.key_path);
 
     if (!std.mem.eql(u8, res.scheme, crypto.scheme_v0)) {

@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const Drivers = @import("kw-core").driver.Drivers;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 
 pub const client_registration = @import("client-registration/client_registration.zig");
 pub const secret = @import("secret/v0/secret.zig");
@@ -61,7 +62,7 @@ pub fn deps(
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             const protocol = @field(Self, @tagName(protocols[0]));
