@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
 const httpz = @import("httpz");
 
@@ -93,7 +95,7 @@ pub fn DriverBuilder(
                 pub const CallContext = shared.UniteCallContext(Routes);
                 pub const Dependencies = shared.MergeDeps(
                     Routes,
-                    &.{ std.mem.Allocator, *ConfigType },
+                    &.{ *PersistentAllocator, *ConfigType },
                 );
 
                 //pub const Provides = ConstructProviders(ProviderRoutes);
@@ -137,6 +139,7 @@ pub fn DriverBuilder(
                         //TODO: This should be replaced with a custom event loop as httpz does not support
                         // our use case very well and requires some ugly cludges.
                         server: ?*httpz.Server(*Handler) = null,
+                        server_allocator: ?std.mem.Allocator = null,
 
                         const Handler = struct {
                             self: *Self,
@@ -159,9 +162,10 @@ pub fn DriverBuilder(
                         }
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+                            _ = allocator;
                             if (self.server) |s| {
                                 s.deinit();
-                                allocator.destroy(s);
+                                self.server_allocator.?.destroy(s);
                             }
                         }
 
@@ -180,15 +184,15 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: TaggedAllocator,
                         ) anyerror!void {
                             if (!listen or jobs == 0) return;
 
                             pool.spawnWg(wg, watch_inner, .{ self, deps, allocator });
                         }
 
-                        pub fn watch_inner(self: *@This(), deps: anytype, allocator: std.mem.Allocator) void {
-                            var sc = dep.scope(deps, key, allocator) catch |e| {
+                        pub fn watch_inner(self: *@This(), deps: anytype, allocator: TaggedAllocator) void {
+                            var sc = dep.scope(deps, key, allocator.allocator()) catch |e| {
                                 std.log.err(
                                     "[{s}] Failed to build dependency scope: {t}; http driver not started.",
                                     .{ @tagName(key), e },
@@ -197,7 +201,10 @@ pub fn DriverBuilder(
                             };
                             defer sc.deinit();
                             const inj: *dep.DepCtx = &sc.ctx;
-                            const alloc = inj.require(std.mem.Allocator) catch unreachable;
+                            const alloc = allocator.allocatorFor("httpz") catch |e| {
+                                std.log.err("[{s}] Failed to acquire the server allocator: {t}; http driver not started.", .{ @tagName(key), e });
+                                return;
+                            };
                             const conf = inj.require(*Config) catch unreachable;
 
                             const address = std.net.Address.parseIp(conf.host, conf.port) catch {
@@ -216,6 +223,7 @@ pub fn DriverBuilder(
                             ) catch null;
                             if (_server == null) @panic("Could not start server.");
                             self.server = alloc.create(httpz.Server(*Handler)) catch @panic("panic");
+                            self.server_allocator = alloc;
                             self.server.?.* = _server.?;
 
                             self.server.?.listen() catch unreachable;
@@ -379,7 +387,7 @@ pub fn DriverBuilder(
                                 switch (route) {
                                     inline else => |e| {
                                         const R = comptime Routes[@intFromEnum(e)];
-                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(key), R.id)).correlation_id;
+                                        evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
@@ -817,14 +825,14 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub const Dependencies = __Dependencies ++ .{
                             core.mem.ScopedAllocator,
-                            std.mem.Allocator,
+                            TaggedAllocator,
                         } ++ if (hasRouteParameters(route.path)) .{
                             //FIXME: This should not be a pointer
                             *Context,
                         } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = (try inj.require(TaggedAllocator)).allocator();
                             return std.fmt.allocPrint(
                                 allocator,
                                 "http: {t} {s}",
