@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const builtin = @import("builtin");
 const klib = @import("klib");
 
@@ -157,7 +159,7 @@ pub fn DriverBuilder(
                 pub const Routes = _Routes;
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
                 pub const CallContext = shared.UniteCallContext(Routes);
-                pub const Dependencies = shared.MergeDeps(Routes, &.{std.mem.Allocator});
+                pub const Dependencies = shared.MergeDeps(Routes, &.{*PersistentAllocator});
                 pub const map = shared.RouteMap(Routes);
 
                 const SignalData = struct {
@@ -214,10 +216,10 @@ pub fn DriverBuilder(
                                     const origin = props.correlation_id;
                                     inline for (R, 0..) |Route, ri| {
                                         props.correlation_id = origin;
-                                        _ = try server.event.stampRoute(inj, client_name, @tagName(key), Route.id);
+                                        _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), Route.id);
                                         try Route.call(inj, data.signal_info);
                                         if (comptime ri != R.len - 1) {
-                                            const allocator = try inj.require(std.mem.Allocator);
+                                            const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("signal");
                                             const shim = try inj.require(server.scheduler.InternalSchedulerShim);
                                             const heap = try allocator.create(E);
                                             heap.* = ev;
@@ -253,7 +255,7 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = deps;
                             _ = allocator;
@@ -527,7 +529,7 @@ pub fn RouteParser() type {
                             pub const Dependencies = __Dependencies;
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = (try inj.require(TaggedAllocator)).allocator();
                                 return std.fmt.allocPrint(allocator, "signal: {s}", .{fnname});
                             }
 
