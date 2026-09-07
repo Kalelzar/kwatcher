@@ -38,6 +38,8 @@
 //! `comptime` block at the bottom of this file).
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
 
 const log = std.log.scoped(.sqlite);
@@ -212,7 +214,7 @@ pub fn DriverBuilder(
                 pub const Routes = RealRoutes(_Routes);
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
                 pub const CallContext = shared.UniteCallContext(Routes);
-                pub const Dependencies = shared.MergeDeps(Routes, &.{std.mem.Allocator});
+                pub const Dependencies = shared.MergeDeps(Routes, &.{*PersistentAllocator});
                 pub const map = shared.RouteMap(Routes);
 
                 pub const EventType = enum(u12) {
@@ -329,13 +331,13 @@ pub fn DriverBuilder(
                                 // The stamp lands before the route runs, so a
                                 // failing route still gets its record — same
                                 // as the queued path.
-                                _ = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
+                                _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                 const result = R.call(inj, .{ .db = &self.parent.db, .ctx = args });
                                 const ev = try self.callLater(
                                     @unionInit(CallContext, @tagName(tag), args),
                                     .{ .inj = inj },
                                 );
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate");
                                 const heap = try allocator.create(E);
                                 heap.* = ev;
                                 const shim = try inj.require(server.scheduler.InternalSchedulerShim);
@@ -350,7 +352,7 @@ pub fn DriverBuilder(
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@intFromEnum(tag)];
                                     if (comptime stamp) {
-                                        _ = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
+                                        _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                     }
                                     // Queued events have no receiver: discard.
                                     _ = try R.call(inj, .{ .db = db, .ctx = rctx });
@@ -358,7 +360,8 @@ pub fn DriverBuilder(
                             }
                         }
 
-                        pub fn init(conf: *ConfigType, allocator: std.mem.Allocator) !@This() {
+                        pub fn init(conf: *ConfigType, tagged: TaggedAllocator) !@This() {
+                            const allocator = tagged.allocator();
                             const path_z = try allocator.dupeZ(u8, conf.path);
                             defer allocator.free(path_z);
                             var db = try Db.open(path_z);
@@ -407,7 +410,7 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = self;
                             _ = wg;
@@ -591,7 +594,7 @@ pub fn RouteParser() type {
                             pub const Result = klib.meta.Result(f);
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = (try inj.require(TaggedAllocator)).allocator();
                                 return std.fmt.allocPrint(allocator, "sqlite: {s}", .{fnname});
                             }
 
@@ -885,7 +888,7 @@ pub fn defaultFor(comptime drv: server.DriverRegistry) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
             comptime DriverConfig: type,
         ) Return(category, DriverConfig, @TypeOf(dephub)) {
             _ = allocator;
@@ -1037,7 +1040,7 @@ test "MigrationSource carrier is partitioned out and publishes decls" {
 
 test "init with a MigrationSource runs the runner instead of auto-migrate" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestMigHandler.init(&conf, std.testing.allocator);
+    var h = try TestMigHandler.init(&conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     // The candidate (full create) was applied and recorded.
@@ -1056,12 +1059,17 @@ test "From partitions tables from routes" {
 
 const InternalTestHandler = TestRegistry.Handlers(TestET, TestEV)[0];
 
+var test_persistent = server.mem.PersistentAllocator.init(std.heap.page_allocator);
+fn testTagged() TaggedAllocator {
+    return test_persistent.suballocator("test") catch unreachable;
+}
+
 /// Minimal injector context for the immediate paths: props (stamping),
 /// allocator + internal scheduler shim (the `.record` relay), and UserInfo
 /// so stampOp's user probe doesn't log a missing-dependency error.
 const ImmediateTestCtx = struct {
     props: EventProperties = .{},
-    alloc: std.mem.Allocator = std.testing.allocator,
+    persistent: server.mem.PersistentAllocator = .init(std.testing.allocator),
     user: server.schema.UserInfo = .{
         .hostname = "test",
         .username = "test",
@@ -1069,11 +1077,15 @@ const ImmediateTestCtx = struct {
         .allocator = std.testing.allocator,
     },
     shim: server.scheduler.InternalSchedulerShim,
+
+    pub fn routeAllocator(self: *@This()) !TaggedAllocator {
+        return self.persistent.suballocator("test:route");
+    }
 };
 
 test "init migrates the collected tables and callImmediate hits the db" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, std.testing.allocator);
+    var h = try TestHandler.init(&conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1087,7 +1099,9 @@ test "init migrates the collected tables and callImmediate hits the db" {
     internal.bind(&iq);
     var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
     var ctx = ImmediateTestCtx{ .shim = bridge.toShim() };
-    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, arena).static(.all, &ctx);
+    defer ctx.persistent.deinit();
+    var hub_owner = server.mem.PersistentAllocator.init(arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
     var inj = try hub.compile(.sqlite, .scoped, arena);
     try hub.prepare(&inj, .sqlite, .scoped, arena);
     try hub.actualize(.sqlite, .scoped, &inj);
@@ -1128,7 +1142,7 @@ test "init migrates the collected tables and callImmediate hits the db" {
 
 test "callLater builds the event without queueing" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, std.testing.allocator);
+    var h = try TestHandler.init(&conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     const ev = try h.scheduler().callLater(.{ .insert = .{1} }, .{});
@@ -1139,7 +1153,7 @@ test "callLater builds the event without queueing" {
 
 test "rawQuery renders SELECT rows, DML affected count, and errors" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, std.testing.allocator);
+    var h = try TestHandler.init(&conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1176,7 +1190,7 @@ test "rawQuery renders SELECT rows, DML affected count, and errors" {
 
 test "DbShim runs named routes with string args and arbitrary SQL" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, std.testing.allocator);
+    var h = try TestHandler.init(&conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1192,7 +1206,9 @@ test "DbShim runs named routes with string args and arbitrary SQL" {
     internal.bind(&iq);
     var ibridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
     var ctx = ImmediateTestCtx{ .shim = ibridge.toShim() };
-    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, arena).static(.all, &ctx);
+    defer ctx.persistent.deinit();
+    var hub_owner = server.mem.PersistentAllocator.init(arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
     var inj = try hub.compile(.sqlite, .scoped, arena);
     try hub.prepare(&inj, .sqlite, .scoped, arena);
     try hub.actualize(.sqlite, .scoped, &inj);
@@ -1272,7 +1288,7 @@ test "routes expose meta.raw across renames" {
 
 test "call pushes onto the bound queue" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, std.testing.allocator);
+    var h = try TestHandler.init(&conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;

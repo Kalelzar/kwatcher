@@ -21,6 +21,7 @@ const std = @import("std");
 pub const build_migrations = @import("build_migrations.zig");
 
 pub fn build(b: *std.Build) !void {
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
@@ -90,7 +91,7 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
     // The ORM brings its own zqlite bindings and the vendored sqlite3 static
     // lib attached at module level, so no linkLibrary is needed here.
