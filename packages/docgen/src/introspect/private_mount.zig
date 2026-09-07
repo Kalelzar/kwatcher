@@ -99,7 +99,7 @@ pub fn MountWith(comptime docs: type, comptime backends: anytype, comptime opts:
             pub fn apply(
                 dephub: anytype,
                 comptime category: anytype,
-                allocator: std.mem.Allocator,
+                allocator: core.mem.TaggedAllocator,
                 comptime Config: type,
             ) Return(category, Config, @TypeOf(dephub)) {
                 if (comptime docs.isDocgen) return dephub;
@@ -122,7 +122,7 @@ pub fn MountWith(comptime docs: type, comptime backends: anytype, comptime opts:
             fn keyedMounts(
                 dephub: anytype,
                 comptime category: anytype,
-                allocator: std.mem.Allocator,
+                allocator: core.mem.TaggedAllocator,
                 comptime Config: type,
                 comptime i: usize,
             ) KeyedMounts(category, Config, @TypeOf(dephub), i) {

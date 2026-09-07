@@ -24,13 +24,15 @@ pub fn build(b: *std.Build) !void {
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_executable = b.option(bool, "exe", "Build an executable") orelse build_all;
-    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse true;
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const o = b.addOptions();
     o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "docgen");
     // Keeps this options module content-distinct from the kwatcher packages'
     // `build_config` (which is also just enable_metrics): zig caches options
     // by content, and two module names rooted at the same generated file in
@@ -186,8 +188,8 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
-    const kwatcher = kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .target = target, .optimize = optimize }).module("kwatcher");
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
+    const kwatcher = kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kwatcher");
     const kw_docindex = kwDependency(b, "kw_docindex", "kw_docindex_vendored", "docindex", .{ .target = target, .optimize = optimize }).module("kw-docindex");
 
     // Imports:
@@ -204,8 +206,8 @@ pub fn build(b: *std.Build) !void {
     // it and, at build time, override `kw-http-template` with their wired instance (whose zmpl
     // manifest covers the introspect template prefixes) and inject the generated `kw-gen--docs`
     // — neither is wired here, so the module compiles only inside a consumer's graph.
-    const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .target = target, .optimize = optimize }).module("kw-http");
-    const kw_http_template = kwDependency(b, "kw_http_template", "kw_http_template_vendored", "kw-http-template", .{ .target = target, .optimize = optimize }).module("kw-http-template");
+    const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
+    const kw_http_template = kwDependency(b, "kw_http_template", "kw_http_template_vendored", "kw-http-template", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http-template");
     const kw_introspect = b.addModule("kw-introspect", .{
         .root_source_file = b.path("src/introspect/root.zig"),
         .target = target,
@@ -213,7 +215,7 @@ pub fn build(b: *std.Build) !void {
     });
     kw_introspect.addImport("kw-core", kw_core);
     kw_introspect.addImport("kw-http", kw_http);
-    kw_introspect.addImport("kw-auth-oidc", kwDependency(b, "kw_auth_oidc", "kw_auth_oidc_vendored", "auth-oidc", .{ .target = target, .optimize = optimize }).module("kw-auth-oidc"));
+    kw_introspect.addImport("kw-auth-oidc", kwDependency(b, "kw_auth_oidc", "kw_auth_oidc_vendored", "auth-oidc", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-auth-oidc"));
     kw_introspect.addImport("kw-http-template", kw_http_template);
     // The hardcoded private mount (private_mount.zig) wires its config deps via kwatcher.default.
     // The `kwatcher` module dep is already declared (build.zig.zon) and bound above; this is

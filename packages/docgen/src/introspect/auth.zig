@@ -31,6 +31,7 @@
 //! `kw:auth:token:<scheme>` for the Try-it forms.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const core = @import("kw-core");
 const http = @import("kw-http");
 const security = @import("security.zig");
@@ -97,8 +98,9 @@ pub fn Shell(comptime Docs: type) type {
                 },
             },
             depctx: *core.deps.DepCtx,
-            persistent: std.mem.Allocator,
+            tagged: core.mem.TaggedAllocator,
         ) !http.data.Html(CallbackResult, &.{200}) {
+            const persistent = tagged.allocator();
             // The pooled request allocator is a 4KiB bump block: HTTP fetches
             // run off the persistent allocator (freed before returning) and
             // anything the response keeps lands in httpz's response arena.
@@ -214,8 +216,9 @@ pub fn Login(comptime Docs: type) type {
                 captures: struct { scheme: []const u8 },
             },
             depctx: *core.deps.DepCtx,
-            persistent: std.mem.Allocator,
+            tagged: core.mem.TaggedAllocator,
         ) !http.data.InternalFile("text/html") {
+            const persistent = tagged.allocator();
             // See the callback route for why the scoped allocator is avoided.
             const a = body.response.arena;
 

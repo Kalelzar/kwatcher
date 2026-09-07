@@ -32,6 +32,7 @@ pub const Backend = struct {
 };
 
 pub const Options = struct {
+    metrics: bool = false,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     /// Module that consumes the emitted docs; receives the `kw-gen--docs` anon import.
@@ -77,6 +78,7 @@ pub fn wire(b: *std.Build, opts: Options) Result {
     const kw_docgen_dep = b.dependency(opts.docgen_dep_name, .{
         .target = opts.target,
         .optimize = opts.optimize,
+        .metrics = opts.metrics,
         .all = true,
     });
 

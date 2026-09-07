@@ -31,6 +31,7 @@
 //! schemes and feed the Auth tab.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const core = @import("kw-core");
 const http = @import("kw-http");
 const auth = @import("auth.zig");
@@ -102,8 +103,9 @@ pub fn Pages(comptime Docs: type) type {
                 },
             },
             depctx: *core.deps.DepCtx,
-            persistent: std.mem.Allocator,
+            tagged: core.mem.TaggedAllocator,
         ) !http.data.Html(CallbackResult, &.{200}) {
+            const persistent = tagged.allocator();
             // Same memory discipline as the Auth tab callback: the pooled
             // request allocator is a 4KiB bump block, so HTTP fetches run off
             // the persistent allocator and response strings land in httpz's
@@ -181,8 +183,9 @@ pub fn Start(comptime Docs: type) type {
                 response: *http.Response,
             },
             depctx: *core.deps.DepCtx,
-            persistent: std.mem.Allocator,
+            tagged: core.mem.TaggedAllocator,
         ) !http.data.InternalFile("text/html") {
+            const persistent = tagged.allocator();
             const a = body.response.arena;
 
             const ua = uiAuthOf(depctx) orelse return bad(body.response, "The UI auth scheme is not configured.");
