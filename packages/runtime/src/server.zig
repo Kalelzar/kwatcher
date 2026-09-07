@@ -24,7 +24,6 @@ const core = @import("kw-core");
 const Drivers = core.driver.Drivers;
 const Event = core.event.Event;
 const Props = core.event.Properties;
-const ExProps = core.event.ExtendedProperties;
 const dep = core.deps;
 
 const shared = core.shared;
@@ -33,13 +32,7 @@ const MCMPQueue = core.queue.StaticStrict;
 const kwev = @import("kw-kwev");
 const recorder = kwev.recorder;
 
-const ScopedAllocator = core.mem.ScopedAllocator;
-
 pub const Root = @This();
-
-const PropCtx = struct {
-    props: Props,
-};
 
 /// Configuration for the base server itself. Apps expose it in their config
 /// file and register it like any other config subtree:
@@ -83,14 +76,17 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         /// which outlives the server.
         kwev_base_dir: []const u8,
         consumers: u8,
-        allocator: std.mem.Allocator,
+        allocator: core.mem.TaggedAllocator,
+        /// The handle the hub statics were registered with (`<root>:di`).
+        di_allocator: core.mem.TaggedAllocator,
+        queue_allocator: std.mem.Allocator,
         queue: MCMPQueue(E),
         handlers: std.meta.Tuple(&Handlers) = undefined,
         schedulers: std.meta.Tuple(&SchCtx) = std.mem.zeroInit(std.meta.Tuple(&SchCtx), .{}),
         shim_ctx: ShimCtx = .{},
         deps: Deps,
 
-        pub fn init(alloc: std.mem.Allocator, context: _Deps, consumers: u8) !Self {
+        pub fn init(alloc: core.mem.TaggedAllocator, context: _Deps, consumers: u8) !Self {
             const run_stamp = std.time.milliTimestamp();
             const kwev_base_dir = resolveKwevBaseDir(context);
             try std.fs.cwd().makePath(kwev_base_dir);
@@ -114,16 +110,19 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             try std.fs.cwd().rename(part_name, name);
 
             const size = 1024;
+            const queue_allocator = try alloc.allocatorFor("queue");
             return .{
                 .should_run = true,
                 .run_stamp = run_stamp,
                 .kwev_base_dir = kwev_base_dir,
                 .allocator = alloc,
-                .queue = .init(try alloc.alignedAlloc(
+                .di_allocator = try alloc.suballocator("di"),
+                .queue_allocator = queue_allocator,
+                .queue = .init(try queue_allocator.alignedAlloc(
                     E,
                     std.mem.Alignment.@"16",
                     size,
-                ), try alloc.alloc(MCMPQueue(E).Occupancy, size)),
+                ), try queue_allocator.alloc(MCMPQueue(E).Occupancy, size)),
                 .deps = context.become(Deps),
                 .consumers = consumers,
             };
@@ -165,18 +164,18 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         }
 
         pub fn deinit(self: *Self) void {
-            self.allocator.free(self.queue.buffer);
-            self.allocator.free(self.queue.occupancy);
-            self.deps.deinit(self.allocator);
+            self.queue_allocator.free(self.queue.buffer);
+            self.queue_allocator.free(self.queue.occupancy);
+            self.deps.deinit(self.di_allocator);
             inline for (Handlers, 0..) |_, i| {
-                self.handlers[i].deinit(self.allocator);
+                self.handlers[i].deinit(self.allocator.allocator());
             }
             // TODO: deinit schedulers
         }
 
         fn bind(self: *Self) !void {
             var od = self.deps.become(_Deps);
-            self.handlers = try D.initAll(self.allocator, &od, EventType, EventValues);
+            self.handlers = try D.initAll(self.allocator.allocator(), &od, EventType, EventValues);
             inline for (Handlers, 0..) |_, i| {
                 var h = &self.handlers[i];
                 h.bind(&self.queue);
@@ -187,8 +186,9 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         }
 
         fn watch(self: *Self) !void {
-            const pool = try self.allocator.create(std.Thread.Pool);
-            defer self.allocator.destroy(pool);
+            const allocator = try self.allocator.allocatorFor("watch");
+            const pool = try allocator.create(std.Thread.Pool);
+            defer allocator.destroy(pool);
             const jobs = comptime blk: {
                 var jobs: u8 = 0;
                 for (D.drivers) |Dvs| {
@@ -197,7 +197,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 break :blk jobs;
             };
 
-            try std.Thread.Pool.init(pool, .{ .allocator = self.allocator, .n_jobs = jobs });
+            try std.Thread.Pool.init(pool, .{ .allocator = allocator, .n_jobs = jobs });
             defer pool.deinit();
             var wg = std.Thread.WaitGroup{};
 
@@ -206,7 +206,8 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                     "[{d}] Starting {s}.{s}...",
                     .{ i, @tagName(D.drivers[i].kind), @tagName(D.drivers[i].key) },
                 );
-                try self.handlers[i].watch(&wg, pool, &self.deps, self.allocator);
+                const tag = comptime @tagName(D.drivers[i].kind) ++ ":" ++ @tagName(D.drivers[i].key) ++ ":watch";
+                try self.handlers[i].watch(&wg, pool, &self.deps, try self.allocator.suballocator(tag));
             }
 
             pool.waitAndWork(&wg);
@@ -220,9 +221,10 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         }
 
         fn begin(self: *Self) !void {
-            const pool = try self.allocator.create(std.Thread.Pool);
-            defer self.allocator.destroy(pool);
-            try std.Thread.Pool.init(pool, .{ .allocator = self.allocator, .n_jobs = self.consumers });
+            const allocator = try self.allocator.allocatorFor("begin");
+            const pool = try allocator.create(std.Thread.Pool);
+            defer allocator.destroy(pool);
+            try std.Thread.Pool.init(pool, .{ .allocator = allocator, .n_jobs = self.consumers });
             defer pool.deinit();
             var wg = std.Thread.WaitGroup{};
 
@@ -373,37 +375,29 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                             const inj_ctx = &injmap[i];
                             self.deps.actualize(Driver.key, .scoped, inj_ctx) catch |e| break :fail e;
                             defer Deps.deactualize(inj_ctx, Driver.key, .scoped);
+                            inj_ctx.clearOperation();
 
                             // The correlation id is stamped by the driver at
                             // dispatch, once the handling route is known:
                             // unset -> new trace root, set -> hop. The stamp
-                            // mutates this PropCtx through the injector.
-                            var prop_ctx = PropCtx{ .props = maybe_next.properties };
-                            const o = inj_ctx.require(ScopedAllocator) catch |e| break :fail e;
-                            var v = dep.DependencyContainer(struct {}).newBlank(D, o.value).static(
-                                .all,
-                                &prop_ctx,
-                            );
-                            var cm = v.compile(Driver.key, .scoped, o.value) catch |e| break :fail e;
-                            v.prepare(&cm, Driver.key, .scoped, o.value) catch |e| break :fail e;
-                            v.actualize(Driver.key, .scoped, &cm) catch |e| break :fail e;
-                            cm.parent = inj_ctx;
-                            defer @TypeOf(v).deactualize(&cm, Driver.key, .scoped);
+                            // mutates the scoped properties through the injector.
+                            const props = inj_ctx.require(*Props) catch |e| break :fail e;
+                            props.* = maybe_next.properties;
 
                             @call(.auto, H.handle, .{
                                 handler,
                                 ev,
                                 maybe_next,
-                                &cm,
+                                inj_ctx,
                             }) catch |e| {
                                 // Record the properties as stamped at
                                 // dispatch even when the handler fails.
-                                maybe_next.properties = prop_ctx.props;
+                                maybe_next.properties = props.*;
                                 break :fail e;
                             };
 
                             // Record the properties as stamped at dispatch.
-                            maybe_next.properties = prop_ctx.props;
+                            maybe_next.properties = props.*;
                             try rec.append(maybe_next);
                         }
                     };
@@ -429,24 +423,16 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             const err: anyerror!void = fail: {
                 self.deps.actualize(Driver.key, .scoped, inj_ctx) catch |e| break :fail e;
                 defer Deps.deactualize(inj_ctx, Driver.key, .scoped);
+                inj_ctx.clearOperation();
 
-                var prop_ctx = PropCtx{ .props = ev.properties };
-                const o = inj_ctx.require(ScopedAllocator) catch |e| break :fail e;
-                var v = dep.DependencyContainer(struct {}).newBlank(D, o.value).static(
-                    .all,
-                    &prop_ctx,
-                );
-                var cm = v.compile(Driver.key, .scoped, o.value) catch |e| break :fail e;
-                v.prepare(&cm, Driver.key, .scoped, o.value) catch |e| break :fail e;
-                v.actualize(Driver.key, .scoped, &cm) catch |e| break :fail e;
-                cm.parent = inj_ctx;
-                defer @TypeOf(v).deactualize(&cm, Driver.key, .scoped);
+                const props = inj_ctx.require(*Props) catch |e| break :fail e;
+                props.* = ev.properties;
 
-                self.handlers[internal_idx].runEnd(ev.*, &cm) catch |e| {
-                    ev.properties = prop_ctx.props;
+                self.handlers[internal_idx].runEnd(ev.*, inj_ctx) catch |e| {
+                    ev.properties = props.*;
                     break :fail e;
                 };
-                ev.properties = prop_ctx.props;
+                ev.properties = props.*;
             };
             err catch |e| log.warn("END dispatch failed ({t}); shutting down regardless", .{e});
             rec.append(ev.*) catch |e| log.warn("Failed to record the shutdown event: {t}", .{e});
@@ -464,7 +450,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             });
 
             const thread = try std.Thread.spawn(
-                .{ .allocator = self.allocator },
+                .{ .allocator = try self.allocator.allocatorFor("start") },
                 watch,
                 .{self},
             );

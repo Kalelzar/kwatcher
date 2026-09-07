@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 pub const std = @import("std");
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 pub const klib = @import("klib");
 pub const dep = @import("kw-core").deps;
 const EventPropertiesEx = @import("kw-core").event.ExtendedProperties;
@@ -28,7 +29,7 @@ pub fn WithLatency(comptime routes: []const type) []type {
                     const Handler = HandlerFac(Base);
                     return struct {
                         pub const CallContext = Handler.CallContext;
-                        pub const Dependencies = Handler.Dependencies ++ .{std.mem.Allocator};
+                        pub const Dependencies = Handler.Dependencies ++ .{TaggedAllocator};
 
                         pub fn call(
                             inj: *dep.DepCtx,
@@ -36,7 +37,7 @@ pub fn WithLatency(comptime routes: []const type) []type {
                             evprop: EventPropertiesEx,
                         ) klib.meta.Return(Handler.call) {
                             const start = std.time.microTimestamp();
-                            const alloc = try inj.require(std.mem.Allocator);
+                            const alloc = try (try inj.require(TaggedAllocator)).allocatorFor("middleware:latency");
                             const rname = try Handler.name(inj);
                             defer alloc.free(rname);
                             _ = start;

@@ -27,26 +27,24 @@ pub fn Static(comptime Config: type, comptime clinfo: schema.Client.V1) type {
         /// type can read it without reflecting over the factories.
         pub const client = clinfo;
 
-        persistent: std.mem.Allocator,
         pool: mem.PoolAllocator,
         user_info: ?schema.UserInfo = null,
         base_client_info: schema.Client.V1,
         config: Config,
 
-        pub fn init(persistent: std.mem.Allocator, conf: Config, fba: std.mem.Allocator) @This() {
+        pub fn init(conf: Config, fba: std.mem.Allocator) @This() {
             return .{
-                .persistent = persistent,
                 .config = conf,
                 .pool = .init(fba),
                 .base_client_info = clinfo,
             };
         }
 
-        pub fn userInfoFac(self: *@This(), persistent: std.mem.Allocator) !*schema.UserInfo {
+        pub fn userInfoFac(self: *@This(), persistent: *mem.PersistentAllocator) !*schema.UserInfo {
             if (self.user_info) |*u| {
                 return u;
             }
-            self.user_info = try .init(persistent, null);
+            self.user_info = try .init(try persistent.allocatorFor("kwatcher:static:default"), null);
             return &self.user_info.?;
         }
 
@@ -62,11 +60,23 @@ pub fn Static(comptime Config: type, comptime clinfo: schema.Client.V1) type {
 const Scoped = struct {
     scoped_alloc: mem.ScopedAllocator = undefined,
     pool_handle: ?*mem.PoolAllocator = null,
+    properties: core.event.Properties = .{},
 
     pub fn construct(self: *Scoped, pool: *mem.PoolAllocator) !void {
         // std.log.info("Constructing {x} from {x}.", .{ @intFromPtr(self), @intFromPtr(pool) });
         self.scoped_alloc = .{ .value = try pool.suballocator() };
         self.pool_handle = pool;
+    }
+
+    /// Route-owned persistent allocations: `<kind>:<key>:<route>`.
+    pub fn routeAllocator(inj: *dep.DepCtx, persistent: *mem.PersistentAllocator) !mem.TaggedAllocator {
+        if (!@import("build_config").enable_metrics) return persistent.suballocator("");
+        const operation = inj.operation orelse return error.RouteNotAttributed;
+        if (std.mem.eql(u8, operation.name, "runtime")) {
+            var buffer: [32]u8 = undefined;
+            return persistent.suballocator(try std.fmt.bufPrint(&buffer, "kwatcher:runtime:{x}", .{operation.id}));
+        }
+        return persistent.suballocator(operation.tag);
     }
 
     pub fn deconstruct(self: *Scoped) void {
@@ -79,24 +89,20 @@ const Scoped = struct {
 pub fn default(
     comptime category: anytype,
     dephub: anytype,
-    allocator: std.mem.Allocator,
+    allocator: mem.TaggedAllocator,
     conf: anytype,
     comptime clinfo: schema.Client.V1,
 ) @TypeOf(dephub)
     .Static(category, *Static(@TypeOf(conf), clinfo))
     .Scoped(category, Scoped) {
     const H = struct {
-        // The pool carves blocks sized off std.heap.page_size_max, which is a
-        // comptime worst-case bound (64 KiB on aarch64 vs 4 KiB on x86_64). A
-        // fixed buffer sized for one target can't satisfy even a single block on
-        // the other, so back the pool with an arena that grows on demand instead.
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         var fixme_move_elsewhere_cache: ?Static(@TypeOf(conf), clinfo) = null;
     };
 
+    _ = allocator;
     if (H.fixme_move_elsewhere_cache == null) {
         H.fixme_move_elsewhere_cache = .init(
-            allocator,
             conf,
             H.arena.allocator(),
         );
@@ -117,7 +123,7 @@ pub fn withDefault(
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             if (@TypeOf(conf) != *Config) {
@@ -179,7 +185,7 @@ pub fn clientInfo(comptime clinfo: schema.Client.V1) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
@@ -216,7 +222,7 @@ pub fn ResolvedKeyedConfig(comptime key: anytype, comptime Config: type, comptim
 pub fn defaultConfig(
     comptime category: anytype,
     dephub: anytype,
-    allocator: std.mem.Allocator,
+    allocator: mem.TaggedAllocator,
     comptime Config: type,
     comptime subpath: []const u8,
 ) @TypeOf(dephub)
@@ -234,7 +240,7 @@ pub fn defaultKeyedConfig(
     comptime key: anytype,
     comptime category: anytype,
     dephub: anytype,
-    allocator: std.mem.Allocator,
+    allocator: mem.TaggedAllocator,
     comptime Config: type,
     comptime subpath: []const u8,
 ) @TypeOf(dephub)
@@ -253,7 +259,7 @@ pub fn config(comptime OurConfig: type, comptime config_path: []const u8) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             if (comptime Resolver(Config).resolveType(config_path) != OurConfig) {
@@ -279,7 +285,7 @@ pub fn configKeyed(comptime key: anytype, comptime OurConfig: type, comptime con
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             if (comptime Resolver(Config).resolveType(config_path) != OurConfig) {
@@ -299,4 +305,71 @@ pub fn configKeyed(comptime key: anytype, comptime OurConfig: type, comptime con
             return DH.Static(category, *ResolvedKeyedConfig(key, Config, config_path));
         }
     };
+}
+
+test "failed scoped work returns its lease and records usage" {
+    var pool = mem.PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const Work = struct {
+        fn run(p: *mem.PoolAllocator) !void {
+            var scoped: Scoped = .{};
+            try scoped.construct(p);
+            defer scoped.deconstruct();
+            try p.identify(scoped.scoped_alloc.value, .{ .id = 71, .name = "failed-route" });
+            _ = try scoped.scoped_alloc.value.alloc(u8, 17);
+            return error.RouteFailed;
+        }
+    };
+    try std.testing.expectError(error.RouteFailed, Work.run(&pool));
+    try std.testing.expectEqual(0, pool.used.items.len);
+    if (@import("build_config").enable_metrics) {
+        const usage = pool.metrics.routes.get(71).?;
+        try std.testing.expectEqual(17, usage.total_bytes);
+        try std.testing.expectEqual(1, usage.count);
+    }
+}
+
+test "default DI exposes the persistent owner and route-tagged handles" {
+    var persistent = mem.PersistentAllocator.init(std.testing.allocator);
+    defer persistent.deinit();
+    const allocator = try persistent.allocatorFor("test:di");
+    const tagged_di = try persistent.suballocator("test:di");
+    var providers = struct { persistent: *mem.PersistentAllocator }{ .persistent = &persistent };
+    const client = schema.Client.V1{ .name = "persistent-di", .version = "test" };
+    const registry = core.driver.Drivers.new().client(client);
+    var hub = default(
+        .internal,
+        dep.DependencyContainer(struct {}).newBlank(registry, tagged_di).static(.all, &providers),
+        tagged_di,
+        .{},
+        client,
+    );
+    defer hub.deinit(tagged_di);
+    var ctx = try hub.compile(.internal, .scoped, allocator);
+    try hub.prepare(&ctx, .internal, .scoped, allocator);
+    defer @TypeOf(hub).reset(&ctx, .internal, .scoped, allocator);
+    try hub.actualize(.internal, .scoped, &ctx);
+    defer @TypeOf(hub).deactualize(&ctx, .internal, .scoped);
+    try std.testing.expectEqual(&persistent, try ctx.require(*mem.PersistentAllocator));
+    const tagged = try (try ctx.require(*mem.PersistentAllocator)).suballocator("test:consumer");
+    tagged.free(try tagged.alloc(u8, 24));
+    try std.testing.expect(ctx.contains(mem.TaggedAllocator));
+    if (@import("build_config").enable_metrics) {
+        try std.testing.expectError(error.RouteNotAttributed, ctx.require(mem.TaggedAllocator));
+    }
+    _ = try core.event.stampRoute(&ctx, "test", "http", "http", "a");
+    const a = try ctx.require(mem.TaggedAllocator);
+    const a_child = try a.suballocator("consumer");
+    const external = try persistent.allocatorFor("http:http:a:consumer");
+    try std.testing.expectEqual(external.ptr, a_child.allocator().ptr);
+    _ = try core.event.stampRoute(&ctx, "test", "http", "http", "b");
+    const b = try ctx.require(mem.TaggedAllocator);
+    try std.testing.expectEqual((try persistent.allocatorFor("http:http:b")).ptr, b.allocator().ptr);
+    // Existing handles retain their identity after the context switches routes.
+    try std.testing.expectEqual(external.ptr, (try a.allocatorFor("consumer")).ptr);
+    external.free(try a_child.alloc(u8, 9));
+    ctx.clearOperation();
+    _ = try core.event.stampOp(&ctx, 0x1234);
+    const dynamic = try ctx.require(mem.TaggedAllocator);
+    try std.testing.expectEqual((try persistent.allocatorFor("kwatcher:runtime:1234")).ptr, dynamic.allocator().ptr);
 }
