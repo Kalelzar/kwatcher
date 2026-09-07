@@ -20,6 +20,7 @@
 //! contract.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const core = @import("kw-core");
 const dep = core.deps;
@@ -609,7 +610,7 @@ pub fn SimpleRoute(
                     &.{core.mem.ScopedAllocator};
 
                 pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                    const allocator = try inj.require(std.mem.Allocator);
+                    const allocator = (try inj.require(core.mem.TaggedAllocator)).allocator();
                     return std.fmt.allocPrint(allocator, "http_client: {s}", .{parsed.id});
                 }
 
@@ -819,7 +820,7 @@ pub fn OperationRoute(
                 pub const Dependencies = deps;
 
                 pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                    const allocator = try inj.require(std.mem.Allocator);
+                    const allocator = (try inj.require(core.mem.TaggedAllocator)).allocator();
                     return std.fmt.allocPrint(allocator, "http_client: {s}", .{parsed.id});
                 }
 

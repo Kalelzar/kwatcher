@@ -32,6 +32,8 @@
 //! `comptime` block at the bottom of this file).
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
 
 const log = std.log.scoped(.http_client);
@@ -178,7 +180,7 @@ pub fn DriverBuilder(
                 pub const Routes = _Routes;
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
                 pub const CallContext = shared.UniteCallContext(Routes);
-                pub const Dependencies = shared.MergeDeps(Routes, &.{ std.mem.Allocator, *ConfigType });
+                pub const Dependencies = shared.MergeDeps(Routes, &.{ *PersistentAllocator, *ConfigType });
                 pub const map = shared.RouteMap(Routes);
 
                 const ProvideSchemas: []const type = blk: {
@@ -392,6 +394,9 @@ pub fn DriverBuilder(
                                 extra: struct { inj: *dep.DepCtx },
                             ) anyerror!Routes[@intFromEnum(tag)].Result {
                                 const R = Routes[@intFromEnum(tag)];
+                                const previous_operation = extra.inj.operation;
+                                defer extra.inj.operation = previous_operation;
+                                server.event.attributeOperation(extra.inj, comptime server.mem.PoolAllocator.Operation.route(client_name, @tagName(Root.kind), @tagName(key), R.id));
                                 const props = extra.inj.require(EventProperties) catch EventProperties{};
                                 const hopped = if (props.correlation_id.isUnset())
                                     CorrelationID.unset
@@ -437,7 +442,11 @@ pub fn DriverBuilder(
                                     .event_type = @field(ET, @tagName(key) ++ "_call"),
                                 };
                                 ev.properties.correlation_id = hopped;
-                                const allocator = inj.require(std.mem.Allocator) catch |e| {
+                                const route_alloc = inj.require(TaggedAllocator) catch |e| {
+                                    log.warn("invoke: no allocator for the hop record; dropped: {t}", .{e});
+                                    return;
+                                };
+                                const allocator = route_alloc.allocatorFor("invoke") catch |e| {
                                     log.warn("invoke: no allocator for the hop record; dropped: {t}", .{e});
                                     return;
                                 };
@@ -455,7 +464,8 @@ pub fn DriverBuilder(
                             }
                         };
 
-                        pub fn init(conf: *ConfigType, allocator: std.mem.Allocator, tp: Transport) !@This() {
+                        pub fn init(conf: *ConfigType, tagged: TaggedAllocator, tp: Transport) !@This() {
+                            const allocator = tagged.allocator();
                             const n = conf.queue_size;
                             const buf = try allocator.alloc(Pending, n);
                             errdefer allocator.free(buf);
@@ -492,10 +502,10 @@ pub fn DriverBuilder(
                             wg: *std.Thread.WaitGroup,
                             pool: *std.Thread.Pool,
                             deps: anytype,
-                            allocator: std.mem.Allocator,
+                            allocator: TaggedAllocator,
                         ) anyerror!void {
                             for (0..jobs) |_| {
-                                pool.spawnWg(wg, watchInner, .{ self, deps, allocator });
+                                pool.spawnWg(wg, watchInner, .{ self, deps, allocator.allocator() });
                             }
                         }
 
@@ -521,27 +531,27 @@ pub fn DriverBuilder(
                         /// threads).
                         pub fn dispatchPooled(self: *@This(), pending: Pending, inj: *dep.DepCtx) void {
                             if (comptime Routes.len == 0) return;
-                            // The pool scope is compiled from the hub and has
-                            // no event to take Properties from; overlay the
-                            // originating event's stamped properties so
-                            // response handlers can require them — and so
-                            // follow-up work they schedule continues the
-                            // trace instead of dying on DependencyNotFound.
-                            var pscope: server.event.PropertiesScope = undefined;
-                            // The overlay's FBA holds two fixed cache
-                            // entries; it cannot actually run out.
-                            pscope.initPinned(inj, pending.properties) catch unreachable;
+                            // The pool scope has no event of its own; carry
+                            // the originating event's stamped properties so
+                            // follow-up work continues the trace.
+                            inj.clearOperation();
+                            const props = inj.require(*server.event.Properties) catch |e| {
+                                log.err("[{s}] pool scope lacks event properties: {t}; egress response dropped", .{ @tagName(key), e });
+                                return;
+                            };
+                            props.* = pending.properties;
                             switch (pending.data) {
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@intFromEnum(tag)];
-                                    _ = R.call(&pscope.ctx, .{
+                                    server.event.attributeOperation(inj, comptime server.mem.PoolAllocator.Operation.route(client_name, @tagName(Root.kind), @tagName(key), R.id));
+                                    _ = R.call(inj, .{
                                         .transport = self.transport,
                                         .conf = self.conf,
                                         .ctx = rctx,
                                         .correlation = pending.properties.correlation_id,
                                     }) catch |e| {
                                         if (error_handler.phaseOf(e)) |phase| {
-                                            EH.onError(R.id, phase, e, &pscope.ctx);
+                                            EH.onError(R.id, phase, e, inj);
                                         } else {
                                             log.debug("{s}: {t} (signalling, dropped)", .{ R.id, e });
                                         }
@@ -568,7 +578,7 @@ pub fn DriverBuilder(
                                             // scope, so the kwev record
                                             // carries the route hop; the pool
                                             // worker gets a copy.
-                                            const props = try server.event.stampRoute(inj, client_name, @tagName(key), R.id);
+                                            const props = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                             _ = self.req_queue.tryPush(.{
                                                 .data = ev.call.data,
                                                 .properties = props,
@@ -965,6 +975,10 @@ const TestHandler = TestRegistry.Handlers(TestET, TestEV)[1];
 const TestEvent = Event(TestET, TestEV);
 
 var test_conf = Config{ .base_uri = "http://upstream.test", .queue_size = 4 };
+var test_persistent = server.mem.PersistentAllocator.init(std.heap.page_allocator);
+fn testTagged() TaggedAllocator {
+    return test_persistent.suballocator("test") catch unreachable;
+}
 
 /// Minimal injector fixture: a blank hub over the test registry with one
 /// static context providing the scope arena, an allocator, the route
@@ -974,7 +988,7 @@ const TestInjector = struct {
 
     const Ctx = struct {
         scoped: server.mem.ScopedAllocator,
-        alloc: std.mem.Allocator,
+        persistent: server.mem.PersistentAllocator,
         props: EventProperties = .{},
         route_ctx: TestContext = .{ .client = .{ .id = "client-1" } },
         user: server.schema.UserInfo,
@@ -985,14 +999,18 @@ const TestInjector = struct {
         // The internal driver's record relay, faked so invoke's hop-record
         // relay lands somewhere observable (test_relayed).
         internal_shim: server.scheduler.InternalSchedulerShim = undefined,
+
+        pub fn routeAllocator(self: *Ctx) !TaggedAllocator {
+            return self.persistent.suballocator("test:route");
+        }
     };
 
     const Builder = TestRegistry.drivers[1];
 
     const Hub = @TypeOf(dep.DependencyContainer(HubConfig)
-        .newBlank(TestRegistry, std.testing.allocator)
+        .newBlank(TestRegistry, @as(TaggedAllocator, undefined))
         .static(.all, @as(*Ctx, undefined))
-        .with(.all, Builder.DependencyContext, std.testing.allocator));
+        .with(.all, Builder.DependencyContext, @as(TaggedAllocator, undefined)));
 
     ctx: Ctx,
     hub: Hub,
@@ -1001,15 +1019,15 @@ const TestInjector = struct {
     fn init(self: *TestInjector, arena: std.mem.Allocator) !void {
         self.ctx = .{
             .scoped = .{ .value = arena },
-            .alloc = arena,
+            .persistent = .init(arena),
             .user = .{ .hostname = "test", .username = "test", .id = "test", .allocator = arena },
             .pool = server.mem.PoolAllocator.init(arena),
             .internal_shim = FakeInternalShim.shim(),
         };
         self.hub = dep.DependencyContainer(HubConfig)
-            .newBlank(TestRegistry, arena)
+            .newBlank(TestRegistry, try self.ctx.persistent.suballocator("test"))
             .static(.all, &self.ctx)
-            .with(.all, Builder.DependencyContext, arena);
+            .with(.all, Builder.DependencyContext, try self.ctx.persistent.suballocator("test"));
         self.cm = try self.hub.compile(.http_client, .scoped, arena);
         try self.hub.prepare(&self.cm, .http_client, .scoped, arena);
         try self.hub.actualize(.http_client, .scoped, &self.cm);
@@ -1057,7 +1075,7 @@ fn resetObservations() void {
 
 test "request pushes onto the bound queue with the driver-prefixed event type" {
     var canned = CannedTransport{};
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
@@ -1074,7 +1092,7 @@ test "request pushes onto the bound queue with the driver-prefixed event type" {
 
 test "requestLater builds the event without queueing" {
     var canned = CannedTransport{};
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const ev = try h.scheduler().requestLater(.{ .getThing = .{
@@ -1092,9 +1110,10 @@ test "handle stamps and queues; dispatchPooled runs the matched handler" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
@@ -1112,7 +1131,17 @@ test "handle stamps and queues; dispatchPooled runs the matched handler" {
     // handle() stamped a fresh root (props were unset).
     try std.testing.expect(!pending.properties.correlation_id.isUnset());
 
+    // The response worker has its own newly leased scoped block.
+    ti.ctx.scoped.value = try ti.ctx.pool.suballocator();
     h.dispatchPooled(pending, &ti.cm);
+    try ti.ctx.pool.reset(ti.ctx.scoped.value);
+    if (@import("build_config").enable_metrics) {
+        const operation = comptime server.mem.PoolAllocator.Operation.route("test", "http_client", "http_client", "getThing");
+        const usage = ti.ctx.pool.metrics.routes.get(operation.id).?;
+        try std.testing.expectEqualStrings(operation.name, usage.name);
+        try std.testing.expectEqual(1, usage.count);
+        try std.testing.expect(usage.total_bytes > 0);
+    }
     try std.testing.expectEqual(@as(?bool, true), observed_ok);
     try std.testing.expectEqual(@as(usize, 0), test_eh_hits);
     // URL was built from base_uri + captures + the query defaults (only
@@ -1129,9 +1158,10 @@ test "runtime routing: unlisted 4xx falls to the class handler" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .teapot, .body = "{}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     h.dispatchPooled(.{ .data = .{ .getThing = .{
@@ -1147,9 +1177,10 @@ test "transport failure runs the failed handler and stays silent" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .fail_with = error.ConnectionRefused };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     h.dispatchPooled(.{ .data = .{ .getThing = .{
@@ -1166,10 +1197,11 @@ test "unrouted non-2xx goes to the ErrorHandler" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     // 5xx: getThing declares no server_error/error/any handler.
     var canned = CannedTransport{ .status = .internal_server_error, .body = "{}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     h.dispatchPooled(.{ .data = .{ .getThing = .{
@@ -1185,10 +1217,11 @@ test "full request queue reports queue_full and drops" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var tiny_conf = Config{ .base_uri = "http://upstream.test", .queue_size = 1 };
     var canned = CannedTransport{};
-    var h = try TestHandler.init(&tiny_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&tiny_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const ev_data = TestEV{ .http_client = .{ .call = .{ .data = .{ .index = .{} } } } };
@@ -1207,9 +1240,10 @@ test "invoke returns the typed result union per branch" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const res = try h.scheduler().invoke(.getThing, .{
@@ -1232,9 +1266,10 @@ test "invoke propagates transport failure after running failed" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .fail_with = error.ConnectionRefused };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     try std.testing.expectError(error.ConnectionRefused, h.scheduler().invoke(.getThing, .{
@@ -1249,9 +1284,10 @@ test "invoke on a simple route returns the decoded schema" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const index = try h.scheduler().invoke(.index, .{}, .{ .inj = &ti.cm });
@@ -1264,9 +1300,10 @@ test "PROVIDE stores the freshest value and Provided(T) injects it" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     // Never-fetched: the dependency cannot be actualized.
@@ -1288,6 +1325,17 @@ test "PROVIDE stores the freshest value and Provided(T) injects it" {
     _ = try h.scheduler().invoke(.users, .{}, .{ .inj = &ti.cm });
     const replaced = try ti.cm.require(provide.Provided(TestSchema));
     try std.testing.expect(!replaced.value.ok);
+    if (@import("build_config").enable_metrics) {
+        const operation = comptime server.mem.PoolAllocator.Operation.route("test", "http_client", "http_client", "users");
+        const usage = ti.ctx.pool.metrics.routes.get(operation.id).?;
+        try std.testing.expectEqualStrings(operation.name, usage.name);
+        try std.testing.expectEqual(1, usage.count); // First cached value ended at recycle.
+        try std.testing.expect(usage.total_bytes > 0);
+        // Synchronous dispatch restores the caller's current operation.
+        try std.testing.expect(ti.cm.operation == null);
+        try ti.ctx.pool.reset(replaced.allocator);
+        try std.testing.expectEqual(2, ti.ctx.pool.metrics.routes.get(operation.id).?.count);
+    }
 }
 
 test "middleware wraps intercept BOTH async dispatch and sync invoke" {
@@ -1297,9 +1345,10 @@ test "middleware wraps intercept BOTH async dispatch and sync invoke" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     // Async path crosses the wrap.
@@ -1327,9 +1376,10 @@ test "spread segments splice the resolved path literally" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     _ = try h.scheduler().invoke(.discovery, .{}, .{ .inj = &ti.cm });
@@ -1386,10 +1436,11 @@ test "invoke relays a redacted record backing its wire hop" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
     ti.ctx.props.correlation_id = CorrelationID.newRoot(1, 0xcafe);
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const res = try h.scheduler().invoke(.getThing, .{
@@ -1425,9 +1476,10 @@ test "invoke without a correlation id relays no record" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     _ = try h.scheduler().invoke(.getThing, .{
@@ -1442,9 +1494,10 @@ test "[param] segments resolve from the injected route context" {
     defer arena.deinit();
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, std.testing.allocator, canned.asTransport());
+    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     _ = try h.scheduler().invoke(.profile, .{}, .{ .inj = &ti.cm });

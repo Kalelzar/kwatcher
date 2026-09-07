@@ -74,6 +74,8 @@ pub fn store(
         try palloc.recycle(old.allocator)
     else |_|
         try palloc.suballocator();
+    if (core.event.currentOperation(inj)) |operation|
+        try palloc.identify(tiny_allocator, operation);
 
     const copy = try std.zon.parse.fromSlice(
         Schema,
@@ -98,6 +100,7 @@ fn EnsureProvider(comptime key: @Type(.enum_literal), comptime Schema: type) typ
                 .evict(.none)
                 .residency(.{ .unlimited = {} })
                 .expiration(.{ .unlimited = {} }),
+            "http_client:" ++ @tagName(key) ++ ":cache:" ++ @typeName(Schema),
         );
 
         /// Lets consumers inject `client.Provided(T)` directly instead of
@@ -112,7 +115,7 @@ fn EnsureProvider(comptime key: @Type(.enum_literal), comptime Schema: type) typ
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: core.mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
@@ -137,7 +140,7 @@ pub fn ProvideAll(comptime key: @Type(.enum_literal), comptime Schemas: []const 
         fn applyNext(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: core.mem.TaggedAllocator,
             comptime i: comptime_int,
         ) ReturnNext(category, @TypeOf(dephub), i) {
             if (comptime i >= Schemas.len) {
@@ -156,7 +159,7 @@ pub fn ProvideAll(comptime key: @Type(.enum_literal), comptime Schemas: []const 
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: core.mem.TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             return applyNext(dephub, category, allocator, 0);

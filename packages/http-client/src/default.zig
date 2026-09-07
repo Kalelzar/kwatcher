@@ -27,6 +27,8 @@
 //! segments.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 
 const dep = @import("kw-core").deps;
 const DriverRegistry = @import("kw-core").driver.Drivers;
@@ -38,7 +40,7 @@ const StdTransport = @import("std_transport.zig").StdTransport;
 const engine = @import("engine.zig");
 
 /// The static dependency context for one egress driver instance.
-pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8) type {
+pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8, comptime key_name: []const u8) type {
     const OurConfig = Resolver(Config).resolveType(subpath);
     if (OurConfig != config_mod.Config) {
         @compileError("Config mismatch: the '" ++ subpath ++
@@ -61,7 +63,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         /// keep-alive pooled, threadsafe — the request pool's workers and
         /// sync invoke all go through it.
         /// @lifetime static
-        pub fn transportFac(self: *@This(), allocator: std.mem.Allocator, config: *OurConfig) !transport_mod.Transport {
+        pub fn transportFac(self: *@This(), persistent_owner: *PersistentAllocator, config: *OurConfig) !transport_mod.Transport {
             if (self.std_transport) |*tp| {
                 @branchHint(.likely);
                 return tp.transport();
@@ -75,6 +77,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 return tp.transport();
             }
 
+            const allocator = try persistent_owner.allocatorFor("http_client:" ++ key_name ++ ":transport");
             self.std_transport = try StdTransport.init(allocator, config);
             return self.std_transport.?.transport();
         }
@@ -92,12 +95,12 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
         pub fn apply(
             dephub: anytype,
             comptime category: anytype,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
             comptime Config: type,
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
             const Us = drv.get(category);
-            const S = Static(Context, Config, Us.config_path);
+            const S = Static(Context, Config, Us.config_path, @tagName(category));
             const H = struct {
                 var s = S{};
             };
@@ -109,7 +112,7 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
         pub fn Return(comptime category: anytype, comptime Config: type, comptime DH: type) type {
             const Us = drv.get(category);
             return DH
-                .Static(category, *Static(Context, Config, Us.config_path))
+                .Static(category, *Static(Context, Config, Us.config_path, @tagName(category)))
                 .Scoped(category, engine.RequestArena);
         }
     };

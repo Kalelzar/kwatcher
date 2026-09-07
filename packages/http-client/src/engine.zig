@@ -35,6 +35,8 @@
 //! - `error.UnroutedSuccess` — a 2xx nothing matched (async: debug-logged).
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
+const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const core = @import("kw-core");
 const dep = core.deps;
 
@@ -93,8 +95,8 @@ pub const RequestArena = struct {
 fn bodyAllocator(inj: *dep.DepCtx, fallback: std.mem.Allocator) std.mem.Allocator {
     const ctx = inj.require(*RequestArena) catch return fallback;
     if (ctx.arena == null) {
-        const persistent = inj.require(std.mem.Allocator) catch return fallback;
-        ctx.arena = std.heap.ArenaAllocator.init(persistent);
+        const route_alloc = inj.require(TaggedAllocator) catch return fallback;
+        ctx.arena = std.heap.ArenaAllocator.init(route_alloc.allocator());
     }
     return ctx.arena.?.allocator();
 }
