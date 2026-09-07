@@ -20,13 +20,15 @@ pub fn build(b: *std.Build) !void {
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
-    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse true;
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const o = b.addOptions();
     o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "kwev");
 
     const kw_kwev = b.addModule("kw-kwev", .{
         .root_source_file = b.path("src/kwev.zig"),
@@ -38,7 +40,7 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
 
     // 3rd Party:
     // Always ReleaseFast: vendored C, never debugged from here, and Debug
@@ -67,7 +69,7 @@ pub fn build(b: *std.Build) !void {
     const kw_core_tool = if (tool_optimize == optimize)
         kw_core
     else
-        kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = tool_optimize }).module("kw-core");
+        kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = tool_optimize }).module("kw-core");
     const kw_kwev_tool = if (tool_optimize == optimize) kw_kwev else blk: {
         const m = b.createModule(.{
             .root_source_file = b.path("src/kwev.zig"),
