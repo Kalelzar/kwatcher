@@ -21,6 +21,7 @@ const std = @import("std");
 pub const build_templates = @import("build_templates.zig");
 
 pub fn build(b: *std.Build) !void {
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -41,8 +42,8 @@ pub fn build(b: *std.Build) !void {
     });
 
     // Dependencies:
-    const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .target = target, .optimize = optimize }).module("kw-http");
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
+    const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
 
     const zmpl = if (templates_paths) |paths|
         b.dependency("zmpl", .{ .target = target, .optimize = optimize, .zmpl_templates_paths = paths }).module("zmpl")

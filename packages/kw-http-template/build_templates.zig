@@ -26,6 +26,7 @@ pub const TemplateSource = struct {
 };
 
 pub const WireOptions = struct {
+    metrics: bool = false,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     sources: []const TemplateSource,
@@ -38,6 +39,7 @@ pub fn wire(b: *std.Build, opts: WireOptions) *std.Build.Module {
     return b.dependency("kw_http_template", .{
         .target = opts.target,
         .optimize = opts.optimize,
+        .metrics = opts.metrics,
         .zmpl_templates_paths = resolvePaths(b, opts.sources),
     }).module("kw-http-template");
 }
