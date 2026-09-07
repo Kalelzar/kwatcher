@@ -22,6 +22,7 @@ const ctx_mod = @import("ctx.zig");
 const reservered_declarations_map = @import("analyser.zig").reserved_declarations_map;
 const DepCtx = ctx_mod.DepCtx;
 const StaticBinder = ctx_mod.StaticBinder;
+const TaggedAllocator = @import("../mem/mem.zig").TaggedAllocator;
 
 pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: type) type {
     return struct {
@@ -245,7 +246,8 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             };
         }
 
-        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+        pub fn deinit(self: *@This(), tagged: TaggedAllocator) void {
+            const allocator = tagged.allocator();
             // Work here is Categories × ContextStack × Statics; the default
             // quota starts failing around a dozen registered statics.
             @setEvalBranchQuota(DM.Categories.len * (Statics.len + 1) * 500 + 10_000);
@@ -305,7 +307,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         fn next(
             self: @This(),
             comptime drivers: DriverRegistry,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
             comptime i: comptime_int,
         ) Extended(@This(), drivers, i) {
             if (i >= drivers.drivers.len) {
@@ -342,20 +344,20 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             }
         }
 
-        pub fn newBlank(comptime drivers: DriverRegistry, alloc: std.mem.Allocator) Drivers(drivers) {
+        pub fn newBlank(comptime drivers: DriverRegistry, alloc: TaggedAllocator) Drivers(drivers) {
             var dh: Drivers(drivers) = .{ .statics = .{} };
             // FIXME: This needs to ensure that the entire dep list can fit.
             // Context: Right now is set to 16 because it blows up the entire allocator in the server.zig loop.
-            dh.statics.ensureTotalCapacity(alloc, 16) catch unreachable;
+            dh.statics.ensureTotalCapacity(alloc.allocator(), 16) catch unreachable;
             return dh;
         }
 
         pub fn new(
             comptime drivers: DriverRegistry,
-            alloc: std.mem.Allocator,
+            alloc: TaggedAllocator,
         ) Extended(Drivers(drivers), drivers, 0) {
             var dh: Drivers(drivers) = .{ .statics = .{} };
-            dh.statics.ensureTotalCapacity(alloc, max_statics) catch unreachable;
+            dh.statics.ensureTotalCapacity(alloc.allocator(), max_statics) catch unreachable;
             return dh.next(drivers, alloc, 0);
         }
 
@@ -457,7 +459,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             self: @This(),
             comptime category: anytype,
             comptime extension: type,
-            allocator: std.mem.Allocator,
+            allocator: TaggedAllocator,
         ) extension.Return(category, Config, @This()) {
             return extension.apply(self, category, allocator, Config);
         }

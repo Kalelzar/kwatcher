@@ -28,6 +28,8 @@ pub fn Keyed(comptime Data: type, comptime key: anytype) type {
 // @deprecated.
 pub const InternalArena = klib.mem.InstrumentedArena;
 
+pub const TaggedAllocator = @import("persistent_allocator.zig").TaggedAllocator;
+pub const PersistentAllocator = @import("persistent_allocator.zig").PersistentAllocator;
 pub const PoolAllocator = @import("pool_allocator.zig").PoolAllocator;
 pub const ScopedAllocator = Keyed(std.mem.Allocator, .scoped);
 

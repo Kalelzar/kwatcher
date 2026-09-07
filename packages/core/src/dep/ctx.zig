@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const klib = @import("klib");
+const pool = @import("../mem/pool_allocator.zig");
 
 pub const StaticBinder = struct {
     ptr: *anyopaque,
@@ -73,6 +74,8 @@ pub const TidArrayHashContext = struct {
 
 pub const DepCtx = struct {
     parent: ?*DepCtx = null,
+    /// Current dispatch identity for direct pool leases; scoped leases retain their first owner.
+    operation: if (pool.metrics_enabled) ?pool.PoolAllocator.Operation else void = if (pool.metrics_enabled) null else {},
     cache: Cache,
     static: []StaticBinder,
     value: []*anyopaque,
@@ -116,6 +119,16 @@ pub const DepCtx = struct {
         inline for (0..args.len) |i| args[i] = if (i >= fill_len) try self.require(@TypeOf(args[i])) else extra_args[i - fill_len];
 
         return @call(.auto, fun, args);
+    }
+
+    pub fn clearOperation(self: *DepCtx) void {
+        if (pool.metrics_enabled) self.operation = null;
+    }
+
+    /// Probe optional dependencies without logging a missing-dependency error.
+    pub fn contains(self: *const DepCtx, comptime T: type) bool {
+        if (T == *DepCtx or self.cache.contains(klib.meta.typeId(T))) return true;
+        return if (self.parent) |parent| parent.contains(T) else false;
     }
 
     pub fn require(self: *DepCtx, comptime T: type) !T {

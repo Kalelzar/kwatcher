@@ -15,8 +15,40 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const CorrelationID = @import("../correlation.zig").CorrelationID;
+pub const metrics_enabled = @import("build_config").enable_metrics;
 
 pub const PoolAllocator = struct {
+    /// Names must outlive the pool. `route` supplies comptime strings.
+    pub const Operation = struct {
+        id: u32,
+        name: []const u8 = "runtime",
+        /// `<kind>:<key>:<route>`; the persistent allocator tag of the route.
+        tag: []const u8 = "runtime",
+
+        pub fn route(comptime client: []const u8, comptime kind: []const u8, comptime driver: []const u8, comptime id: []const u8) Operation {
+            return .{
+                .id = comptime CorrelationID.opHash(client, driver, id),
+                .name = client ++ ":" ++ driver ++ ":" ++ id,
+                .tag = kind ++ ":" ++ driver ++ ":" ++ id,
+            };
+        }
+    };
+
+    pub const Usage = struct {
+        name: []const u8,
+        total_bytes: u64 = 0,
+        largest_bytes: usize = 0,
+        count: u64 = 0,
+    };
+
+    const Metrics = struct {
+        // A separate optional key keeps operation zero distinct from unattributed.
+        routes: std.AutoHashMapUnmanaged(?u32, Usage) = .{},
+        dropped_samples: u64 = 0,
+    };
+
+    metrics: if (metrics_enabled) Metrics else void = if (metrics_enabled) .{} else {},
     underlying: std.mem.Allocator,
     free: std.ArrayList(*Block),
     used: std.ArrayList(*Block),
@@ -76,6 +108,53 @@ pub const PoolAllocator = struct {
         return new_block.allocator();
     }
 
+    /// First owner wins until reset returns this lease to the pool.
+    /// Foreign/non-live allocators are rejected without dereferencing their context.
+    pub fn identify(self: *PoolAllocator, alloc: std.mem.Allocator, operation: Operation) !void {
+        if (!metrics_enabled) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.used.items) |block| {
+            if (alloc.ptr == @as(*anyopaque, @ptrCast(block)) and alloc.vtable == block.allocator().vtable) {
+                if (block.owner == null) block.owner = operation;
+                return;
+            }
+        }
+        return error.InvalidAllocator;
+    }
+
+    /// Called with the pool mutex held, before a counter is cleared or destroyed.
+    fn sample(self: *PoolAllocator, block: *Block) void {
+        if (!metrics_enabled) return;
+        const key: ?u32 = if (block.owner) |owner| owner.id else null;
+        const entry = self.metrics.routes.getOrPut(self.underlying, key) catch {
+            self.metrics.dropped_samples += 1;
+            return;
+        };
+        if (!entry.found_existing) entry.value_ptr.* = .{
+            .name = if (block.owner) |owner| owner.name else "unattributed",
+        };
+        entry.value_ptr.total_bytes += block.len;
+        entry.value_ptr.largest_bytes = @max(entry.value_ptr.largest_bytes, block.len);
+        entry.value_ptr.count += 1;
+    }
+
+    fn report(self: *PoolAllocator) void {
+        if (!metrics_enabled) return;
+        std.debug.print("Pool memory metrics ({x}): total_bytes largest_bytes count\n", .{@intFromPtr(self)});
+        var entries = self.metrics.routes.iterator();
+        while (entries.next()) |entry| {
+            const usage = entry.value_ptr;
+            if (entry.key_ptr.*) |id| {
+                std.debug.print("  {s} [0x{x:0>8}] {d} {d} {d}\n", .{ usage.name, id, usage.total_bytes, usage.largest_bytes, usage.count });
+            } else {
+                std.debug.print("  unattributed {d} {d} {d}\n", .{ usage.total_bytes, usage.largest_bytes, usage.count });
+            }
+        }
+        if (self.metrics.dropped_samples != 0)
+            std.debug.print("  dropped_samples: {d}\n", .{self.metrics.dropped_samples});
+    }
+
     /// Rewinds a leased suballocator for reuse without returning it to the pool.
     /// The caller keeps the lease; everything allocated from it so far is invalidated.
     pub fn recycle(self: *PoolAllocator, alloc: std.mem.Allocator) !std.mem.Allocator {
@@ -86,6 +165,7 @@ pub const PoolAllocator = struct {
 
         for (self.used.items) |item| {
             if (item == block) {
+                self.sample(block);
                 block.len = 0;
                 return alloc;
             }
@@ -103,6 +183,8 @@ pub const PoolAllocator = struct {
         for (self.used.items, 0..) |item, i| {
             if (item == block) {
                 const b = self.used.swapRemove(i);
+                self.sample(b);
+                if (metrics_enabled) b.owner = null;
                 b.len = 0;
                 self.free.appendAssumeCapacity(b);
                 return;
@@ -118,6 +200,12 @@ pub const PoolAllocator = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        if (metrics_enabled) {
+            for (self.used.items) |b| self.sample(b);
+            self.report();
+            self.metrics.routes.deinit(self.underlying);
+        }
+
         for (self.free.items) |b| {
             self.underlying.free(b.page);
             self.underlying.destroy(b);
@@ -132,6 +220,7 @@ pub const PoolAllocator = struct {
     }
 
     const Block = struct {
+        owner: if (metrics_enabled) ?Operation else void = if (metrics_enabled) null else {},
         page: []u8,
         len: usize = 0,
 
@@ -226,4 +315,121 @@ test "recycle rejects an allocator that is not a live lease" {
     try pool.reset(lease);
 
     try std.testing.expectError(error.InvalidAllocator, pool.recycle(lease));
+}
+
+test "metrics count intervals, retain first owner, and clear returned ownership" {
+    if (!metrics_enabled) return error.SkipZigTest;
+    var pool = PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = comptime PoolAllocator.Operation.route("test", "http", "http", "a");
+    const b = comptime PoolAllocator.Operation.route("test", "http", "http", "b");
+    var lease = try pool.suballocator();
+    _ = try lease.alloc(u8, 10); // Setup before the route is known counts too.
+    try pool.identify(lease, a);
+    try pool.identify(lease, b);
+    _ = try lease.alloc(u8, 20);
+    lease = try pool.recycle(lease);
+    const freed = try lease.alloc(u8, 7);
+    lease.free(freed); // Sample the current bump counter, not a high-water mark.
+    try pool.reset(lease);
+    const usage = pool.metrics.routes.get(a.id).?;
+    try std.testing.expectEqual(30, usage.total_bytes);
+    try std.testing.expectEqual(30, usage.largest_bytes);
+    try std.testing.expectEqual(2, usage.count);
+    try std.testing.expect(pool.metrics.routes.get(b.id) == null);
+    try std.testing.expectError(error.InvalidAllocator, pool.reset(lease));
+    try std.testing.expectError(error.InvalidAllocator, pool.identify(lease, b));
+    lease = try pool.suballocator();
+    try pool.identify(lease, b);
+    _ = try lease.alloc(u8, 11);
+    try pool.reset(lease);
+    try std.testing.expectEqual(11, pool.metrics.routes.get(b.id).?.total_bytes);
+    lease = try pool.suballocator();
+    try pool.reset(lease);
+    try std.testing.expectEqual(1, pool.metrics.routes.get(null).?.count);
+    try std.testing.expectEqual(0, pool.metrics.routes.get(null).?.total_bytes);
+}
+
+test "metrics reject foreign allocators and distinguish operation zero" {
+    if (!metrics_enabled) return error.SkipZigTest;
+    var pool = PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    try std.testing.expectError(error.InvalidAllocator, pool.identify(std.testing.allocator, .{ .id = 0 }));
+    const lease = try pool.suballocatorCustom(256);
+    try pool.identify(lease, .{ .id = 0 });
+    try pool.reset(lease);
+    try pool.reset(try pool.suballocator());
+    try std.testing.expectEqual(2, pool.metrics.routes.count());
+}
+
+test "metrics allocation failure does not prevent returning a block" {
+    if (!metrics_enabled) return error.SkipZigTest;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var pool = PoolAllocator.init(failing.allocator());
+    defer pool.deinit();
+    const lease = try pool.suballocator();
+    _ = try lease.alloc(u8, 8);
+    failing.fail_index = failing.alloc_index;
+    try pool.reset(lease);
+    try std.testing.expectEqual(1, pool.metrics.dropped_samples);
+    try std.testing.expectEqual(0, pool.used.items.len);
+    try std.testing.expectEqual(1, pool.free.items.len);
+    failing.fail_index = std.math.maxInt(usize);
+    const next = try pool.suballocator();
+    try pool.reset(next);
+    try std.testing.expectEqual(1, pool.metrics.routes.get(null).?.count);
+}
+
+test "metrics serialize concurrent lease returns" {
+    if (!metrics_enabled) return error.SkipZigTest;
+    var pool = PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const Worker = struct {
+        fn run(p: *PoolAllocator) void {
+            for (0..50) |_| {
+                const lease = p.suballocator() catch @panic("lease failed");
+                p.identify(lease, .{ .id = 42, .name = "concurrent" }) catch unreachable;
+                _ = lease.alloc(u8, 16) catch unreachable;
+                p.reset(lease) catch unreachable;
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    defer for (threads[0..started]) |thread| thread.join();
+    for (&threads) |*thread| {
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{&pool});
+        started += 1;
+    }
+    for (threads) |thread| thread.join();
+    started = 0;
+    const usage = pool.metrics.routes.get(42).?;
+    try std.testing.expectEqual(200, usage.count);
+    try std.testing.expectEqual(3200, usage.total_bytes);
+    try std.testing.expectEqual(16, usage.largest_bytes);
+}
+
+test "metrics disabled carries no bookkeeping" {
+    if (metrics_enabled) return error.SkipZigTest;
+    try std.testing.expectEqual(0, @sizeOf(@FieldType(PoolAllocator, "metrics")));
+    try std.testing.expectEqual(0, @sizeOf(@FieldType(PoolAllocator.Block, "owner")));
+    var pool = PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const lease = try pool.suballocator();
+    try pool.identify(lease, .{ .id = 1 });
+    _ = try lease.alloc(u8, 8);
+    try pool.reset(lease);
+}
+
+test "teardown reports outstanding leases once and frees all bookkeeping" {
+    var pool = PoolAllocator.init(std.testing.allocator);
+    const returned = try pool.suballocator();
+    try pool.identify(returned, comptime PoolAllocator.Operation.route("test", "test", "shutdown", "returned"));
+    _ = try returned.alloc(u8, 13);
+    try pool.reset(returned);
+    const outstanding = try pool.suballocator();
+    try pool.identify(outstanding, comptime PoolAllocator.Operation.route("test", "test", "shutdown", "outstanding"));
+    _ = try outstanding.alloc(u8, 37);
+    // Also verifies teardown frees active blocks and the metrics map through testing.allocator.
+    pool.deinit();
 }

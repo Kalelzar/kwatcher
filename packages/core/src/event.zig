@@ -19,6 +19,8 @@ const klib = @import("klib");
 const schema = @import("schema_companion.zig");
 const dep_ctx = @import("dep/ctx.zig");
 const DepCtx = dep_ctx.DepCtx;
+const mem = @import("mem/mem.zig");
+const pool_metrics = @import("mem/pool_allocator.zig");
 
 pub const CorrelationID = @import("correlation.zig").CorrelationID;
 
@@ -108,14 +110,22 @@ pub const Properties = struct {
 pub fn stampRoute(
     inj: *DepCtx,
     comptime client: []const u8,
+    comptime kind: []const u8,
     comptime driver_key: []const u8,
     comptime route_id: []const u8,
 ) !Properties {
-    return stampOp(inj, comptime CorrelationID.opHash(client, driver_key, route_id));
+    const operation = comptime mem.PoolAllocator.Operation.route(client, kind, driver_key, route_id);
+    attributeOperation(inj, operation);
+    return stampProperties(inj, operation.id);
 }
 
 /// `stampRoute` for the rare runtime-known operation.
 pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
+    attributeOperation(inj, .{ .id = op_id });
+    return stampProperties(inj, op_id);
+}
+
+fn stampProperties(inj: *DepCtx, op_id: u32) !Properties {
     const props = try inj.require(*Properties);
     if (props.correlation_id.isUnset()) {
         const user: u32 = if (inj.require(*schema.UserInfo)) |u|
@@ -129,39 +139,21 @@ pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
     return props.*;
 }
 
-/// A stack-pinned overlay scope carrying event `Properties` on top of an
-/// existing context — the pool-worker equivalent of the server's per-event
-/// PropCtx child container. Work dispatched off the queue onto a driver's
-/// own pool (e.g. egress response handlers) runs in a scope compiled from
-/// the hub, which has no event to take Properties from; overlaying the
-/// originating event's stamped properties here lets those handlers require
-/// `Properties`/`*Properties` — and thus continue the trace when they
-/// schedule follow-up work — exactly like queued handlers.
-pub const PropertiesScope = struct {
-    props: Properties = .{},
-    binder: [1]dep_ctx.StaticBinder = undefined,
-    buf: [512]u8 = undefined,
-    fba: std.heap.FixedBufferAllocator = undefined,
-    ctx: DepCtx = undefined,
+/// Does not alter correlation properties. Also used by synchronous and pool-worker dispatch.
+pub fn attributeOperation(inj: *DepCtx, operation: mem.PoolAllocator.Operation) void {
+    if (!pool_metrics.metrics_enabled) return;
+    inj.operation = operation;
+    if (!inj.contains(mem.ScopedAllocator) or !inj.contains(*mem.PoolAllocator)) return;
+    const allocator = inj.require(mem.ScopedAllocator) catch return;
+    const pool = inj.require(*mem.PoolAllocator) catch return;
+    pool.identify(allocator.value, operation) catch {};
+}
 
-    /// Pinned init: `self` must not move afterwards (the context points
-    /// into it). Layers `props` over `parent`; everything else falls
-    /// through to the parent scope.
-    pub fn initPinned(self: *PropertiesScope, parent: *DepCtx, props: Properties) !void {
-        self.props = props;
-        self.binder = .{.{ .ptr = @ptrCast(&self.props), .tag = "all" }};
-        self.fba = std.heap.FixedBufferAllocator.init(&self.buf);
-        var cache: dep_ctx.Cache = .{};
-        try cache.put(self.fba.allocator(), klib.meta.typeId(Properties), .{ .static_ctx = 0 });
-        try cache.put(self.fba.allocator(), klib.meta.typeId(*Properties), .{ .static_ctx = 0 });
-        self.ctx = .{
-            .parent = parent,
-            .cache = cache,
-            .static = &self.binder,
-            .value = &.{},
-        };
-    }
-};
+pub fn currentOperation(inj: *const DepCtx) ?mem.PoolAllocator.Operation {
+    if (!pool_metrics.metrics_enabled) return null;
+    if (inj.operation) |operation| return operation;
+    return if (inj.parent) |parent| currentOperation(parent) else null;
+}
 
 /// Extended properties.
 /// These contain the base properties + some useful metadata
@@ -194,4 +186,60 @@ comptime {
     std.testing.refAllDeclsRecursive(@This());
     std.testing.refAllDeclsRecursive(Event(Base, BaseValues));
     _ = genAccepts(Base, Base);
+}
+
+test "route metrics bind a late scoped lease once and preserve current provider identity" {
+    if (!pool_metrics.metrics_enabled) return error.SkipZigTest;
+    var pool = mem.PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var scoped = mem.ScopedAllocator{ .value = try pool.suballocator() };
+    _ = try scoped.value.alloc(u8, 9);
+    var props = Properties{ .correlation_id = .newRoot(0, 123) };
+    var binders = [_]dep_ctx.StaticBinder{
+        .{ .ptr = @ptrCast(&pool), .tag = "all" },
+        .{ .ptr = @ptrCast(&scoped), .tag = "all" },
+        .{ .ptr = @ptrCast(&props), .tag = "all" },
+    };
+    var cache: dep_ctx.Cache = .{};
+    defer cache.deinit(std.testing.allocator);
+    try cache.put(std.testing.allocator, klib.meta.typeId(*mem.PoolAllocator), .{ .static_ctx = 0 });
+    try cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
+    try cache.put(std.testing.allocator, klib.meta.typeId(Properties), .{ .static_ctx = 2 });
+    try cache.put(std.testing.allocator, klib.meta.typeId(*Properties), .{ .static_ctx = 2 });
+    var ctx = DepCtx{ .cache = cache, .static = &binders, .value = &.{} };
+    const first = comptime mem.PoolAllocator.Operation.route("test", "http", "http", "first");
+    const second = comptime mem.PoolAllocator.Operation.route("test", "http", "http", "second");
+    _ = try stampRoute(&ctx, "test", "http", "http", "first");
+    _ = try scoped.value.alloc(u8, 11);
+    _ = try stampRoute(&ctx, "test", "http", "http", "second");
+    try std.testing.expectEqual(second.id, currentOperation(&ctx).?.id);
+    try std.testing.expectEqualStrings(second.name, currentOperation(&ctx).?.name);
+    // A provider belongs to the current route even though the scoped block belongs to first.
+    const direct = try pool.suballocator();
+    try pool.identify(direct, currentOperation(&ctx).?);
+    _ = try direct.alloc(u8, 5);
+    try pool.reset(direct);
+    try pool.reset(scoped.value);
+    try std.testing.expectEqual(20, pool.metrics.routes.get(first.id).?.total_bytes);
+    try std.testing.expectEqualStrings(first.name, pool.metrics.routes.get(first.id).?.name);
+    try std.testing.expectEqual(5, pool.metrics.routes.get(second.id).?.total_bytes);
+    // Simulate the next actualization reusing the same context and block.
+    scoped.value = try pool.suballocator();
+    ctx.clearOperation();
+    try std.testing.expect(currentOperation(&ctx) == null);
+    _ = try stampRoute(&ctx, "test", "http", "http", "second");
+    try pool.reset(scoped.value);
+    try std.testing.expectEqual(2, pool.metrics.routes.get(second.id).?.count);
+}
+
+test "metrics attribution tolerates contexts without a pooled scoped allocator" {
+    var ctx = DepCtx{ .cache = .{}, .static = &.{}, .value = &.{} };
+    const operation = comptime mem.PoolAllocator.Operation.route("test", "internal", "internal", "no-pool");
+    attributeOperation(&ctx, operation);
+    if (pool_metrics.metrics_enabled) {
+        try std.testing.expectEqual(operation.id, currentOperation(&ctx).?.id);
+    } else {
+        try std.testing.expectEqual(0, @sizeOf(@FieldType(DepCtx, "operation")));
+        try std.testing.expect(currentOperation(&ctx) == null);
+    }
 }

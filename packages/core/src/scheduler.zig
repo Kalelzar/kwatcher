@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const mem = @import("mem/mem.zig");
 const event = @import("event.zig");
 const MPMCQueue = @import("utils/queue.zig").StaticStrict;
 const dep = @import("dep.zig");
@@ -221,7 +222,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                     const origin = props.correlation_id;
                     inline for (Rs, 0..) |Route, ri| {
                         props.correlation_id = origin;
-                        _ = try event.stampRoute(inj, client_name, @tagName(key), Route.id);
+                        _ = try event.stampRoute(inj, client_name, @tagName(kind), @tagName(key), Route.id);
                         Route.call(inj, .{}) catch |e| {
                             std.log.warn(
                                 "lifecycle: " ++ @tagName(phase) ++ " route '" ++ Route.id ++ "' failed: {t}",
@@ -233,7 +234,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                         if (comptime ri != Rs.len - 1) {
                             var copy = ev;
                             copy.properties = props.*;
-                            const allocator = try inj.require(std.mem.Allocator);
+                            const allocator = try (try inj.require(mem.TaggedAllocator)).allocatorFor("record");
                             self.scheduler().record(copy, .{ .allocator = allocator }) catch |e| {
                                 std.log.warn(
                                     "lifecycle: failed to relay a record for '" ++ Route.id ++ "': {t}",
@@ -262,7 +263,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                     wg: *std.Thread.WaitGroup,
                     pool: *std.Thread.Pool,
                     deps: anytype,
-                    allocator: std.mem.Allocator,
+                    allocator: mem.TaggedAllocator,
                 ) anyerror!void {
                     _ = self;
                     _ = wg;
@@ -523,26 +524,31 @@ const LifecycleTestEV = lifecycle_test_registry.EventValues();
 const LifecycleTestYield = lifecycle_test_registry.Handlers(LifecycleTestET, LifecycleTestEV)[0];
 
 /// The one static context of the test hub; its fields are the providers,
-/// mirroring the server's PropCtx pattern. UserInfo is present so
+/// standing in for the runtime's scoped context. UserInfo is present so
 /// stampOp's user probe doesn't log a (test-failing) missing-dependency
 /// error; the allocator backs the `.record` relays of non-final stamps.
 const LifecycleTestCtx = struct {
     props: event.Properties = .{},
-    alloc: std.mem.Allocator = std.testing.allocator,
+    persistent: mem.PersistentAllocator = .init(std.testing.allocator),
     user: @import("schema_companion.zig").UserInfo = .{
         .hostname = "test",
         .username = "test",
         .id = "test",
         .allocator = std.testing.allocator,
     },
+
+    pub fn routeAllocator(self: *@This()) !mem.TaggedAllocator {
+        return self.persistent.suballocator("test:route");
+    }
 };
 
 fn lifecycleTestInjector(
     ctx: *LifecycleTestCtx,
     alloc: std.mem.Allocator,
 ) !dep.DepCtx {
+    var hub_owner = mem.PersistentAllocator.init(alloc);
     var hub = dep.DependencyContainer(struct {})
-        .newBlank(lifecycle_test_registry, alloc)
+        .newBlank(lifecycle_test_registry, try hub_owner.suballocator("test"))
         .static(.all, ctx);
     var cm = try hub.compile(.internal, .scoped, alloc);
     try hub.prepare(&cm, .internal, .scoped, alloc);
@@ -563,6 +569,7 @@ test "lifecycle dispatch runs routes in order and continues past a failing route
 
     lifecycle_marks_len = 0;
     var ctx = LifecycleTestCtx{};
+    defer ctx.persistent.deinit();
     var cm = try lifecycleTestInjector(&ctx, arena.allocator());
 
     var buf: [4]LifecycleTestE = undefined;
@@ -598,6 +605,7 @@ test "lifecycle dispatch stamps each route as an independent trace root" {
 
     lifecycle_marks_len = 0;
     var ctx = LifecycleTestCtx{};
+    defer ctx.persistent.deinit();
     var cm = try lifecycleTestInjector(&ctx, arena.allocator());
 
     var buf: [4]LifecycleTestE = undefined;

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const mem = @import("mem/mem.zig");
 const meta = @import("utils/meta.zig");
 const event = @import("event.zig");
 const Internal = @import("scheduler.zig").Internal;
@@ -298,7 +299,7 @@ pub const Drivers = struct {
 
     /// Initialize the handlers of each driver.
     /// DI-enabled. Any parameters of their init function is filled in by their category injector
-    /// but only for the .static lifetime.
+    /// but only for the .static lifetime. A `TaggedAllocator` parameter receives `<kind>:<key>:init`.
     pub fn initAll(comptime self: Drivers, allocator: std.mem.Allocator, deps: anytype, comptime ET: type, comptime EV: type) !std.meta.Tuple(&self.Handlers(ET, EV)) {
         const Hs = self.Handlers(ET, EV);
         const Deps = @TypeOf(deps.*);
@@ -312,7 +313,21 @@ pub const Drivers = struct {
             defer Deps.deactualize(&inj_ctx, D.key, .static);
             defer Deps.reset(&inj_ctx, D.key, .static, allocator);
 
-            handlers[i] = try inj_ctx.call_first(H.init, .{});
+            var args: std.meta.ArgsTuple(@TypeOf(H.init)) = undefined;
+            inline for (0..args.len) |arg| {
+                const T = @TypeOf(args[arg]);
+                if (T == std.mem.Allocator) {
+                    @compileError("driver '" ++ @tagName(D.key) ++ "' init: take a kw-core mem.TaggedAllocator instead of std.mem.Allocator");
+                }
+                args[arg] = if (T == mem.TaggedAllocator)
+                    try (try inj_ctx.require(*mem.PersistentAllocator)).suballocator(@tagName(D.kind) ++ ":" ++ @tagName(D.key) ++ ":init")
+                else
+                    try inj_ctx.require(T);
+            }
+            handlers[i] = if (@typeInfo(@TypeOf(@call(.auto, H.init, args))) == .error_union)
+                try @call(.auto, H.init, args)
+            else
+                @call(.auto, H.init, args);
         }
 
         return handlers;

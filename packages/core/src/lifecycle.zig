@@ -26,6 +26,7 @@
 //! parameter is dependency-injected, and zero-parameter routes are legal.
 
 const std = @import("std");
+const PersistentAllocator = @import("mem/mem.zig").PersistentAllocator;
 const klib = @import("klib");
 const dep = @import("dep.zig");
 // Named so the import stays reachable inside RouteBase, whose own `meta`
@@ -215,7 +216,7 @@ pub fn RouteParser() type {
                             pub const Dependencies = __Dependencies;
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
-                                const allocator = try inj.require(std.mem.Allocator);
+                                const allocator = try (try inj.require(*PersistentAllocator)).allocatorFor("internal:internal:" ++ identifier);
                                 return std.fmt.allocPrint(allocator, "lifecycle: {s}", .{fnname});
                             }
 

@@ -18,6 +18,7 @@
 /// a meta subfolder with more focused grouping could be nice.
 /// Also, it is not clear why this is different from meta.zig?
 const std = @import("std");
+const PersistentAllocator = @import("../mem/mem.zig").PersistentAllocator;
 const meta = @import("meta.zig");
 const klib = @import("klib");
 
@@ -345,7 +346,7 @@ pub fn FreeTemplate(
 
     return struct {
         pub const TemplateType = .free;
-        pub fn get(_: @This(), inj: *dep.DepCtx) ![]const u8 {
+        pub fn get(_: @This(), inj: *dep.DepCtx, _: std.mem.Allocator) ![]const u8 {
             const cache = try inj.require(*InternFmtCache);
             const ctx = try inj.require(*Context);
 
@@ -369,7 +370,7 @@ pub fn LinkedTemplate(
 ) type {
     return struct {
         pub const TemplateType = .linked;
-        pub fn get(_: @This(), _: *dep.DepCtx) ![]const u8 {
+        pub fn get(_: @This(), _: *dep.DepCtx, _: std.mem.Allocator) ![]const u8 {
             return key;
         }
     };
@@ -419,9 +420,8 @@ pub fn DependantTemplate(
             }
         }
 
-        pub fn get(self: *@This(), inj: *dep.DepCtx) !*DTValue {
+        pub fn get(self: *@This(), inj: *dep.DepCtx, alloc: std.mem.Allocator) !*DTValue {
             const ctx = try inj.require(*Context);
-            const alloc = try inj.require(std.mem.Allocator);
             if (self.revision == null) {
                 self.revision = try .init(alloc, 8);
             }
@@ -463,8 +463,7 @@ pub fn ComptimeTemplate(
 ) type {
     return struct {
         pub const TemplateType = .constant;
-        pub inline fn get(_: @This(), inj: *dep.DepCtx) ![]const u8 {
-            _ = inj;
+        pub inline fn get(_: @This(), _: *dep.DepCtx, _: std.mem.Allocator) ![]const u8 {
             return raw;
         }
     };
