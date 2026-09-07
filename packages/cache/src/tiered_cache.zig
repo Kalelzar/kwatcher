@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const cache = @import("cache.zig");
 const dep = @import("kw-core").deps;
@@ -188,6 +189,7 @@ pub fn Dependencies(
     comptime Resolvers: anytype,
     comptime config: SetBuilder(Data, Invariant, Resolvers),
     comptime index: comptime_int,
+    comptime tag: []const u8,
 ) type {
     const __interned = config.intern(index);
     const Interface = @TypeOf(__interned).Interface;
@@ -196,13 +198,14 @@ pub fn Dependencies(
         interface: Interface = __interned.interface,
         context: ?*ContextType = null,
 
-        pub fn contextFactory(self: *@This(), persistent: std.mem.Allocator) !*ContextType {
+        pub fn contextFactory(self: *@This(), persistent_owner: *PersistentAllocator) !*ContextType {
             if (self.context) |c| {
                 @branchHint(.likely);
                 return c;
             } else {
                 @branchHint(.cold);
 
+                const persistent = try persistent_owner.allocatorFor(tag);
                 const ptr = try persistent.create(ContextType);
                 const key = self.interface.key;
                 if (comptime klib.meta.canBeError(ContextType.init)) {
@@ -230,12 +233,12 @@ pub fn Dependencies(
     };
 }
 
-pub fn Container(comptime config: anytype, comptime index: comptime_int) type {
+pub fn Container(comptime config: anytype, comptime index: comptime_int, comptime tag: []const u8) type {
     const Data = @TypeOf(config).DataType;
     const Invariant = @TypeOf(config).InvariantType;
     const Resolvers = @TypeOf(config).ResolversStruct;
 
-    return Dependencies(Data, Invariant, Resolvers, config, index);
+    return Dependencies(Data, Invariant, Resolvers, config, index, tag);
 }
 
 pub fn Cache(

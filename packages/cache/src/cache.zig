@@ -338,5 +338,5 @@ comptime {
         .evict(.none)
         .residency(.{ .unlimited = {} })
         .expiration(.{ .unlimited = {} });
-    _ = context.memory.Container(Built);
+    _ = context.memory.Container(Built, "test:test:cache");
 }

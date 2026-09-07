@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const cache = @import("cache.zig");
 const eviction = @import("eviction.zig");
@@ -43,6 +44,7 @@ pub fn Dependencies(
     comptime Data: type,
     comptime Invariant: anytype,
     comptime config: SetBuilder(Data, Invariant),
+    comptime tag: []const u8,
 ) type {
     const __interned = config.intern();
     const Interface = @TypeOf(__interned).Interface;
@@ -51,13 +53,14 @@ pub fn Dependencies(
         interface: Interface = __interned.interface,
         context: ?*ContextType = null,
 
-        pub fn contextFactory(self: *@This(), persistent: std.mem.Allocator) !*ContextType {
+        pub fn contextFactory(self: *@This(), persistent_owner: *PersistentAllocator) !*ContextType {
             if (self.context) |c| {
                 @branchHint(.likely);
                 return c;
             } else {
                 @branchHint(.cold);
 
+                const persistent = try persistent_owner.allocatorFor(tag);
                 const ptr = try persistent.create(ContextType);
                 const key = self.interface.key;
                 if (comptime klib.meta.canBeError(ContextType.init)) {
@@ -85,11 +88,11 @@ pub fn Dependencies(
     };
 }
 
-pub fn Container(comptime config: anytype) type {
+pub fn Container(comptime config: anytype, comptime tag: []const u8) type {
     const Data = @TypeOf(config).DataType;
     const Invariant = @TypeOf(config).InvariantType;
 
-    return Dependencies(Data, Invariant, config);
+    return Dependencies(Data, Invariant, config, tag);
 }
 
 pub fn SetBuilder(comptime Data: type, comptime Invariant: anytype) type {
