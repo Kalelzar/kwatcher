@@ -17,6 +17,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
 
@@ -31,7 +32,7 @@ pub fn build(b: *std.Build) !void {
 
     // The shared JSON-Schema kernel (reflection + schema nodes) lives in the docgen
     // framework package; the AsyncAPI model reuses its `Schema`/`Components` nodes.
-    const kw_docschema = kwDependency(b, "kw_docgen", "kw_docgen_vendored", "docgen", .{ .target = target, .optimize = optimize }).module("kw-docschema");
+    const kw_docschema = kwDependency(b, "kw_docgen", "kw_docgen_vendored", "docgen", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-docschema");
     kw_asyncapi.addImport("kw-docschema", kw_docschema);
 
     const tests = b.addTest(.{
