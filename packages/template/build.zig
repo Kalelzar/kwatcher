@@ -20,13 +20,15 @@ pub fn build(b: *std.Build) !void {
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
-    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse true;
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const o = b.addOptions();
     o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "template");
 
     const kw_placeholder = b.addModule("kw-placeholder", .{
         .root_source_file = b.path("src/driver.zig"),
@@ -92,7 +94,7 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .target = target, .optimize = optimize }).module("kw-core");
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
     // Imports:
