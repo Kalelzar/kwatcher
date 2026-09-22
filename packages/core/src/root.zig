@@ -41,6 +41,8 @@ pub const queue = @import("utils/queue.zig");
 pub const resolver = @import("utils/resolver.zig");
 pub const arc = @import("utils/arc.zig");
 pub const pool = @import("utils/pool.zig");
+pub const redact = @import("utils/redact.zig");
+pub const Redacted = redact.Redacted;
 
 pub const genAccepts = @import("event.zig").genAccepts;
 
