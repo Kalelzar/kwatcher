@@ -25,6 +25,7 @@ pub const compress = @import("compress.zig");
 pub const tools = @import("tools.zig");
 const drivers = @import("kw-core").driver;
 const correlation = @import("kw-core").correlation;
+const redact = @import("kw-core").redact;
 
 pub const KWEV = struct {
     file: MappedFile,
@@ -90,12 +91,23 @@ pub fn append(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
 // carry) instead of letting zon expand the packed struct field by field.
 // An unset id is omitted entirely, `attempts` only when non-zero — the
 // readers' defaults reconstruct both.
-fn writeRecordProperties(w: *std.Io.Writer, props: anytype) !void {
+fn writeRecordProperties(w: *std.Io.Writer, props: anytype, redacted: bool) !void {
     const unset = props.correlation_id.isUnset();
     try w.writeAll(".{");
-    if (props.attempts != 0) try w.print(".attempts={d}", .{props.attempts});
-    if (props.attempts != 0 and !unset) try w.writeAll(",");
-    if (!unset) try w.print(".correlation_id=\"{f}\"", .{props.correlation_id});
+    var sep = false;
+    if (props.attempts != 0) {
+        try w.print(".attempts={d}", .{props.attempts});
+        sep = true;
+    }
+    if (!unset) {
+        if (sep) try w.writeAll(",");
+        try w.print(".correlation_id=\"{f}\"", .{props.correlation_id});
+        sep = true;
+    }
+    if (redacted) {
+        if (sep) try w.writeAll(",");
+        try w.writeAll(".redacted=true");
+    }
     try w.writeAll("}");
 }
 
@@ -109,6 +121,7 @@ fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     const data_len_target = try w.writableArray(2);
     const prop_len_target = try w.writableArray(2);
     const data_start = w.end;
+    var redacted = false;
     switch (evt.event_data) {
         inline else => |driver| {
             switch (driver) {
@@ -116,19 +129,20 @@ fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
                     if (comptime @hasDecl(@TypeOf(payload), "write")) {
                         try payload.write(w);
                     } else {
-                        try std.zon.stringify.serializeArbitraryDepth(
+                        try redact.serialize(
                             payload,
                             .{ .whitespace = false, .emit_default_optional_fields = false },
                             w,
                         );
                     }
+                    redacted = comptime redact.containsRedacted(@TypeOf(payload));
                 },
             }
         },
     }
     std.mem.writeInt(u16, data_len_target, @intCast(w.end - data_start), .big);
     const prop_start = w.end;
-    try writeRecordProperties(w, evt.properties);
+    try writeRecordProperties(w, evt.properties, redacted);
     std.mem.writeInt(u16, prop_len_target, @intCast(w.end - prop_start), .big);
     std.mem.writeInt(u32, size_target, @intCast(w.end - body_start), .big);
     var crc = Crc32c.init();
@@ -268,7 +282,7 @@ test "writeRecordProperties: compact forms" {
     var buf: [128]u8 = undefined;
 
     var w = std.Io.Writer.fixed(&buf);
-    try writeRecordProperties(&w, test_event.properties);
+    try writeRecordProperties(&w, test_event.properties, false);
     try std.testing.expectEqualStrings(
         ".{.correlation_id=\"" ++ test_cid_hex ++ "\"}",
         w.buffered(),
@@ -276,15 +290,15 @@ test "writeRecordProperties: compact forms" {
 
     // An unset id vanishes; zero attempts vanish.
     w = std.Io.Writer.fixed(&buf);
-    try writeRecordProperties(&w, .{ .attempts = @as(u8, 0), .correlation_id = correlation.CorrelationID.unset });
+    try writeRecordProperties(&w, .{ .attempts = @as(u8, 0), .correlation_id = correlation.CorrelationID.unset }, false);
     try std.testing.expectEqualStrings(".{}", w.buffered());
 
     w = std.Io.Writer.fixed(&buf);
-    try writeRecordProperties(&w, .{ .attempts = @as(u8, 2), .correlation_id = correlation.CorrelationID.unset });
+    try writeRecordProperties(&w, .{ .attempts = @as(u8, 2), .correlation_id = correlation.CorrelationID.unset }, false);
     try std.testing.expectEqualStrings(".{.attempts=2}", w.buffered());
 
     w = std.Io.Writer.fixed(&buf);
-    try writeRecordProperties(&w, .{ .attempts = @as(u8, 2), .correlation_id = test_cid });
+    try writeRecordProperties(&w, .{ .attempts = @as(u8, 2), .correlation_id = test_cid }, false);
     try std.testing.expectEqualStrings(
         ".{.attempts=2,.correlation_id=\"" ++ test_cid_hex ++ "\"}",
         w.buffered(),
@@ -340,6 +354,87 @@ test "append: rolls back the record and reseals the file when full" {
     try std.testing.expect(sevt.sealed);
     try std.testing.expectEqual(1, sevt.records.len);
     try expectTestEventRecord(sevt.records[0]);
+}
+
+const RedactedTestEvent = struct {
+    event_type: enum(u16) { ping = 100, login = 101 },
+    event_data: union(enum) {
+        fake: union(enum) {
+            ping: struct { a: u32 },
+            login: union(enum) {
+                login: struct {
+                    user: []const u8,
+                    password: redact.Redacted([]const u8),
+                    attempt: u8,
+                },
+            },
+        },
+    },
+    properties: struct {
+        attempts: u8 = 0,
+        correlation_id: correlation.CorrelationID,
+    },
+};
+
+const redacted_marker = "MARKER-DO-NOT-RECORD-7f3a";
+
+test "append: a Redacted argument is recorded as {len,blake3}, never as content, and the record is flagged" {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const salt = @as([32]u8, @splat(0xAB));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try next(&w, "static.kwev", salt);
+    try append(&w, salt, RedactedTestEvent{
+        .event_type = .ping,
+        .event_data = .{ .fake = .{ .ping = .{ .a = 1 } } },
+        .properties = .{ .correlation_id = test_cid },
+    });
+    try append(&w, salt, RedactedTestEvent{
+        .event_type = .login,
+        .event_data = .{ .fake = .{ .login = .{ .login = .{
+            .user = "alice",
+            .password = .init(redacted_marker),
+            .attempt = 2,
+        } } } },
+        .properties = .{ .attempts = 1, .correlation_id = test_cid },
+    });
+
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), redacted_marker) == null);
+
+    const sevt = try readStream(w.buffered(), arena.allocator());
+    try std.testing.expect(sevt.sealed);
+    try std.testing.expectEqual(2, sevt.records.len);
+    try expectTestEventRecord(sevt.records[0]);
+
+    const rec = sevt.records[1];
+    try std.testing.expectEqual(101, rec.event_id);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(redacted_marker, &digest, .{});
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.fmt.bufPrint(
+        &expected_buf,
+        ".{{.login=.{{.user=\"alice\",.password=.{{.len={d},.blake3=\"{s}\"}},.attempt=2}}}}",
+        .{ redacted_marker.len, &std.fmt.bytesToHex(digest, .lower) },
+    );
+    try std.testing.expectEqualStrings(expected, rec.data);
+    try std.testing.expect(std.mem.indexOf(u8, rec.data, ".user=\"alice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.data, ".attempt=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.data, redacted_marker) == null);
+    try std.testing.expectEqualStrings(
+        ".{.attempts=1,.correlation_id=\"" ++ test_cid_hex ++ "\",.redacted=true}",
+        rec.properties,
+    );
+    const cid = (try tools.inspection.recordCid(arena.allocator(), rec.properties)).?;
+    try std.testing.expectEqual(test_cid, cid);
+    const Args = @FieldType(@FieldType(@FieldType(RedactedTestEvent, "event_data"), "fake"), "login");
+    const source = try arena.allocator().dupeZ(u8, rec.data);
+    try std.testing.expectError(
+        error.ParseZon,
+        std.zon.parse.fromSlice(Args, arena.allocator(), source, null, .{}),
+    );
 }
 
 // Ref all decls — kwev is generic-free, so this reaches the whole package
