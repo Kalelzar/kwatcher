@@ -2045,26 +2045,36 @@ pub fn RouteParser(comptime Context: type) type {
             comptime Container: type,
             comptime fnname: []const u8,
         ) @This() {
+            return self.parseAs(fnname, @field(Container, fnname));
+        }
+
+        pub fn parseAs(
+            comptime self: @This(),
+            comptime template: []const u8,
+            comptime f: anytype,
+        ) @This() {
             comptime {
                 // FIXME: This should depend on the amount of types we are parsing maybe?
                 // Or should this be hoisted one layer up?
                 @setEvalBranchQuota(100000);
-                var tmpl = AmqpTemplate.Template(Context).init(fnname);
+                if (@typeInfo(@TypeOf(f)) != .@"fn") {
+                    @compileError("parseAs expects a function handler for route '" ++ template ++ "'");
+                }
+                var tmpl = AmqpTemplate.Template(Context).init(template);
                 const expression = tmpl.parseTokens();
-                const f = @field(Container, fnname);
 
                 switch (expression.method) {
                     .provide => {
-                        return self.withProvide(expression, f, fnname);
+                        return self.withProvide(expression, f, template);
                     },
                     .publish => {
-                        return self.withPublish(expression, f, fnname);
+                        return self.withPublish(expression, f, template);
                     },
                     .consume => {
-                        return self.withConsume(expression, f, fnname);
+                        return self.withConsume(expression, f, template);
                     },
                     .reply => {
-                        return self.withReply(expression, f, fnname);
+                        return self.withReply(expression, f, template);
                     },
                     .rejected => {
                         // FIXME: Implement this method
@@ -2072,7 +2082,7 @@ pub fn RouteParser(comptime Context: type) type {
                         unreachable;
                     },
                     .unrouted => {
-                        return self.withUnrouted(expression, f, fnname);
+                        return self.withUnrouted(expression, f, template);
                     },
                 }
             }
@@ -2244,6 +2254,158 @@ comptime {
     _ = R1.mod(.{ .method = .reply });
     _ = R1.query(.method);
     _ = R1.meta;
+}
+
+test "parseAs builds routes from comptimePrint-computed templates" {
+    const Context = struct {
+        client: struct { id: []const u8 } = .{ .id = "" },
+        shard: u8 = 0,
+    };
+
+    const Schema = struct {
+        schema_version: u32 = 1,
+        schema_name: []const u8 = "spike",
+        value: u64,
+    };
+
+    const Kind = struct {
+        pub const name = "file";
+    };
+
+    const H = struct {
+        fn query(msg: Schema) Schema {
+            return msg;
+        }
+        fn announce(ctx: struct { i64 }) Schema {
+            return .{ .value = @intCast(ctx.@"0") };
+        }
+        fn consumeShard(msg: Schema) void {
+            _ = msg;
+        }
+        fn provideKind(msg: Schema) u64 {
+            return msg.value;
+        }
+        fn unroutedKind(msg: Schema) void {
+            _ = msg;
+        }
+    };
+
+    const reply_tmpl = comptime std.fmt.comptimePrint(
+        "reply:{s}-query amq.topic/media.{s}.query.file.v1/{{client.id}}",
+        .{ Kind.name, Kind.name },
+    );
+    const publish_tmpl = comptime std.fmt.comptimePrint(
+        "publish:{s}-announce amq.direct/media.{s}.announce",
+        .{ Kind.name, Kind.name },
+    );
+    const consume_tmpl = comptime std.fmt.comptimePrint(
+        "consume:{s}-shard amq.topic/media.{s}.shard.{{shard}}",
+        .{ Kind.name, Kind.name },
+    );
+    const provide_tmpl = comptime std.fmt.comptimePrint(
+        "provide:{s}-provide amq.direct/media.{s}.provide",
+        .{ Kind.name, Kind.name },
+    );
+    const unrouted_tmpl = comptime std.fmt.comptimePrint("unrouted:{s}-announce", .{Kind.name});
+
+    const Rts = comptime blk: {
+        var rp = RouteParser(Context){ .routes = &.{} };
+        rp = rp.parseAs(reply_tmpl, H.query);
+        rp = rp.parseAs(publish_tmpl, H.announce);
+        rp = rp.parseAs(consume_tmpl, H.consumeShard);
+        rp = rp.parseAs(provide_tmpl, H.provideKind);
+        rp = rp.parseAs(unrouted_tmpl, H.unroutedKind);
+        break :blk rp.routes;
+    };
+
+    try std.testing.expectEqual(5, Rts.len);
+
+    comptime {
+        for (Rts) |R| {
+            _ = &R.call;
+        }
+    }
+
+    const Reply = Rts[0];
+    const Publish = Rts[1];
+    const Consume = Rts[2];
+
+    try std.testing.expectEqual(.reply, Reply.method);
+    try std.testing.expectEqualStrings("file-query", Reply.id);
+    try std.testing.expectEqualStrings("reply:file-query amq.topic/media.file.query.file.v1/{client.id}", Reply.meta.raw);
+    try std.testing.expectEqualStrings("file-query", Reply.meta.event);
+    try std.testing.expectEqualStrings("amq.topic", Reply.meta.exchange);
+    try std.testing.expectEqualStrings("media.file.query.file.v1", Reply.meta.routing_key);
+    try std.testing.expectEqualStrings("{client.id}", Reply.meta.queue.?);
+    try std.testing.expectEqual(Schema, Reply.meta.PayloadIn.?);
+    try std.testing.expectEqual(Schema, Reply.meta.PayloadOut.?);
+
+    try std.testing.expectEqual(.publish, Publish.method);
+    try std.testing.expectEqualStrings("file-announce", Publish.id);
+    try std.testing.expectEqualStrings(publish_tmpl, Publish.meta.raw);
+    try std.testing.expectEqualStrings("media.file.announce", Publish.meta.routing_key);
+
+    try std.testing.expectEqual(.consume, Consume.method);
+    try std.testing.expectEqualStrings("media.file.shard.{shard}", Consume.meta.routing_key);
+    try std.testing.expectEqual(.dependant, @TypeOf(Consume.routing_key).TemplateType);
+    try std.testing.expectEqual(.constant, @TypeOf(Consume.exchange).TemplateType);
+    const consume_needs_context = comptime blk: {
+        for (Consume.Dependencies) |D| {
+            if (D == Context) break :blk true;
+        }
+        break :blk false;
+    };
+    try std.testing.expect(consume_needs_context);
+
+    const publish_needs_context = comptime blk: {
+        for (Publish.Dependencies) |D| {
+            if (D == Context) break :blk true;
+        }
+        break :blk false;
+    };
+    try std.testing.expect(!publish_needs_context);
+
+    const Decl = struct {
+        pub fn @"publish:file-announce amq.direct/media.file.announce"(ctx: struct { i64 }) Schema {
+            return .{ .value = @intCast(ctx.@"0") };
+        }
+    };
+    const FromRts = From(Decl, Context);
+    try std.testing.expectEqualStrings(FromRts[0].id, Publish.id);
+    try std.testing.expectEqualStrings(FromRts[0].meta.raw, Publish.meta.raw);
+    try std.testing.expectEqualStrings(FromRts[0].meta.routing_key, Publish.meta.routing_key);
+
+    comptime {
+        const Drv = Driver
+            .new(.amqp)
+            .config("null")
+            .listen(false)
+            .jobs(0)
+            .routes(Rts)
+            .build();
+
+        const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+
+        const ET = Ds.EventList();
+        const EV = Ds.EventValues();
+        _ = Event(ET, EV);
+        _ = Ds.Handlers(ET, EV)[0];
+        _ = Ds.SchedulerMap()(.amqp);
+
+        const AmqpH = Drv(100);
+        _ = AmqpH.PubRoutes;
+        _ = AmqpH.ConsRoutes;
+        _ = AmqpH.UnroutedRoutes;
+        _ = AmqpH.ProviderRoutes;
+        _ = AmqpH.Provides;
+        _ = AmqpH.DependencyContext;
+
+        const Keys = AmqpH.RouteKeys;
+        _ = @field(Keys, "file-query");
+        _ = @field(Keys, "file-announce");
+        _ = @field(Keys, "file-shard");
+        _ = @field(Keys, "file-provide");
+    }
 }
 
 comptime {
