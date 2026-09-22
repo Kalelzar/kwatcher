@@ -932,10 +932,20 @@ pub fn RouteParser(comptime Context: type) type {
             comptime Container: type,
             comptime fnname: []const u8,
         ) @This() {
+            return self.parseAs(fnname, @field(Container, fnname));
+        }
+
+        pub fn parseAs(
+            comptime self: @This(),
+            comptime template: []const u8,
+            comptime f: anytype,
+        ) @This() {
             comptime {
                 @setEvalBranchQuota(20000);
-                const tmpl = HttpTemplate.RouteGen.gen(Context, Container, fnname);
-                const f = @field(Container, fnname);
+                if (@typeInfo(@TypeOf(f)) != .@"fn") {
+                    @compileError("parseAs expects a function handler for route '" ++ template ++ "'");
+                }
+                const tmpl = HttpTemplate.RouteGen.genFor(Context, @TypeOf(f), template);
 
                 switch (tmpl.method) {
                     else => {
@@ -1093,4 +1103,132 @@ comptime {
     _ = Sch(.http);
 
     _ = E;
+}
+
+test "parseAs builds routes from comptimePrint-computed templates" {
+    const Context = struct { request_id: u64 = 0 };
+
+    const Kind = struct {
+        pub const name = "file";
+    };
+
+    const H = struct {
+        fn get(ctx: struct {
+            request: *Request,
+            response: *Response,
+        }) []const u8 {
+            _ = ctx;
+            return "";
+        }
+        fn post(ctx: struct {
+            request: *Request,
+            response: *Response,
+            captures: struct { id: u64 },
+        }, dependency: i64) []const u8 {
+            _ = ctx;
+            _ = dependency;
+            return "";
+        }
+        fn par(ctx: struct {
+            request: *Request,
+            response: *Response,
+        }) []const u8 {
+            _ = ctx;
+            return "";
+        }
+    };
+
+    const get_tmpl = comptime std.fmt.comptimePrint("GET /media/{s} @{s}List", .{ Kind.name, Kind.name });
+    const post_tmpl = comptime std.fmt.comptimePrint("POST /media/{s}/{{id}} @{s}Update", .{ Kind.name, Kind.name });
+    const par_tmpl = comptime std.fmt.comptimePrint("GET /media/{s}/[request_id]", .{Kind.name});
+
+    const Rts = comptime blk: {
+        var rp = RouteParser(Context){ .routes = &.{} };
+        rp = rp.parseAs(get_tmpl, H.get);
+        rp = rp.parseAs(post_tmpl, H.post);
+        rp = rp.parseAs(par_tmpl, H.par);
+        break :blk rp.routes;
+    };
+
+    try std.testing.expectEqual(3, Rts.len);
+
+    const Get = Rts[0];
+    const Post = Rts[1];
+    const Par = Rts[2];
+
+    try std.testing.expectEqual(.get, Get.method);
+    try std.testing.expectEqualStrings("fileList", Get.id);
+    try std.testing.expectEqualStrings("GET /media/file @fileList", Get.inner.raw);
+    try std.testing.expectEqual(2, Get.inner.path.len);
+    try std.testing.expectEqualStrings("media", Get.inner.path[0].static);
+    try std.testing.expectEqualStrings("file", Get.inner.path[1].static);
+
+    try std.testing.expectEqual(.post, Post.method);
+    try std.testing.expectEqualStrings("fileUpdate", Post.id);
+    try std.testing.expectEqualStrings("id", Post.inner.path[2].capture.name);
+    try std.testing.expectEqual(u64, Post.inner.path[2].capture.type);
+
+    try std.testing.expectEqualStrings("GET /media/file/[request_id]", Par.id);
+    try std.testing.expectEqualStrings(Par.inner.raw, Par.id);
+    try std.testing.expectEqual(u64, Par.inner.path[2].parameter.type);
+
+    comptime {
+        for (.{ Get, Post }) |R| {
+            for (R.Dependencies) |D| {
+                if (D == *Context) @compileError("BUG: Context required without route parameters");
+            }
+        }
+    }
+    const par_needs_context = comptime blk: {
+        for (Par.Dependencies) |D| {
+            if (D == *Context) break :blk true;
+        }
+        break :blk false;
+    };
+    try std.testing.expect(par_needs_context);
+
+    const Decl = struct {
+        pub fn @"GET /media/file @fileList"(ctx: struct {
+            request: *Request,
+            response: *Response,
+        }) []const u8 {
+            _ = ctx;
+            return "";
+        }
+    };
+    const FromRts = From(Decl, Context);
+    try std.testing.expectEqualStrings(FromRts[0].id, Get.id);
+    try std.testing.expectEqualStrings(FromRts[0].inner.raw, Get.inner.raw);
+    try std.testing.expectEqual(FromRts[0].inner.path.len, Get.inner.path.len);
+
+    var capture_buf: [8][]const u8 = undefined;
+    const hit = Router.route(Rts, 0, &capture_buf, 0, "media/file", 0);
+    _ = hit;
+
+    comptime {
+        for (Rts) |R| {
+            _ = &R.call;
+        }
+        const cors_routes = middleware.cors(&.{ Get, Post });
+        for (cors_routes) |CR| {
+            _ = &CR.call;
+        }
+
+        const Drv = Driver
+            .new(.http)
+            .config("null")
+            .error_handler(DefaultErrorHandler)
+            .jobs(1)
+            .listen(true)
+            .routes(Rts)
+            .build();
+
+        const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+
+        const ET = Ds.EventList();
+        const EV = Ds.EventValues();
+        _ = Event(ET, EV);
+        _ = Ds.Handlers(ET, EV)[0];
+        _ = Ds.SchedulerMap()(.http);
+    }
 }

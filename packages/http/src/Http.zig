@@ -66,24 +66,26 @@ pub const RouteGen = struct {
     };
 
     pub fn gen(comptime Context: type, comptime Source: type, comptime field_name: []const u8) Route {
-        const f = @field(Source, field_name);
-        const Fn = @TypeOf(f);
+        return genFor(Context, @TypeOf(@field(Source, field_name)), field_name);
+    }
+
+    pub fn genFor(comptime Context: type, comptime Fn: type, comptime template: []const u8) Route {
         const Fn_ti = @typeInfo(Fn);
         switch (Fn_ti) {
             .@"fn" => |fn_typeinfo| {
-                const parsed = comptime Parser.parse(field_name);
-                if (comptime std.meta.activeTag(parsed) != .route) @compileError("Expected field name to parse into a route.");
+                const parsed = comptime Parser.parse(template);
+                if (comptime std.meta.activeTag(parsed) != .route) @compileError("Expected route template to parse into a route: " ++ template);
                 const route = parsed.route;
                 const method = route.verb;
                 const modifiers = route.modifiers;
-                const identifier = route.identifier orelse field_name;
+                const identifier = route.identifier orelse template;
                 const path = route.path;
                 const Segments = genRoute(Context, fn_typeinfo, path, &.{});
                 const R = Route{
                     .method = method,
                     .modifiers = modifiers,
                     .identifier = identifier,
-                    .raw = field_name,
+                    .raw = template,
                     .path = Segments,
                 };
                 return R;
