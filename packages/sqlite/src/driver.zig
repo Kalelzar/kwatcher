@@ -1140,6 +1140,86 @@ test "init migrates the collected tables and callImmediate hits the db" {
     try std.testing.expect((try q.next(&h.db, std.testing.allocator)) == null);
 }
 
+const RedactedTestRoutes = struct {
+    pub const T = TestRoutes.T;
+
+    pub fn login(ctx: struct { []const u8, server.Redacted([]const u8) }, db: *Db) !void {
+        try db.conn.exec("INSERT INTO t (n) VALUES (?1)", .{@as(i64, @intCast(ctx[1].value.len))});
+    }
+};
+
+const RedactedTestDriver = Driver
+    .new(.sqlite)
+    .config("driver.sqlite")
+    .listen(false)
+    .jobs(0)
+    .routes(From(RedactedTestRoutes))
+    .build();
+
+const RedactedTestRegistry = @import("kw-core").driver.Drivers.new().client(.{ .name = "test" }).registerHandler(RedactedTestDriver);
+const RedactedTestET = RedactedTestRegistry.EventList();
+const RedactedTestEV = RedactedTestRegistry.EventValues();
+const RedactedTestInternal = RedactedTestRegistry.Handlers(RedactedTestET, RedactedTestEV)[0];
+const RedactedTestHandler = RedactedTestRegistry.Handlers(RedactedTestET, RedactedTestEV)[1];
+const RedactedTestEvent = Event(RedactedTestET, RedactedTestEV);
+
+const redacted_marker = "MARKER-DO-NOT-RECORD-7f3a";
+
+test "callImmediate: a Redacted route argument reaches the record as {len,blake3}, not content" {
+    var conf: Config = .{ .path = ":memory:" };
+    var h = try RedactedTestHandler.init(&conf, testTagged());
+    defer h.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ibuf: [4]RedactedTestEvent = undefined;
+    var iocc: [4]MPMCQueue(RedactedTestEvent).Occupancy = undefined;
+    var iq = MPMCQueue(RedactedTestEvent).init(&ibuf, &iocc);
+    var internal = RedactedTestInternal.init();
+    internal.bind(&iq);
+    var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
+    var ctx = ImmediateTestCtx{ .shim = bridge.toShim() };
+    defer ctx.persistent.deinit();
+    var hub_owner = server.mem.PersistentAllocator.init(arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(RedactedTestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
+    var inj = try hub.compile(.sqlite, .scoped, arena);
+    try hub.prepare(&inj, .sqlite, .scoped, arena);
+    try hub.actualize(.sqlite, .scoped, &inj);
+
+    try h.scheduler().callImmediate(.login, .{ "alice", .init(redacted_marker) }, &inj);
+    try std.testing.expectEqual(@as(i64, redacted_marker.len), try h.db.scalarInt("SELECT n FROM t"));
+    const w = iq.pop();
+    try std.testing.expectEqual(@field(RedactedTestET, "record"), w.event_type);
+    const payload = w.event_data.internal.record;
+    const carried: *RedactedTestEvent = @ptrCast(@alignCast(payload.ptr));
+    defer payload.allocator.destroy(carried);
+    try std.testing.expectEqual(@field(RedactedTestET, "sqlite_call"), carried.event_type);
+    try std.testing.expect(iq.empty());
+    const call_payload = @field(carried.event_data, "sqlite").call;
+    try std.testing.expect(server.redact.containsRedacted(@TypeOf(call_payload)));
+    var buf: [512]u8 = undefined;
+    var wr = std.Io.Writer.fixed(&buf);
+    try server.redact.serialize(call_payload, .{ .whitespace = false, .emit_default_optional_fields = false }, &wr);
+    const data = wr.buffered();
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(redacted_marker, &digest, .{});
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.fmt.bufPrint(
+        &expected_buf,
+        ".{{.login=.{{\"alice\",.{{.len={d},.blake3=\"{s}\"}}}}}}",
+        .{ redacted_marker.len, &std.fmt.bytesToHex(digest, .lower) },
+    );
+    try std.testing.expectEqualStrings(expected, data);
+    try std.testing.expect(std.mem.indexOf(u8, data, redacted_marker) == null);
+    try std.testing.expect(std.mem.indexOf(u8, data, "\"alice\"") != null);
+
+    const op = comptime server.correlation.CorrelationID.opHash("test", "sqlite", "login");
+    try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
+}
+
 test "callLater builds the event without queueing" {
     var conf: Config = .{ .path = ":memory:" };
     var h = try TestHandler.init(&conf, testTagged());
