@@ -361,10 +361,18 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                         log.warn("Failed to record a relayed event: {t}", .{e});
                 },
                 inline else => |ev| {
-                    defer if (comptime @hasDecl(@TypeOf(ev), "release")) ev.release();
+                    const Handler = comptime EventOf(ev);
+
+                    // `ev` is the event tag; hand the payload it names back to
+                    // its owner once recorded. Payloads opt in with `release`.
+                    defer if (comptime Handler != null) {
+                        const Driver = comptime D.drivers[Handler.?[1]];
+                        const inner = @field(maybe_next.event_data, @tagName(Driver.key));
+                        const payload = @field(inner, eventName(Driver.key, ev));
+                        if (comptime @hasDecl(@TypeOf(payload), "release")) payload.release();
+                    };
 
                     const err: anyerror!void = fail: {
-                        const Handler = comptime EventOf(ev);
                         if (comptime Handler == null) {
                             @branchHint(.cold);
                             break :fail error.InvalidEvent;
@@ -462,46 +470,16 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
     };
 }
 
-/// Hand an event's payload back to whoever owns it, once the event has been
-/// recorded. Payload types opt in by declaring `pub fn release(self) void`;
-/// everything else is a comptime no-op, including the base events.
-pub fn releasePayload(ev: anytype) void {
-    switch (ev.event_data) {
-        inline else => |driver| switch (driver) {
-            inline else => |payload| {
-                if (comptime @hasDecl(@TypeOf(payload), "release")) payload.release();
-            },
-        },
-    }
+/// The driver-local name of a composed event tag: `Drivers.EventList`
+/// prefixes every non-internal driver's events with `<key>_`.
+fn eventName(comptime key: anytype, comptime tag: anytype) []const u8 {
+    const full = @tagName(tag);
+    if (key == .internal) return full;
+    return full[@tagName(key).len + 1 ..];
 }
 
-test "releasePayload calls release only on payloads that declare it" {
-    const Counter = struct {
-        var released: u32 = 0;
-    };
-    const Owning = struct {
-        token: u8,
-        pub fn release(self: @This()) void {
-            _ = self;
-            Counter.released += 1;
-        }
-    };
-    const Plain = struct { token: u8 };
-    const Drv = union(enum) { owning: Owning, plain: Plain };
-    const Base = union(enum) { noop: struct {} };
-    const Data = union(enum) { internal: Base, drv: Drv };
-    const Ev = struct { event_data: Data };
-
-    Counter.released = 0;
-    var owning = Ev{ .event_data = .{ .drv = .{ .owning = .{ .token = 1 } } } };
-    releasePayload(&owning);
-    try std.testing.expectEqual(@as(u32, 1), Counter.released);
-
-    var plain = Ev{ .event_data = .{ .drv = .{ .plain = .{ .token = 2 } } } };
-    releasePayload(&plain);
-    try std.testing.expectEqual(@as(u32, 1), Counter.released);
-
-    var base = Ev{ .event_data = .{ .internal = .{ .noop = .{} } } };
-    releasePayload(&base);
-    try std.testing.expectEqual(@as(u32, 1), Counter.released);
+test "eventName strips the driver prefix except for the internal driver" {
+    try std.testing.expectEqualStrings("raw", comptime eventName(.amqp, .amqp_raw));
+    try std.testing.expectEqualStrings("send_owned", comptime eventName(.amqp, .amqp_send_owned));
+    try std.testing.expectEqualStrings("noop", comptime eventName(.internal, .noop));
 }
