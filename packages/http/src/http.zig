@@ -67,9 +67,13 @@ pub const State = enum {
 
 pub const Config = struct {
     /// Bind address, IPv4 or IPv6 literal (e.g. "0.0.0.0" to listen on all
-    /// interfaces).
+    /// interfaces). Ignored when `unix_path` is set.
     host: []const u8 = "127.0.0.1",
     port: u16 = 2000,
+    /// When set, bind a Unix-domain stream socket at this absolute path
+    /// instead of host:port. A stale socket file is unlinked first.
+    /// POSIX targets only (and Windows >= 10 1803 per std.net.has_unix_sockets).
+    unix_path: ?[]const u8 = null,
     // The amount of threads to spawn for the httpz worker pool.
     workers: u16 = 8,
 };
@@ -207,26 +211,52 @@ pub fn DriverBuilder(
                             };
                             const conf = inj.require(*Config) catch unreachable;
 
-                            const address = std.net.Address.parseIp(conf.host, conf.port) catch {
-                                std.log.err(
-                                    "[{s}] Invalid http bind address '{s}'; http driver not started.",
-                                    .{ @tagName(key), conf.host },
-                                );
-                                return;
+                            const address: httpz.Config.AddressConfig = if (conf.unix_path) |p| blk: {
+                                if (comptime !std.net.has_unix_sockets) {
+                                    std.log.err(
+                                        "[{s}] unix_path set but the target has no unix sockets; http driver not started.",
+                                        .{@tagName(key)},
+                                    );
+                                    return;
+                                }
+                                if (!std.fs.path.isAbsolute(p)) {
+                                    std.log.err(
+                                        "[{s}] unix_path must be absolute: '{s}'; http driver not started.",
+                                        .{ @tagName(key), p },
+                                    );
+                                    return;
+                                }
+                                break :blk .{ .unix = p };
+                            } else blk: {
+                                const addr = std.net.Address.parseIp(conf.host, conf.port) catch {
+                                    std.log.err(
+                                        "[{s}] Invalid http bind address '{s}'; http driver not started.",
+                                        .{ @tagName(key), conf.host },
+                                    );
+                                    return;
+                                };
+                                break :blk .{ .addr = addr };
                             };
 
                             var handler = Handler{ .self = self };
                             const _server = httpz.Server(*Handler).init(
                                 alloc,
-                                .{ .address = .{ .addr = address }, .thread_pool = .{ .count = conf.workers } },
+                                .{ .address = address, .thread_pool = .{ .count = conf.workers } },
                                 &handler,
-                            ) catch null;
-                            if (_server == null) @panic("Could not start server.");
+                            ) catch |e| {
+                                std.log.err("[{s}] Could not create the http server: {t}; http driver not started.", .{ @tagName(key), e });
+                                return;
+                            };
                             self.server = alloc.create(httpz.Server(*Handler)) catch @panic("panic");
                             self.server_allocator = alloc;
-                            self.server.?.* = _server.?;
+                            self.server.?.* = _server;
 
-                            self.server.?.listen() catch unreachable;
+                            // Bind/listen failures (port in use, bad socket
+                            // dir) are not worth the process.
+                            self.server.?.listen() catch |e| {
+                                std.log.err("[{s}] Could not listen: {t}; http driver not started.", .{ @tagName(key), e });
+                                return;
+                            };
                         }
 
                         pub fn stop(self: *@This()) void {
@@ -995,6 +1025,11 @@ comptime {
             _ = ctx;
             _ = dependency;
             return "";
+        }
+        // The declarative capture context must go through the same
+        // capture-filling path as a hand-written one.
+        pub fn @"PUT /ref/{id} @refPut"(ctx: data.Captured(struct { name: []const u8 }, struct { id: []const u8 })) []const u8 {
+            return ctx.captures.id;
         }
     };
 

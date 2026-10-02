@@ -56,6 +56,9 @@ pub fn build(b: *std.Build) !void {
     }
 
     const run_tests = b.addRunArtifact(tests);
+    // `zig build check -Dtarget=x86_64-windows` from a Linux host: the test
+    // binary still compiles for the target, it just cannot be executed here.
+    run_tests.skip_foreign_checks = true;
 
     const install_docs = b.addInstallDirectory(
         .{

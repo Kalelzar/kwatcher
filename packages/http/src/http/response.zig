@@ -191,6 +191,13 @@ pub fn Request(comptime Body: ?type) type {
     return FullRequest(Body, null);
 }
 
+/// A request context with typed path captures: `Captured(Body, struct { id: []const u8 })`
+/// for a route like `GET /things/{id}`. The capture struct's fields are
+/// filled by the driver from the route template, in order.
+pub fn Captured(comptime Body: ?type, comptime Captures: type) type {
+    return RequestWith(Body, null, Captures);
+}
+
 /// A result type that can return a file from disk.
 /// @see InternalFile for files embedded in the executable.
 pub fn File(
@@ -398,6 +405,8 @@ comptime {
     _ = Request(null);
     _ = Request(struct { name: []const u8 });
     _ = FullRequest(struct {}, struct { q: []const u8 });
+    _ = Captured(null, struct { id: []const u8 });
+    _ = RequestWith(struct {}, struct { q: []const u8 }, struct { id: u64 });
 
     const H = Html(struct { x: u8 }, .{ .ok, .bad_request });
     _ = @FieldType(H, "value");
@@ -414,6 +423,12 @@ comptime {
 }
 
 pub fn FullRequest(comptime Body: ?type, comptime Query: ?type) type {
+    return RequestWith(Body, Query, null);
+}
+
+/// The general request context: `request`, `response`, plus `body`, `query`
+/// and `captures` fields for whichever of the three types are given.
+pub fn RequestWith(comptime Body: ?type, comptime Query: ?type, comptime Captures: ?type) type {
     const S = std.builtin.Type.StructField;
     comptime var fields: []const S = &.{};
     fields = fields ++ .{S{
@@ -445,6 +460,15 @@ pub fn FullRequest(comptime Body: ?type, comptime Query: ?type) type {
             .type = Q,
             .is_comptime = false,
             .alignment = @alignOf(Q),
+            .default_value_ptr = null,
+        }};
+    }
+    if (Captures) |C| {
+        fields = fields ++ .{S{
+            .name = "captures",
+            .type = C,
+            .is_comptime = false,
+            .alignment = @alignOf(C),
             .default_value_ptr = null,
         }};
     }
