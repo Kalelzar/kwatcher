@@ -361,6 +361,8 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                         log.warn("Failed to record a relayed event: {t}", .{e});
                 },
                 inline else => |ev| {
+                    defer if (comptime @hasDecl(@TypeOf(ev), "release")) ev.release();
+
                     const err: anyerror!void = fail: {
                         const Handler = comptime EventOf(ev);
                         if (comptime Handler == null) {
@@ -458,4 +460,48 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             thread.join();
         }
     };
+}
+
+/// Hand an event's payload back to whoever owns it, once the event has been
+/// recorded. Payload types opt in by declaring `pub fn release(self) void`;
+/// everything else is a comptime no-op, including the base events.
+pub fn releasePayload(ev: anytype) void {
+    switch (ev.event_data) {
+        inline else => |driver| switch (driver) {
+            inline else => |payload| {
+                if (comptime @hasDecl(@TypeOf(payload), "release")) payload.release();
+            },
+        },
+    }
+}
+
+test "releasePayload calls release only on payloads that declare it" {
+    const Counter = struct {
+        var released: u32 = 0;
+    };
+    const Owning = struct {
+        token: u8,
+        pub fn release(self: @This()) void {
+            _ = self;
+            Counter.released += 1;
+        }
+    };
+    const Plain = struct { token: u8 };
+    const Drv = union(enum) { owning: Owning, plain: Plain };
+    const Base = union(enum) { noop: struct {} };
+    const Data = union(enum) { internal: Base, drv: Drv };
+    const Ev = struct { event_data: Data };
+
+    Counter.released = 0;
+    var owning = Ev{ .event_data = .{ .drv = .{ .owning = .{ .token = 1 } } } };
+    releasePayload(&owning);
+    try std.testing.expectEqual(@as(u32, 1), Counter.released);
+
+    var plain = Ev{ .event_data = .{ .drv = .{ .plain = .{ .token = 2 } } } };
+    releasePayload(&plain);
+    try std.testing.expectEqual(@as(u32, 1), Counter.released);
+
+    var base = Ev{ .event_data = .{ .internal = .{ .noop = .{} } } };
+    releasePayload(&base);
+    try std.testing.expectEqual(@as(u32, 1), Counter.released);
 }
