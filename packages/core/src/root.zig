@@ -43,6 +43,7 @@ pub const arc = @import("utils/arc.zig");
 pub const pool = @import("utils/pool.zig");
 pub const redact = @import("utils/redact.zig");
 pub const Redacted = redact.Redacted;
+pub const owned = @import("utils/owned.zig");
 
 pub const genAccepts = @import("event.zig").genAccepts;
 
