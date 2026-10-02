@@ -251,7 +251,7 @@ pub fn DriverBuilder(
                 pub const key = driver_key;
                 /// The entire list of routes that were provided to this driver.
                 pub const Routes = _Routes;
-                const Uniq = ConsRoutes ++ PubRoutes ++ .{ReplayRoute};
+                const Uniq = ConsRoutes ++ PubRoutes ++ .{ ReplayRoute, RawRoute };
                 /// A key enum generated from the ids of all provided routes.
                 pub const RouteKeys = shared.EnumerateRoutes(Uniq);
 
@@ -307,6 +307,16 @@ pub fn DriverBuilder(
                         };
                         std.log.info("Replay pass complete.", .{});
                     }
+                };
+
+                /// Pseudo-route for runtime-addressed publishes (`Scheduler.publishRaw`).
+                /// Exists only so "raw" lands in `RouteKeys` (and thus the kwev route-op
+                /// hash mapping) and `stampRoute`/TaggedAllocator attribution can name it.
+                /// Never dispatched through `call`.
+                pub const RawRoute = struct {
+                    pub const id = "raw";
+                    pub const CallContext = struct {};
+                    pub const Dependencies: []const type = &.{};
                 };
                 /// The list of routes for the `publish` method.
                 pub const PubRoutes = FilterRoutes(Routes, .publish);
@@ -372,6 +382,14 @@ pub fn DriverBuilder(
                     /// An event that runs replays, publishing messages that
                     /// could not initially be sent to a target.
                     replay,
+                    /// An event that publishes caller-supplied bytes to a runtime-chosen
+                    /// exchange/routing key. See `Scheduler.publishRaw`.
+                    /// @trait trigger
+                    raw,
+                    /// A `send` whose call context is owned by the event and released after
+                    /// recording. See `Scheduler.publishOwned`.
+                    /// @trait trigger
+                    send_owned,
                 };
 
                 /// The payload for `send` events.
@@ -415,12 +433,79 @@ pub fn DriverBuilder(
                     }
                 };
 
+                /// The payload for `raw` events: a publish whose exchange, routing
+                /// key and body were chosen at runtime. Owns its slices; the
+                /// runtime calls `release` once the event has been recorded.
+                pub const RawData = struct {
+                    exchange: []const u8,
+                    routing_key: []const u8,
+                    body: []const u8,
+                    /// Comptime/static string; lands in the x-publisher-key header. Not owned.
+                    publisher_key: []const u8,
+                    norecord: bool,
+                    encoding: schema.Encoding,
+                    owner: std.mem.Allocator,
+
+                    const RecordType = enum { AmqpRaw };
+
+                    /// kwev record. Exchange and routing key come from user input
+                    /// (URL captures and the like), so go through the ZON
+                    /// serializer for escaping. Never writes the body: records are
+                    /// u16-length-prefixed and the body may be anything.
+                    pub fn write(self: RawData, w: *std.Io.Writer) !void {
+                        try std.zon.stringify.serialize(.{
+                            .type = RecordType.AmqpRaw,
+                            .exchange = self.exchange,
+                            .routing_key = self.routing_key,
+                            .publisher_key = self.publisher_key,
+                            .body_len = self.body.len,
+                            .norecord = self.norecord,
+                        }, .{ .whitespace = false }, w);
+                    }
+
+                    /// Called by the runtime after the event has been recorded.
+                    pub fn release(self: RawData) void {
+                        self.owner.free(self.exchange);
+                        self.owner.free(self.routing_key);
+                        self.owner.free(self.body);
+                    }
+                };
+
+                /// The payload for `send_owned` events: a `send` whose call
+                /// context was deep-copied at enqueue (`Scheduler.publishOwned`).
+                pub const OwnedPublishData = struct {
+                    data: PublishData,
+                    owner: std.mem.Allocator,
+
+                    /// Same record body as a plain `send` so tooling sees one shape.
+                    pub fn write(self: OwnedPublishData, w: *std.Io.Writer) !void {
+                        try core.redact.serialize(self.data, .{ .whitespace = false, .emit_default_optional_fields = false }, w);
+                    }
+
+                    /// Called by the runtime after the event has been recorded.
+                    pub fn release(self: OwnedPublishData) void {
+                        if (comptime @typeInfo(PublishData).@"union".fields.len == 0) return;
+                        switch (self.data) {
+                            inline else => |ctx| {
+                                // A route whose context is not ownable can never
+                                // have been enqueued: `publishOwned` refuses it at
+                                // comptime. Keep `release` compiling for such apps.
+                                if (comptime core.owned.isOwnable(@TypeOf(ctx))) {
+                                    core.owned.deepFree(self.owner, ctx);
+                                } else unreachable;
+                            },
+                        }
+                    }
+                };
+
                 /// The actual event payload union.
                 pub const EventValues = union(EventType) {
                     send: PublishData,
                     recv: ConsumeData,
                     unrouted: UnroutedData,
                     replay: ReplayData,
+                    raw: RawData,
+                    send_owned: OwnedPublishData,
                 };
 
                 /// TODO: This should be removed.
@@ -558,6 +643,115 @@ pub fn DriverBuilder(
                                     else => return e,
                                 };
                             }
+
+                            /// Arguments for `publishRaw`.
+                            pub const RawArgs = struct {
+                                exchange: []const u8,
+                                routing_key: []const u8,
+                                body: []const u8,
+                                norecord: bool = false,
+                                encoding: schema.Encoding = .json,
+                            };
+
+                            /// Publish caller-supplied bytes to a runtime-chosen exchange/routing key.
+                            /// Everything is copied at enqueue and released after the event is recorded.
+                            ///
+                            /// Returns `error.NameTooLong` when either name exceeds the AMQP
+                            /// shortstr limit and `error.QueueFull` when the event queue stays
+                            /// full for 1 ms (see `enqueueOwned`).
+                            pub fn publishRaw(
+                                self: @This(),
+                                args: RawArgs,
+                                comptime publisher_key: []const u8,
+                                extra: struct { inj: *dep.DepCtx },
+                            ) !void {
+                                if (args.exchange.len > 255 or args.routing_key.len > 255) return error.NameTooLong;
+
+                                const p = try extra.inj.require(EventProperties);
+                                if (p.correlation_id.isUnset()) {
+                                    std.log.err("scheduling a raw publish from a handler without a correlation id (bug)", .{});
+                                }
+
+                                const owner = try ownedAllocator(extra.inj, "raw");
+                                const exchange = try owner.dupe(u8, args.exchange);
+                                errdefer owner.free(exchange);
+                                const routing_key = try owner.dupe(u8, args.routing_key);
+                                errdefer owner.free(routing_key);
+                                const body = try owner.dupe(u8, args.body);
+                                errdefer owner.free(body);
+
+                                const data = RawData{
+                                    .exchange = exchange,
+                                    .routing_key = routing_key,
+                                    .body = body,
+                                    .publisher_key = publisher_key,
+                                    .norecord = args.norecord,
+                                    .encoding = args.encoding,
+                                    .owner = owner,
+                                };
+
+                                try self.enqueueOwned(.{
+                                    .event_data = @unionInit(EV, @tagName(key), .{ .raw = data }),
+                                    .event_type = @field(ET, @tagName(key) ++ "_raw"),
+                                    .properties = .{ .correlation_id = p.correlation_id },
+                                });
+                            }
+
+                            /// `publish`, but the call context is deep-copied at enqueue and released
+                            /// after the event is recorded, so callers may pass request-scoped slices.
+                            /// Every publish route's call context must be accepted by
+                            /// `core.owned.deepDupe`; the compile error names the offending field.
+                            pub fn publishOwned(
+                                self: @This(),
+                                data: PublishData,
+                                extra: struct { inj: *dep.DepCtx },
+                            ) !void {
+                                const p = try extra.inj.require(EventProperties);
+                                if (p.correlation_id.isUnset()) {
+                                    std.log.err("scheduling an owned publish from a handler without a correlation id (bug)", .{});
+                                }
+
+                                const owner = try ownedAllocator(extra.inj, "owned");
+                                const copy: PublishData = switch (data) {
+                                    inline else => |ctx, tag| @unionInit(
+                                        PublishData,
+                                        @tagName(tag),
+                                        try core.owned.deepDupe(owner, ctx),
+                                    ),
+                                };
+                                const owned = OwnedPublishData{ .data = copy, .owner = owner };
+                                errdefer owned.release();
+
+                                try self.enqueueOwned(.{
+                                    .event_data = @unionInit(EV, @tagName(key), .{ .send_owned = owned }),
+                                    .event_type = @field(ET, @tagName(key) ++ "_send_owned"),
+                                    .properties = .{ .correlation_id = p.correlation_id },
+                                });
+                            }
+
+                            /// The allocator that owns copied payloads. A fixed per-driver
+                            /// tag rather than the route-attributed `mem.TaggedAllocator`:
+                            /// that factory needs an operation on the injector, which
+                            /// lifecycle and some cron callers do not have.
+                            fn ownedAllocator(inj: *dep.DepCtx, comptime suffix: []const u8) !std.mem.Allocator {
+                                const persistent = try inj.require(*PersistentAllocator);
+                                return persistent.allocatorFor(comptime @tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":" ++ suffix);
+                            }
+
+                            /// Queue an event whose payload owns heap memory. Unlike
+                            /// `publish`, a full queue is reported as `error.QueueFull`
+                            /// rather than a panic: these callers are synchronous (an HTTP
+                            /// handler can answer 503) and a gateway must not die on a
+                            /// burst. The caller's errdefers release the copies.
+                            fn enqueueOwned(self: @This(), ev: E) !void {
+                                _ = self.parent.queue.?.tryPush(
+                                    ev,
+                                    std.time.ns_per_ms * 1,
+                                ) catch |e| switch (e) {
+                                    error.WouldBlock => return error.QueueFull,
+                                    else => return e,
+                                };
+                            }
                         };
 
                         pub fn init() @This() {
@@ -674,8 +868,10 @@ pub fn DriverBuilder(
                                             h.options.routing_key = event.internal.incoming.routing_key;
                                         }
 
+                                        // Function scope: `h` keeps pointing into
+                                        // this buffer through `client.publish`.
+                                        var correlation_id: [128]u8 = undefined;
                                         if (h.options.correlation_id == null) {
-                                            var correlation_id: [128]u8 = undefined;
                                             h.options.correlation_id = std.fmt.bufPrint(
                                                 &correlation_id,
                                                 "{f}",
@@ -999,7 +1195,54 @@ pub fn DriverBuilder(
                                     ev.replay,
                                     ep,
                                 }),
+                                inline .raw => inj.call_first(publishRawEvent, .{
+                                    self,
+                                    ev.raw,
+                                    ep,
+                                }),
+                                inline .send_owned => inj.call_first(publish, .{
+                                    self,
+                                    ev.send_owned.data,
+                                    ep,
+                                }),
                             };
+                        }
+
+                        /// Handles a raw publish event. The payload is not freed
+                        /// here: the runtime releases it after recording, which
+                        /// also covers the case where resolving `client` fails
+                        /// before this body runs.
+                        fn publishRawEvent(
+                            self: *@This(),
+                            event: RawData,
+                            evprop: EventPropertiesEx,
+                            inj: *dep.DepCtx,
+                            client: Client,
+                        ) anyerror!void {
+                            var evp = evprop;
+                            evp.correlation_id = (try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), RawRoute.id)).correlation_id;
+
+                            var correlation_id: [128]u8 = undefined;
+                            const msg = schema.SendMessage{
+                                .body = event.body,
+                                .options = .{
+                                    .exchange = event.exchange,
+                                    .routing_key = event.routing_key,
+                                    .norecord = event.norecord,
+                                    .publisher_key = event.publisher_key,
+                                    .content_type = switch (event.encoding) {
+                                        .json => schema.content_type_json,
+                                        .zpack => schema.content_type_zpack,
+                                    },
+                                    .correlation_id = std.fmt.bufPrint(
+                                        &correlation_id,
+                                        "{f}",
+                                        .{evp.correlation_id},
+                                    ) catch unreachable,
+                                },
+                            };
+                            try client.publish(msg, .{});
+                            try self.handleReturns(client);
                         }
 
                         /// Handles a replay event by dispatching the driver's
@@ -1039,8 +1282,10 @@ pub fn DriverBuilder(
                                 event,
                                 evp,
                             );
+                            // Function scope: `h` keeps pointing into this
+                            // buffer through `client.publish` below.
+                            var correlation_id: [128]u8 = undefined;
                             if (h.options.correlation_id == null) {
-                                var correlation_id: [128]u8 = undefined;
                                 h.options.correlation_id = std.fmt.bufPrint(
                                     &correlation_id,
                                     "{f}",
@@ -1049,7 +1294,15 @@ pub fn DriverBuilder(
                             }
                             // std.log.info("Publish: {t}", .{route});
                             try client.publish(h, .{});
+                            try self.handleReturns(client);
+                        }
 
+                        /// Pick up a message the broker returned for the publish
+                        /// that just happened and dispatch it as an `unrouted`
+                        /// event. A raw publish whose `publisher_key` equals an
+                        /// `unrouted:<id>` route id is handed to that route and
+                        /// decoded as its schema; any other key is logged and dropped.
+                        fn handleReturns(self: *@This(), client: Client) anyerror!void {
                             const ret = try client.getReturns(0);
 
                             if (ret == null) return;
@@ -2230,6 +2483,16 @@ comptime {
     _ = AmqpH.Provides;
     _ = AmqpH.DependencyContext;
 
+    // Owned payloads and runtime-addressed publishes. `publishRaw` takes a
+    // comptime parameter, so it is instantiated by its tests instead.
+    _ = &RealSched.publishOwned;
+    _ = AmqpH.RawRoute;
+    _ = AmqpH.RawData;
+    _ = AmqpH.OwnedPublishData;
+    _ = AmqpH.EventType.raw;
+    _ = AmqpH.EventType.send_owned;
+    _ = @field(AmqpH.RouteKeys, "raw");
+
     // Helper generics.
     _ = FilterRoutes(Rts, .publish);
     const P = Provided(u8);
@@ -2405,7 +2668,246 @@ test "parseAs builds routes from comptimePrint-computed templates" {
         _ = @field(Keys, "file-announce");
         _ = @field(Keys, "file-shard");
         _ = @field(Keys, "file-provide");
+        _ = @field(Keys, "raw");
+        _ = AmqpH.RawData;
+        _ = AmqpH.OwnedPublishData;
+        _ = AmqpH.EventType.raw;
+        _ = AmqpH.EventType.send_owned;
     }
+}
+
+/// Fixture for the owned-payload scheduler tests: one publish route whose
+/// call context carries slices, a real event queue, and a dummy injector that
+/// exposes exactly what `publishRaw`/`publishOwned` require.
+const owned_fixture = struct {
+    const Context = struct { client_id: []const u8 = "" };
+
+    const Schema = struct {
+        schema_version: u32 = 1,
+        schema_name: []const u8 = "owned",
+        value: u64,
+    };
+
+    const Rs = struct {
+        pub fn @"publish:owned-pub amq.direct/owned"(ctx: struct { i64, []const u8, ?[]const u8 }) Schema {
+            return .{ .value = @intCast(ctx.@"0") };
+        }
+    };
+
+    const Rts = From(Rs, Context);
+    const Drv = Driver
+        .new(.amqp)
+        .config("null")
+        .listen(false)
+        .jobs(0)
+        .routes(Rts)
+        .build();
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const ET = Ds.EventList();
+    const EV = Ds.EventValues();
+    const E = Event(ET, EV);
+    /// Index 0 is the always-seeded internal driver.
+    const H = Ds.Handlers(ET, EV)[1];
+    const Queue = MPMCQueue(E);
+
+    const noop = E{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
+
+    const Injector = struct {
+        props: EventProperties = .{},
+        persistent: PersistentAllocator = undefined,
+        binders: [2]dep.StaticBinder = undefined,
+        cache: dep.Cache = .{},
+        ctx: dep.DepCtx = undefined,
+
+        /// In place: the binders point back into `self`.
+        fn init(self: *@This()) !void {
+            // A set id: the schedulers log an error on an unset one, and
+            // the test runner counts logged errors as failures.
+            self.props = .{ .correlation_id = core.event.CorrelationID.newRoot(1, 2) };
+            self.persistent = PersistentAllocator.init(std.testing.allocator);
+            self.binders = .{
+                .{ .ptr = @ptrCast(&self.props), .tag = "all" },
+                .{ .ptr = @ptrCast(&self.persistent), .tag = "all" },
+            };
+            try self.cache.put(std.testing.allocator, klib.meta.typeId(EventProperties), .{ .static_ctx = 0 });
+            try self.cache.put(std.testing.allocator, klib.meta.typeId(*PersistentAllocator), .{ .static_ctx = 1 });
+            self.ctx = .{ .cache = self.cache, .static = &self.binders, .value = &.{} };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.cache.deinit(std.testing.allocator);
+            self.persistent.deinit();
+        }
+    };
+};
+
+test "RawData.write records the names and body length but never the body" {
+    const RawData = owned_fixture.Drv(100).RawData;
+    const data = RawData{
+        .exchange = "amq.direct",
+        .routing_key = "key\"quoted",
+        .body = "SECRET",
+        .publisher_key = "pushway",
+        .norecord = false,
+        .encoding = .json,
+        .owner = std.testing.allocator,
+    };
+
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try data.write(&w);
+    const out = w.buffered();
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "SECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".type=.AmqpRaw") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".exchange=\"amq.direct\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".routing_key=\"key\\\"quoted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".publisher_key=\"pushway\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".body_len=6") != null);
+}
+
+test "publishRaw rejects over-long names before touching the queue" {
+    const F = owned_fixture;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+
+    var buf: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init();
+    h.bind(&queue);
+    const sched = F.H.Scheduler{ .parent = &h };
+
+    const long = [_]u8{'x'} ** 256;
+    try std.testing.expectError(error.NameTooLong, sched.publishRaw(
+        .{ .exchange = &long, .routing_key = "k", .body = "b" },
+        "pushway",
+        .{ .inj = &inj.ctx },
+    ));
+    try std.testing.expectError(error.NameTooLong, sched.publishRaw(
+        .{ .exchange = "amq.direct", .routing_key = &long, .body = "b" },
+        "pushway",
+        .{ .inj = &inj.ctx },
+    ));
+    try std.testing.expect(queue.tryPop(0) == null);
+}
+
+test "publishRaw reports a full queue and releases its copies" {
+    const F = owned_fixture;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+
+    var buf: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    _ = queue.push(F.noop);
+    var h = F.H.init();
+    h.bind(&queue);
+    const sched = F.H.Scheduler{ .parent = &h };
+
+    // std.testing.allocator reports the leak if the copies are not freed.
+    try std.testing.expectError(error.QueueFull, sched.publishRaw(
+        .{ .exchange = "amq.direct", .routing_key = "k", .body = "payload" },
+        "pushway",
+        .{ .inj = &inj.ctx },
+    ));
+}
+
+test "publishRaw copies at enqueue and release frees the copies" {
+    const F = owned_fixture;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+
+    var buf: [2]F.E = undefined;
+    var occ: [2]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init();
+    h.bind(&queue);
+    const sched = F.H.Scheduler{ .parent = &h };
+
+    var exchange = "amq.direct".*;
+    var routing_key = "some.key".*;
+    var body = "{\"hello\":1}".*;
+    try sched.publishRaw(
+        .{ .exchange = &exchange, .routing_key = &routing_key, .body = &body, .norecord = true, .encoding = .zpack },
+        "pushway",
+        .{ .inj = &inj.ctx },
+    );
+
+    const ev = queue.pop();
+    try std.testing.expectEqual(F.ET.amqp_raw, ev.event_type);
+    try std.testing.expect(ev.properties.correlation_id.sameTrace(inj.props.correlation_id));
+    const raw = ev.event_data.amqp.raw;
+    defer raw.release();
+
+    try std.testing.expect(raw.exchange.ptr != &exchange);
+    try std.testing.expect(raw.routing_key.ptr != &routing_key);
+    try std.testing.expect(raw.body.ptr != &body);
+
+    @memset(&exchange, '#');
+    @memset(&routing_key, '#');
+    @memset(&body, '#');
+
+    try std.testing.expectEqualStrings("amq.direct", raw.exchange);
+    try std.testing.expectEqualStrings("some.key", raw.routing_key);
+    try std.testing.expectEqualStrings("{\"hello\":1}", raw.body);
+    try std.testing.expectEqualStrings("pushway", raw.publisher_key);
+    try std.testing.expect(raw.norecord);
+    try std.testing.expectEqual(schema.Encoding.zpack, raw.encoding);
+}
+
+test "publishOwned deep-copies the call context and release frees it" {
+    const F = owned_fixture;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+
+    var buf: [2]F.E = undefined;
+    var occ: [2]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init();
+    h.bind(&queue);
+    const sched = F.H.Scheduler{ .parent = &h };
+
+    var name = "heartbeat".*;
+    var props = "{\"k\":1}".*;
+    try sched.publishOwned(
+        .{ .@"owned-pub" = .{ 7, &name, &props } },
+        .{ .inj = &inj.ctx },
+    );
+
+    const ev = queue.pop();
+    try std.testing.expectEqual(F.ET.amqp_send_owned, ev.event_type);
+    const owned = ev.event_data.amqp.send_owned;
+    defer owned.release();
+
+    const ctx = owned.data.@"owned-pub";
+    try std.testing.expect(ctx.@"1".ptr != &name);
+    try std.testing.expect(ctx.@"2".?.ptr != &props);
+
+    @memset(&name, '!');
+    @memset(&props, '!');
+
+    try std.testing.expectEqual(@as(i64, 7), ctx.@"0");
+    try std.testing.expectEqualStrings("heartbeat", ctx.@"1");
+    try std.testing.expectEqualStrings("{\"k\":1}", ctx.@"2".?);
+
+    // Same record shape as a plain `send`.
+    var wbuf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&wbuf);
+    try owned.write(&w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "heartbeat") != null);
+
+    // A full queue releases the copy before reporting.
+    _ = queue.push(F.noop);
+    _ = queue.push(F.noop);
+    try std.testing.expectError(error.QueueFull, sched.publishOwned(
+        .{ .@"owned-pub" = .{ 1, "x", null } },
+        .{ .inj = &inj.ctx },
+    ));
 }
 
 comptime {

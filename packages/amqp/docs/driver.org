@@ -132,7 +132,7 @@ This will change in the future.
 
 * The scheduler
 
-The runtime hands your handlers a scheduler for the driver. It has three
+The runtime hands your handlers a scheduler for the driver. It has five
 methods:
 
 #+begin_src zig
@@ -144,6 +144,12 @@ const ev = try scheduler.publishLater(.{ .my_event = .{ arg } }, .{ .inj = inj }
 
 // Queue a replay pass over the recording directory.
 try scheduler.replay(.{ .inj = inj });
+
+// Queue a publish whose call context is copied onto the event.
+try scheduler.publishOwned(.{ .my_event = .{ request_scoped_slice } }, .{ .inj = inj });
+
+// Queue a publish of raw bytes to an exchange/routing key chosen at runtime.
+try scheduler.publishRaw(.{ .exchange = ex, .routing_key = rk, .body = bytes }, "my-key", .{ .inj = inj });
 #+end_src
 
 - The union tag is the route's *event name*; the payload is that route's
@@ -155,6 +161,63 @@ try scheduler.replay(.{ .inj = inj });
   event queue is full and stays full for 1 ms. =replay= degrades gracefully in
   the same situation — it logs and drops the trigger, since the next pass will
   pick the work up anyway.
+
+** Owned payloads
+
+Scheduled events ride the queue *by value*. =publish= stores the call context
+as given, so any slice inside it must outlive the caller — a request arena
+that is reset when the handler returns is not enough, and the AMQP handler
+cannot free it either, because the runtime records the event *after* the
+handler has run.
+
+=publishOwned= solves this for declarative routes: it deep-copies the call
+context onto a persistent allocator at enqueue, and the runtime hands the copy
+back (=release=) once the event has been recorded. Callers may therefore pass
+request-scoped slices.
+
+- The copy is made with =core.owned.deepDupe=. It accepts ints, floats,
+  bools, enums, slices (recursively), optionals, structs and tuples, arrays and
+  tagged unions. Single-item pointers, untagged unions, allocators and
+  =std.json.Value= are rejected at comptime with a message naming the field —
+  pre-serialize JSON into a byte slice instead.
+- Every =publish:= route's call context on the driver must be ownable for
+  =publishOwned= to compile, since it takes the whole call-context union.
+- =.inj= is mandatory: the copy's allocator comes from the injector.
+- A full queue is reported as =error.QueueFull= instead of the panic =publish=
+  raises. The caller is synchronous and can answer (an HTTP handler maps it to
+  503); the copies are released before returning.
+
+** Runtime publishes
+
+=publishRaw= publishes caller-supplied bytes to an exchange and routing key
+chosen at runtime, which a declarative =publish:= route cannot express. It is
+the tool for gateways that relay somebody else's message.
+
+#+begin_src zig
+pub fn publishRaw(
+    self: Scheduler,
+    args: RawArgs, // exchange, routing_key, body, norecord = false, encoding = .json
+    comptime publisher_key: []const u8,
+    extra: struct { inj: *dep.DepCtx },
+) !void
+#+end_src
+
+- Exchange and routing key are AMQP short strings: longer than 255 bytes is
+  =error.NameTooLong=, checked before anything is allocated.
+- Exchange, routing key and body are copied at enqueue and released after the
+  event is recorded, exactly like =publishOwned=. The same =error.QueueFull=
+  rule applies.
+- =publisher_key= must be comptime: it lands in the =x-publisher-key= header
+  without being copied. It is also what returned messages are matched on — a
+  key equal to an =unrouted:<id>= route's event name dispatches the return to
+  that route, which decodes it as its schema; any other key is logged and
+  dropped (see [[file:routes.org::#unrouted][unrouted]]).
+- Raw publishes are stamped under the pseudo-route =raw=, so they show up in
+  kwev traces with their own operation id. The record carries the exchange,
+  routing key, publisher key and body *length*, never the body.
+- They are not part of the AsyncAPI document: there is no declared schema to
+  describe.
+- =norecord = false= raw publishes are recorded for replay like any other.
 
 ** Shims for library code
 

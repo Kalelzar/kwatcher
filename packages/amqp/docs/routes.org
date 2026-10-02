@@ -241,6 +241,8 @@ name matches.
 - The first parameter is the returned payload, subject to the same schema rule.
 - A returned message with no =x-publisher-key= header, or with a key that
   matches no =unrouted:= route, is logged and dropped.
+- Runtime publishes (=Scheduler.publishRaw=) are matched the same way, by the
+  =publisher_key= they were sent with.
 
 Returns are picked up in two places: immediately after each publish
 (=getReturns(0)=), and opportunistically in the consume loop. A service that
