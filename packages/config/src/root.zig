@@ -21,9 +21,13 @@
 //! The JSON file carries only an `"@identifier"` reference per such field;
 //! the plaintext never touches disk. Only the application's `main.zig` knows
 //! about this package — drivers and the framework stay oblivious.
+//!
+//! Also home to `env.expand`: `${NAME}` environment expansion over a loaded
+//! config value, for per-user paths that do not belong in a shared file.
 
 const secret_field = @import("secret_field.zig");
 const resolver = @import("resolver.zig");
+pub const env = @import("env.zig");
 
 pub const Secret = secret_field.Secret;
 pub const Secretize = secret_field.Secretize;
