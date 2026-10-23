@@ -19,6 +19,7 @@
 //! `parse` allocates everything from the caller's allocator and never frees:
 //! it is designed for the per-request scoped arena, which reclaims wholesale.
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const jwk = @import("jwk.zig");
 
 pub const JWTHeader = struct {
@@ -199,7 +200,7 @@ pub fn validate(claims: *const Claims, opts: ValidateOptions) ValidationError!vo
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 const vectors = @import("test_vectors.zig");
@@ -255,7 +256,7 @@ test "tampered signature is rejected" {
 
     var tampered = try arena.dupe(u8, vectors.rs256);
     // Flip a character in the last (signature) segment.
-    const last_dot = std.mem.lastIndexOfScalar(u8, tampered, '.').?;
+    const last_dot = std.mem.findScalarLast(u8, tampered, '.').?;
     tampered[last_dot + 1] = if (tampered[last_dot + 1] == 'A') 'B' else 'A';
 
     try std.testing.expectError(error.BadSignature, parse(arena, tampered, &keys));

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 /// Static auth settings, resolved from a section of the application config
 /// (see `di.extension`'s `config_path`). Strictly about token verification —
@@ -30,5 +31,5 @@ pub const Settings = struct {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

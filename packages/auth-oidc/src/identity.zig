@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const jwt = @import("jwt.zig");
 
 /// The verified user identity, populated by the auth middleware before the
@@ -112,5 +113,5 @@ test "resourceRoles digs out the Keycloak shape" {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

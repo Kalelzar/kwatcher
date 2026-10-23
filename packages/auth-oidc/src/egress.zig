@@ -75,8 +75,8 @@ pub const Context = struct {
 /// The path portion (with leading '/') of a full URL — feeds
 /// `Context.well_known_path` from `Settings.well_known`.
 pub fn pathOf(url: []const u8) []const u8 {
-    const scheme_end = if (std.mem.indexOf(u8, url, "://")) |i| i + 3 else 0;
-    const path_start = std.mem.indexOfScalarPos(u8, url, scheme_end, '/') orelse return "/";
+    const scheme_end = if (std.mem.find(u8, url, "://")) |i| i + 3 else 0;
+    const path_start = std.mem.findScalarPos(u8, url, scheme_end, '/') orelse return "/";
     return url[path_start..];
 }
 
@@ -92,7 +92,7 @@ pub const Routes = struct {
             store: *DiscoveryStore,
             inj: *dep.DepCtx,
         ) !void {
-            try store.installWellKnown(rctx.body);
+            try store.installWellKnown(try inj.require(std.Io), rctx.body);
             log.debug("oidc discovery document refreshed", .{});
             // A JWKS fetch scheduled alongside this discovery (cold start)
             // cancelled silently — there was no jwks_uri to aim it at yet.
@@ -100,14 +100,14 @@ pub const Routes = struct {
             // verification keyless until the next scheduled tick.
             // Body-required (not a param): `Scheduler` is built from these
             // very routes, so naming it in the signature is a type loop.
-            if (store.latestKeys() == null) {
+            if (store.latestKeys(try inj.require(std.Io)) == null) {
                 const sched = try inj.require(Scheduler);
                 try sched.request(.{ .oidcJwks = .{} }, .{ .inj = inj });
             }
         }
 
         pub fn @"error"(rctx: struct { status: std.http.Status }) void {
-            log.warn("oidc discovery refresh rejected upstream: {d}", .{@intFromEnum(rctx.status)});
+            log.warn("oidc discovery refresh rejected upstream: {d}", .{@backingInt(rctx.status)});
         }
 
         pub fn failed(rctx: struct { err: anyerror }) void {
@@ -127,17 +127,18 @@ pub const Routes = struct {
     pub const @"GET / @oidcJwks" = struct {
         pub fn request(inj: *dep.DepCtx) ?client.Request(struct {}, void) {
             const store = inj.require(*DiscoveryStore) catch return null;
-            const wk = store.wellKnown() orelse return null;
+            const io = inj.require(std.Io) catch return null;
+            const wk = store.wellKnown(io) orelse return null;
             return .{ .base_uri = wk.jwks_uri };
         }
 
-        pub fn ok(rctx: struct { body: []const u8 }, store: *DiscoveryStore) !void {
-            try store.installKeys(rctx.body);
+        pub fn ok(rctx: struct { body: []const u8 }, store: *DiscoveryStore, io: std.Io) !void {
+            try store.installKeys(io, rctx.body);
             log.debug("oidc key set refreshed", .{});
         }
 
         pub fn @"error"(rctx: struct { status: std.http.Status }) void {
-            log.warn("oidc jwks refresh rejected upstream: {d}", .{@intFromEnum(rctx.status)});
+            log.warn("oidc jwks refresh rejected upstream: {d}", .{@backingInt(rctx.status)});
         }
 
         pub fn failed(rctx: struct { err: anyerror }) void {
@@ -173,7 +174,7 @@ pub fn deps(comptime drv: Drivers) type {
             const drk: drv.DriverKeys() = category;
             const Shim = client.BridgeShimCtx(
                 Scheduler,
-                drv.Schedulers()[@intFromEnum(drk)],
+                drv.Schedulers()[@backingInt(drk)],
             );
             const H = struct {
                 var shim = Shim{};
@@ -186,7 +187,7 @@ pub fn deps(comptime drv: Drivers) type {
             const drk: drv.DriverKeys() = category;
             const Shim = client.BridgeShimCtx(
                 Scheduler,
-                drv.Schedulers()[@intFromEnum(drk)],
+                drv.Schedulers()[@backingInt(drk)],
             );
             return DH.Static(.all, *Shim);
         }
