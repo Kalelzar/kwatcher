@@ -15,10 +15,11 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const signature = 0x64;
 
-pub fn serialize(w: *std.io.Writer, data: anytype, comptime version: u8) !void {
+pub fn serialize(w: *std.Io.Writer, data: anytype, comptime version: u8) !void {
     try w.writeByte(signature);
     try w.writeByte(version);
     try typedSerialize(w, data);
@@ -26,7 +27,7 @@ pub fn serialize(w: *std.io.Writer, data: anytype, comptime version: u8) !void {
 }
 
 fn typedSerialize(
-    w: *std.io.Writer,
+    w: *std.Io.Writer,
     data: anytype,
 ) !void {
     const ti = @typeInfo(@TypeOf(data));
@@ -47,7 +48,7 @@ fn typedSerialize(
             try w.writeInt(e.tag_type, data, .big);
         },
         .@"struct" => |s| {
-            inline for (s.fields) |field| {
+            inline for (metac.fieldsOf(s)) |field| {
                 try typedSerialize(w, @field(data, field.name));
             }
         },
@@ -67,25 +68,25 @@ fn typedSerialize(
                 try typedSerialize(w, data[i]);
             };
         },
-        .bool => |_| {
+        .bool => {
             try w.writeByte(if (data) 1 else 0);
         },
-        .comptime_float => |_| {
+        .comptime_float => {
             try w.writeSliceEndian(u8, &std.mem.toBytes(data), .big);
         },
-        .float => |_| {
+        .float => {
             try w.writeSliceEndian(u8, &std.mem.toBytes(data), .big);
         },
-        .comptime_int => |_| {
+        .comptime_int => {
             try w.writeInt(@TypeOf(data), data, .big);
         },
-        .int => |_| {
+        .int => {
             try w.writeInt(@TypeOf(data), data, .big);
         },
-        .enum_literal => |_| {
+        .enum_literal => {
             try typedSerialize(w, @tagName(data));
         },
-        .optional => |_| {
+        .optional => {
             if (data) |v| {
                 try w.writeByte(1);
                 try typedSerialize(w, v);
@@ -97,7 +98,7 @@ fn typedSerialize(
             switch (p.size) {
                 .c => @compileError("Cannot serialize a C pointer"),
                 .one, .many => @compileError("Serializing pointers to one/many is not supported yet."),
-                .slice => |_| {
+                .slice => {
                     try typedSerialize(w, data.len);
                     for (0..data.len) |i| {
                         try typedSerialize(w, data[i]);
@@ -108,14 +109,14 @@ fn typedSerialize(
     }
 }
 
-pub fn deserialize(r: *std.io.Reader, Data: type, allocator: std.mem.Allocator, comptime version: u8) !Data {
+pub fn deserialize(r: *std.Io.Reader, Data: type, allocator: std.mem.Allocator, comptime version: u8) !Data {
     if (try r.takeByte() != signature) return error.BadSignature;
     if (try r.takeByte() != version) return error.BadVersion;
 
     return typedDeserialize(r, Data, allocator);
 }
 
-pub fn typedDeserialize(r: *std.io.Reader, Data: type, allocator: std.mem.Allocator) !Data {
+pub fn typedDeserialize(r: *std.Io.Reader, Data: type, allocator: std.mem.Allocator) !Data {
     const ti = @typeInfo(Data);
     switch (comptime ti) {
         .@"fn",
@@ -135,7 +136,7 @@ pub fn typedDeserialize(r: *std.io.Reader, Data: type, allocator: std.mem.Alloca
         },
         .@"struct" => |s| {
             var val: Data = undefined;
-            inline for (s.fields) |field| {
+            inline for (metac.fieldsOf(s)) |field| {
                 @field(val, field.name) = try typedDeserialize(
                     r,
                     field.type,
@@ -167,27 +168,27 @@ pub fn typedDeserialize(r: *std.io.Reader, Data: type, allocator: std.mem.Alloca
             };
             return buf;
         },
-        .bool => |_| {
+        .bool => {
             const b = try r.takeByte();
             if (b == 0) return false else if (b == 1) return true else return error.Corrupt;
         },
-        .comptime_float => |_| {
+        .comptime_float => {
             const bytes = try r.take(@sizeOf(comptime_float));
             const ptr = std.mem.bytesAsValue(comptime_float, bytes);
             return ptr.*;
         },
-        .float => |_| {
+        .float => {
             const bytes = try r.take(@sizeOf(Data));
             const ptr = std.mem.bytesAsValue(Data, bytes);
             return ptr.*;
         },
-        .comptime_int => |_| {
+        .comptime_int => {
             return try r.takeInt(Data, .big);
         },
-        .int => |_| {
+        .int => {
             return try r.takeInt(Data, .big);
         },
-        .enum_literal => |_| {
+        .enum_literal => {
             return try typedDeserialize(r, []const u8, allocator);
         },
         .optional => |o| {
@@ -204,7 +205,7 @@ pub fn typedDeserialize(r: *std.io.Reader, Data: type, allocator: std.mem.Alloca
             switch (p.size) {
                 .c => @compileError("Cannot serialize a C pointer"),
                 .one, .many => @compileError("Serializing pointers to one/many is not supported yet."),
-                .slice => |_| {
+                .slice => {
                     const len = try typedDeserialize(r, usize, allocator);
                     var buf = try allocator.alloc(p.child, len);
                     for (0..len) |i| {

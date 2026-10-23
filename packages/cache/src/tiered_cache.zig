@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const cache = @import("cache.zig");
@@ -27,27 +28,19 @@ pub fn SetBuilder(
 ) type {
     const ti = @typeInfo(@TypeOf(Resolvers));
     if (ti != .@"struct") @compileError("Expected resolvers to be a struct of resolver functions.");
-    const resolver_count = ti.@"struct".fields.len;
+    const resolver_fields = metac.fieldsOf(ti.@"struct");
+    const resolver_count = resolver_fields.len;
 
-    var builder_fields: [resolver_count]std.builtin.Type.StructField = undefined;
-    for (ti.@"struct".fields, 0..) |f, i| {
-        builder_fields[i] = .{
-            .alignment = f.alignment,
-            .default_value_ptr = null,
-            .is_comptime = false,
-            .name = f.name,
-            .type = cache.SetBuilder(Data, Invariant),
-        };
+    var builder_names: [resolver_count][:0]const u8 = undefined;
+    var builder_types: [resolver_count]type = undefined;
+    var builder_attrs: [resolver_count]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (resolver_fields, 0..) |f, i| {
+        builder_names[i] = f.name;
+        builder_types[i] = cache.SetBuilder(Data, Invariant);
+        builder_attrs[i] = .{ .@"align" = f.alignment };
     }
 
-    const builder_map: std.builtin.Type = .{ .@"struct" = .{
-        .decls = &.{},
-        .fields = &builder_fields,
-        .is_tuple = false,
-        .layout = .auto,
-    } };
-
-    const BuilderMap = @Type(builder_map);
+    const BuilderMap = @Struct(.auto, null, &builder_names, &builder_types, &builder_attrs);
 
     return struct {
         const Self = @This();
@@ -59,7 +52,7 @@ pub fn SetBuilder(
 
         pub fn init() Self {
             var new_builder: BuilderMap = undefined;
-            for (@typeInfo(BuilderMap).@"struct".fields) |fld| {
+            for (metac.fields(BuilderMap)) |fld| {
                 @field(new_builder, fld.name) = .new();
             }
 
@@ -70,7 +63,7 @@ pub fn SetBuilder(
 
         pub fn cold(comptime self: Self, comptime f: anytype) Self {
             var new_builder: BuilderMap = undefined;
-            const flds = @typeInfo(BuilderMap).@"struct".fields;
+            const flds = metac.fields(BuilderMap);
             for (flds) |fld| {
                 @field(new_builder, fld.name) = @field(self.builder, fld.name).cold(f);
             }
@@ -82,7 +75,7 @@ pub fn SetBuilder(
 
         pub fn evict(comptime self: Self, comptime e: anytype) Self {
             var new_builder: BuilderMap = undefined;
-            const flds = @typeInfo(@TypeOf(e)).@"struct".fields;
+            const flds = metac.fields(@TypeOf(e));
             for (flds) |fld| {
                 @field(new_builder, fld.name) = @field(self.builder, fld.name).evict(@field(e, fld.name));
             }
@@ -94,7 +87,7 @@ pub fn SetBuilder(
 
         pub fn residency(comptime self: Self, comptime r: anytype) Self {
             var new_builder: BuilderMap = undefined;
-            const flds = @typeInfo(@TypeOf(r)).@"struct".fields;
+            const flds = metac.fields(@TypeOf(r));
             for (flds) |fld| {
                 @field(new_builder, fld.name) = @field(self.builder, fld.name).residency(@field(r, fld.name));
             }
@@ -106,7 +99,7 @@ pub fn SetBuilder(
 
         pub fn expiration(comptime self: Self, comptime r: anytype) Self {
             var new_builder: BuilderMap = undefined;
-            const flds = @typeInfo(@TypeOf(r)).@"struct".fields;
+            const flds = metac.fields(@TypeOf(r));
             for (flds) |fld| {
                 @field(new_builder, fld.name) = @field(self.builder, fld.name).expiration(@field(r, fld.name));
             }
@@ -118,7 +111,7 @@ pub fn SetBuilder(
 
         pub fn key(comptime self: Self, comptime k: anytype) Self {
             var new_builder: BuilderMap = undefined;
-            const flds = @typeInfo(BuilderMap).@"struct".fields;
+            const flds = metac.fields(BuilderMap);
             for (flds) |fld| {
                 @field(new_builder, fld.name) = @field(self.builder, fld.name).key(k);
             }
@@ -129,7 +122,7 @@ pub fn SetBuilder(
         }
 
         pub fn interface(comptime self: Self) type {
-            for (@typeInfo(BuilderMap).@"struct".fields) |f| {
+            for (metac.fields(BuilderMap)) |f| {
                 return @field(self.builder, f.name).interface();
             }
         }
@@ -147,7 +140,7 @@ pub fn SetBuilder(
         pub fn build(comptime self: Self) self.interface() {
             const Ctx = self.resolve();
 
-            const head = @typeInfo(BuilderMap).@"struct".fields[0];
+            const head = metac.fields(BuilderMap)[0];
 
             const act = @field(self.builder, head.name)
                 .hotRaw(cache.autoCacheWithContexts(
@@ -168,7 +161,7 @@ pub fn SetBuilder(
             comptime {
                 const resolvers = blk: {
                     var resolvers: [resolver_count]type = undefined;
-                    for (@typeInfo(BuilderMap).@"struct".fields, 0..) |f, i| {
+                    for (metac.fields(BuilderMap), 0..) |f, i| {
                         const set = @field(self.builder, f.name);
                         const eviction_strat = set.find(.eviction) orelse .none;
                         const resident = set.find(.residency) orelse cache.Residency{ .unlimited = {} };

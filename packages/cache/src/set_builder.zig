@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const dep = @import("kw-core").deps;
 const cache = @import("cache.zig");
 
@@ -85,7 +86,7 @@ pub fn SetBuilder(comptime Data: type, comptime Invariant: anytype) type {
                     inj: *dep.DepCtx,
                     invariant: *anyopaque,
                 ) anyerror!Data {
-                    const in: *std.meta.Tuple(&Invariant) = @ptrCast(@alignCast(@constCast(invariant)));
+                    const in: *@Tuple(&Invariant) = @ptrCast(@alignCast(@constCast(invariant)));
 
                     return inj.call_first(f, in.*);
                 }
@@ -103,16 +104,16 @@ pub fn SetBuilder(comptime Data: type, comptime Invariant: anytype) type {
                 ) anyerror!?Data {
                     const types = comptime blk: {
                         const in_ti = @typeInfo(@TypeOf(Invariant)).@"struct";
-                        var types: [in_ti.fields.len + 1]type = undefined;
+                        var types: [metac.fieldsOf(in_ti).len + 1]type = undefined;
                         types[0] = Data;
-                        for (in_ti.fields, 1..) |field, i| {
+                        for (metac.fieldsOf(in_ti), 1..) |field, i| {
                             types[i] = field.type;
                         }
                         break :blk &types;
                     };
 
-                    const in: *std.meta.Tuple(&Invariant) = @ptrCast(@alignCast(@constCast(invariant)));
-                    const args: std.meta.Tuple(types) = undefined;
+                    const in: *@Tuple(&Invariant) = @ptrCast(@alignCast(@constCast(invariant)));
+                    const args: @Tuple(types) = undefined;
                     args[0] = data;
                     inline for (1..args.len) |i| {
                         args[i] = in[i - 1];

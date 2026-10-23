@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const dep = @import("kw-core").deps;
 const metrics = @import("kw-core").metrics;
 const build_config = @import("build_config");
@@ -28,17 +29,22 @@ pub const context = @import("context.zig");
 pub const eviction = @import("eviction.zig");
 pub const Tiered = @import("tiered_cache.zig").Cache;
 
+fn microsNow(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.real.now(io).toNanoseconds(), std.time.ns_per_us));
+}
+
 pub fn Cache(comptime Data: type) type {
     return struct {
         config: HotCold(Data),
         inj: *dep.DepCtx,
 
         pub fn get(self: @This(), invariant: anytype) !Data {
-            const start = if (comptime build_config.enable_metrics) std.time.microTimestamp() else 0;
+            const start: i64 = if (comptime build_config.enable_metrics) microsNow(try self.inj.require(std.Io)) else 0;
             defer {
                 if (comptime build_config.enable_metrics) {
-                    const time = std.time.microTimestamp() - start;
-                    metrics.latency(self.config.action_name, time) catch {};
+                    if (self.inj.require(std.Io)) |io| {
+                        metrics.latency(self.config.action_name, microsNow(io) - start) catch {};
+                    } else |_| {}
                 }
             }
             const ptr: *@TypeOf(invariant) = @constCast(&invariant);
@@ -74,7 +80,7 @@ fn TupleTToV(comptime Context: anytype) type {
         val[i] = ?*Context[i];
     }
 
-    return std.meta.Tuple(&val);
+    return @Tuple(&val);
 }
 
 fn splatNull(comptime Context: anytype) TupleTToV(Context) {
@@ -85,7 +91,7 @@ fn splatNull(comptime Context: anytype) TupleTToV(Context) {
     return tuple;
 }
 
-fn hashingStrategy(comptime Invariant: []const type, comptime off: usize, in: std.meta.Tuple(Invariant)) u64 {
+fn hashingStrategy(comptime Invariant: []const type, comptime off: usize, in: @Tuple(Invariant)) u64 {
     if (comptime off == 0) {
         const actual = comptime blk: {
             var actual: u64 = 0;
@@ -127,6 +133,7 @@ fn hashingStrategy(comptime Invariant: []const type, comptime off: usize, in: st
                     .optional,
                     .array, // FIXME: Technically we can do this so long as the array type is simple as well but this can be an optimization for later
                     .pointer, // FIXME: See above. Here however we can also choose to interpret the pointer as it's address since that is already easily convertable to a u64/u32. Is that what we *want* though?
+                    .spirv,
                     => break :blk false,
                 }
             }
@@ -216,7 +223,7 @@ pub fn autoCacheWithContexts(
             };
 
             const hash: u64 = blk: {
-                const in: *std.meta.Tuple(InvList) = @ptrCast(@alignCast(invariant));
+                const in: *@Tuple(InvList) = @ptrCast(@alignCast(invariant));
                 break :blk hashingStrategy(InvList, 0, in.*);
             };
 
@@ -298,7 +305,7 @@ pub fn autoPushWithContexts(
             };
 
             const hash: u64 = blk: {
-                const in: *std.meta.Tuple(InvList) = @ptrCast(@alignCast(invariant));
+                const in: *@Tuple(InvList) = @ptrCast(@alignCast(invariant));
                 break :blk hashingStrategy(InvList, 0, in.*);
             };
 
@@ -320,7 +327,7 @@ pub fn autoPushWithContexts(
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 // Ref all decls — instantiate the generics refAllDeclsRecursive can't reach.

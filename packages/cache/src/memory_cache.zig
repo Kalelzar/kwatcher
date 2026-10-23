@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const cache = @import("cache.zig");
@@ -202,7 +203,7 @@ pub fn Context(comptime Data: type) type {
         pub const key_type = .raw;
         name: []const u8,
         buf: std.ArrayHashMapUnmanaged(u64, Data, RawHashContext, false),
-        //buf: std.StringArrayHashMapUnmanaged(Data),
+        //buf: std.array_hash_map.String(Data),
         allocator: std.mem.Allocator,
 
         pub fn get(self: *@This(), key: u64) !?Data {
@@ -257,9 +258,9 @@ pub fn Context(comptime Data: type) type {
                             const dfn = @typeInfo(@TypeOf(Data.deinit));
                             switch (dfn) {
                                 .@"fn" => |f| {
-                                    if (comptime f.params.len > 1 and f.params[1].type == std.mem.Allocator) {
+                                    if (comptime metac.paramsOf(f).len > 1 and metac.paramsOf(f)[1].type == std.mem.Allocator) {
                                         e.value_ptr.deinit(self.allocator);
-                                    } else if (comptime f.params.len == 1) {
+                                    } else if (comptime metac.paramsOf(f).len == 1) {
                                         e.value_ptr.deinit();
                                     } else {
                                         // FIXME
