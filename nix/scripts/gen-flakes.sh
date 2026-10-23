@@ -35,7 +35,7 @@ forge_owner="${forge#*/}"
 if [ "$mode" = local ]; then
   kwnix_url="path:$KW_NIX_DIR"
 else
-  kwnix_url="git+ssh://git@$forge_host/$forge_owner/kw-nix.git"
+  kwnix_url="git+ssh://git@$forge_host/$forge_owner/kw-nix.git?exportIgnore=1"
 fi
 
 jqg() { jq -r --arg d "$1" "$2" <<<"$graph"; }
@@ -44,7 +44,7 @@ url_for() { # dir -> flake input url for that package
   if [ "$mode" = local ]; then
     echo "path:$fleet/$1"
   else
-    echo "git+ssh://git@$forge_host/$forge_owner/$(jqg "$1" '.packages[$d].repo').git"
+    echo "git+ssh://git@$forge_host/$forge_owner/$(jqg "$1" '.packages[$d].repo').git?exportIgnore=1"
   fi
 }
 
@@ -138,6 +138,12 @@ gen_pkg() {
     echo '  };'
     echo '}'
   } >"$dest"
+  # The submodule dir is export-ignored so Nix's git fetcher never sees the
+  # gitlinks: with them present the fetcher yields two different narHashes
+  # for one rev (empty dir vs absent, depending on fetch path/cache state).
+  # The synthetic workspace re-grafts vendor/ from flake inputs anyway. Pairs
+  # with ?exportIgnore=1 on every generated input URL.
+  printf 'vendor export-ignore\n' >"$(dirname "$dest")/.gitattributes"
   echo "wrote $dest"
 }
 
@@ -176,6 +182,8 @@ gen_umbrella() {
     echo '  };'
     echo '}'
   } >"$dest"
+  # Same gitlink hygiene as gen_pkg, for the umbrella's packages/ submodules.
+  printf 'packages export-ignore\n' >"$(dirname "$dest")/.gitattributes"
   echo "wrote $dest"
 }
 

@@ -51,6 +51,14 @@ working tree, no pushes needed), `nix/bootstrap.sh`
 
 - All inter-repo references are `git+ssh://git@git.kalelzar.xyz/kalelzar/...`
   (repos are private; ssh matches the submodule remotes).
+- Every generated input URL carries `?exportIgnore=1`, and every repo
+  carries a `.gitattributes` export-ignoring its submodule dir (`vendor`
+  for packages/apps, `packages` for the umbrella). Submodule gitlinks are
+  what made Nix's git fetcher produce two different narHashes for one rev
+  (empty dir vs absent, depending on fetch path / cache state), breaking
+  evals on any machine whose cache state differed from the locking one.
+  Filtering them out of Nix's view fixes that for good; the synthetic
+  workspace never needed the vendored copies.
 - Package flakes pin no nixpkgs — this repo's flake.lock owns the only pin;
   stubs declare `inputs.<dep>.inputs.kw-nix.follows = "kw-nix"` per direct
   dep so any single evaluation uses one kw-nix/nixpkgs.
