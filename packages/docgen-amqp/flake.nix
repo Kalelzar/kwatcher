@@ -18,6 +18,6 @@
     name = "kw-docgen-amqp";
     dirName = "docgen-amqp";
     deps = [ inputs.kw-docindex inputs.kw-docgen inputs.kw-asyncapi ];
-    depsHash = "sha256-FbYWmRI+3SOJEDH0ws2t4jkkHdJlsZ+I+wuVJSL2fFo=";
+    depsHash = "sha256-8ffoYlP4VDVWzX61fxcPK1ge01iUr8KEVsLIDzvIm1I=";
   };
 }
