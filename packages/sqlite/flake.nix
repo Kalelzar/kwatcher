@@ -16,6 +16,6 @@
     name = "kw-sqlite";
     dirName = "sqlite";
     deps = [ inputs.kw-core inputs.kw-orm-sqlite ];
-    depsHash = "sha256-h7G9bgfopI11UshdJ/UR9a7swKZpSEoDNlNhyyP98y4=";
+    depsHash = "sha256-QGYJYpO1u3GX8N+5qfmz+MwAaFmjSrYVDYrOKs6dxCU=";
   };
 }
