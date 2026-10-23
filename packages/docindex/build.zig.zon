@@ -1,7 +1,7 @@
 .{
     .name = .kw_docindex,
     .version = "0.1.2",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0x4062cf7321bdbdc0,
     .dependencies = .{},
     .paths = .{
