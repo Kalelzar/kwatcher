@@ -54,11 +54,12 @@ pub fn WithLatency(comptime routes: []const type) []type {
         }
     };
 
-    var nroutes: [routes.len]type = undefined;
+    comptime var nroutes: [routes.len]type = undefined;
 
     inline for (routes, 0..) |R, i| {
         nroutes[i] = R.wrap(H.LatencyHandler);
     }
 
-    return &nroutes;
+    const out = nroutes;
+    return &out;
 }

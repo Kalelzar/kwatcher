@@ -54,10 +54,16 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
     const SchCtx = D.SchedulerCtx();
     // The internal driver is always seeded, so its scheduler is always available
     // to bridge into the type-erased shim that framework-level routes depend on.
-    const InternalScheduler = D.Schedulers()[@intFromEnum(@as(D.DriverKeys(), .internal))];
+    const InternalScheduler = D.Schedulers()[@backingInt(@as(D.DriverKeys(), .internal))];
     const ShimCtx = core.scheduler.BridgeShimCtx(InternalScheduler);
     const Deps = comptime blk: {
         var Dm = _Deps;
+        // The process I/O instance and environment, owned by main and handed
+        // to every driver `init`/`watch` and to route handlers through DI.
+        // Declared first because `bind` registers them first (the hub's
+        // teardown relies on declaration order matching registration order).
+        Dm = Dm.Static(.all, *core.IoCtx);
+        Dm = Dm.Static(.all, *core.EnvCtx);
         for (SchCtx) |S| {
             Dm = Dm.Static(.all, *S);
         }
@@ -69,6 +75,13 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         const Self = @This();
 
         should_run: bool,
+        /// Set once every driver handler has been constructed; teardown must
+        /// not touch handlers a failed startup never initialised.
+        bound: bool,
+        /// The I/O instance every blocking operation of the server goes through.
+        io: std.Io,
+        io_ctx: core.IoCtx,
+        env_ctx: core.EnvCtx,
         /// Taken once at startup and prefixed onto every recorder file so
         /// runs never overwrite each other's recordings.
         run_stamp: i64,
@@ -81,15 +94,21 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         di_allocator: core.mem.TaggedAllocator,
         queue_allocator: std.mem.Allocator,
         queue: MCMPQueue(E),
-        handlers: std.meta.Tuple(&Handlers) = undefined,
-        schedulers: std.meta.Tuple(&SchCtx) = std.mem.zeroInit(std.meta.Tuple(&SchCtx), .{}),
+        handlers: @Tuple(&Handlers) = undefined,
+        schedulers: @Tuple(&SchCtx) = std.mem.zeroInit(@Tuple(&SchCtx), .{}),
         shim_ctx: ShimCtx = .{},
         deps: Deps,
 
-        pub fn init(alloc: core.mem.TaggedAllocator, context: _Deps, consumers: u8) !Self {
-            const run_stamp = std.time.milliTimestamp();
+        pub fn init(
+            io: std.Io,
+            environ: *const std.process.Environ.Map,
+            alloc: core.mem.TaggedAllocator,
+            context: _Deps,
+            consumers: u8,
+        ) !Self {
+            const run_stamp = std.Io.Clock.real.now(io).toMilliseconds();
             const kwev_base_dir = resolveKwevBaseDir(context);
-            try std.fs.cwd().makePath(kwev_base_dir);
+            try std.Io.Dir.cwd().createDirPath(io, kwev_base_dir);
 
             // Stage the definitions file as .part and only give it its real
             // name once fully inscribed, so a crash can't leave a
@@ -102,17 +121,21 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             );
             const name = part_name[0 .. part_name.len - ".part".len];
             {
-                var f = try kwev.KWEV.init(part_name, 512 * 1024);
-                defer f.deinit();
+                var f = try kwev.KWEV.init(io, part_name, 512 * 1024);
+                defer f.deinit(io);
                 const fs = try kwev.inscribe(&f, D);
-                try f.finalize(fs);
+                try f.finalize(io, fs);
             }
-            try std.fs.cwd().rename(part_name, name);
+            try std.Io.Dir.cwd().rename(part_name, .cwd(), name, io);
 
             const size = 1024;
             const queue_allocator = try alloc.allocatorFor("queue");
             return .{
                 .should_run = true,
+                .bound = false,
+                .io = io,
+                .io_ctx = .{ .io = io },
+                .env_ctx = .{ .environ = environ },
                 .run_stamp = run_stamp,
                 .kwev_base_dir = kwev_base_dir,
                 .allocator = alloc,
@@ -167,15 +190,26 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             self.queue_allocator.free(self.queue.buffer);
             self.queue_allocator.free(self.queue.occupancy);
             self.deps.deinit(self.di_allocator);
-            inline for (Handlers, 0..) |_, i| {
-                self.handlers[i].deinit(self.allocator.allocator());
+            if (self.bound) {
+                inline for (Handlers, 0..) |_, i| {
+                    self.handlers[i].deinit(self.allocator.allocator());
+                }
             }
             // TODO: deinit schedulers
         }
 
         fn bind(self: *Self) !void {
-            var od = self.deps.become(_Deps);
+            // Drivers take the process Io (and environment) in `init`, so these
+            // two statics must be visible before the handlers are constructed:
+            // register them first and construct the handlers through a view of
+            // the hub that declares exactly the app's statics plus these two
+            // (the schedulers and the shim are only registered further down).
+            self.deps.staticAssumeRegistered(.all, &self.io_ctx);
+            self.deps.staticAssumeRegistered(.all, &self.env_ctx);
+            const InitDeps = _Deps.Static(.all, *core.IoCtx).Static(.all, *core.EnvCtx);
+            var od = self.deps.become(InitDeps);
             self.handlers = try D.initAll(self.allocator.allocator(), &od, EventType, EventValues);
+            self.bound = true;
             inline for (Handlers, 0..) |_, i| {
                 var h = &self.handlers[i];
                 h.bind(&self.queue);
@@ -185,21 +219,13 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             self.deps.staticAssumeRegistered(.all, &self.shim_ctx);
         }
 
+        /// Spawns every driver's listener loops. Each loop is a `concurrent`
+        /// task (never `async`: past `Io.Threaded`'s async limit an async task
+        /// runs inline on the caller, which would stall this fan-out), so the
+        /// `jobs` each driver declares is the number of dedicated tasks it gets.
         fn watch(self: *Self) !void {
-            const allocator = try self.allocator.allocatorFor("watch");
-            const pool = try allocator.create(std.Thread.Pool);
-            defer allocator.destroy(pool);
-            const jobs = comptime blk: {
-                var jobs: u8 = 0;
-                for (D.drivers) |Dvs| {
-                    jobs += Dvs.jobs;
-                }
-                break :blk jobs;
-            };
-
-            try std.Thread.Pool.init(pool, .{ .allocator = allocator, .n_jobs = jobs });
-            defer pool.deinit();
-            var wg = std.Thread.WaitGroup{};
+            var group: std.Io.Group = .init;
+            errdefer group.cancel(self.io);
 
             inline for (Handlers, 0..) |_, i| {
                 log.info(
@@ -207,10 +233,10 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                     .{ i, @tagName(D.drivers[i].kind), @tagName(D.drivers[i].key) },
                 );
                 const tag = comptime @tagName(D.drivers[i].kind) ++ ":" ++ @tagName(D.drivers[i].key) ++ ":watch";
-                try self.handlers[i].watch(&wg, pool, &self.deps, try self.allocator.suballocator(tag));
+                try self.handlers[i].watch(self.io, &group, &self.deps, try self.allocator.suballocator(tag));
             }
 
-            pool.waitAndWork(&wg);
+            try group.await(self.io);
         }
 
         fn EventOf(comptime ev: EventType) ?struct { type, usize } {
@@ -220,19 +246,18 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             return null;
         }
 
+        /// Runs the consumer loops: one `concurrent` task per configured
+        /// consumer. Shutdown stays cooperative (`stop` + poison events); the
+        /// group is only canceled on the error path.
         fn begin(self: *Self) !void {
-            const allocator = try self.allocator.allocatorFor("begin");
-            const pool = try allocator.create(std.Thread.Pool);
-            defer allocator.destroy(pool);
-            try std.Thread.Pool.init(pool, .{ .allocator = allocator, .n_jobs = self.consumers });
-            defer pool.deinit();
-            var wg = std.Thread.WaitGroup{};
+            var group: std.Io.Group = .init;
+            errdefer group.cancel(self.io);
 
             for (0..self.consumers) |_| {
-                pool.spawnWg(&wg, Self.run, .{self});
+                try group.concurrent(self.io, Self.run, .{self});
             }
 
-            pool.waitAndWork(&wg);
+            try group.await(self.io);
         }
 
         pub fn stop(self: *Self) void {
@@ -242,7 +267,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             }
             for (0..self.consumers) |_| {
                 log.debug("Poison", .{});
-                _ = self.queue.push(.{
+                _ = self.queue.pushUncancelable(self.io, .{
                     .event_type = .shutdownImminent,
                     .event_data = .{ .internal = .{ .shutdownImminent = .{} } },
                 });
@@ -262,6 +287,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             ) catch unreachable;
             recorder.Recorder.initPinned(
                 &rec,
+                self.io,
                 std.Thread.getCurrentId(),
                 256 * 1024,
                 self.run_stamp,
@@ -327,7 +353,10 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             injmap: []dep.DepCtx,
             rec: *recorder.Recorder,
         ) !void {
-            var maybe_next = if (is_draining) self.queue.tryPop(std.time.ns_per_ms * 5) orelse return error.Empty else self.queue.pop();
+            var maybe_next = if (is_draining)
+                self.queue.tryPop(self.io, std.time.ns_per_ms * 5) orelse return error.Empty
+            else
+                self.queue.pop(self.io) catch return error.Shutdown;
 
             switch (maybe_next.event_type) {
                 .noop => {
@@ -343,7 +372,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                         return error.ShutdownImminent;
                     } else {
                         log.debug("Draining. :)", .{});
-                        _ = self.queue.push(maybe_next);
+                        _ = try self.queue.push(self.io, maybe_next);
                         return error.Shutdown;
                     }
                 },
@@ -426,7 +455,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         /// routes can still publish and their events drain normally.
         /// Every failure is logged and swallowed: shutdown proceeds regardless.
         fn dispatchEnd(self: *Self, ev: *E, injmap: []dep.DepCtx, rec: *recorder.Recorder) void {
-            const internal_idx = comptime @intFromEnum(@as(D.DriverKeys(), .internal));
+            const internal_idx = comptime @backingInt(@as(D.DriverKeys(), .internal));
             const Driver = comptime D.drivers[internal_idx];
             const inj_ctx = &injmap[internal_idx];
 
@@ -454,18 +483,18 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             // The queue is empty here, so `.start` is guaranteed to be the
             // first event any consumer pops. Driver listeners spawn
             // concurrently below — this is first-in-queue, not a barrier.
-            _ = self.queue.push(.{
+            _ = self.queue.pushUncancelable(self.io, .{
                 .event_type = .start,
                 .event_data = .{ .internal = .{ .start = .{} } },
             });
 
-            const thread = try std.Thread.spawn(
-                .{ .allocator = try self.allocator.allocatorFor("start") },
-                watch,
-                .{self},
-            );
+            // The listeners run as their own concurrent task so the consumer
+            // loops can occupy this thread; both sides are awaited before
+            // `start` returns.
+            var watch_task = try self.io.concurrent(Self.watch, .{self});
+            errdefer _ = watch_task.cancel(self.io) catch {};
             try self.begin();
-            thread.join();
+            try watch_task.await(self.io);
         }
     };
 }

@@ -32,10 +32,10 @@ pub fn Static(comptime Config: type, comptime clinfo: schema.Client.V1) type {
         base_client_info: schema.Client.V1,
         config: Config,
 
-        pub fn init(conf: Config, fba: std.mem.Allocator) @This() {
+        pub fn init(io: std.Io, conf: Config, fba: std.mem.Allocator) @This() {
             return .{
                 .config = conf,
-                .pool = .init(fba),
+                .pool = .init(io, fba),
                 .base_client_info = clinfo,
             };
         }
@@ -88,6 +88,7 @@ const Scoped = struct {
 
 pub fn default(
     comptime category: anytype,
+    io: std.Io,
     dephub: anytype,
     allocator: mem.TaggedAllocator,
     conf: anytype,
@@ -103,6 +104,7 @@ pub fn default(
     _ = allocator;
     if (H.fixme_move_elsewhere_cache == null) {
         H.fixme_move_elsewhere_cache = .init(
+            io,
             conf,
             H.arena.allocator(),
         );
@@ -131,6 +133,7 @@ pub fn withDefault(
             }
             return default(
                 category,
+                dephub.io,
                 dephub,
                 allocator,
                 conf.*,
@@ -308,7 +311,7 @@ pub fn configKeyed(comptime key: anytype, comptime OurConfig: type, comptime con
 }
 
 test "failed scoped work returns its lease and records usage" {
-    var pool = mem.PoolAllocator.init(std.testing.allocator);
+    var pool = mem.PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
     const Work = struct {
         fn run(p: *mem.PoolAllocator) !void {
@@ -330,16 +333,17 @@ test "failed scoped work returns its lease and records usage" {
 }
 
 test "default DI exposes the persistent owner and route-tagged handles" {
-    var persistent = mem.PersistentAllocator.init(std.testing.allocator);
+    var persistent = mem.PersistentAllocator.init(std.testing.io, std.testing.allocator);
     defer persistent.deinit();
     const allocator = try persistent.allocatorFor("test:di");
     const tagged_di = try persistent.suballocator("test:di");
-    var providers = struct { persistent: *mem.PersistentAllocator }{ .persistent = &persistent };
+    var providers = struct { persistent: *mem.PersistentAllocator, io: std.Io }{ .persistent = &persistent, .io = std.testing.io };
     const client = schema.Client.V1{ .name = "persistent-di", .version = "test" };
-    const registry = core.driver.Drivers.new().client(client);
+    const registry = comptime core.driver.Drivers.new().client(client);
     var hub = default(
         .internal,
-        dep.DependencyContainer(struct {}).newBlank(registry, tagged_di).static(.all, &providers),
+        std.testing.io,
+        dep.DependencyContainer(struct {}).newBlank(std.testing.io, registry, tagged_di).static(.all, &providers),
         tagged_di,
         .{},
         client,
