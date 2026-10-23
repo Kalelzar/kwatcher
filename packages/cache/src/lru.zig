@@ -246,12 +246,12 @@ pub fn IndexedContext(
             return last;
         }
 
-        pub fn init(allocator: std.mem.Allocator, name: []const u8) !@This() {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, name: []const u8) !@This() {
             var buf: StorageContext =
                 if (comptime klib.meta.canBeError(StorageContext.init))
-                    try .init(allocator, name)
+                    try .init(io, allocator, name)
                 else
-                    .init(allocator, name);
+                    .init(io, allocator, name);
             try buf.ensure(max_size);
             return .{
                 .name = name,
@@ -438,12 +438,12 @@ pub fn DirectContext(
             return last;
         }
 
-        pub fn init(allocator: std.mem.Allocator, name: []const u8) !@This() {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, name: []const u8) !@This() {
             var buf: StorageContext =
                 if (comptime klib.meta.canBeError(StorageContext.init))
-                    try .init(allocator, name)
+                    try .init(io, allocator, name)
                 else
-                    .init(allocator, name);
+                    .init(io, allocator, name);
 
             try buf.ensure(max_size);
             return .{

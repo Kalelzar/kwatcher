@@ -54,7 +54,7 @@ pub fn Dependencies(
         interface: Interface = __interned.interface,
         context: ?*ContextType = null,
 
-        pub fn contextFactory(self: *@This(), persistent_owner: *PersistentAllocator) !*ContextType {
+        pub fn contextFactory(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator) !*ContextType {
             if (self.context) |c| {
                 @branchHint(.likely);
                 return c;
@@ -65,9 +65,9 @@ pub fn Dependencies(
                 const ptr = try persistent.create(ContextType);
                 const key = self.interface.key;
                 if (comptime klib.meta.canBeError(ContextType.init)) {
-                    ptr.* = try .init(persistent, key);
+                    ptr.* = try .init(io, persistent, key);
                 } else {
-                    ptr.* = .init(persistent, key);
+                    ptr.* = .init(io, persistent, key);
                 }
                 self.context = ptr;
 
@@ -227,7 +227,8 @@ pub fn Context(comptime Data: type) type {
             );
         }
 
-        pub fn init(allocator: std.mem.Allocator, name: []const u8) @This() {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, name: []const u8) @This() {
+            _ = io; // plain storage needs no clock; the parameter keeps every context's init uniform
             return .{
                 .buf = .{},
                 .allocator = allocator,

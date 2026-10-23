@@ -54,7 +54,7 @@ pub fn Dependencies(
         interface: Interface = __interned.interface,
         context: ?*ContextType = null,
 
-        pub fn contextFactory(self: *@This(), persistent_owner: *PersistentAllocator) !*ContextType {
+        pub fn contextFactory(self: *@This(), io: std.Io, environ: *const std.process.Environ.Map, persistent_owner: *PersistentAllocator) !*ContextType {
             if (self.context) |c| {
                 @branchHint(.likely);
                 return c;
@@ -65,9 +65,9 @@ pub fn Dependencies(
                 const ptr = try persistent.create(ContextType);
                 const key = self.interface.key;
                 if (comptime klib.meta.canBeError(ContextType.init)) {
-                    ptr.* = try .init(persistent, key);
+                    ptr.* = try .init(io, environ, persistent, key);
                 } else {
-                    ptr.* = .init(persistent, key);
+                    ptr.* = .init(io, environ, persistent, key);
                 }
                 self.context = ptr;
 
@@ -183,7 +183,8 @@ pub fn Context(comptime Data: type) type {
         pub const data_ownership = .transient;
         pub const key_type = .hash;
         name: []const u8,
-        dir: std.fs.Dir,
+        dir: std.Io.Dir,
+        io: std.Io,
         allocator: std.mem.Allocator,
 
         pub fn get(self: *@This(), ikey: u64) !?Data {
@@ -193,15 +194,15 @@ pub fn Context(comptime Data: type) type {
             const rest = key[4..];
             var buf: [8]u8 = undefined;
             const path = try std.fmt.bufPrint(&buf, "{s}/{s}/", .{ pre, post });
-            var low = try self.dir.makeOpenPath(path, .{});
-            defer low.close();
-            var file = low.openFile(rest, .{ .mode = .read_only }) catch |e| switch (e) {
+            var low = try self.dir.createDirPathOpen(self.io, path, .{});
+            defer low.close(self.io);
+            var file = low.openFile(self.io, rest, .{ .mode = .read_only }) catch |e| switch (e) {
                 error.FileNotFound => return null,
                 else => return e,
             };
-            defer file.close();
+            defer file.close(self.io);
             var rbuf: [@sizeOf(Data)]u8 = undefined;
-            var r = file.reader(&rbuf);
+            var r = file.reader(self.io, &rbuf);
             const reader = &r.interface;
             return try serializer.deserialize(reader, Data, self.allocator, 1);
         }
@@ -213,12 +214,12 @@ pub fn Context(comptime Data: type) type {
             const rest = key[4..];
             var buf: [8]u8 = undefined;
             const path = try std.fmt.bufPrint(&buf, "{s}/{s}/", .{ pre, post });
-            var low = try self.dir.makeOpenPath(path, .{});
-            defer low.close();
-            var file = try low.createFile(rest, .{});
-            defer file.close();
+            var low = try self.dir.createDirPathOpen(self.io, path, .{});
+            defer low.close(self.io);
+            var file = try low.createFile(self.io, rest, .{});
+            defer file.close(self.io);
             var wbuf: [@sizeOf(Data)]u8 = undefined;
-            var w = file.writer(&wbuf);
+            var w = file.writer(self.io, &wbuf);
             const writer = &w.interface;
             try serializer.serialize(writer, data, 1);
             try writer.flush();
@@ -233,9 +234,9 @@ pub fn Context(comptime Data: type) type {
             const rest = key[4..];
             var buf: [8]u8 = undefined;
             const path = std.fmt.bufPrint(&buf, "{s}/{s}/", .{ pre, post }) catch unreachable;
-            var low = self.dir.makeOpenPath(path, .{}) catch unreachable;
-            defer low.close();
-            low.deleteFile(rest) catch return false;
+            var low = self.dir.createDirPathOpen(self.io, path, .{}) catch return false;
+            defer low.close(self.io);
+            low.deleteFile(self.io, rest) catch return false;
             return true;
         }
 
@@ -246,28 +247,27 @@ pub fn Context(comptime Data: type) type {
             return;
         }
 
-        pub fn init(allocator: std.mem.Allocator, name: []const u8) !@This() {
-            const env = std.process.getEnvVarOwned(allocator, "XDG_CACHE_HOME") catch |e| blk: switch (e) {
-                error.EnvironmentVariableNotFound => {
-                    const home = try std.process.getEnvVarOwned(allocator, "HOME");
-                    defer allocator.free(home);
-                    break :blk try std.fs.path.join(allocator, &.{ home, ".cache" });
-                },
-                else => return e,
+        pub fn init(io: std.Io, environ: *const std.process.Environ.Map, allocator: std.mem.Allocator, name: []const u8) !@This() {
+            // XDG_CACHE_HOME, else $HOME/.cache; the environment is no longer
+            // process-global on 0.17, it arrives through DI.
+            const env: []const u8 = environ.get("XDG_CACHE_HOME") orelse blk: {
+                const home = environ.get("HOME") orelse return error.EnvironmentVariableNotFound;
+                break :blk try std.fs.path.join(allocator, &.{ home, ".cache" });
             };
-            defer allocator.free(env);
+            defer if (environ.get("XDG_CACHE_HOME") == null) allocator.free(env);
             const dir = try std.fs.path.join(allocator, &.{ env, name });
             defer allocator.free(dir);
 
             return .{
                 .name = name,
-                .dir = try std.fs.cwd().makeOpenPath(dir, .{}),
+                .dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{}),
+                .io = io,
                 .allocator = allocator,
             };
         }
 
         pub fn deinit(self: *@This()) void {
-            self.dir.close();
+            self.dir.close(self.io);
         }
     };
 }

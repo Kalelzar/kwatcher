@@ -43,8 +43,15 @@ pub fn Context(
 
                 name: []const u8,
                 buf: StorageContext,
-                timer: std.time.Timer,
+                /// Clock source for expirations (monotonic `.awake`, like the old Timer).
+                io: std.Io,
                 allocator: std.mem.Allocator,
+
+                /// Seconds on the monotonic clock; expirations are relative to this.
+                fn nowSeconds(self: *@This()) u64 {
+                    const ns = std.Io.Clock.awake.now(self.io).toNanoseconds();
+                    return @intCast(@divTrunc(ns, std.time.ns_per_s));
+                }
 
                 inline fn touch(self: *@This(), node: *DataType, time: u64) void {
                     _ = self;
@@ -72,7 +79,7 @@ pub fn Context(
 
                     const v = cached.?;
 
-                    const time = self.timer.read() / std.time.ns_per_s;
+                    const time = self.nowSeconds();
 
                     if (v.expires_at < time) {
                         if (self.buf.remove(key)) {
@@ -92,7 +99,7 @@ pub fn Context(
 
                     const v = cached.?;
 
-                    const time = self.timer.read() / std.time.ns_per_s;
+                    const time = self.nowSeconds();
 
                     if (v.expires_at < time) {
                         if (self.buf.remove(key)) {
@@ -114,7 +121,7 @@ pub fn Context(
                     const v: DataType = .{
                         .data = data,
                         .expires_at = switch (Exp) {
-                            .absolute, .sliding => |r| self.timer.read() / std.time.ns_per_s + r,
+                            .absolute, .sliding => |r| self.nowSeconds() + r,
                             .unlimited => @compileError("Cannot construct a TTL context with unlimited time-to-live"),
                         },
                     };
@@ -125,12 +132,12 @@ pub fn Context(
                     );
                 }
 
-                pub fn init(allocator: std.mem.Allocator, name: []const u8) @This() {
+                pub fn init(io: std.Io, allocator: std.mem.Allocator, name: []const u8) @This() {
                     return .{
                         .name = name,
-                        .buf = .init(allocator, name),
+                        .buf = .init(io, allocator, name),
                         .allocator = allocator,
-                        .timer = std.time.Timer.start() catch unreachable, // FIXME: Lying to the compiler
+                        .io = io,
                     };
                 }
 
@@ -142,4 +149,19 @@ pub fn Context(
     };
 
     return H.f;
+}
+
+test "ttl context stamps expirations from the Io clock" {
+    // Regression: this context used std.time.Timer, which 0.17 removed, and
+    // no test instantiated it, so `.expiration(...)` caches broke every app
+    // that used one.
+    const Mem = @import("memory_cache.zig").Context;
+    const Ttl = comptime Context(Mem, .{ .sliding = 60 })(u32);
+    var ctx = Ttl.init(std.testing.io, std.testing.allocator, "ttl-test");
+    defer ctx.deinit();
+    try ctx.put(7, 42);
+    try std.testing.expectEqual(@as(?u32, 42), try ctx.get(7));
+    try std.testing.expectEqual(@as(?u32, null), try ctx.get(8));
+    const node = (try ctx.buf.getPtr(7)).?;
+    try std.testing.expect(node.expires_at >= 60);
 }
