@@ -1,6 +1,6 @@
 .{
     .name = .kw_http_template,
-    .version = "0.1.2",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0xf7441eae91cc2867,
     .dependencies = .{
