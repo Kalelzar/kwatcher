@@ -1,7 +1,7 @@
 .{
     .name = .kw_http_template,
     .version = "0.1.2",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0xf7441eae91cc2867,
     .dependencies = .{
         .kw_http = .{
@@ -13,8 +13,8 @@
         },
         .kw_core_vendored = .{ .path = "vendor/core" },
         .zmpl = .{
-            .url = "git+https://github.com/Kalelzar/zmpl#6680cd0b64d88483929cc7426bb382ab8a834532",
-            .hash = "zmpl-0.0.1-SYFGBvCpAwBMy-Jq3m0JmYDjSUao_nxygGiePASA-SJj",
+            .url = "git+https://github.com/Kalelzar/zmpl#143dab1ea6b137428aeadc3ffebecd82b8b549b6",
+            .hash = "zmpl-0.0.1-SYFGBik4DABJrfEpLzXFH7Sw84UlBsEshkuRhCSvwMrT",
         },
     },
     .paths = .{

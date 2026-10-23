@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const zmpl = @import("zmpl");
 
 const Value = zmpl.Data.Value;
@@ -73,7 +74,7 @@ pub fn toValue(value: anytype, alloc: std.mem.Allocator) !*Value {
         },
         .@"struct" => |s| {
             const obj = try zmpl.Data.createObject(alloc);
-            inline for (s.fields) |f| {
+            inline for (metac.fieldsOf(s)) |f| {
                 if (comptime f.type == type) continue;
                 try obj.put(f.name, try toValue(@field(value, f.name), alloc));
             }

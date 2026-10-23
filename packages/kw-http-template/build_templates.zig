@@ -28,7 +28,7 @@ pub const TemplateSource = struct {
 pub const WireOptions = struct {
     metrics: bool = false,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     sources: []const TemplateSource,
 };
 
@@ -54,7 +54,7 @@ pub fn packageSource(
     subpath: []const []const u8,
 ) TemplateSource {
     const a = dep.builder.allocator;
-    const root = dep.builder.build_root.path orelse @panic("kw-http-template: dependency has no build root path");
+    const root = dep.builder.root.toString(a) catch @panic("OOM");
 
     var parts = a.alloc([]const u8, subpath.len + 1) catch @panic("OOM");
     parts[0] = root;
@@ -77,10 +77,13 @@ fn resolvePaths(b: *std.Build, sources: []const TemplateSource) []const []const 
         const absolute = if (std.fs.path.isAbsolute(joined))
             joined
         else
-            std.fs.cwd().realpathAlloc(a, joined) catch |err| switch (err) {
+            std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, joined, a) catch |err| switch (err) {
                 error.FileNotFound => "_",
                 else => @panic("kw-http-template: failed to resolve template path"),
             };
+        // The configure phase is cached: declare the probe so a template directory
+        // appearing or vanishing invalidates this configuration.
+        if (!std.fs.path.isAbsolute(joined)) b.dependOnDirectoryMetadata(b.path(joined));
         out[i] = std.mem.concat(a, u8, &.{ "prefix=", src.prefix, ",path=", absolute }) catch @panic("OOM");
     }
     return out;

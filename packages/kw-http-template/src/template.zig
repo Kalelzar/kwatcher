@@ -30,15 +30,16 @@ pub fn Template(comptime prefix: []const u8, comptime T: type, comptime template
         value: T,
         pub const ContentType = "text/html";
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
+        pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
             res.content_type = .HTML;
 
-            var data = zmpl.Data.init(res.arena);
+            // zmpl only needs the Io for its error-path source diagnostics.
+            var data = zmpl.Data.init(io, res.arena);
             defer data.deinit();
 
             data.value = try value.toValue(self.value, data.allocator);
 
-            const tmpl = try template.render(&data, null, null, &.{}, .{});
+            const tmpl = try template.render(io, &data, null, null, &.{}, .{});
             try writer.writeAll(tmpl);
         }
     };

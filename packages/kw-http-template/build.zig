@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) !void {
     const run_tests = b.addRunArtifact(tests);
 
     const fmt = b.addFmt(.{
-        .paths = &.{ "src/", "build.zig", "build_templates.zig", "build.zig.zon" },
+        .paths = b.pathList(&.{ "src/", "build.zig", "build_templates.zig", "build.zig.zon" }),
         .check = true,
     });
 
@@ -76,12 +76,12 @@ pub fn build(b: *std.Build) !void {
 }
 
 fn kwWorkspace(b: *std.Build) bool {
-    b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
+    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.build_root.handle.access(path, .{}) catch return false;
+    b.root.access(b.graph.io, path, .{}) catch return false;
     return true;
 }
 
