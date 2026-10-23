@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("../utils/meta_compat.zig");
 const klib = @import("klib");
 const meta = @import("../utils/meta.zig");
 const DriverRegistry = @import("../driver.zig").Drivers;
@@ -32,6 +33,9 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         /// Graph can only contain this many items anyway.
         pub const max_statics = 255;
 
+        /// The process I/O instance; `.with(...)` extensions that build
+        /// providers needing one read it off the builder.
+        io: std.Io,
         statics: std.ArrayList(StaticBinder),
 
         fn fac(comptime T: type, fun: anytype) *const fn (*DepCtx, ?*anyopaque) anyerror!*anyopaque {
@@ -54,7 +58,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                         tr.* = if (comptime klib.meta.canBeError(fun)) try @call(.auto, fun, args) else @call(.auto, fun, args);
                         return receiver.?;
                     } else {
-                        return @ptrCast(@alignCast(if (comptime klib.meta.canBeError(fun)) try @call(.auto, fun, args) else @call(.auto, fun, args)));
+                        return @ptrCast(@alignCast(@constCast(if (comptime klib.meta.canBeError(fun)) try @call(.auto, fun, args) else @call(.auto, fun, args))));
                     }
                 }
             };
@@ -71,7 +75,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             };
             inline for (DependencyMap.Categories, 0..) |C, idx| {
                 _ = idx;
-                if (comptime !std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) or @intFromEnum(C.Lifetime) > @intFromEnum(lifetime)) continue;
+                if (comptime !std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) or @backingInt(C.Lifetime) > @backingInt(lifetime)) continue;
 
                 if (C.Lifetime != .static) {
                     inline for (C.ContextStack) |Ctx| {
@@ -84,7 +88,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                                 .ctx = nextCtx,
                             },
                         );
-                        inline for (std.meta.fields(Ctx)) |f| {
+                        inline for (metac.fields(Ctx)) |f| {
                             const ti = @typeInfo(f.type);
                             switch (ti) {
                                 .optional => {},
@@ -126,9 +130,9 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                             }
                         }
 
-                        inline for (@typeInfo(Ctx).@"struct".decls) |f| {
-                            if (comptime reservered_declarations_map.get(f.name) != null) continue;
-                            const fun = @field(Ctx, f.name);
+                        inline for (@typeInfo(Ctx).@"struct".decl_names) |f| {
+                            if (comptime reservered_declarations_map.get(f) != null) continue;
+                            const fun = @field(Ctx, f);
                             const funti = @typeInfo(@TypeOf(fun));
 
                             if (comptime funti == .@"fn") {
@@ -168,7 +172,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                             },
                         );
 
-                        inline for (std.meta.fields(Ctx)) |f| {
+                        inline for (metac.fields(Ctx)) |f| {
                             const ti = @typeInfo(f.type);
                             switch (ti) {
                                 .optional => {},
@@ -211,9 +215,9 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                             }
                         }
 
-                        inline for (@typeInfo(Ctx).@"struct".decls) |f| {
-                            if (comptime reservered_declarations_map.get(f.name) != null) continue;
-                            const fun = @field(Ctx, f.name);
+                        inline for (@typeInfo(Ctx).@"struct".decl_names) |f| {
+                            if (comptime reservered_declarations_map.get(f) != null) continue;
+                            const fun = @field(Ctx, f);
                             const funti = @typeInfo(@TypeOf(fun));
                             if (comptime funti == .@"fn") {
                                 const RT = klib.meta.Result(fun);
@@ -242,6 +246,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
 
         pub fn become(self: @This(), comptime Other: type) Other {
             return .{
+                .io = self.io,
                 .statics = self.statics,
             };
         }
@@ -279,13 +284,15 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                             continue;
                         }
                         const ri = Statics.len - i - 1;
-
-                        const ctx: *Ctx = @ptrCast(@alignCast(self.statics.items[ri].ptr));
-                        if (comptime @hasDecl(Ctx, "deconstruct")) blk: {
+                        // A failed startup may have registered only a prefix of the
+                        // declared statics; skip the ones that never got registered.
+                        const registered = ri < self.statics.items.len;
+                        if (registered and comptime @hasDecl(Ctx, "deconstruct")) blk: {
+                            const ctx: *Ctx = @ptrCast(@alignCast(self.statics.items[ri].ptr));
                             const fun = @field(Ctx, "deconstruct");
                             if (@typeInfo(@TypeOf(fun)) != .@"fn") break :blk;
                             var args: std.meta.ArgsTuple(@TypeOf(fun)) = undefined;
-                            const fields = std.meta.fields(std.meta.ArgsTuple(@TypeOf(fun)));
+                            const fields = metac.fields(std.meta.ArgsTuple(@TypeOf(fun)));
                             const n_deps = comptime fields.len;
                             if (n_deps < 1) {
                                 @compileError("Deconstruct must accept self. Why else would you need it?");
@@ -344,8 +351,8 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             }
         }
 
-        pub fn newBlank(comptime drivers: DriverRegistry, alloc: TaggedAllocator) Drivers(drivers) {
-            var dh: Drivers(drivers) = .{ .statics = .{} };
+        pub fn newBlank(io: std.Io, comptime drivers: DriverRegistry, alloc: TaggedAllocator) Drivers(drivers) {
+            var dh: Drivers(drivers) = .{ .io = io, .statics = .empty };
             // FIXME: This needs to ensure that the entire dep list can fit.
             // Context: Right now is set to 16 because it blows up the entire allocator in the server.zig loop.
             dh.statics.ensureTotalCapacity(alloc.allocator(), 16) catch unreachable;
@@ -353,10 +360,11 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         }
 
         pub fn new(
+            io: std.Io,
             comptime drivers: DriverRegistry,
             alloc: TaggedAllocator,
         ) Extended(Drivers(drivers), drivers, 0) {
-            var dh: Drivers(drivers) = .{ .statics = .{} };
+            var dh: Drivers(drivers) = .{ .io = io, .statics = .empty };
             dh.statics.ensureTotalCapacity(alloc.allocator(), max_statics) catch unreachable;
             return dh.next(drivers, alloc, 0);
         }
@@ -378,7 +386,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                 .tag = @tagName(category),
             });
 
-            return .{ .statics = s };
+            return .{ .io = self.io, .statics = s };
         }
 
         pub fn staticAssumeRegistered(
@@ -402,7 +410,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             var handles: u64 = 0;
             inline for (DM.Categories) |C| {
                 if (comptime std.mem.eql(u8, @tagName(C.Tag), "all")) continue;
-                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @intFromEnum(C.Lifetime) <= @intFromEnum(lifetime)) {
+                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @backingInt(C.Lifetime) <= @backingInt(lifetime)) {
                     if (comptime C.Lifetime != .static) {
                         const Rd = comptime meta.reverse(C.ContextStack);
                         inline for (Rd) |Ctx| {
@@ -413,7 +421,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                                 const fun = @field(Ctx, "deconstruct");
                                 if (@typeInfo(@TypeOf(fun)) != .@"fn") break :blk;
                                 var args: std.meta.ArgsTuple(@TypeOf(fun)) = undefined;
-                                const fields = std.meta.fields(std.meta.ArgsTuple(@TypeOf(fun)));
+                                const fields = metac.fields(std.meta.ArgsTuple(@TypeOf(fun)));
                                 const n_deps = comptime fields.len;
                                 if (n_deps < 1) {
                                     @compileError("Deconstruct must accept self. Why else would you need it?");
@@ -442,7 +450,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             var i: u64 = 0;
             inline for (DM.Categories) |C| {
                 if (comptime std.mem.eql(u8, @tagName(C.Tag), "all")) continue;
-                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @intFromEnum(C.Lifetime) <= @intFromEnum(lifetime)) {
+                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @backingInt(C.Lifetime) <= @backingInt(lifetime)) {
                     if (comptime C.Lifetime != .static) {
                         inline for (C.ContextStack) |Ctx| {
                             defer i += 1;
@@ -471,7 +479,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             comptime lifetime: DM.Lifetime,
             allocator: std.mem.Allocator,
         ) !void {
-            var handles: std.ArrayList(*anyopaque) = .{};
+            var handles: std.ArrayList(*anyopaque) = .empty;
             // A mid-stack create failure must destroy the contexts already
             // created here: the caller's ctx.value is still empty at that
             // point, so reset() cannot reach them.
@@ -479,7 +487,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                 var created: usize = 0;
                 inline for (DM.Categories) |C| {
                     if (comptime std.mem.eql(u8, @tagName(C.Tag), "all")) continue;
-                    if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @intFromEnum(C.Lifetime) <= @intFromEnum(lifetime)) {
+                    if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @backingInt(C.Lifetime) <= @backingInt(lifetime)) {
                         if (comptime C.Lifetime != .static) {
                             inline for (C.ContextStack) |Ctx| {
                                 if (created < handles.items.len) {
@@ -495,7 +503,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             try handles.ensureUnusedCapacity(allocator, 1);
             inline for (DM.Categories) |C| {
                 if (comptime std.mem.eql(u8, @tagName(C.Tag), "all")) continue;
-                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @intFromEnum(C.Lifetime) <= @intFromEnum(lifetime)) {
+                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @backingInt(C.Lifetime) <= @backingInt(lifetime)) {
                     if (comptime C.Lifetime != .static) {
                         try handles.ensureUnusedCapacity(allocator, C.ContextStack.len);
                         inline for (C.ContextStack) |Ctx| {
@@ -525,7 +533,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                     var s: []const type = &.{};
                     for (DM.Categories) |C| {
                         if (std.mem.eql(u8, @tagName(C.Tag), "all")) continue;
-                        if (std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @intFromEnum(C.Lifetime) <= @intFromEnum(lifetime) and C.Lifetime != .static) {
+                        if (std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @backingInt(C.Lifetime) <= @backingInt(lifetime) and C.Lifetime != .static) {
                             s = s ++ C.ContextStack;
                         }
                     }
@@ -540,7 +548,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                             const fun = @field(Ctx, "deconstruct");
                             if (@typeInfo(@TypeOf(fun)) != .@"fn") break :blk;
                             var args: std.meta.ArgsTuple(@TypeOf(fun)) = undefined;
-                            const n_deps = comptime std.meta.fields(std.meta.ArgsTuple(@TypeOf(fun))).len;
+                            const n_deps = comptime metac.fields(std.meta.ArgsTuple(@TypeOf(fun))).len;
                             args[0] = c;
                             inline for (1..n_deps) |j| {
                                 args[j] = ctx.require(@TypeOf(args[j])) catch unreachable;
@@ -552,7 +560,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
             }
             inline for (DM.Categories) |C| {
                 if (comptime std.mem.eql(u8, @tagName(C.Tag), "all")) continue;
-                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @intFromEnum(C.Lifetime) <= @intFromEnum(lifetime)) {
+                if (comptime std.mem.eql(u8, @tagName(C.Tag), @tagName(category)) and @backingInt(C.Lifetime) <= @backingInt(lifetime)) {
                     if (comptime C.Lifetime != .static) {
                         inline for (C.ContextStack) |Ctx| {
                             const v: *Ctx = @ptrCast(@alignCast(ctx.value[nextCtx]));
@@ -561,7 +569,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
                                 const fun = @field(Ctx, "construct");
                                 if (@typeInfo(@TypeOf(fun)) != .@"fn") break :blk;
                                 var args: std.meta.ArgsTuple(@TypeOf(fun)) = undefined;
-                                const fields = std.meta.fields(std.meta.ArgsTuple(@TypeOf(fun)));
+                                const fields = metac.fields(std.meta.ArgsTuple(@TypeOf(fun)));
                                 const n_deps = comptime fields.len;
                                 if (n_deps < 1) {
                                     @compileError("Construct must accept self. Why else would you need it?");
@@ -584,7 +592,7 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         }
 
         pub fn scoped(self: @This(), comptime category: anytype, comptime T: type) Scoped(category, T) {
-            return .{ .statics = self.statics };
+            return .{ .io = self.io, .statics = self.statics };
         }
 
         pub fn Scoped(comptime category: anytype, comptime T: type) type {

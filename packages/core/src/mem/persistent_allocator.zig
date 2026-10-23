@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("../utils/meta_compat.zig");
 const enabled = @import("build_config").enable_metrics;
 
 /// Tagged proxies to a caller-owned backing allocator. Keep this owner at a
@@ -22,12 +23,13 @@ const enabled = @import("build_config").enable_metrics;
 /// has finished. Bookkeeping is excluded from tag totals. Cross-tag frees are
 /// forwarded normally; matching allocation/free tags is the caller's duty.
 pub const PersistentAllocator = struct {
+    io: std.Io,
     backing: std.mem.Allocator,
     state: if (enabled) State else void = if (enabled) .{} else {},
 
     const State = struct {
         entries: std.StringHashMapUnmanaged(*Entry) = .{},
-        mutex: std.Thread.Mutex = .{},
+        mutex: std.Io.Mutex = .init,
     };
 
     const Stats = struct {
@@ -107,15 +109,15 @@ pub const PersistentAllocator = struct {
 
         fn snapshot(self: *const Entry) Stats {
             var result: Stats = undefined;
-            inline for (std.meta.fields(Stats)) |field| {
+            inline for (metac.fields(Stats)) |field| {
                 @field(result, field.name) = @atomicLoad(field.type, &@field(self.stats, field.name), .monotonic);
             }
             return result;
         }
     };
 
-    pub fn init(backing: std.mem.Allocator) PersistentAllocator {
-        return .{ .backing = backing };
+    pub fn init(io: std.Io, backing: std.mem.Allocator) PersistentAllocator {
+        return .{ .io = io, .backing = backing };
     }
 
     /// Names are copied on first acquisition and may be runtime strings.
@@ -155,14 +157,14 @@ pub const PersistentAllocator = struct {
 
     fn acquire(self: *PersistentAllocator, parent: ?[]const u8, suffix: []const u8) std.mem.Allocator.Error!TaggedAllocator {
         if (!enabled) return .{ .inner = self.backing };
-        self.state.mutex.lock();
-        defer self.state.mutex.unlock();
+        self.state.mutex.lockUncancelable(self.io);
+        defer self.state.mutex.unlock(self.io);
         const path: Path = .{ .parent = parent, .suffix = suffix };
         if (self.state.entries.getAdapted(path, PathContext{})) |entry| {
             return .{ .inner = entry.allocator(), .context = .{ .owner = self, .entry = entry } };
         }
         const name = if (parent) |prefix|
-            try std.fmt.allocPrint(self.backing, "{s}:{s}", .{ prefix, suffix })
+            try self.backing.print("{s}:{s}", .{ prefix, suffix })
         else
             try self.backing.dupe(u8, suffix);
         errdefer self.backing.free(name);
@@ -309,14 +311,14 @@ pub const TaggedAllocator = struct {
 
     pub inline fn remap(self: TaggedAllocator, allocation: anytype, new_len: usize) t: {
         const Slice = @typeInfo(@TypeOf(allocation)).pointer;
-        break :t ?[]align(Slice.alignment) Slice.child;
+        break :t ?[]align(Slice.attrs.@"align" orelse @alignOf(Slice.child)) Slice.child;
     } {
         return self.inner.remap(allocation, new_len);
     }
 
     pub inline fn realloc(self: TaggedAllocator, old_mem: anytype, new_n: usize) t: {
         const Slice = @typeInfo(@TypeOf(old_mem)).pointer;
-        break :t Error![]align(Slice.alignment) Slice.child;
+        break :t Error![]align(Slice.attrs.@"align" orelse @alignOf(Slice.child)) Slice.child;
     } {
         return self.inner.realloc(old_mem, new_n);
     }
@@ -328,7 +330,7 @@ pub const TaggedAllocator = struct {
         return_address: usize,
     ) t: {
         const Slice = @typeInfo(@TypeOf(old_mem)).pointer;
-        break :t Error![]align(Slice.alignment) Slice.child;
+        break :t Error![]align(Slice.attrs.@"align" orelse @alignOf(Slice.child)) Slice.child;
     } {
         return self.inner.reallocAdvanced(old_mem, new_n, return_address);
     }
@@ -341,16 +343,16 @@ pub const TaggedAllocator = struct {
         return self.inner.dupe(T, m);
     }
 
-    pub inline fn dupeZ(self: TaggedAllocator, comptime T: type, m: []const T) Error![:0]T {
-        return self.inner.dupeZ(T, m);
+    pub inline fn dupeSentinel(self: TaggedAllocator, comptime T: type, m: []const T, comptime sentinel: T) Error![:sentinel]T {
+        return self.inner.dupeSentinel(T, m, sentinel);
     }
 };
 
 test "tags are stable across registry growth and independent between owners" {
     if (!enabled) return error.SkipZigTest;
-    var owner = PersistentAllocator.init(std.testing.allocator);
+    var owner = PersistentAllocator.init(std.testing.io, std.testing.allocator);
     defer owner.deinit();
-    var other = PersistentAllocator.init(std.testing.allocator);
+    var other = PersistentAllocator.init(std.testing.io, std.testing.allocator);
     defer other.deinit();
     const a = try owner.suballocator("a");
     const memory = try a.alloc(u8, 37);
@@ -369,7 +371,7 @@ test "tags are stable across registry growth and independent between owners" {
 }
 
 fn acquisitionFailure(backing: std.mem.Allocator) !void {
-    var owner = PersistentAllocator.init(backing);
+    var owner = PersistentAllocator.init(std.testing.io, backing);
     defer owner.deinit();
     const allocator = try owner.suballocator("test");
     const buffer = try allocator.alloc(u8, 16);
@@ -380,7 +382,7 @@ fn acquisitionFailure(backing: std.mem.Allocator) !void {
 test "bookkeeping OOM is failure atomic and existing tags need no allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, acquisitionFailure, .{});
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var owner = PersistentAllocator.init(failing.allocator());
+    var owner = PersistentAllocator.init(std.testing.io, failing.allocator());
     defer owner.deinit();
     const a = try owner.suballocator("existing");
     failing.fail_index = failing.alloc_index;
@@ -412,32 +414,33 @@ const TestBacking = struct {
     fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.observe(alignment, ra);
-        return std.testing.allocator.rawAlloc(len, alignment, ra);
+        return std.heap.page_allocator.rawAlloc(len, alignment, ra);
     }
     fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.observe(alignment, ra);
-        return self.can_resize and std.testing.allocator.rawResize(memory, alignment, len, ra);
+        // page_allocator: the 0.17 testing SafeAllocator never resizes in place.
+        return self.can_resize and std.heap.page_allocator.rawResize(memory, alignment, len, ra);
     }
     fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.observe(alignment, ra);
         if (!self.can_remap) return null;
-        const next = std.testing.allocator.rawAlloc(len, alignment, ra) orelse return null;
+        const next = std.heap.page_allocator.rawAlloc(len, alignment, ra) orelse return null;
         @memcpy(next[0..@min(len, memory.len)], memory[0..@min(len, memory.len)]);
-        std.testing.allocator.rawFree(memory, alignment, ra);
+        std.heap.page_allocator.rawFree(memory, alignment, ra);
         return next;
     }
     fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.observe(alignment, ra);
-        std.testing.allocator.rawFree(memory, alignment, ra);
+        std.heap.page_allocator.rawFree(memory, alignment, ra);
     }
 };
 
 test "forwarding preserves alignment and return addresses and counts only successful size changes" {
     var backing: TestBacking = .{};
-    var owner = PersistentAllocator.init(backing.allocator());
+    var owner = PersistentAllocator.init(std.testing.io, backing.allocator());
     defer owner.deinit();
     const a = try owner.suballocator("resize");
     var memory: []u8 = (a.rawAlloc(64, .@"64", 123) orelse return error.OutOfMemory)[0..64];
@@ -475,7 +478,7 @@ test "forwarding preserves alignment and return addresses and counts only succes
 
 test "realloc fallback and caller-owned arena retain their tag" {
     var backing: TestBacking = .{};
-    var owner = PersistentAllocator.init(backing.allocator());
+    var owner = PersistentAllocator.init(std.testing.io, backing.allocator());
     defer owner.deinit();
     const a = try owner.suballocator("fallback");
     var memory = try a.alloc(u8, 8);
@@ -499,7 +502,7 @@ test "realloc fallback and caller-owned arena retain their tag" {
 
 test "cross-tag free reaches backing normally with negative accounting" {
     if (!enabled) return error.SkipZigTest;
-    var owner = PersistentAllocator.init(std.testing.allocator);
+    var owner = PersistentAllocator.init(std.testing.io, std.testing.allocator);
     defer owner.deinit();
     const a = try owner.suballocator("a");
     const b = try owner.suballocator("b");
@@ -510,7 +513,7 @@ test "cross-tag free reaches backing normally with negative accounting" {
 
 test "concurrent proxy use and delayed peak publication preserve totals" {
     if (!enabled) return error.SkipZigTest;
-    var owner = PersistentAllocator.init(std.testing.allocator);
+    var owner = PersistentAllocator.init(std.testing.io, std.testing.allocator);
     defer owner.deinit();
     const Worker = struct {
         fn run(persistent: *PersistentAllocator) void {
@@ -552,18 +555,19 @@ test "disabled proxies are the unchanged backing allocator with no metadata allo
     if (enabled) return error.SkipZigTest;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const backing = failing.allocator();
-    var owner = PersistentAllocator.init(backing);
+    var owner = PersistentAllocator.init(std.testing.io, backing);
     defer owner.deinit();
     const a = try owner.suballocator("anything");
     try std.testing.expectEqual(backing.ptr, a.allocator().ptr);
     try std.testing.expectEqual(backing.vtable, a.allocator().vtable);
     try std.testing.expectEqual(0, failing.alloc_index);
     try std.testing.expectEqual(0, @sizeOf(@FieldType(PersistentAllocator, "state")));
-    try std.testing.expectEqual(@sizeOf(std.mem.Allocator), @sizeOf(PersistentAllocator));
+    // The owner carries the `std.Io` its lock needs (0.17) besides the backing allocator.
+    try std.testing.expectEqual(@sizeOf(std.mem.Allocator) + @sizeOf(std.Io), @sizeOf(PersistentAllocator));
 }
 
 test "deinit releases metadata but leaves outstanding application allocations alone" {
-    var owner = PersistentAllocator.init(std.testing.allocator);
+    var owner = PersistentAllocator.init(std.testing.io, std.testing.allocator);
     const proxy = try owner.suballocator("outstanding");
     const memory = try proxy.alloc(u8, 32);
     owner.deinit();
@@ -573,7 +577,7 @@ test "deinit releases metadata but leaves outstanding application allocations al
 }
 
 test "runtime paths are owned, composed, and interned with independent counters" {
-    var owner = PersistentAllocator.init(std.testing.allocator);
+    var owner = PersistentAllocator.init(std.testing.io, std.testing.allocator);
     defer owner.deinit();
     var name = [_]u8{'a'};
     const a = try owner.suballocator(&name);
@@ -611,7 +615,7 @@ test "runtime paths are owned, composed, and interned with independent counters"
 }
 
 fn childAcquisitionFailure(backing: std.mem.Allocator) !void {
-    var owner = PersistentAllocator.init(backing);
+    var owner = PersistentAllocator.init(std.testing.io, backing);
     defer owner.deinit();
     const parent = try owner.suballocator("parent");
     const child = try parent.suballocator("child");
@@ -622,7 +626,7 @@ fn childAcquisitionFailure(backing: std.mem.Allocator) !void {
 test "child acquisition is failure atomic and repeated paths allocate nothing" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, childAcquisitionFailure, .{});
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var owner = PersistentAllocator.init(failing.allocator());
+    var owner = PersistentAllocator.init(std.testing.io, failing.allocator());
     defer owner.deinit();
     const parent = try owner.suballocator("parent");
     const child = try parent.suballocator("child");
@@ -640,7 +644,9 @@ test "child acquisition is failure atomic and repeated paths allocate nothing" {
 }
 
 test "tagged forwarding preserves typed, sentinel and alignment contracts" {
-    var owner = PersistentAllocator.init(std.testing.allocator);
+    // page_allocator backing: the 0.17 testing SafeAllocator never resizes in
+    // place, and this test asserts same-length resize/remap keep the slice.
+    var owner = PersistentAllocator.init(std.testing.io, std.heap.page_allocator);
     defer owner.deinit();
     const a = try owner.suballocator("typed");
     const object = try a.create(u64);
@@ -648,7 +654,7 @@ test "tagged forwarding preserves typed, sentinel and alignment contracts" {
     const sentinel = try a.allocSentinel(u8, 5, 0);
     try std.testing.expectEqual(0, sentinel[5]);
     a.free(sentinel);
-    const z = try a.dupeZ(u8, "hello");
+    const z = try a.dupeSentinel(u8, "hello", 0);
     try std.testing.expectEqualStrings("hello", z);
     a.free(z);
     const options = try a.allocWithOptions(u8, 3, .@"64", 42);

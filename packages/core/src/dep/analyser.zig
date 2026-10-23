@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("../utils/meta_compat.zig");
 const klib = @import("klib");
 const DepCtx = @import("ctx.zig").DepCtx;
 
@@ -356,13 +357,13 @@ pub const Analyser = struct {
                 .id = klib.meta.typeId(*DepCtx),
             });
 
-            for (sti.fields) |f| {
+            for (metac.fieldsOf(sti)) |f| {
                 const fti = @typeInfo(f.type);
                 switch (fti) {
                     .optional => continue,
                     .pointer => |p| {
                         _ = p;
-                        // const isConst = p.is_const;
+                        // const isConst = p.attrs.@"const";
                         const t = f.type; //if (isConst) *p.child else f.type;
                         // const ct = if (isConst) f.type else *const p.child;
                         g.provides(.{
@@ -401,22 +402,22 @@ pub const Analyser = struct {
                 }
             }
             for (std.meta.declarations(Ctx)) |d| {
-                if (reserved_declarations_map.has(d.name)) continue;
-                const fun = @field(Ctx, d.name);
+                if (reserved_declarations_map.has(d)) continue;
+                const fun = @field(Ctx, d);
                 const dsti = @typeInfo(@TypeOf(fun));
                 switch (dsti) {
-                    .@"fn" => |_| {
+                    .@"fn" => {
                         const fid = klib.meta.typeId(klib.meta.Result(fun));
                         g.provides(.{
                             .name = @typeName(klib.meta.Result(fun)),
-                            .source = d.name,
+                            .source = d,
                             .id = fid,
                         });
                         const args = std.meta.ArgsTuple(@TypeOf(fun));
-                        for (std.meta.fields(args)) |a| {
+                        for (metac.fields(args)) |a| {
                             g.depends(fid, .{
                                 .name = @typeName(a.type),
-                                .source = @typeName(Ctx) ++ ":" ++ d.name ++ ":" ++ a.name,
+                                .source = @typeName(Ctx) ++ ":" ++ d ++ ":" ++ a.name,
                                 .id = klib.meta.typeId(a.type),
                             });
                         }

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const queue = @import("queue.zig");
 
 pub fn Arc(comptime Data: type) type {
@@ -82,13 +83,13 @@ pub fn ArcSwap(comptime Data: type, comptime Ctx: type) type {
         allocator: std.mem.Allocator,
         debt: queue.StaticLenient(DataRc),
 
-        pub fn init(allocator: std.mem.Allocator, grace: u8) !ArcSwap(Data, Ctx) {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, grace: u8) !ArcSwap(Data, Ctx) {
             std.debug.assert(grace > 2);
             const location = try allocator.alloc(DataRc, grace);
             errdefer allocator.free(location);
             return .{
                 .allocator = allocator,
-                .debt = .init(location),
+                .debt = .init(io, location),
             };
         }
 
@@ -128,7 +129,7 @@ comptime {
     const Ctx = struct {
         pub fn deinit(_: *@This(), _: *u8) void {}
     };
-    std.testing.refAllDeclsRecursive(Arc(Data));
-    std.testing.refAllDeclsRecursive(ArcCtx(u8, Ctx));
-    std.testing.refAllDeclsRecursive(ArcSwap(u8, Ctx));
+    metac.refAllDeclsRecursive(Arc(Data));
+    metac.refAllDeclsRecursive(ArcCtx(u8, Ctx));
+    metac.refAllDeclsRecursive(ArcSwap(u8, Ctx));
 }

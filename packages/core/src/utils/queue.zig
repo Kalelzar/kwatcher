@@ -15,189 +15,211 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
+const Io = std.Io;
+const sync = @import("sync.zig");
 
-/// A thread-safe generic ring buffer queue backed by a static memory buffer.
-/// This queue is lock-free but it cannot push in new elements without free space.
-/// If that is important to you @see StaticLenient
+/// Tuning knobs for `StaticStrictWith`. Turn them in this order:
 ///
-/// `Header` is the packed `head | len` word the queue's atomics operate on;
-/// each half indexes the ring, so a `uN` header supports buffers up to
-/// 2^(N/2 - 1) slots. Smaller headers use cheaper atomics — a u64 header
-/// needs no cmpxchg16b, so it works on baseline x86_64 and the self-hosted
-/// backend — but shrink the head counter's wrap period (2^(N/2) pops), which
-/// is also the ABA window on the pop CAS: u32 halves wrap every 4Bi pops
-/// (safe in practice), u16 halves every 65536 (do not use under contention).
-pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
-    const info = @typeInfo(Header).int;
-    comptime std.debug.assert(info.signedness == .unsigned);
-    comptime std.debug.assert(info.bits % 2 == 0);
-    const half_bits = info.bits / 2;
-    const Half = std.meta.Int(.unsigned, half_bits);
-    const half_mask: Header = std.math.maxInt(Half);
+/// 1. Capacity (the `init` buffers, a power of two). It only buys burst
+///    absorption: once the ring is full, latency is backlog divided by
+///    consumer throughput, whatever the implementation does.
+/// 2. `consumer_spin`. A consumer that finds the ring empty spins this many
+///    iterations on the `used` count before parking, so the next push is
+///    handed over without a futex syscall on either side. Measured on the
+///    runtime's shape (32 producers, 2 consumers, unsaturated): 32 spins
+///    take the handoff from 5 us to 3 us median with no measurable idle
+///    cost; 256 spins reach 2 us median and 11 us p99 but add roughly
+///    45 us of CPU per wake-up when the consumer is otherwise idle. Set 0
+///    for daemons that are idle most of the time (a 1:1 publisher/consumer
+///    pair such as kwatcher-afk gains nothing from spinning). Correctness
+///    never depends on it.
+/// 3. `lazy_wake`. Leave on. It skips the wake syscall when no waiter is
+///    parked; turning it off is only useful to rule the handshake out while
+///    debugging a suspected lost wake-up.
+/// 4. `producer_spin`. Leave at 0. A producer only waits when the ring is
+///    full, which in a server means overload; spinning there steals the
+///    consumers' cycles (5x CPU per item, 16% less throughput in the
+///    overload benchmark). It is for throughput pipelines with idle cores,
+///    where it tripled 16:2 throughput in the benchmark.
+///
+/// With eight or more concurrently popping consumers `std.Io.Queue` is the
+/// better structure (fair, batched under a mutex, about 2x faster at 16:16);
+/// this ring is built for few consumers and many producers.
+pub const StrictOptions = struct {
+    consumer_spin: u32 = 32,
+    producer_spin: u32 = 0,
+    lazy_wake: bool = true,
+};
+
+/// A thread-safe, bounded MPMC ring queue over caller-owned buffers. Lock-free
+/// claims, futex semaphores for blocking, and lap-tagged slot sequences
+/// (Vyukov) so a slot is only ever written for exactly the lap a producer
+/// claimed and only ever read for exactly the lap a consumer claimed.
+///
+/// Shape (per instance): `used` and `free` semaphores, the consumer-only
+/// `head` counter and the producer-only `tail` counter each sit on their own
+/// cache line, so the two sides never false-share. Per slot: one `u32`
+/// sequence. The 64-bit position counters never wrap in practice; the
+/// sequences compare positions truncated to 32 bits, which is unambiguous
+/// for rings up to 2^31 slots.
+///
+/// Protocol. Producers `free.wait`, claim `tail += 1`, spin until the slot's
+/// sequence equals their position (the previous lap's consumer is done),
+/// write, publish `pos + 1`, `used.post`. Consumers `used.wait`, claim
+/// `head += 1`, spin until the sequence equals `pos + 1`, read, re-arm
+/// `pos + capacity`, `free.post`. The semaphore token a consumer holds is
+/// what makes the unconditional claim safe: it guarantees some producer has
+/// published or is between claim and publish, and claims hand out positions
+/// in order, so a claimed position is always backed. Both spins are bounded
+/// by the progress of one specific peer that is not blocked on anything.
+///
+/// Compared to the previous head|len header with a pop CAS: consumers no
+/// longer retry against a word producers mutate, which fixes fairness
+/// under many consumers and the mid-contention band; the CAS design's three
+/// historical bugs (overwrite of an unread slot, stale-snapshot livelock,
+/// lap-ambiguous duplicate) were all consequences of reading a slot before
+/// winning the claim, which this order does not do.
+pub fn StaticStrictWith(comptime T: type, comptime options: StrictOptions) type {
+    const Sem = sync.Semaphore;
     return struct {
-        used: std.Thread.Semaphore,
-        free: std.Thread.Semaphore,
+        used: Sem(.{ .lazy_wake = options.lazy_wake, .spin = options.consumer_spin }),
+        free: Sem(.{ .lazy_wake = options.lazy_wake, .spin = options.producer_spin }),
+        /// Next position a consumer claims.
+        head: std.atomic.Value(u64) align(std.atomic.cache_line),
+        /// Next position a producer claims.
+        tail: std.atomic.Value(u64) align(std.atomic.cache_line),
         buffer: []T,
-        header: Header align(@sizeOf(Header)), // head Half | len Half
-        /// Per-slot sequence numbers (Vyukov-style), NOT a boolean bitmap: a
-        /// slot is writable for logical position P when its sequence equals
-        /// P, and readable when it equals P+1. Encoding the lap into the
-        /// value is load-bearing — with a 1-bit flag, a consumer whose
-        /// sibling's occupancy-clear store is still in flight can observe
-        /// the PREVIOUS lap's "full" bit at a current header, read the
-        /// stale value and commit its CAS, duplicating one element and
-        /// orphaning the fresh write a lap behind (observed on aarch64,
-        /// where stores linger; x86's store buffer makes the window tiny
-        /// but it exists there too).
-        occupancy: []Half,
-        mask: usize,
+        /// Per-slot lap sequence: writable for position P when == P,
+        /// readable when == P + 1, re-armed to P + capacity on pop.
+        occupancy: []u32,
+        mask: u32,
 
         const Self = @This();
 
         /// The element type of the occupancy buffer expected by `init`.
-        pub const Occupancy = Half;
+        pub const Occupancy = u32;
+        pub const opts = options;
 
         /// Initialize a new queue backed by a buffer.
         ///
-        /// `buffer.len` must be a power of two no larger than half the
-        /// `Half` range (the len half must hold buffer.len inclusive, and
-        /// the head half's wrap must stay divisible by buffer.len).
-        pub fn init(buffer: []T, occupancy_buffer: []Half) Self {
+        /// `buffer.len` must be a power of two, at most 2^31.
+        pub fn init(buffer: []T, occupancy_buffer: []u32) Self {
             std.debug.assert(buffer.len == occupancy_buffer.len);
             std.debug.assert(std.math.isPowerOfTwo(buffer.len));
-            std.debug.assert(buffer.len <= std.math.maxInt(Half) / 2 + 1);
+            std.debug.assert(buffer.len <= std.math.maxInt(u32) / 2 + 1);
             for (occupancy_buffer, 0..) |*seq, i| seq.* = @intCast(i);
             return .{
-                .header = 0,
+                .used = .init(0),
+                .free = .init(@intCast(buffer.len)),
+                .head = .init(0),
+                .tail = .init(0),
                 .buffer = buffer,
                 .occupancy = occupancy_buffer,
-                .mask = buffer.len - 1,
-                .used = .{ .permits = 0 },
-                .free = .{ .permits = buffer.len },
+                .mask = @intCast(buffer.len - 1),
             };
         }
 
-        pub fn push(self: *Self, data: T) *T {
-            self.free.wait();
-            defer self.used.post();
-
-            const i = self.pushOne(data);
-            return &self.buffer[i];
+        /// Blocks until a slot is free. A cancelation point.
+        pub fn push(self: *Self, io: Io, data: T) Io.Cancelable!*T {
+            try self.free.wait(io);
+            defer self.used.post(io);
+            return &self.buffer[self.pushOne(data)];
         }
 
-        pub fn tryPush(self: *Self, data: T, timeout_ns: u64) !*T {
-            self.free.timedWait(timeout_ns) catch return error.WouldBlock;
-            defer self.used.post();
+        /// `push` that never acknowledges cancelation (shutdown/poison paths).
+        pub fn pushUncancelable(self: *Self, io: Io, data: T) *T {
+            self.free.waitUncancelable(io);
+            defer self.used.post(io);
+            return &self.buffer[self.pushOne(data)];
+        }
 
-            const i = self.pushOne(data);
-            return &self.buffer[i];
+        pub fn tryPush(self: *Self, io: Io, data: T, timeout_ns: u64) !*T {
+            self.free.waitTimeoutNs(io, timeout_ns) catch |e| switch (e) {
+                error.Timeout => return error.WouldBlock,
+                error.Canceled => |c| return c,
+            };
+            defer self.used.post(io);
+            return &self.buffer[self.pushOne(data)];
         }
 
         fn pushOne(self: *Self, data: T) usize {
-            const old = @atomicRmw(Header, &self.header, .Add, 1, .acq_rel);
-            const len: Half = @truncate(old & half_mask);
-            const head: Half = @truncate(old >> half_bits);
-            // The logical position claimed by this push; fixed at
-            // reservation, mod-2^half like the head counter.
-            const pos: Half = head +% len;
-            const index: usize = @intCast(pos & @as(Half, @intCast(self.mask)));
-            // Wait until the previous lap's consumer has advanced the slot
-            // sequence to exactly our position — "some lap's empty" is not
-            // enough, ours specifically.
-            while (@atomicLoad(Half, &self.occupancy[index], .acquire) != pos) {
-                std.atomic.spinLoopHint();
-            }
+            const pos: u32 = @truncate(self.tail.fetchAdd(1, .acq_rel));
+            const index: usize = pos & self.mask;
+            while (@atomicLoad(u32, &self.occupancy[index], .acquire) != pos) std.atomic.spinLoopHint();
             self.buffer[index] = data;
-            @atomicStore(Half, &self.occupancy[index], pos +% 1, .release);
+            @atomicStore(u32, &self.occupancy[index], pos +% 1, .release);
             return index;
         }
 
-        pub fn pop(self: *Self) T {
-            self.used.wait();
-            defer self.free.post();
-
+        /// Blocks until an item is available. A cancelation point.
+        pub fn pop(self: *Self, io: Io) Io.Cancelable!T {
+            try self.used.wait(io);
+            defer self.free.post(io);
             return self.popOne();
         }
 
-        pub fn tryPop(self: *Self, timeout_ns: u64) ?T {
-            self.used.timedWait(timeout_ns) catch return null;
-            defer self.free.post();
-
+        /// Returns null on timeout or when the wait is canceled.
+        pub fn tryPop(self: *Self, io: Io, timeout_ns: u64) ?T {
+            self.used.waitTimeoutNs(io, timeout_ns) catch return null;
+            defer self.free.post(io);
             return self.popOne();
         }
 
         fn popOne(self: *Self) T {
-            const cap: Half = @intCast(self.buffer.len);
-            while (true) {
-                // Re-read the header EVERY iteration, including on the
-                // sequence spin: a sibling consumer may pop the slot we
-                // snapshotted — with a stale head we would spin on that
-                // slot until the ring wraps a full lap (a 100%-CPU
-                // livelock under sparse traffic, holding an unserved
-                // token).
-                const old = @atomicLoad(Header, &self.header, .acquire);
-                const len: Header = old & half_mask;
-                const head: Header = old >> half_bits;
-                const pos: Half = @truncate(head);
-                const index: usize = @intCast(pos & @as(Half, @intCast(self.mask)));
-                // Readable only when the sequence is exactly pos+1: the
-                // producer FOR THIS LAP has published. A leftover "full"
-                // from the previous lap compares unequal and keeps us
-                // spinning instead of handing us a stale value.
-                if (@atomicLoad(Half, &self.occupancy[index], .acquire) != pos +% 1) {
-                    std.atomic.spinLoopHint();
-                    continue;
-                }
-                const slot = self.buffer[index];
-                // The shifted-out bit of a wrapping head is discarded by <<,
-                // which is exactly the mod-2^half wrap the ring needs.
-                const new = (len - 1) | ((head +% 1) << half_bits);
-                if (@cmpxchgWeak(Header, &self.header, old, new, .acq_rel, .acquire) != null) {
-                    std.atomic.spinLoopHint();
-                    continue;
-                }
-                // Mark the slot empty FOR THE NEXT LAP: its producer claims
-                // logical position pos+cap.
-                @atomicStore(Half, &self.occupancy[index], pos +% cap, .release);
-                return slot;
-            }
+            const cap: u32 = @intCast(self.buffer.len);
+            const pos: u32 = @truncate(self.head.fetchAdd(1, .acq_rel));
+            const index: usize = pos & self.mask;
+            while (@atomicLoad(u32, &self.occupancy[index], .acquire) != pos +% 1) std.atomic.spinLoopHint();
+            const slot = self.buffer[index];
+            @atomicStore(u32, &self.occupancy[index], pos +% cap, .release);
+            return slot;
         }
 
         /// Return if the queue is empty.
         /// This is flaky at best and is best used as a
         /// heuristic.
         pub fn empty(self: *Self) bool {
-            const old = @atomicLoad(Header, &self.header, .acquire);
-            const len: Half = @truncate(old);
-            return len == 0;
+            return self.tail.load(.acquire) == self.head.load(.acquire);
         }
 
         /// Peek at the next element in the queue if any.
         /// This is flaky at best and is best used as a
         /// heuristic.
         pub fn peek(self: *Self) ?T {
-            const old = @atomicLoad(Header, &self.header, .acquire);
-            const len: Half = @truncate(old);
-            if (len == 0) return null;
-            const head: usize = @intCast(old >> half_bits);
-
-            return self.buffer[head & self.mask];
+            const pos: u32 = @truncate(self.head.load(.acquire));
+            const index: usize = pos & self.mask;
+            if (@atomicLoad(u32, &self.occupancy[index], .acquire) != pos +% 1) return null;
+            return self.buffer[index];
         }
 
         /// Skips over the first element, requeing it to the back.
-        pub fn skip(self: *Self) ?*T {
+        pub fn skip(self: *Self, io: Io) Io.Cancelable!?*T {
             if (self.empty()) return null;
-            return self.push(self.pop());
+            return try self.push(io, try self.pop(io));
         }
     };
 }
 
+/// `StaticStrictWith` at the default knobs.
+pub fn StaticStrict(comptime T: type) type {
+    return StaticStrictWith(T, .{});
+}
+
+/// Compatibility spelling from the head|len-header era. The header word is
+/// gone (positions are 64-bit counters, sequences are `u32`), so `Header`
+/// is only checked, not used.
+pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
+    const info = @typeInfo(Header).int;
+    comptime std.debug.assert(info.signedness == .unsigned and info.bits >= 32);
+    return StaticStrict(T);
+}
+
 test "concurrent consumers do not livelock on a shared head slot" {
-    // Regression: popOne used to snapshot the header once — a sibling
-    // consumer popping the snapshotted slot and clearing its occupancy bit
-    // left the loser spinning on an empty slot (stale head) until the ring
-    // wrapped a full lap. A tiny ring with competing consumers hits that
-    // interleaving constantly; before the fix this test livelocks.
+    // Regression from the CAS era (a stale header snapshot spun on a slot a
+    // sibling had emptied until the ring wrapped). The claim-first protocol
+    // has no snapshot, but a tiny ring with competing consumers is still the
+    // interleaving that exposes any accounting error, so it stays.
     const Q = StaticStrictHeader(u64, u64);
     const ops_per_producer = 20_000;
     const n_producers = 2;
@@ -211,20 +233,20 @@ test "concurrent consumers do not livelock on a shared head slot" {
         fn produce(queue: *Q) void {
             var i: u64 = 1;
             while (i <= ops_per_producer) : (i += 1) {
-                _ = queue.push(i);
+                _ = queue.push(std.testing.io, i) catch unreachable;
             }
         }
         fn consume(queue: *Q, acc: *u64) void {
             var got: usize = 0;
             var sum: u64 = 0;
             while (got < ops_per_producer) : (got += 1) {
-                sum += queue.pop();
+                sum += queue.pop(std.testing.io) catch unreachable;
             }
             acc.* = sum;
         }
     };
 
-    var sums = [_]u64{0} ** n_consumers;
+    var sums: [n_consumers]u64 = @splat(0);
     var threads: [n_producers + n_consumers]std.Thread = undefined;
     for (0..n_consumers) |i| threads[i] = try std.Thread.spawn(.{}, Ctx.consume, .{ &q, &sums[i] });
     for (0..n_producers) |i| threads[n_consumers + i] = try std.Thread.spawn(.{}, Ctx.produce, .{&q});
@@ -236,11 +258,45 @@ test "concurrent consumers do not livelock on a shared head slot" {
     try std.testing.expectEqual(expected, total);
 }
 
-/// `StaticStrictHeader` at the default u64 header (u32 head/len halves):
-/// plain 64-bit atomics — no cmpxchg16b, so baseline x86_64 and the
-/// self-hosted backend both work — with a 4-billion-pop ABA window.
-pub fn StaticStrict(comptime T: type) type {
-    return StaticStrictHeader(T, u64);
+test "every knob setting keeps the accounting under many producers and consumers" {
+    const settings = [_]StrictOptions{
+        .{},
+        .{ .consumer_spin = 0, .lazy_wake = false },
+        .{ .consumer_spin = 256, .producer_spin = 64 },
+    };
+    inline for (settings) |o| {
+        const Q = StaticStrictWith(u64, o);
+        const per = 5_000;
+        var buf: [8]u64 = undefined;
+        var occ: [8]Q.Occupancy = undefined;
+        var q = Q.init(&buf, &occ);
+        const Ctx = struct {
+            fn produce(queue: *Q, id: u64) void {
+                var i: u64 = 1;
+                while (i <= per) : (i += 1) _ = queue.push(std.testing.io, id * per + i) catch unreachable;
+            }
+            fn consume(queue: *Q, acc: *u64) void {
+                var sum: u64 = 0;
+                var got: usize = 0;
+                while (got < per) : (got += 1) sum += queue.pop(std.testing.io) catch unreachable;
+                acc.* = sum;
+            }
+        };
+        var sums: [4]u64 = @splat(0);
+        var threads: [8]std.Thread = undefined;
+        for (0..4) |i| threads[i] = try std.Thread.spawn(.{}, Ctx.consume, .{ &q, &sums[i] });
+        for (0..4) |i| threads[4 + i] = try std.Thread.spawn(.{}, Ctx.produce, .{ &q, @as(u64, i) });
+        for (&threads) |*t| t.join();
+        var total: u64 = 0;
+        for (sums) |s| total += s;
+        var expected: u64 = 0;
+        for (0..4) |id| {
+            var k: u64 = 1;
+            while (k <= per) : (k += 1) expected += id * per + k;
+        }
+        try std.testing.expectEqual(expected, total);
+        try std.testing.expect(q.empty());
+    }
 }
 
 /// A thread-safe generic ring buffer queue backed by a static memory buffer.
@@ -249,8 +305,9 @@ pub fn StaticStrict(comptime T: type) type {
 /// The first element.
 pub fn StaticLenient(comptime T: type) type {
     return struct {
-        mutex: std.Thread.Mutex = .{},
-        used: std.Thread.Semaphore,
+        io: Io,
+        mutex: Io.Mutex = .init,
+        used: Io.Semaphore = .{ .permits = 0 },
         buffer: []T,
         head: usize,
         len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -258,11 +315,11 @@ pub fn StaticLenient(comptime T: type) type {
         const Self = @This();
 
         /// Initialize a new queue backed by a buffer.
-        pub fn init(buffer: []T) Self {
+        pub fn init(io: Io, buffer: []T) Self {
             return .{
+                .io = io,
                 .buffer = buffer,
                 .head = 0,
-                .used = .{ .permits = 0 },
             };
         }
 
@@ -273,8 +330,8 @@ pub fn StaticLenient(comptime T: type) type {
 
         /// Peek at the next element in the queue if any.
         pub fn peek(self: *Self) ?T {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == 0) return null;
@@ -287,8 +344,8 @@ pub fn StaticLenient(comptime T: type) type {
 
         /// Peek at the last element in the queue if any.
         pub fn peekEnd(self: *Self) ?T {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == 0) return null;
@@ -301,8 +358,8 @@ pub fn StaticLenient(comptime T: type) type {
 
         /// Peek at the next element in the queue if any. Returns pointer
         pub fn peekPtr(self: *Self) ?*T {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == 0) return null;
@@ -314,8 +371,8 @@ pub fn StaticLenient(comptime T: type) type {
 
         /// Peek at the last element in the queue if any. Returns pointer
         pub fn peekEndPtr(self: *Self) ?*T {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == 0) return null;
@@ -332,9 +389,9 @@ pub fn StaticLenient(comptime T: type) type {
         /// Null is only returned upon a spurious wake-up.
         /// If you want immediate feedback use drain() instead.
         pub fn pop(self: *Self) ?T {
-            self.used.wait();
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.used.wait(self.io) catch return null;
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == 0) return null;
@@ -351,11 +408,11 @@ pub fn StaticLenient(comptime T: type) type {
         /// The head of the buffer is moved forward by 1 and the length is removed.
         /// If you want to block until an element is available use pop() instead.
         pub fn drain(self: *Self) ?T {
-            self.used.timedWait(100) catch {
+            self.used.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(100), .clock = .awake } }) catch {
                 return null;
             };
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == 0) return null;
@@ -371,8 +428,8 @@ pub fn StaticLenient(comptime T: type) type {
         /// Pushes an element into the queue.
         /// If the static buffer is full, returns an error.WouldBlock.
         pub fn pushNoClobber(self: *Self, t: T) !void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == self.buffer.len) {
@@ -382,14 +439,14 @@ pub fn StaticLenient(comptime T: type) type {
             const idx = (self.head + currentLen) % self.buffer.len;
             self.buffer[idx] = t;
             self.len.store(currentLen + 1, .monotonic);
-            self.used.post();
+            self.used.post(self.io);
         }
 
         /// Pushes an element into the queue.
         /// If the static buffer is full, returns the last element and replaces it.
         pub fn push(self: *Self, t: T) ?T {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
             if (currentLen == self.buffer.len) {
@@ -402,14 +459,14 @@ pub fn StaticLenient(comptime T: type) type {
             const idx = (self.head + currentLen) % self.buffer.len;
             self.buffer[idx] = t;
             self.len.store(currentLen + 1, .monotonic);
-            self.used.post();
+            self.used.post(self.io);
             return null;
         }
 
         /// Skips over the first element, requeing it to the back.
         pub fn skip(self: *Self) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             const currentLen = self.len.load(.monotonic);
 
@@ -431,7 +488,8 @@ pub fn StaticLenient(comptime T: type) type {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(StaticStrict(u8));
-    std.testing.refAllDeclsRecursive(StaticStrictHeader(u8, u32));
-    std.testing.refAllDeclsRecursive(StaticLenient(u8));
+    metac.refAllDeclsRecursive(StaticStrict(u8));
+    metac.refAllDeclsRecursive(StaticStrictHeader(u8, u32));
+    metac.refAllDeclsRecursive(StaticStrictWith(u8, .{ .consumer_spin = 0, .lazy_wake = false }));
+    metac.refAllDeclsRecursive(StaticLenient(u8));
 }

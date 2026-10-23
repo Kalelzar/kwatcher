@@ -23,6 +23,7 @@
 //! keeps working unchanged.
 //FIXME: Ideally this file is completely unnecessary and all of this can exist in zettel code.
 const std = @import("std");
+const metac = @import("utils/meta_compat.zig");
 
 const klib = @import("klib");
 const meta = klib.meta;
@@ -166,7 +167,7 @@ pub const UserInfo = struct {
         const id = if (id_override) |id|
             try allocator.dupe(u8, id)
         else
-            try std.fmt.allocPrint(allocator, "{s}@{s}", .{ username, hostname });
+            try allocator.print("{s}@{s}", .{ username, hostname });
 
         return .{
             .hostname = hostname,
@@ -256,8 +257,8 @@ pub const Metrics = struct {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
     const S = Schema(1, "ref", struct { value: u64 });
-    std.testing.refAllDeclsRecursive(S);
-    std.testing.refAllDeclsRecursive(Message(S));
+    metac.refAllDeclsRecursive(S);
+    metac.refAllDeclsRecursive(Message(S));
 }

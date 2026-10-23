@@ -26,6 +26,7 @@
 //! parameter is dependency-injected, and zero-parameter routes are legal.
 
 const std = @import("std");
+const metac = @import("utils/meta_compat.zig");
 const PersistentAllocator = @import("mem/mem.zig").PersistentAllocator;
 const klib = @import("klib");
 const dep = @import("dep.zig");
@@ -47,8 +48,8 @@ pub fn From(comptime Container: type) []type {
     comptime {
         var rp = RouteParser(){ .routes = &.{} };
         for (std.meta.declarations(Container)) |d| {
-            if (@typeInfo(@TypeOf(@field(Container, d.name))) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            if (@typeInfo(@TypeOf(@field(Container, d))) != .@"fn") continue;
+            rp = rp.parse(Container, d);
         }
         return rp.routes;
     }
@@ -197,7 +198,7 @@ pub fn RouteParser() type {
                     break :blk raw_identifier[1..];
                 };
 
-                const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                const fargs = metac.params(@TypeOf(f));
 
                 // There is no per-event payload: every parameter is DI.
                 const __Dependencies = blk: {
@@ -217,7 +218,7 @@ pub fn RouteParser() type {
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
                                 const allocator = try (try inj.require(*PersistentAllocator)).allocatorFor("internal:internal:" ++ identifier);
-                                return std.fmt.allocPrint(allocator, "lifecycle: {s}", .{fnname});
+                                return allocator.print("lifecycle: {s}", .{fnname});
                             }
 
                             pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {

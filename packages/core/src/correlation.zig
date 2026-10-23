@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("utils/meta_compat.zig");
 
 /// A 32-byte trace identity:
 /// An immutable trace identity (root timestamp, root operation, user, entropy)
@@ -62,27 +63,35 @@ pub const CorrelationID = packed struct(u256) {
     }
 
     /// Start a new trace rooted at the given (pre-hashed) operation.
-    pub fn newRoot(user_id: u32, op_id: u32) CorrelationID {
+    pub fn newRoot(io: std.Io, user_id: u32, op_id: u32) CorrelationID {
         return .{
-            .timestamp = @intCast(std.time.nanoTimestamp()),
+            .timestamp = @intCast(std.Io.Clock.real.now(io).toNanoseconds()),
             .version = 0x01,
             .root_op_id = op_id,
             .user_id = user_id,
             .flags = 0,
-            .entropy = std.crypto.random.int(u32),
+            .entropy = randomInt(io, u32),
             .parent_span_id = 0,
             .current_op_id = op_id,
-            .span_id = std.crypto.random.int(u24),
+            .span_id = randomInt(io, u24),
         };
     }
 
     /// Continue the trace into the next operation.
-    pub fn hop(self: CorrelationID, op_id: u32) CorrelationID {
+    pub fn hop(self: CorrelationID, io: std.Io, op_id: u32) CorrelationID {
         var next = self;
         next.current_op_id = op_id;
         next.parent_span_id = self.span_id;
-        next.span_id = std.crypto.random.int(u24);
+        next.span_id = randomInt(io, u24);
         return next;
+    }
+
+    /// Non-secret identifier entropy from the Io's per-thread RNG.
+    fn randomInt(io: std.Io, comptime T: type) T {
+        const Backing = @Int(.unsigned, @sizeOf(T) * 8);
+        var raw: Backing = undefined;
+        io.random(std.mem.asBytes(&raw));
+        return @truncate(raw);
     }
 
     /// Big-endian, declaration-ordered encoding.
@@ -185,8 +194,10 @@ test "format and parse roundtrip as hex-64" {
 test "parse rejects wrong lengths and non-hex" {
     try std.testing.expectEqual(null, CorrelationID.parse(""));
     try std.testing.expectEqual(null, CorrelationID.parse("0123abc"));
-    try std.testing.expectEqual(null, CorrelationID.parse("zz" ** 32));
-    try std.testing.expectEqual(null, CorrelationID.parse("00" ** 33));
+    const zz: [64]u8 = @splat('z');
+    const zeros: [66]u8 = @splat('0');
+    try std.testing.expectEqual(null, CorrelationID.parse(&zz));
+    try std.testing.expectEqual(null, CorrelationID.parse(&zeros));
 }
 
 test "unset semantics" {
@@ -214,7 +225,7 @@ test "opHash pins the client:driver:route formula" {
 
 test "newRoot and hop preserve the trace identity and chain spans" {
     const root_op = comptime CorrelationID.hash("cron: heartbeat");
-    const root = CorrelationID.newRoot(7, root_op);
+    const root = CorrelationID.newRoot(std.testing.io, 7, root_op);
     try std.testing.expect(!root.isUnset());
     try std.testing.expectEqual(0x01, root.version);
     try std.testing.expectEqual(root_op, root.root_op_id);
@@ -223,17 +234,17 @@ test "newRoot and hop preserve the trace identity and chain spans" {
     try std.testing.expectEqual(7, root.user_id);
 
     const next_op = comptime CorrelationID.hash("amqp: heartbeat_tick");
-    const child = root.hop(next_op);
+    const child = root.hop(std.testing.io, next_op);
     try std.testing.expect(child.sameTrace(root));
     try std.testing.expectEqual(root.span_id, child.parent_span_id);
     try std.testing.expectEqual(next_op, child.current_op_id);
     try std.testing.expectEqual(root.root_op_id, child.root_op_id);
 
-    const grandchild = child.hop(root_op);
+    const grandchild = child.hop(std.testing.io, root_op);
     try std.testing.expect(grandchild.sameTrace(root));
     try std.testing.expectEqual(child.span_id, grandchild.parent_span_id);
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

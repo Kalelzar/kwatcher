@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("utils/meta_compat.zig");
 const klib = @import("klib");
 const schema = @import("schema_companion.zig");
 const dep_ctx = @import("dep/ctx.zig");
@@ -29,12 +30,12 @@ pub const CorrelationID = @import("correlation.zig").CorrelationID;
 pub fn genAccepts(comptime ET: type, comptime T: type) *const fn (ET) bool {
     const H = struct {
         pub fn accepts(e: ET) bool {
-            const v = @intFromEnum(e);
+            const v = @backingInt(e);
 
             const bounds = comptime blk: {
                 var min: u12 = std.math.maxInt(u12);
                 var max: u12 = std.math.minInt(u12);
-                for (@typeInfo(T).@"enum".fields) |f| {
+                for (metac.enumFields(T)) |f| {
                     if (min > f.value) min = f.value;
                     if (max < f.value) max = f.value;
                 }
@@ -127,14 +128,15 @@ pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
 
 fn stampProperties(inj: *DepCtx, op_id: u32) !Properties {
     const props = try inj.require(*Properties);
+    const io = try inj.require(std.Io);
     if (props.correlation_id.isUnset()) {
         const user: u32 = if (inj.require(*schema.UserInfo)) |u|
             CorrelationID.hash(u.id)
         else |_|
             0;
-        props.correlation_id = .newRoot(user, op_id);
+        props.correlation_id = .newRoot(io, user, op_id);
     } else {
-        props.correlation_id = props.correlation_id.hop(op_id);
+        props.correlation_id = props.correlation_id.hop(io, op_id);
     }
     return props.*;
 }
@@ -183,22 +185,24 @@ pub fn Event(EventType: type, EventValues: type) type {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
-    std.testing.refAllDeclsRecursive(Event(Base, BaseValues));
+    metac.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(Event(Base, BaseValues));
     _ = genAccepts(Base, Base);
 }
 
 test "route metrics bind a late scoped lease once and preserve current provider identity" {
     if (!pool_metrics.metrics_enabled) return error.SkipZigTest;
-    var pool = mem.PoolAllocator.init(std.testing.allocator);
+    var pool = mem.PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
     var scoped = mem.ScopedAllocator{ .value = try pool.suballocator() };
     _ = try scoped.value.alloc(u8, 9);
-    var props = Properties{ .correlation_id = .newRoot(0, 123) };
+    var props = Properties{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var io: std.Io = std.testing.io;
     var binders = [_]dep_ctx.StaticBinder{
         .{ .ptr = @ptrCast(&pool), .tag = "all" },
         .{ .ptr = @ptrCast(&scoped), .tag = "all" },
         .{ .ptr = @ptrCast(&props), .tag = "all" },
+        .{ .ptr = @ptrCast(&io), .tag = "all" },
     };
     var cache: dep_ctx.Cache = .{};
     defer cache.deinit(std.testing.allocator);
@@ -206,6 +210,7 @@ test "route metrics bind a late scoped lease once and preserve current provider 
     try cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
     try cache.put(std.testing.allocator, klib.meta.typeId(Properties), .{ .static_ctx = 2 });
     try cache.put(std.testing.allocator, klib.meta.typeId(*Properties), .{ .static_ctx = 2 });
+    try cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 3 });
     var ctx = DepCtx{ .cache = cache, .static = &binders, .value = &.{} };
     const first = comptime mem.PoolAllocator.Operation.route("test", "http", "http", "first");
     const second = comptime mem.PoolAllocator.Operation.route("test", "http", "http", "second");

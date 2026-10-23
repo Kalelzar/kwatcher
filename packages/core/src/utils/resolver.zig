@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const klib = @import("klib");
 
 const dep = @import("../dep.zig");
@@ -28,19 +29,19 @@ pub fn Resolver(comptime Container: type) type {
         // FIXME: This should check if the path can fail and conditionally return an error union
         // instead of forcing this to be always fallable.
         pub fn resolveRef(inj: *dep.DepCtx, comptime path: []const u8, container: *Container) resolveRefAsErrorUnion(path) {
-            if (comptime std.mem.indexOfScalar(u8, path, '.')) |idx| {
+            if (comptime std.mem.findScalar(u8, path, '.')) |idx| {
                 const first = comptime path[0..idx];
                 const rest = comptime path[1 + idx ..];
 
                 if (comptime @hasField(Container, first)) {
                     return Resolver(@FieldType(Container, first)).resolveRef(inj, rest, &@field(container, first));
                 } else if (comptime @hasDecl(Container, first)) {
-                    const ti: std.builtin.Type = @typeInfo(@TypeOf(@field(Container, first)));
-                    if (ti.@"fn".params.len > 0) {
+                    const ti: std.lang.Type = @typeInfo(@TypeOf(@field(Container, first)));
+                    if (ti.@"fn".param_types.len > 0) {
                         //FIXME: None of this looks correct. Check it.
-                        const maybe_self = ti.@"fn".params[0];
-                        if (maybe_self.type) |mself_type| {
-                            const mself_ti: std.builtin.Type = @typeInfo(mself_type);
+                        const maybe_self = ti.@"fn".param_types[0];
+                        if (maybe_self) |mself_type| {
+                            const mself_ti: std.lang.Type = @typeInfo(mself_type);
                             switch (mself_ti) {
                                 .pointer => |p| {
                                     if (p.child == Container) {
@@ -69,11 +70,11 @@ pub fn Resolver(comptime Container: type) type {
                         return &@field(container, path);
                     }
                 } else if (comptime @hasDecl(Container, path)) {
-                    const ti: std.builtin.Type = @typeInfo(@TypeOf(@field(Container, path)));
-                    if (ti.@"fn".params.len > 0) {
-                        const maybe_self = ti.@"fn".params[0];
-                        if (maybe_self.type) |mself_type| {
-                            const mself_ti: std.builtin.Type = @typeInfo(mself_type);
+                    const ti: std.lang.Type = @typeInfo(@TypeOf(@field(Container, path)));
+                    if (ti.@"fn".param_types.len > 0) {
+                        const maybe_self = ti.@"fn".param_types[0];
+                        if (maybe_self) |mself_type| {
+                            const mself_ti: std.lang.Type = @typeInfo(mself_type);
                             switch (mself_ti) {
                                 .pointer => |p| {
                                     if (p.child == Container) {
@@ -99,18 +100,18 @@ pub fn Resolver(comptime Container: type) type {
         }
 
         pub fn resolve(inj: *dep.DepCtx, comptime path: []const u8, container: *Container) resolveAsErrorUnion(path) {
-            if (comptime std.mem.indexOfScalar(u8, path, '.')) |idx| {
+            if (comptime std.mem.findScalar(u8, path, '.')) |idx| {
                 const first = comptime path[0..idx];
                 const rest = comptime path[1 + idx ..];
 
                 if (comptime @hasField(Container, first)) {
                     return Resolver(@FieldType(Container, first)).resolve(inj, rest, &@field(container, first));
                 } else if (comptime @hasDecl(Container, first)) {
-                    const ti: std.builtin.Type = @typeInfo(@TypeOf(@field(Container, first)));
-                    if (ti.@"fn".params.len > 0) {
-                        const maybe_self = ti.@"fn".params[0];
-                        if (maybe_self.type) |mself_type| {
-                            const mself_ti: std.builtin.Type = @typeInfo(mself_type);
+                    const ti: std.lang.Type = @typeInfo(@TypeOf(@field(Container, first)));
+                    if (ti.@"fn".param_types.len > 0) {
+                        const maybe_self = ti.@"fn".param_types[0];
+                        if (maybe_self) |mself_type| {
+                            const mself_ti: std.lang.Type = @typeInfo(mself_type);
                             switch (mself_ti) {
                                 .pointer => |p| {
                                     if (p.child == Container) {
@@ -135,11 +136,11 @@ pub fn Resolver(comptime Container: type) type {
                 if (comptime @hasField(Container, path)) {
                     return @field(container, path);
                 } else if (comptime @hasDecl(Container, path)) {
-                    const ti: std.builtin.Type = @typeInfo(@TypeOf(@field(Container, path)));
-                    if (ti.@"fn".params.len > 0) {
-                        const maybe_self = ti.@"fn".params[0];
-                        if (maybe_self.type) |mself_type| {
-                            const mself_ti: std.builtin.Type = @typeInfo(mself_type);
+                    const ti: std.lang.Type = @typeInfo(@TypeOf(@field(Container, path)));
+                    if (ti.@"fn".param_types.len > 0) {
+                        const maybe_self = ti.@"fn".param_types[0];
+                        if (maybe_self) |mself_type| {
+                            const mself_ti: std.lang.Type = @typeInfo(mself_type);
                             switch (mself_ti) {
                                 .pointer => |p| {
                                     if (p.child == Container) {
@@ -163,29 +164,25 @@ pub fn Resolver(comptime Container: type) type {
 
         fn resolveAsErrorUnion(comptime path: []const u8) type {
             const R = resolveType(path);
-            const ti: std.builtin.Type = @typeInfo(R);
+            const ti: std.lang.Type = @typeInfo(R);
             return switch (ti) {
                 .error_union => R,
-                else => @Type(.{
-                    .error_union = .{ .error_set = anyerror, .payload = R },
-                }),
+                else => anyerror!R,
             };
         }
 
         fn resolveRefAsErrorUnion(comptime path: []const u8) type {
             const R = resolveType(path);
-            const ti: std.builtin.Type = @typeInfo(R);
+            const ti: std.lang.Type = @typeInfo(R);
             const T = if (comptime klib.meta.isValuePointer(R)) R else *R;
             return switch (ti) {
                 .error_union => R,
-                else => @Type(.{
-                    .error_union = .{ .error_set = anyerror, .payload = T },
-                }),
+                else => anyerror!T,
             };
         }
 
         pub fn resolveType(comptime path: []const u8) type {
-            if (std.mem.indexOfScalar(u8, path, '.')) |idx| {
+            if (std.mem.findScalar(u8, path, '.')) |idx| {
                 const first = path[0..idx];
                 const rest = path[1 + idx ..];
 
@@ -209,7 +206,7 @@ pub fn Resolver(comptime Container: type) type {
 
         pub inline fn specifier(comptime path: []const u8) []const u8 {
             const T = resolveType(path);
-            const ti: std.builtin.Type = @typeInfo(T);
+            const ti: std.lang.Type = @typeInfo(T);
             return switch (comptime ti) {
                 .bool, .@"enum", .error_set, .enum_literal => "{}",
                 .int, .float, .comptime_float, .comptime_int => "{d}",
@@ -257,7 +254,7 @@ pub fn Resolver(comptime Container: type) type {
 comptime {
     const C = struct { x: u8, name: []const u8 };
     const R = Resolver(C);
-    std.testing.refAllDeclsRecursive(R);
+    metac.refAllDeclsRecursive(R);
     _ = R.resolveType("x");
     _ = R.specifier("x");
     _ = R.specifier("name");

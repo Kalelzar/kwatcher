@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const log = std.log.scoped(.kwatcher_config);
 const c = std.c;
 const klib = @import("klib");
@@ -108,11 +109,15 @@ pub const _BaseNullable = config.validate(BaseConfig, struct {
 pub fn findConfigFile(
     comptime ConfigType: type,
     allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
     comptime config_name: []const u8,
 ) !?ConfigType {
     return config.findConfigFile(
         ConfigType,
         allocator,
+        io,
+        environ,
         "kwatcher",
         config_name,
     );
@@ -122,11 +127,15 @@ pub fn findConfigFile(
 /// @deprecated Abominable. Kill it with fire.
 pub fn findConfigToUpdate(
     conf_value: anytype,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
     allocator: std.mem.Allocator,
     comptime config_name: []const u8,
 ) !void {
     try config.findConfigFileToUpdate(
         conf_value,
+        io,
+        environ,
         allocator,
         "kwatcher",
         config_name,
@@ -137,6 +146,8 @@ pub fn findConfigToUpdate(
 /// Would be cool if it worked again.
 pub fn findConfigFileWithDefaults(
     comptime ConfigType: type,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
     comptime config_name: []const u8,
     arena: *std.heap.ArenaAllocator,
 ) !config.Config(BaseConfig, ConfigType) {
@@ -144,6 +155,8 @@ pub fn findConfigFileWithDefaults(
         BaseConfig,
         _BaseNullable,
         ConfigType,
+        io,
+        environ,
         "kwatcher",
         "kwatcher",
         config_name,
@@ -155,5 +168,5 @@ pub fn findConfigFileWithDefaults(
 // BaseConfig, so it can't be instantiated standalone here; it's exercised by the
 // runtime/example with a real extension. refAllDeclsRecursive covers the rest.
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

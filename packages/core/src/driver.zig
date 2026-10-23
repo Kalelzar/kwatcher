@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("utils/meta_compat.zig");
 const mem = @import("mem/mem.zig");
 const meta = @import("utils/meta.zig");
 const event = @import("event.zig");
@@ -69,7 +70,7 @@ pub const Drivers = struct {
 
     /// Get a driver by key.
     pub fn get(comptime self: Drivers, comptime key: DriverKeys(self)) type {
-        return comptime self.drivers[@intFromEnum(key)];
+        return comptime self.drivers[@backingInt(key)];
     }
 
     /// Registers a new driver into the registry.
@@ -94,7 +95,10 @@ pub const Drivers = struct {
     /// they never conflict (names have to be unique).
     pub fn EventList(comptime self: Drivers) type {
         comptime {
-            var defs: [self.last() - 100 + meta.count(event.Base)]std.builtin.Type.EnumField = undefined;
+            const n = self.last() - 100 + meta.count(event.Base);
+            const Tag = meta.UIntShrink(self.last());
+            var names: [n][:0]const u8 = undefined;
+            var values: [n]Tag = undefined;
             var i: u64 = 0;
 
             for (self.drivers) |D| {
@@ -102,17 +106,10 @@ pub const Drivers = struct {
                 const ti = @typeInfo(DriverBlock);
                 switch (ti) {
                     .@"enum" => |e| {
-                        if (!e.is_exhaustive) @compileError("EventType must be exhaustive!");
-                        for (e.fields) |f| {
-                            if (D.key != .internal) {
-                                defs[i] = .{
-                                    .value = f.value,
-                                    .name = @tagName(D.key) ++ "_" ++ f.name,
-                                };
-                            } else {
-                                defs[i] = f;
-                            }
-
+                        if (e.mode != .exhaustive) @compileError("EventType must be exhaustive!");
+                        for (e.field_names, e.field_values) |f_name, f_value| {
+                            values[i] = f_value;
+                            names[i] = if (D.key != .internal) @tagName(D.key) ++ "_" ++ f_name else f_name;
                             i += 1;
                         }
                     },
@@ -120,16 +117,9 @@ pub const Drivers = struct {
                 }
             }
 
-            const list = @Type(.{
-                .@"enum" = .{
-                    .decls = &.{},
-                    .fields = &defs,
-                    .is_exhaustive = true,
-                    .tag_type = meta.UIntShrink(self.last()),
-                },
-            });
-
-            return list;
+            const list_names = names;
+            const list_values = values;
+            return @Enum(Tag, .exhaustive, &list_names, &list_values);
         }
     }
 
@@ -137,25 +127,18 @@ pub const Drivers = struct {
     /// Each member of this union is the driver key with their own event payload
     /// which is typically also a union.
     pub fn EventValues(comptime self: Drivers) type {
-        var value: [self.drivers.len]std.builtin.Type.UnionField = undefined;
+        var names: [self.drivers.len][:0]const u8 = undefined;
+        var types: [self.drivers.len]type = undefined;
 
         inline for (self.drivers, 0..) |D, i| {
-            const name: [:0]const u8 = @tagName(D.key);
-            value[i] = std.builtin.Type.UnionField{
-                .alignment = @alignOf(D.EventValues),
-                .name = name,
-                .type = D.EventValues,
-            };
+            names[i] = @tagName(D.key);
+            types[i] = D.EventValues;
         }
 
-        const values = @Type(.{ .@"union" = .{
-            .decls = &.{},
-            .fields = &value,
-            .layout = .auto,
-            .tag_type = self.EventValueKeys(),
-        } });
-
-        return values;
+        const field_names = names;
+        const field_types = types;
+        const attrs: [self.drivers.len]std.lang.Type.Union.FieldAttributes = @splat(.{});
+        return @Union(.auto, self.EventValueKeys(), &field_names, &field_types, &attrs);
     }
 
     fn SchedulerMapImpl(comptime DriverEnum: type, comptime Schs: []const type) *const fn (comptime DriverEnum) type {
@@ -163,7 +146,7 @@ pub const Drivers = struct {
             const SchedulerTypes = Schs;
 
             pub fn Get(comptime key: DriverEnum) type {
-                return SchedulerTypes[@intFromEnum(key)];
+                return SchedulerTypes[@backingInt(key)];
             }
         };
 
@@ -196,79 +179,53 @@ pub const Drivers = struct {
 
     /// The keys of all drivers as an enum.
     pub fn DriverKeys(comptime self: Drivers) type {
-        var value: [self.drivers.len]std.builtin.Type.EnumField = undefined;
+        const Tag = meta.UIntShrink(self.drivers.len - 1);
+        var names: [self.drivers.len][:0]const u8 = undefined;
+        var values: [self.drivers.len]Tag = undefined;
         inline for (self.drivers, 0..) |D, i| {
-            const name: [:0]const u8 = @tagName(D.key);
-            value[i] = std.builtin.Type.EnumField{
-                .name = name,
-                .value = i,
-            };
+            names[i] = @tagName(D.key);
+            values[i] = i;
         }
 
-        const values = @Type(.{
-            .@"enum" = .{
-                .decls = &.{},
-                .fields = &value,
-                .is_exhaustive = true,
-                .tag_type = meta.UIntShrink(value.len - 1),
-            },
-        });
-
-        return values;
+        const field_names = names;
+        const field_values = values;
+        return @Enum(Tag, .exhaustive, &field_names, &field_values);
     }
 
     // FIXMe: I think I may be blind but this looks to be byte-identical with DriverKeys?
     pub fn EventValueKeys(comptime self: Drivers) type {
-        var value: [self.drivers.len]std.builtin.Type.EnumField = undefined;
-
+        const Tag = meta.UIntShrink(self.drivers.len - 1);
+        var names: [self.drivers.len][:0]const u8 = undefined;
+        var values: [self.drivers.len]Tag = undefined;
         inline for (self.drivers, 0..) |D, i| {
-            const name: [:0]const u8 = @tagName(D.key);
-            value[i] = std.builtin.Type.EnumField{
-                .name = name,
-                .value = i,
-            };
+            names[i] = @tagName(D.key);
+            values[i] = i;
         }
 
-        const values = @Type(.{
-            .@"enum" = .{
-                .decls = &.{},
-                .fields = &value,
-                .is_exhaustive = true,
-                .tag_type = meta.UIntShrink(value.len - 1),
-            },
-        });
-
-        return values;
+        const field_names = names;
+        const field_values = values;
+        return @Enum(Tag, .exhaustive, &field_names, &field_values);
     }
 
     /// Gets a struct of all config types registered by drivers.
     /// Keyed by driver key.
     pub fn DriverConfig(comptime self: Drivers) type {
-        var value: [self.drivers.len]std.builtin.Type.StructField = undefined;
+        var names: [self.drivers.len][:0]const u8 = undefined;
+        var types: [self.drivers.len]type = undefined;
         var added = 0;
         inline for (self.drivers) |D| {
             if (@hasDecl(D, "ConfigType")) {
                 defer added = added + 1;
                 const name: [:0]const u8 = @tagName(D.key);
-                value[added] = std.builtin.Type.StructField{
-                    .alignment = @alignOf(D.ConfigType),
-                    .name = name,
-                    .type = D.ConfigType,
-                    .default_value_ptr = null,
-                    .is_comptime = false,
-                };
+                names[added] = name;
+                types[added] = D.ConfigType;
             }
         }
 
-        const values = @Type(.{ .@"struct" = .{
-            .decls = &.{},
-            .fields = value[0..added],
-            .layout = .auto,
-            .is_tuple = false,
-            .backing_integer = null,
-        } });
-
-        return values;
+        const field_names = names;
+        const field_types = types;
+        const attrs: [self.drivers.len]std.lang.Type.Struct.FieldAttributes = @splat(.{});
+        return @Struct(.auto, null, field_names[0..added], field_types[0..added], attrs[0..added]);
     }
 
     /// Get a list of all schedulers.
@@ -300,11 +257,11 @@ pub const Drivers = struct {
     /// Initialize the handlers of each driver.
     /// DI-enabled. Any parameters of their init function is filled in by their category injector
     /// but only for the .static lifetime. A `TaggedAllocator` parameter receives `<kind>:<key>:init`.
-    pub fn initAll(comptime self: Drivers, allocator: std.mem.Allocator, deps: anytype, comptime ET: type, comptime EV: type) !std.meta.Tuple(&self.Handlers(ET, EV)) {
+    pub fn initAll(comptime self: Drivers, allocator: std.mem.Allocator, deps: anytype, comptime ET: type, comptime EV: type) !@Tuple(&self.Handlers(ET, EV)) {
         const Hs = self.Handlers(ET, EV);
         const Deps = @TypeOf(deps.*);
 
-        var handlers: std.meta.Tuple(&Hs) = undefined;
+        var handlers: @Tuple(&Hs) = undefined;
 
         inline for (Hs, self.drivers, 0..) |H, D, i| {
             var inj_ctx = try deps.compile(D.key, .static, allocator);
@@ -336,12 +293,12 @@ pub const Drivers = struct {
 
 /// Asserts that a driver is a driver.
 /// FIXME: Probably not exhaustive.
-pub fn AssertDriver(comptime Drv: anytype, comptime expected_key: @Type(.enum_literal)) void {
+pub fn AssertDriver(comptime Drv: anytype, comptime expected_key: @EnumLiteral()) void {
     const DrvT = @TypeOf(Drv.*);
-    const drv_ti: std.builtin.Type = @typeInfo(DrvT);
+    const drv_ti: std.lang.Type = @typeInfo(DrvT);
     switch (drv_ti) {
         .@"fn" => |f| {
-            const first: std.builtin.Type.Fn.Param = f.params[0];
+            const first = metac.paramsOf(f)[0];
             if (comptime first.type != u12) {
                 @compileError("Expected first parameter to be a comptime u12: Is " ++ @typeName(first.type.?));
             }
@@ -422,5 +379,5 @@ pub fn AssertDriver(comptime Drv: anytype, comptime expected_key: @Type(.enum_li
 // Ref all decls — the Drivers builder methods are generic on a `comptime self`
 // and are exercised by the driver packages; this covers the non-generic surface.
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("utils/meta_compat.zig");
 const mem = @import("mem/mem.zig");
 const event = @import("event.zig");
 const MPMCQueue = @import("utils/queue.zig").StaticStrict;
@@ -49,9 +50,10 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                 /// The shared queue of the server.
                 queue: ?*MPMCQueue(E) = null,
                 should_run: bool = true,
+                io: std.Io,
 
-                pub fn init() @This() {
-                    return .{};
+                pub fn init(io: std.Io) @This() {
+                    return .{ .io = io };
                 }
 
                 /// A scheduler that allows some server-specific actions to happen in library and/or user code.
@@ -89,14 +91,14 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                             return;
                         }
 
-                        _ = self.parent.queue.?.push(ev);
+                        _ = self.parent.queue.?.pushUncancelable(self.parent.io, ev);
                     }
 
                     /// Pushes a prebuilt composed event onto the server queue.
                     /// Can fail if the queue is full.
                     /// This will never attempt preemptive execution.
                     pub fn enqueue(self: @This(), ev: E) !void {
-                        _ = try self.parent.queue.?.tryPush(ev, std.time.ns_per_ms);
+                        _ = try self.parent.queue.?.tryPush(self.parent.io, ev, std.time.ns_per_ms);
                     }
 
                     /// Enqueue a type-erased event onto the server queue.
@@ -108,7 +110,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                     ) void {
                         const ev: *E = @ptrCast(@alignCast(ptr));
                         defer extra.allocator.destroy(ev);
-                        _ = self.parent.queue.?.tryPush(ev.*, std.time.ns_per_ms) catch {
+                        _ = self.parent.queue.?.tryPush(self.parent.io, ev.*, std.time.ns_per_ms) catch {
                             std.log.warn("Event queue full; pending event dropped.", .{});
                         };
                     }
@@ -148,7 +150,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                                 .record = .{ .ptr = ptr, .allocator = extra.allocator },
                             }),
                         };
-                        _ = self.parent.queue.?.tryPush(wrapper, std.time.ns_per_ms) catch {
+                        _ = self.parent.queue.?.tryPush(self.parent.io, wrapper, std.time.ns_per_ms) catch {
                             const ev: *E = @ptrCast(@alignCast(ptr));
                             extra.allocator.destroy(ev);
                             std.log.warn("Event queue full; record dropped.", .{});
@@ -175,12 +177,12 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                 /// Unlike most drivers we do not necessarily declare all of our events here
                 /// since some are special-cased inside the server itself.
                 pub fn accepts(e: ET) bool {
-                    const v = @intFromEnum(e);
+                    const v = @backingInt(e);
 
                     const bounds = comptime blk: {
                         var min: u12 = std.math.maxInt(u12);
                         var max: u12 = std.math.minInt(u12);
-                        for (@typeInfo(event.Base).@"enum".fields) |f| {
+                        for (metac.enumFields(event.Base)) |f| {
                             if (min > f.value) min = f.value;
                             if (max < f.value) max = f.value;
                         }
@@ -189,7 +191,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                     };
 
                     if (v >= bounds.min and v <= bounds.max) {
-                        const base_e: event.Base = @enumFromInt(v);
+                        const base_e: event.Base = @fromBackingInt(@intCast(v));
                         return switch (base_e) {
                             // These remain special-cased inside the server itself.
                             .noop, .shutdown, .shutdownImminent, .record => false,
@@ -246,7 +248,7 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                 }
 
                 pub fn handle(self: *@This(), comptime ehint: ET, ev: E, inj: *dep.DepCtx) anyerror!void {
-                    const et: event.Base = comptime @enumFromInt(@intFromEnum(ehint));
+                    const et: event.Base = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                     // accepts() admits nothing else.
                     comptime std.debug.assert(et == .start);
                     try self.dispatch(.start, ev, inj);
@@ -260,14 +262,14 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
 
                 pub fn watch(
                     self: *@This(),
-                    wg: *std.Thread.WaitGroup,
-                    pool: *std.Thread.Pool,
+                    io: std.Io,
+                    group: *std.Io.Group,
                     deps: anytype,
                     allocator: mem.TaggedAllocator,
                 ) anyerror!void {
                     _ = self;
-                    _ = wg;
-                    _ = pool;
+                    _ = io;
+                    _ = group;
                     _ = deps;
                     _ = allocator;
                     return;
@@ -382,14 +384,14 @@ test "enqueue pushes a prebuilt event as-is" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     var ev = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
     ev.properties.attempts = 3;
     try yield.scheduler().enqueue(ev);
 
-    try std.testing.expectEqual(ev, q.pop());
+    try std.testing.expectEqual(ev, try q.pop(std.testing.io));
     try std.testing.expect(q.empty());
 }
 
@@ -397,7 +399,7 @@ test "enqueue on a full queue returns WouldBlock" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     const ev = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
@@ -410,7 +412,7 @@ test "enqueueIndirect consumes the pointer and pushes a copy" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     const ptr = try std.testing.allocator.create(TestE);
@@ -420,7 +422,7 @@ test "enqueueIndirect consumes the pointer and pushes a copy" {
     yield.scheduler().enqueueIndirect(@ptrCast(ptr), .{ .allocator = std.testing.allocator });
 
     // std.testing.allocator's leak check proves the pointer was freed.
-    try std.testing.expectEqual(expected, q.pop());
+    try std.testing.expectEqual(expected, try q.pop(std.testing.io));
     try std.testing.expect(q.empty());
 }
 
@@ -428,7 +430,7 @@ test "enqueueIndirect on a full queue drops the event but still frees" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     const filler = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
@@ -439,8 +441,8 @@ test "enqueueIndirect on a full queue drops the event but still frees" {
     ptr.* = .{ .event_type = .shutdown, .event_data = .{ .internal = .{ .shutdown = .{} } } };
     yield.scheduler().enqueueIndirect(@ptrCast(ptr), .{ .allocator = std.testing.allocator });
 
-    try std.testing.expectEqual(filler, q.pop());
-    try std.testing.expectEqual(filler, q.pop());
+    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
+    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
     try std.testing.expect(q.empty());
 }
 
@@ -456,14 +458,14 @@ test "record wraps a heap copy the consumer owns" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     var original = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
     original.properties.attempts = 7;
     try yield.scheduler().record(original, .{ .allocator = std.testing.allocator });
 
-    const wrapper = q.pop();
+    const wrapper = try q.pop(std.testing.io);
     try std.testing.expectEqual(event.Base.record, wrapper.event_type);
     const payload = wrapper.event_data.internal.record;
     const carried: *TestE = @ptrCast(@alignCast(payload.ptr));
@@ -476,7 +478,7 @@ test "record on a full queue drops the copy but still frees it" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     const filler = TestE{ .event_type = .noop, .event_data = .{ .internal = .{ .noop = .{} } } };
@@ -486,8 +488,8 @@ test "record on a full queue drops the copy but still frees it" {
     // std.testing.allocator's leak check proves the dropped copy was freed.
     try yield.scheduler().record(filler, .{ .allocator = std.testing.allocator });
 
-    try std.testing.expectEqual(filler, q.pop());
-    try std.testing.expectEqual(filler, q.pop());
+    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
+    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
     try std.testing.expect(q.empty());
 }
 
@@ -529,7 +531,7 @@ const LifecycleTestYield = lifecycle_test_registry.Handlers(LifecycleTestET, Lif
 /// error; the allocator backs the `.record` relays of non-final stamps.
 const LifecycleTestCtx = struct {
     props: event.Properties = .{},
-    persistent: mem.PersistentAllocator = .init(std.testing.allocator),
+    persistent: mem.PersistentAllocator = .init(std.testing.io, std.testing.allocator),
     user: @import("schema_companion.zig").UserInfo = .{
         .hostname = "test",
         .username = "test",
@@ -537,8 +539,14 @@ const LifecycleTestCtx = struct {
         .allocator = std.testing.allocator,
     },
 
+    io: std.Io = std.testing.io,
+
     pub fn routeAllocator(self: *@This()) !mem.TaggedAllocator {
         return self.persistent.suballocator("test:route");
+    }
+
+    pub fn ioFac(self: *@This()) std.Io {
+        return self.io;
     }
 };
 
@@ -546,9 +554,9 @@ fn lifecycleTestInjector(
     ctx: *LifecycleTestCtx,
     alloc: std.mem.Allocator,
 ) !dep.DepCtx {
-    var hub_owner = mem.PersistentAllocator.init(alloc);
+    var hub_owner = mem.PersistentAllocator.init(std.testing.io, alloc);
     var hub = dep.DependencyContainer(struct {})
-        .newBlank(lifecycle_test_registry, try hub_owner.suballocator("test"))
+        .newBlank(std.testing.io, lifecycle_test_registry, try hub_owner.suballocator("test"))
         .static(.all, ctx);
     var cm = try hub.compile(.internal, .scoped, alloc);
     try hub.prepare(&cm, .internal, .scoped, alloc);
@@ -575,7 +583,7 @@ test "lifecycle dispatch runs routes in order and continues past a failing route
     var buf: [4]LifecycleTestE = undefined;
     var occ: [4]MPMCQueue(LifecycleTestE).Occupancy = undefined;
     var q = MPMCQueue(LifecycleTestE).init(&buf, &occ);
-    var yield = LifecycleTestYield.init();
+    var yield = LifecycleTestYield.init(std.testing.io);
     yield.bind(&q);
 
     // '@boom' fails in the middle of the fan-out; '@second' must still run,
@@ -585,7 +593,7 @@ test "lifecycle dispatch runs routes in order and continues past a failing route
 
     // The two non-final stamps were relayed as `.record`s.
     var records: usize = 0;
-    while (q.tryPop(std.time.ns_per_ms)) |w| {
+    while (q.tryPop(std.testing.io, std.time.ns_per_ms)) |w| {
         try std.testing.expectEqual(@field(LifecycleTestET, "record"), w.event_type);
         const payload = w.event_data.internal.record;
         payload.allocator.destroy(@as(*LifecycleTestE, @ptrCast(@alignCast(payload.ptr))));
@@ -611,7 +619,7 @@ test "lifecycle dispatch stamps each route as an independent trace root" {
     var buf: [4]LifecycleTestE = undefined;
     var occ: [4]MPMCQueue(LifecycleTestE).Occupancy = undefined;
     var q = MPMCQueue(LifecycleTestE).init(&buf, &occ);
-    var yield = LifecycleTestYield.init();
+    var yield = LifecycleTestYield.init(std.testing.io);
     yield.bind(&q);
 
     try yield.dispatch(.start, lifecycle_test_start, &cm);
@@ -624,7 +632,7 @@ test "lifecycle dispatch stamps each route as an independent trace root" {
     // Every non-final stamp is backed by a relayed record carrying a fresh
     // root of ITS route — not a hop off a sibling.
     inline for (.{ first_op, boom_op }) |op| {
-        const w = q.pop();
+        const w = try q.pop(std.testing.io);
         try std.testing.expectEqual(@field(LifecycleTestET, "record"), w.event_type);
         const payload = w.event_data.internal.record;
         const carried: *LifecycleTestE = @ptrCast(@alignCast(payload.ptr));
@@ -646,7 +654,7 @@ test "shim enqueueIndirect routes through the bridge" {
     var buf: [2]TestE = undefined;
     var occ: [2]MPMCQueue(TestE).Occupancy = undefined;
     var q = testQueue(&buf, &occ);
-    var yield = TestYield.init();
+    var yield = TestYield.init(std.testing.io);
     yield.bind(&q);
 
     var bridge = SchedulerBridge(TestYield.Scheduler){ .real = yield.scheduler() };
@@ -658,6 +666,6 @@ test "shim enqueueIndirect routes through the bridge" {
 
     shim.enqueueIndirect(@ptrCast(ptr), .{ .allocator = std.testing.allocator });
 
-    try std.testing.expectEqual(expected, q.pop());
+    try std.testing.expectEqual(expected, try q.pop(std.testing.io));
     try std.testing.expect(q.empty());
 }

@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
+const Io = std.Io;
 
 pub fn BicyclicBuffer(comptime T: type, comptime Context: type) type {
     return struct {
@@ -23,7 +25,7 @@ pub fn BicyclicBuffer(comptime T: type, comptime Context: type) type {
         buffer: []T,
         a_len: usize,
         a_head: usize,
-        mutex: std.Thread.Mutex.Recursive,
+        mutex: Io.Mutex = .init,
 
         const CycleIterator = struct {
             ignore: bool,
@@ -75,8 +77,6 @@ pub fn BicyclicBuffer(comptime T: type, comptime Context: type) type {
                 .a_head = 0,
                 .a_len = buf.len,
                 .buffer = buf,
-                // Justification(Recursive Mutex): Laziness.
-                .mutex = std.Thread.Mutex.Recursive.init,
             };
         }
 
@@ -88,9 +88,9 @@ pub fn BicyclicBuffer(comptime T: type, comptime Context: type) type {
             return (self.a_head + self.a_len) % self.buffer.len;
         }
 
-        pub fn acquire(self: *Self) ?T {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+        pub fn acquire(self: *Self, io: Io) ?T {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             // std.log.info("Pool: {d}/{d} | {d}", .{
             //     self.a_head,
             //     self.a_len,
@@ -105,9 +105,14 @@ pub fn BicyclicBuffer(comptime T: type, comptime Context: type) type {
             return self.buffer[head];
         }
 
-        pub fn release(self: *Self, v: T) !void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+        pub fn release(self: *Self, io: Io, v: T) !void {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            return self.releaseLocked(v);
+        }
+
+        /// `release` for callers that already hold `mutex`.
+        pub fn releaseLocked(self: *Self, v: T) !void {
             const in = self.find(v);
             if (in == null) return error.NotFound;
 
@@ -149,26 +154,34 @@ pub fn Pool(comptime T: type, comptime Context: type) type {
     return struct {
         const Self = @This();
         valid: bool = true,
-        semaphore: std.Thread.Semaphore,
+        io: Io,
+        semaphore: Io.Semaphore,
         timeout_ns: u64,
         buffer: BicyclicBuffer(T, Context),
 
-        pub fn initBuffer(buf: []T, timeout_ns: u64) Self {
+        pub fn initBuffer(io: Io, buf: []T, timeout_ns: u64) Self {
             return .{
+                .io = io,
                 .buffer = .init(buf),
-                .semaphore = std.Thread.Semaphore{ .permits = buf.len },
+                .semaphore = .{ .permits = buf.len },
                 .timeout_ns = timeout_ns,
             };
         }
 
-        pub fn initPreheated(alloc: std.mem.Allocator, count: usize, timeout_ns: u64) !Self {
+        pub fn initPreheated(io: Io, alloc: std.mem.Allocator, count: usize, timeout_ns: u64) !Self {
             const buffer = try alloc.alloc(T, count);
-            return .initBuffer(buffer, timeout_ns);
+            return .initBuffer(io, buffer, timeout_ns);
         }
 
         pub fn cancel(self: *Self) !bool {
-            self.buffer.mutex.lock();
-            defer self.buffer.mutex.unlock();
+            self.buffer.mutex.lockUncancelable(self.io);
+            defer self.buffer.mutex.unlock(self.io);
+            return self.cancelLocked();
+        }
+
+        /// `cancel` with `buffer.mutex` already held (the buffer's lock is
+        /// not re-entrant).
+        fn cancelLocked(self: *Self) !bool {
             var it = self.buffer.usedIterator();
             var failed = false;
             while (it.next()) |t| {
@@ -176,18 +189,19 @@ pub fn Pool(comptime T: type, comptime Context: type) type {
                     failed = true;
                     continue;
                 };
-                try self.release(t);
+                try self.buffer.releaseLocked(t);
+                self.semaphore.post(self.io);
             }
 
             return !failed;
         }
 
         pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
-            self.buffer.mutex.lock();
-            defer self.buffer.mutex.unlock();
+            self.buffer.mutex.lockUncancelable(self.io);
+            defer self.buffer.mutex.unlock(self.io);
             self.buffer.valid = false;
             @atomicStore(bool, &self.valid, false, .release);
-            _ = self.cancel() catch false;
+            _ = self.cancelLocked() catch false;
 
             for (self.buffer.buffer) |t| {
                 Context.deinit(t);
@@ -198,19 +212,19 @@ pub fn Pool(comptime T: type, comptime Context: type) type {
 
         pub fn lease(self: *Self) !T {
             if (!@atomicLoad(bool, &self.valid, .acquire)) return error.Cancelled;
-            try self.semaphore.timedWait(self.timeout_ns);
+            try self.semaphore.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(self.timeout_ns)), .clock = .awake } });
             if (!@atomicLoad(bool, &self.valid, .acquire)) {
-                self.semaphore.post();
+                self.semaphore.post(self.io);
                 return error.Cancelled;
             }
 
-            return self.buffer.acquire() orelse error.CorruptPool;
+            return self.buffer.acquire(self.io) orelse error.CorruptPool;
         }
 
         pub fn release(self: *Self, l: T) !void {
-            try self.buffer.release(l);
+            try self.buffer.release(self.io, l);
 
-            self.semaphore.post();
+            self.semaphore.post(self.io);
         }
     };
 }
@@ -224,6 +238,6 @@ comptime {
         pub fn cancel(_: u8) !void {}
         pub fn deinit(_: u8) void {}
     };
-    std.testing.refAllDeclsRecursive(BicyclicBuffer(u8, Ctx));
-    std.testing.refAllDeclsRecursive(Pool(u8, Ctx));
+    metac.refAllDeclsRecursive(BicyclicBuffer(u8, Ctx));
+    metac.refAllDeclsRecursive(Pool(u8, Ctx));
 }

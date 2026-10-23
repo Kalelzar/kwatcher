@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("../utils/meta_compat.zig");
 const klib = @import("klib");
 const pool = @import("../mem/pool_allocator.zig");
 
@@ -85,7 +86,7 @@ pub const DepCtx = struct {
             @compileError("Expected a tuple of arguments");
         }
 
-        const params = @typeInfo(klib.meta.Fn(@TypeOf(fun))).@"fn".params;
+        const params = metac.params(klib.meta.Fn(@TypeOf(fun)));
 
         const types = comptime brk: {
             var types: [params.len]type = undefined;
@@ -94,7 +95,7 @@ pub const DepCtx = struct {
             break :brk &types;
         };
 
-        var args: std.meta.Tuple(types) = undefined;
+        var args: @Tuple(types) = undefined;
         inline for (0..args.len) |i| args[i] = if (i >= extra_args.len) try self.require(@TypeOf(args[i])) else extra_args[i];
 
         return @call(.auto, fun, args);
@@ -105,7 +106,7 @@ pub const DepCtx = struct {
             @compileError("Expected a tuple of arguments");
         }
 
-        const params = @typeInfo(klib.meta.Fn(@TypeOf(fun))).@"fn".params;
+        const params = metac.params(klib.meta.Fn(@TypeOf(fun)));
         const fill_len = params.len - extra_args.len;
 
         const types = comptime brk: {
@@ -115,7 +116,7 @@ pub const DepCtx = struct {
             break :brk &types;
         };
 
-        var args: std.meta.Tuple(types) = undefined;
+        var args: @Tuple(types) = undefined;
         inline for (0..args.len) |i| args[i] = if (i >= fill_len) try self.require(@TypeOf(args[i])) else extra_args[i - fill_len];
 
         return @call(.auto, fun, args);

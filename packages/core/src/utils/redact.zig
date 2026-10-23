@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 const Blake3 = std.crypto.hash.Blake3;
 
@@ -117,10 +118,10 @@ fn containsRedactedInner(comptime T: type, comptime prev_visited: []const type) 
         .optional => |o| containsRedactedInner(o.child, visited),
         .array => |a| containsRedactedInner(a.child, visited),
         .vector => |v| containsRedactedInner(v.child, visited),
-        .@"struct" => |s| for (s.fields) |f| {
+        .@"struct" => |s| for (metac.fieldsOf(s)) |f| {
             if (containsRedactedInner(f.type, visited)) break true;
         } else false,
-        .@"union" => |u| for (u.fields) |f| {
+        .@"union" => |u| for (metac.fieldsOf(u)) |f| {
             if (containsRedactedInner(f.type, visited)) break true;
         } else false,
         else => false,
@@ -167,16 +168,16 @@ pub fn value(s: *std.zon.Serializer, val: anytype, options: std.zon.Serializer.V
             try container.end();
         },
         .@"struct" => |st| if (st.is_tuple) {
-            var container = try s.beginTuple(.{ .whitespace_style = .{ .fields = st.fields.len } });
+            var container = try s.beginTuple(.{ .whitespace_style = .{ .fields = metac.fieldsOf(st).len } });
             inline for (val) |item| try field(s, &container, item, options);
             try container.end();
         } else {
-            const fields, const skipped: [st.fields.len]bool = if (options.emit_default_optional_fields) b: {
-                break :b .{ st.fields.len, @splat(false) };
+            const fields, const skipped: [metac.fieldsOf(st).len]bool = if (options.emit_default_optional_fields) b: {
+                break :b .{ metac.fieldsOf(st).len, @splat(false) };
             } else b: {
-                var fields = st.fields.len;
-                var skipped: [st.fields.len]bool = @splat(false);
-                inline for (st.fields, &skipped) |field_info, *skip| {
+                var fields = metac.fieldsOf(st).len;
+                var skipped: [metac.fieldsOf(st).len]bool = @splat(false);
+                inline for (metac.fieldsOf(st), &skipped) |field_info, *skip| {
                     if (field_info.default_value_ptr) |ptr| {
                         const default: *const field_info.type = @ptrCast(@alignCast(ptr));
                         if (std.meta.eql(@field(val, field_info.name), default.*)) {
@@ -188,7 +189,7 @@ pub fn value(s: *std.zon.Serializer, val: anytype, options: std.zon.Serializer.V
                 break :b .{ fields, skipped };
             };
             var container = try s.beginStruct(.{ .whitespace_style = .{ .fields = fields } });
-            inline for (st.fields, skipped) |field_info, skip| {
+            inline for (metac.fieldsOf(st), skipped) |field_info, skip| {
                 if (!skip) {
                     try container.fieldPrefix(field_info.name);
                     try value(s, @field(val, field_info.name), options);
@@ -284,7 +285,7 @@ test "serialize: a Redacted member is written as its fingerprint, siblings verba
     var eb: [256]u8 = undefined;
     const expected = try std.fmt.bufPrint(&eb, ".{{.id=42,.secret=.{{.len=25,.blake3=\"{s}\"}},.note=\"public\"}}", .{&blake3Hex(marker)});
     try std.testing.expectEqualStrings(expected, out);
-    try std.testing.expect(std.mem.indexOf(u8, out, marker) == null);
+    try std.testing.expect(std.mem.find(u8, out, marker) == null);
     try std.testing.expect(containsRedacted(Args));
 }
 
@@ -351,19 +352,25 @@ test "replay: the wire form does not parse back into the payload type (no fabric
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try serialize(Args{ .id = 1, .secret = .init(marker) }, .{ .whitespace = false, .emit_default_optional_fields = false }, &w);
-    const wire = try std.testing.allocator.dupeZ(u8, w.buffered());
+    const wire = try std.testing.allocator.dupeSentinel(u8, w.buffered(), 0);
     defer std.testing.allocator.free(wire);
 
-    var diag: std.zon.parse.Diagnostics = .{};
-    defer diag.deinit(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diag: std.zon.parse.Diagnostics = undefined;
     try std.testing.expectError(
         error.ParseZon,
-        std.zon.parse.fromSlice(Args, std.testing.allocator, wire, &diag, .{}),
+        std.zon.parse.fromSlice(Args, .{
+            .gpa = std.testing.allocator,
+            .arena = arena_state.allocator(),
+            .source = wire,
+            .diagnostics = &diag,
+        }),
     );
     var dbuf: [256]u8 = undefined;
     var dw = std.Io.Writer.fixed(&dbuf);
-    try dw.print("{f}", .{diag});
-    try std.testing.expect(std.mem.indexOf(u8, dw.buffered(), "len") != null);
+    try dw.print("{f}", .{diag.fmt("wire.zon")});
+    try std.testing.expect(std.mem.find(u8, dw.buffered(), "len") != null);
 }
 
 comptime {
