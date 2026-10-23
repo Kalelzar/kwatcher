@@ -84,7 +84,7 @@ fn groupVM(g: anytype, allocator: std.mem.Allocator) !GroupVM {
     }
     return .{
         .name = g.name,
-        .signum = try std.fmt.allocPrint(allocator, "{d}", .{g.signum}),
+        .signum = try allocator.print("{d}", .{g.signum}),
         .handlers = handlers,
     };
 }
@@ -190,7 +190,8 @@ fn Routes(comptime Docs: type) type {
                         .status = "SIGKILL/SIGSTOP cannot be caught; refusing to send.",
                     } } };
                 }
-                std.posix.kill(std.os.linux.getpid(), @intCast(g.signum)) catch {
+                const sig: std.posix.SIG = @fromBackingInt(@intCast(@as(@typeInfo(std.posix.SIG).@"enum".tag_type, @intCast(g.signum))));
+                std.posix.kill(std.os.linux.getpid(), sig) catch {
                     return .{ .value = .{ .ok = .{ .key = key, .status = "kill() failed." } } };
                 };
                 return .{ .value = .{ .ok = .{ .key = key, .status = "" } } };

@@ -23,12 +23,14 @@ const docindex = @import("kw-docindex");
 
 pub fn docgen(
     comptime Driver: type,
-    out_dir: std.fs.Dir,
+    io: std.Io,
+    out_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     doc_index: *const docindex.DocIndex,
     name: []const u8,
     version: []const u8,
 ) !void {
+    _ = io;
     _ = out_dir;
     _ = allocator;
     _ = doc_index;
