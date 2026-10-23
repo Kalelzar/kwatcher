@@ -32,6 +32,7 @@
 //! plain values (see `resolver.zig`).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const log = std.log.scoped(.kw_config);
 
 /// A typed, write-once, secret-backed config slot.
@@ -59,19 +60,19 @@ pub fn Secret(comptime T: type) type {
         /// config arena, which outlives the run — the same lifetime
         /// contract `secret-get` scheduling requires.
         identifier: []const u8 = "",
-        state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.empty)),
+        state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.empty)),
         value: T = undefined,
 
         /// Backing read: the resolved value, or null while unresolved.
         /// Requestor-facing code should consume `Resolved`/`snapshot`
         /// projections instead of calling this directly.
         pub fn get(self: *const Self) ?T {
-            if (self.state.load(.acquire) != @intFromEnum(State.ready)) return null;
+            if (self.state.load(.acquire) != @backingInt(State.ready)) return null;
             return self.value;
         }
 
         pub fn isResolved(self: *const Self) bool {
-            return self.state.load(.acquire) == @intFromEnum(State.ready);
+            return self.state.load(.acquire) == @backingInt(State.ready);
         }
 
         /// Write-once publish. Returns false when the slot was already
@@ -79,13 +80,13 @@ pub fn Secret(comptime T: type) type {
         /// `v` and should free it if it owns allocations.
         pub fn set(self: *Self, v: T) bool {
             if (self.state.cmpxchgStrong(
-                @intFromEnum(State.empty),
-                @intFromEnum(State.writing),
+                @backingInt(State.empty),
+                @backingInt(State.writing),
                 .acq_rel,
                 .acquire,
             ) != null) return false;
             self.value = v;
-            self.state.store(@intFromEnum(State.ready), .release);
+            self.state.store(@backingInt(State.ready), .release);
             return true;
         }
 
@@ -151,13 +152,13 @@ pub fn containsSecret(comptime T: type) bool {
         @setEvalBranchQuota(1_000_000);
         if (isSecret(T)) return true;
         return switch (@typeInfo(T)) {
-            .@"struct" => |s| for (s.fields) |f| {
+            .@"struct" => |s| for (metac.fieldsOf(s)) |f| {
                 if (containsSecret(f.type)) break true;
             } else false,
             .optional => |o| containsSecret(o.child),
             .array => |a| containsSecret(a.child),
             .pointer => |p| containsSecret(p.child),
-            .@"union" => |u| for (u.fields) |f| {
+            .@"union" => |u| for (metac.fieldsOf(u)) |f| {
                 if (containsSecret(f.type)) break true;
             } else false,
             else => false,
@@ -190,7 +191,7 @@ pub fn bindings(comptime Config: type) []const Binding {
 fn walk(comptime prefix: []const u8, comptime T: type) []const Binding {
     comptime {
         var out: []const Binding = &.{};
-        for (@typeInfo(T).@"struct".fields) |f| {
+        for (metac.fields(T)) |f| {
             const path = if (prefix.len == 0) f.name else prefix ++ "." ++ f.name;
             if (isSecret(f.type)) {
                 out = out ++ &[_]Binding{.{ .path = path, .Value = f.type.Value }};
@@ -219,7 +220,7 @@ fn walk(comptime prefix: []const u8, comptime T: type) []const Binding {
 /// The type at a dotted field path ("" resolves to `T` itself).
 pub fn FieldAt(comptime T: type, comptime path: []const u8) type {
     if (path.len == 0) return T;
-    if (std.mem.indexOfScalar(u8, path, '.')) |i| {
+    if (std.mem.findScalar(u8, path, '.')) |i| {
         return FieldAt(@FieldType(T, path[0..i]), path[i + 1 ..]);
     }
     return @FieldType(T, path);
@@ -228,7 +229,7 @@ pub fn FieldAt(comptime T: type, comptime path: []const u8) type {
 /// A pointer to the value at a dotted field path.
 pub fn fieldAt(comptime T: type, comptime path: []const u8, ptr: *T) *FieldAt(T, path) {
     if (comptime path.len == 0) return ptr;
-    if (comptime std.mem.indexOfScalar(u8, path, '.')) |i| {
+    if (comptime std.mem.findScalar(u8, path, '.')) |i| {
         return fieldAt(
             @FieldType(T, path[0..i]),
             path[i + 1 ..],
@@ -241,7 +242,7 @@ pub fn fieldAt(comptime T: type, comptime path: []const u8, ptr: *T) *FieldAt(T,
 /// `fieldAt` over a const pointer.
 pub fn fieldAtConst(comptime T: type, comptime path: []const u8, ptr: *const T) *const FieldAt(T, path) {
     if (comptime path.len == 0) return ptr;
-    if (comptime std.mem.indexOfScalar(u8, path, '.')) |i| {
+    if (comptime std.mem.findScalar(u8, path, '.')) |i| {
         return fieldAtConst(
             @FieldType(T, path[0..i]),
             path[i + 1 ..],
@@ -261,12 +262,15 @@ pub fn Resolved(comptime T: type) type {
         if (isSecret(T)) return ?T.Value;
         if (!containsSecret(T)) return T;
         const s = @typeInfo(T).@"struct";
-        var fields: [s.fields.len]std.builtin.Type.StructField = undefined;
-        for (s.fields, 0..) |f, i| {
+        const n = metac.fieldsOf(s).len;
+        var names: [n][:0]const u8 = undefined;
+        var types: [n]type = undefined;
+        var attrs: [n]std.lang.Type.Struct.FieldAttributes = undefined;
+        for (metac.fieldsOf(s), 0..) |f, i| {
             const FT = Resolved(f.type);
-            fields[i] = .{
-                .name = f.name,
-                .type = FT,
+            names[i] = f.name;
+            types[i] = FT;
+            attrs[i] = .{
                 // Types that survive untouched keep their defaults; secret
                 // fields default to null; rebuilt subtrees lose theirs (a
                 // snapshot always assigns every field anyway).
@@ -276,16 +280,12 @@ pub fn Resolved(comptime T: type) type {
                     @ptrCast(&@as(?f.type.Value, null))
                 else
                     null,
-                .is_comptime = false,
-                .alignment = @alignOf(FT),
             };
         }
-        return @Type(.{ .@"struct" = .{
-            .layout = .auto,
-            .fields = &fields,
-            .decls = &.{},
-            .is_tuple = false,
-        } });
+        const field_names = names;
+        const field_types = types;
+        const field_attrs = attrs;
+        return @Struct(.auto, null, &field_names, &field_types, &field_attrs);
     }
 }
 
@@ -296,7 +296,7 @@ pub fn snapshot(comptime T: type, src: *const T) Resolved(T) {
     if (comptime isSecret(T)) return src.get();
     if (comptime Resolved(T) == T) return src.*;
     var out: Resolved(T) = undefined;
-    inline for (@typeInfo(T).@"struct".fields) |f| {
+    inline for (metac.fields(T)) |f| {
         @field(out, f.name) = snapshot(f.type, &@field(src, f.name));
     }
     return out;
@@ -320,17 +320,20 @@ pub fn Secretize(comptime T: type, comptime paths: []const []const u8) type {
 
         // Every path must land on a real field.
         for (paths) |p| {
-            const head = if (std.mem.indexOfScalar(u8, p, '.')) |i| p[0..i] else p;
+            const head = if (std.mem.findScalar(u8, p, '.')) |i| p[0..i] else p;
             if (!@hasField(T, head))
                 @compileError("kw-config: Secretize path '" ++ p ++ "' does not exist in " ++ @typeName(T));
         }
 
-        var fields: [s.fields.len]std.builtin.Type.StructField = undefined;
-        for (s.fields, 0..) |f, i| {
+        const n = metac.fieldsOf(s).len;
+        var names: [n][:0]const u8 = undefined;
+        var types: [n]type = undefined;
+        var attrs: [n]std.lang.Type.Struct.FieldAttributes = undefined;
+        for (metac.fieldsOf(s), 0..) |f, i| {
             var leaf = false;
             var tails: []const []const u8 = &.{};
             for (paths) |p| {
-                if (std.mem.indexOfScalar(u8, p, '.')) |idx| {
+                if (std.mem.findScalar(u8, p, '.')) |idx| {
                     if (std.mem.eql(u8, p[0..idx], f.name)) tails = tails ++ &[_][]const u8{p[idx + 1 ..]};
                 } else if (std.mem.eql(u8, p, f.name)) {
                     leaf = true;
@@ -339,20 +342,14 @@ pub fn Secretize(comptime T: type, comptime paths: []const []const u8) type {
             if (leaf and tails.len > 0)
                 @compileError("kw-config: Secretize path '" ++ f.name ++ "' is both a leaf and a prefix");
             const FT = if (leaf) Secret(f.type) else Secretize(f.type, tails);
-            fields[i] = .{
-                .name = f.name,
-                .type = FT,
-                .default_value_ptr = if (FT == f.type) f.default_value_ptr else null,
-                .is_comptime = false,
-                .alignment = @alignOf(FT),
-            };
+            names[i] = f.name;
+            types[i] = FT;
+            attrs[i] = .{ .default_value_ptr = if (FT == f.type) f.default_value_ptr else null };
         }
-        return @Type(.{ .@"struct" = .{
-            .layout = .auto,
-            .fields = &fields,
-            .decls = &.{},
-            .is_tuple = false,
-        } });
+        const field_names = names;
+        const field_types = types;
+        const field_attrs = attrs;
+        return @Struct(.auto, null, &field_names, &field_types, &field_attrs);
     }
 }
 
@@ -450,7 +447,7 @@ test "jsonStringify emits the reference and never the value" {
     const out = w.buffered();
 
     try testing.expectEqualStrings("\"@api/token\"", out);
-    try testing.expect(std.mem.indexOf(u8, out, "hunter2") == null);
+    try testing.expect(std.mem.find(u8, out, "hunter2") == null);
 }
 
 test "bindings walks every secret path in order" {
@@ -565,9 +562,9 @@ test "threaded set against snapshot readers" {
     var threads: [4]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Reader.run, .{ &conf, &stop });
 
-    std.Thread.sleep(std.time.ns_per_ms);
+    std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     try testing.expect(conf.slot.set(0xDEAD_BEEF_CAFE_F00D));
-    std.Thread.sleep(std.time.ns_per_ms);
+    std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
 
     stop.store(true, .release);
     for (&threads) |*t| t.join();
