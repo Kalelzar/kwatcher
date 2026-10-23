@@ -28,6 +28,7 @@
 //! (which already imports `kw-gen--docs`, overridable to a dummy at docgen time) supplies it.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const routes = @import("routes.zig");
 
 /// One kind-keyed bundle of routes. `kind` is the driver kind that serves these routes; it
@@ -39,7 +40,7 @@ pub const Entry = struct { kind: [:0]const u8, routes: []const type };
 pub fn collect(comptime entries: []const Entry, comptime g: anytype) []const Entry {
     comptime {
         var out = entries;
-        for (std.meta.fields(@TypeOf(g))) |f|
+        for (metac.fields(@TypeOf(g))) |f|
             out = out ++ &[_]Entry{.{ .kind = f.name, .routes = @field(g, f.name) }};
         return out;
     }
@@ -56,23 +57,10 @@ pub fn Build(comptime entries: []const Entry) type {
         }
 
         const empty: []const type = &.{};
-        var fields: [names.len]std.builtin.Type.StructField = undefined;
-        for (names, 0..) |n, i| {
-            fields[i] = .{
-                .name = n,
-                .type = []const type,
-                .default_value_ptr = @ptrCast(&empty),
-                .is_comptime = false,
-                .alignment = @alignOf([]const type),
-            };
-        }
-
-        return @Type(.{ .@"struct" = .{
-            .layout = .auto,
-            .fields = &fields,
-            .decls = &.{},
-            .is_tuple = false,
-        } });
+        const field_names = names;
+        const field_types: [names.len]type = @splat([]const type);
+        const field_attrs: [names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{ .default_value_ptr = @ptrCast(&empty) });
+        return @Struct(.auto, null, field_names, &field_types, &field_attrs);
     }
 }
 
@@ -128,13 +116,13 @@ fn entriesOf(comptime Docs: type, comptime backends: anytype) []const Entry {
     return collect(&.{}, routes.coreRoutes(Docs, backends)) ++ backendEntriesOf(Docs, backends);
 }
 
-const AccessFn = *const fn (@Type(.enum_literal)) []const type;
+const AccessFn = *const fn (@EnumLiteral()) []const type;
 
 pub fn Assembly(comptime g: anytype) AccessFn {
     const Cache = struct {
         /// Read a kind's routes off an assembled result; `&.{}` when that kind received none — so a
         /// consumer never has to name a kind that no backend contributed to.
-        pub fn get(comptime kind: @Type(.enum_literal)) []const type {
+        pub fn get(comptime kind: @EnumLiteral()) []const type {
             return if (@hasField(@TypeOf(g), @tagName(kind))) @field(g, @tagName(kind)) else &.{};
         }
     };
@@ -163,6 +151,6 @@ pub fn AssembleBackends(
     return Assembly(build(backendEntriesOf(Docs, backends)));
 }
 
-fn noopAccess(comptime _: @Type(.enum_literal)) []const type {
+fn noopAccess(comptime _: @EnumLiteral()) []const type {
     return &.{};
 }

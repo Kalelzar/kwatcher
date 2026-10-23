@@ -34,7 +34,7 @@ pub const Backend = struct {
 pub const Options = struct {
     metrics: bool = false,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     /// Module that consumes the emitted docs; receives the `kw-gen--docs` anon import.
     /// Its imports must already be wired when `wire` is called (the derived entrypoint
     /// mirrors them — see `entrypoint`).
@@ -96,7 +96,7 @@ pub fn wire(b: *std.Build, opts: Options) Result {
     // pass compiled the entire app graph to emit these same lines. Kinds
     // without an entry are skipped by the generator (with a log line), so
     // list only the backends you actually want — no placeholders needed.
-    var modules_src: std.ArrayListUnmanaged(u8) = .empty;
+    var modules_src: std.ArrayList(u8) = .empty;
     for (opts.backends) |back| {
         modules_src.appendSlice(
             b.allocator,
@@ -116,15 +116,16 @@ pub fn wire(b: *std.Build, opts: Options) Result {
 
     const docgen = b.addRunArtifact(kw_docgen);
 
-    const docgen_path = docgen.addOutputDirectoryArg("kw-docgen");
+    const docgen_path = docgen.addOutputDirectoryArg2("kw-docgen", .{});
     // Source roots for doc-comment mining (kw-docindex), walked at generation time.
     // The app's own sources, plus every package in the build graph (transitive,
     // path- and fetched-deps alike) so routes/types defined in dependencies are
     // documented too.
-    docgen.addArg(b.pathFromRoot(opts.app_source_root));
-    inline for (@typeInfo(@import("root").dependencies.packages).@"struct".decls) |decl| {
-        const pkg = @field(@import("root").dependencies.packages, decl.name);
-        if (@hasDecl(pkg, "build_root")) docgen.addArg(pkg.build_root);
+    docgen.addArg(b.root.joinString(b.allocator, opts.app_source_root) catch @panic("OOM"));
+    inline for (@typeInfo(@import("root").dependencies.packages).@"struct".decl_names) |decl_name| {
+        const pkg = @field(@import("root").dependencies.packages, decl_name);
+        // Lazy packages that were not requested have an empty build root.
+        if (@hasDecl(pkg, "build_root") and pkg.build_root.len != 0) docgen.addArg(pkg.build_root);
     }
 
     // Copy the generated documents into zig-out/docs on install: OpenAPI/AsyncAPI
@@ -167,7 +168,7 @@ fn deriveEntrypoint(b: *std.Build, consumer: *std.Build.Module) *std.Build.Modul
         // Debug, not ReleaseFast: this module is the whole app graph compiled
         // inside both generator exes, and optimizing it is pure LLVM cost —
         // the generators run for well under a second either way.
-        .optimize = .Debug,
+        .optimize = .debug,
         .dwarf_format = consumer.dwarf_format,
         .link_libc = consumer.link_libc,
         .omit_frame_pointer = consumer.omit_frame_pointer,

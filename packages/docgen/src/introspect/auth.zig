@@ -122,7 +122,7 @@ pub fn Shell(comptime Docs: type) type {
             const cookies = body.request.header("cookie") orelse "";
             const pkce = cookieValue(cookies, pkce_cookie) orelse
                 return failure(body.captures.scheme, "Login session expired — start the login again.");
-            const dot = std.mem.indexOfScalar(u8, pkce, '.') orelse
+            const dot = std.mem.findScalar(u8, pkce, '.') orelse
                 return failure(body.captures.scheme, "Malformed login session cookie.");
             const state = pkce[0..dot];
             const verifier = pkce[dot + 1 ..];
@@ -137,7 +137,7 @@ pub fn Shell(comptime Docs: type) type {
             const client_id = loginClientsOf(depctx).find(scheme.name) orelse
                 return failure(body.captures.scheme, "This scheme has no login client configured.");
 
-            const endpoints = fetchEndpoints(persistent, a, scheme.well_known) catch
+            const endpoints = fetchEndpoints(try depctx.require(std.Io), persistent, a, scheme.well_known) catch
                 return failure(body.captures.scheme, "Could not reach the provider's discovery document.");
             const token_endpoint = endpoints.token_endpoint orelse
                 return failure(body.captures.scheme, "The provider advertises no token endpoint.");
@@ -155,7 +155,7 @@ pub fn Shell(comptime Docs: type) type {
             try form.writer.writeAll("&code_verifier=");
             try percentEncode(&form.writer, verifier);
 
-            const token = exchangeCode(persistent, a, token_endpoint, form.written()) catch
+            const token = exchangeCode(try depctx.require(std.Io), persistent, a, token_endpoint, form.written()) catch
                 return failure(body.captures.scheme, "The token exchange failed.");
             const access_token = token.access_token orelse
                 return failure(body.captures.scheme, token.error_description orelse token.@"error" orelse "The provider returned no access token.");
@@ -226,14 +226,15 @@ pub fn Login(comptime Docs: type) type {
             const scheme = schemes.find(body.captures.scheme) orelse return bad(body.response, "Unknown auth scheme.");
             const client_id = loginClientsOf(depctx).find(scheme.name) orelse return bad(body.response, "This scheme has no login client configured.");
 
-            const endpoints = fetchEndpoints(persistent, a, scheme.well_known) catch
+            const endpoints = fetchEndpoints(try depctx.require(std.Io), persistent, a, scheme.well_known) catch
                 return bad(body.response, "Could not reach the provider's discovery document.");
             const authorization_endpoint = endpoints.authorization_endpoint orelse
                 return bad(body.response, "The provider advertises no authorization endpoint.");
 
             // PKCE (S256) + CSRF state, both carried in a short-lived cookie.
+            const io = try depctx.require(std.Io);
             var verifier_bytes: [32]u8 = undefined;
-            std.crypto.random.bytes(&verifier_bytes);
+            try io.randomSecure(&verifier_bytes);
             var verifier_buf: [43]u8 = undefined;
             const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &verifier_bytes);
 
@@ -243,12 +244,11 @@ pub fn Login(comptime Docs: type) type {
             const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
 
             var state_bytes: [16]u8 = undefined;
-            std.crypto.random.bytes(&state_bytes);
+            try io.randomSecure(&state_bytes);
             var state_buf: [22]u8 = undefined;
             const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &state_bytes);
 
-            const cookie = try std.fmt.allocPrint(
-                a,
+            const cookie = try a.print(
                 pkce_cookie ++ "={s}.{s}; Path=/_introspect/auth; Max-Age=300; HttpOnly; SameSite=Lax",
                 .{ state, verifier },
             );
@@ -258,7 +258,7 @@ pub fn Login(comptime Docs: type) type {
 
             var url: std.Io.Writer.Allocating = .init(a);
             try url.writer.writeAll(authorization_endpoint);
-            try url.writer.writeAll(if (std.mem.indexOfScalar(u8, authorization_endpoint, '?') == null) "?" else "&");
+            try url.writer.writeAll(if (std.mem.findScalar(u8, authorization_endpoint, '?') == null) "?" else "&");
             try url.writer.writeAll("response_type=code&scope=openid&code_challenge_method=S256&client_id=");
             try percentEncode(&url.writer, client_id);
             try url.writer.writeAll("&redirect_uri=");
@@ -285,7 +285,7 @@ pub fn Login(comptime Docs: type) type {
 /// tool on a private mount), so the scheme is fixed.
 fn selfCallbackUri(a: std.mem.Allocator, request: *http.Request, scheme: []const u8) ![]const u8 {
     const host = request.header("host") orelse "localhost";
-    return std.fmt.allocPrint(a, "http://{s}/_introspect/auth/{s}/callback", .{ host, scheme });
+    return a.print("http://{s}/_introspect/auth/{s}/callback", .{ host, scheme });
 }
 
 pub const Endpoints = struct {
@@ -297,8 +297,8 @@ pub const Endpoints = struct {
 /// caching: logins are rare, and statelessness keeps this module trivial.
 /// Network work runs on `gpa` and is fully released; the returned strings
 /// are duped into `out`.
-pub fn fetchEndpoints(gpa: std.mem.Allocator, out: std.mem.Allocator, well_known: []const u8) !Endpoints {
-    var client = std.http.Client{ .allocator = gpa };
+pub fn fetchEndpoints(io: std.Io, gpa: std.mem.Allocator, out: std.mem.Allocator, well_known: []const u8) !Endpoints {
+    var client = std.http.Client{ .allocator = gpa, .io = io };
     defer client.deinit();
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
@@ -330,8 +330,8 @@ pub const TokenResponse = struct {
 /// Exchange an authorization code at the provider's token endpoint
 /// (public client + PKCE — no client secret involved). Same allocator
 /// discipline as `fetchEndpoints`.
-pub fn exchangeCode(gpa: std.mem.Allocator, out: std.mem.Allocator, token_endpoint: []const u8, form: []const u8) !TokenResponse {
-    var client = std.http.Client{ .allocator = gpa };
+pub fn exchangeCode(io: std.Io, gpa: std.mem.Allocator, out: std.mem.Allocator, token_endpoint: []const u8, form: []const u8) !TokenResponse {
+    var client = std.http.Client{ .allocator = gpa, .io = io };
     defer client.deinit();
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();

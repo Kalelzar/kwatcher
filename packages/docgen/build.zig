@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) !void {
     // x86_64-only: the self-hosted aarch64 backend is immature and crashes
     // outright on real code (observed on the arm CI runners) — arm always
     // takes LLVM.
-    const no_llvm = target.result.cpu.arch == .x86_64 and target.result.abi == .musl and optimize == .Debug;
+    const no_llvm = target.result.cpu.arch == .x86_64 and target.result.abi == .musl and optimize == .debug;
 
     const tests = b.addTest(.{
         .root_module = kw_docgen,
@@ -128,12 +128,12 @@ pub fn build(b: *std.Build) !void {
     );
 
     const fmt = b.addFmt(.{
-        .paths = &.{
+        .paths = b.pathList(&.{
             "src/",
             "build.zig",
             "build_docgen.zig",
             "build.zig.zon",
-        },
+        }),
         .check = true,
     });
 
@@ -224,12 +224,12 @@ pub fn build(b: *std.Build) !void {
 }
 
 fn kwWorkspace(b: *std.Build) bool {
-    b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
+    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.build_root.handle.access(path, .{}) catch return false;
+    b.root.access(b.graph.io, path, .{}) catch return false;
     return true;
 }
 

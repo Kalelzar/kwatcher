@@ -127,7 +127,7 @@ pub fn Pages(comptime Docs: type) type {
             const cookies = body.request.header("cookie") orelse "";
             const pkce = auth.cookieValue(cookies, ui_pkce_cookie) orelse
                 return failure("Login session expired — start the login again.");
-            const dot = std.mem.indexOfScalar(u8, pkce, '.') orelse
+            const dot = std.mem.findScalar(u8, pkce, '.') orelse
                 return failure("Malformed login session cookie.");
             const state = pkce[0..dot];
             const verifier = pkce[dot + 1 ..];
@@ -140,7 +140,7 @@ pub fn Pages(comptime Docs: type) type {
             const client_id = ua.client_id orelse
                 return failure("The UI auth scheme has no login client configured.");
 
-            const endpoints = auth.fetchEndpoints(persistent, a, ua.scheme.well_known) catch
+            const endpoints = auth.fetchEndpoints(try depctx.require(std.Io), persistent, a, ua.scheme.well_known) catch
                 return failure("Could not reach the provider's discovery document.");
             const token_endpoint = endpoints.token_endpoint orelse
                 return failure("The provider advertises no token endpoint.");
@@ -158,7 +158,7 @@ pub fn Pages(comptime Docs: type) type {
             try form.writer.writeAll("&code_verifier=");
             try auth.percentEncode(&form.writer, verifier);
 
-            const token = auth.exchangeCode(persistent, a, token_endpoint, form.written()) catch
+            const token = auth.exchangeCode(try depctx.require(std.Io), persistent, a, token_endpoint, form.written()) catch
                 return failure("The token exchange failed.");
             const access_token = token.access_token orelse
                 return failure(token.error_description orelse token.@"error" orelse "The provider returned no access token.");
@@ -192,14 +192,15 @@ pub fn Start(comptime Docs: type) type {
             const client_id = ua.client_id orelse
                 return bad(body.response, "The UI auth scheme has no login client configured.");
 
-            const endpoints = auth.fetchEndpoints(persistent, a, ua.scheme.well_known) catch
+            const endpoints = auth.fetchEndpoints(try depctx.require(std.Io), persistent, a, ua.scheme.well_known) catch
                 return bad(body.response, "Could not reach the provider's discovery document.");
             const authorization_endpoint = endpoints.authorization_endpoint orelse
                 return bad(body.response, "The provider advertises no authorization endpoint.");
 
             // PKCE (S256) + CSRF state, both carried in a short-lived cookie.
+            const io = try depctx.require(std.Io);
             var verifier_bytes: [32]u8 = undefined;
-            std.crypto.random.bytes(&verifier_bytes);
+            try io.randomSecure(&verifier_bytes);
             var verifier_buf: [43]u8 = undefined;
             const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &verifier_bytes);
 
@@ -209,12 +210,11 @@ pub fn Start(comptime Docs: type) type {
             const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
 
             var state_bytes: [16]u8 = undefined;
-            std.crypto.random.bytes(&state_bytes);
+            try io.randomSecure(&state_bytes);
             var state_buf: [22]u8 = undefined;
             const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &state_bytes);
 
-            const cookie = try std.fmt.allocPrint(
-                a,
+            const cookie = try a.print(
                 ui_pkce_cookie ++ "={s}.{s}; Path=/_introspect/login; Max-Age=300; HttpOnly; SameSite=Lax",
                 .{ state, verifier },
             );
@@ -224,7 +224,7 @@ pub fn Start(comptime Docs: type) type {
 
             var url: std.Io.Writer.Allocating = .init(a);
             try url.writer.writeAll(authorization_endpoint);
-            try url.writer.writeAll(if (std.mem.indexOfScalar(u8, authorization_endpoint, '?') == null) "?" else "&");
+            try url.writer.writeAll(if (std.mem.findScalar(u8, authorization_endpoint, '?') == null) "?" else "&");
             try url.writer.writeAll("response_type=code&scope=openid&code_challenge_method=S256&client_id=");
             try auth.percentEncode(&url.writer, client_id);
             try url.writer.writeAll("&redirect_uri=");
@@ -250,7 +250,7 @@ pub fn Start(comptime Docs: type) type {
 /// Plain http — the UI is a dev tool.
 fn selfCallbackUri(a: std.mem.Allocator, request: *http.Request) ![]const u8 {
     const host = request.header("host") orelse "localhost";
-    return std.fmt.allocPrint(a, "http://{s}/_introspect/login/callback", .{host});
+    return a.print("http://{s}/_introspect/login/callback", .{host});
 }
 
 // Ref all decls — the route containers are generic over Docs/scheme;

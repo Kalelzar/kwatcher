@@ -19,6 +19,7 @@
 //! reflection. OpenAPI (HTTP) and AsyncAPI (AMQP/MQTT/…) both build on these, so
 //! they live in the framework package rather than in any single backend.
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 const schema = @import("schema.zig");
 
@@ -32,7 +33,7 @@ pub const SecurityScheme = schema.SecurityScheme;
 pub const reflect = @import("reflect.zig");
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test {
