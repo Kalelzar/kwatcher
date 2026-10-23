@@ -16,6 +16,6 @@
     name = "kw-config";
     dirName = "config";
     deps = [ inputs.kw-core inputs.kw-protocol ];
-    depsHash = "sha256-EGh7ULjKJsWvSRTwP343/36kMoxZy5uaa91UqUngjuQ=";
+    depsHash = "sha256-8aAwBDpPp0JF5ZWnKK/4+aVFDl41GZQYcBQttxYRoAo=";
   };
 }
