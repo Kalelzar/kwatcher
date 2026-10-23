@@ -15,17 +15,18 @@ stub; everything real lives here.
    from the dep flakes' `kw.closure` outputs). Every build therefore takes
    the same sibling-resolution path through `kwDependency` as the real
    umbrella — the recursive vendor fallback is never used.
-3. **zigDeps** — a fixed-output derivation running `zig build --fetch` for
-   the workspace; only zig's content-addressed package store `p/` is kept.
+3. **zigDeps** — a fixed-output derivation running `zig build --fetch=all`
+   for the workspace; only zig's content-addressed package store (0.17:
+   `<build root>/zig-pkg`) is kept, as `p/`.
    One `depsHash` per repo, maintained by TOFU
    (`scripts/update-deps-hash.sh`).
-4. **build** — `zig build --system <zigDeps>/p -Doptimize=ReleaseFast
+4. **build** — `zig build --system <zigDeps>/p -Doptimize=fast
    [-Dlib|-Dall|...] --prefix $out` from a writable copy of the workspace.
    Libraries install a static lib as a build proof — Zig consumers consume
    *source* via the flake `kw` output, not the .a.
 
 Flake outputs per repo: `packages.{default,zigDeps,workspace}`,
-`devShells.default` (zig 0.15.2), `checks.{build,test}`, and the non-standard
+`devShells.default` (zig 0.17.0), `checks.{build,test}`, and the non-standard
 `kw = { name, dirName, srcFlat.<sys>, closure.<sys> }` consumed by dependents.
 
 ## Files
@@ -37,7 +38,9 @@ Flake outputs per repo: `packages.{default,zigDeps,workspace}`,
 - `scripts/gen-flakes.sh <umbrella-root>` — (re)generate all stubs from
   graph.nix (preserves TOFU'd depsHash values). `--local <fleet>` variant
   emits `path:` URLs for offline pre-push testing.
-- `scripts/update-deps-hash.sh [flake-ref]` — TOFU the zigDeps hash.
+- `scripts/update-deps-hash.sh [--force] [flake-ref]` — TOFU the zigDeps hash.
+  Pass `--force` after bumping external zon deps: an unchanged hash would
+  otherwise silently reuse the previously fetched (stale) store output.
 
 In the umbrella repo: `nix/dev-build.sh <dir|umbrella>` (build from the local
 working tree, no pushes needed), `nix/bootstrap.sh`
@@ -51,7 +54,7 @@ working tree, no pushes needed), `nix/bootstrap.sh`
 - Package flakes pin no nixpkgs — this repo's flake.lock owns the only pin;
   stubs declare `inputs.<dep>.inputs.kw-nix.follows = "kw-nix"` per direct
   dep so any single evaluation uses one kw-nix/nixpkgs.
-- `nixpkgs#zig_0_15` (0.15.2) everywhere; the default `zig` attr is 0.16.
+- `nixpkgs#zig_0_17` (0.17.0) everywhere; the default `zig` attr is 0.16.
 - Lock skew between independently-updated repos is expected; run the
   umbrella's `nix/update-all.sh` to converge.
 

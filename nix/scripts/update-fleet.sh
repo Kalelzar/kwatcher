@@ -214,7 +214,9 @@ nix_steps() { # cwd = repo
     # lockless repos (kwatcher-secret floats its inputs) stay lockless
     buildflags+=(--no-write-lock-file)
   fi
-  "$KW_NIX/scripts/update-deps-hash.sh" .
+  # --force: the pin bump above may have changed external zon deps, and an
+  # unchanged depsHash would otherwise silently reuse the stale fetch output.
+  "$KW_NIX/scripts/update-deps-hash.sh" --force .
   if ! $NO_BUILD; then
     nix build .#default "${buildflags[@]}"
   fi

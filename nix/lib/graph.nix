@@ -101,7 +101,7 @@ rec {
     };
     amqp = {
       repo = "kw-amqp"; flake = "kw-amqp"; deps = [ "core" "cache" ];
-      hasExternals = true; # klib, uuid
+      hasExternals = true; # klib
       # zamqp's own .gitmodules pins rabbitmq-c via PRIVATE-forge https, so a
       # ?submodules=1 fetch prompts for credentials; graft the two sources
       # separately instead (parent path sorts first, so it lands first).

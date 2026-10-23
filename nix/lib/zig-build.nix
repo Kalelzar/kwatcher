@@ -10,7 +10,7 @@
 { pkgs }:
 let
   lib = pkgs.lib;
-  zig = pkgs.zig_0_15;
+  zig = pkgs.zig_0_17;
 
   zigEnv = ''
     export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
@@ -45,6 +45,10 @@ rec {
       # Flake files are irrelevant to the zig build; stripping them keeps
       # lock-bump churn in a repo from invalidating its dependents' builds.
       rm -f $out/flake.nix $out/flake.lock
+      # Local build artifacts only reach us through path: sources (dev-build
+      # fleets); zig-pkg/ in particular is 0.17's package store and would
+      # pre-seed the zig-deps fetch, making its hash depend on the host.
+      rm -rf $out/zig-pkg $out/.zig-cache $out/zig-out
       ${lib.concatStrings (lib.mapAttrsToList (path: graft: ''
         rm -rf "$out"/${lib.escapeShellArg path}
         mkdir -p "$(dirname "$out"/${lib.escapeShellArg path})"
@@ -115,17 +119,24 @@ rec {
     '';
 
   # Prefetched external zig dependencies for the whole workspace, as a
-  # fixed-output derivation: `zig build --fetch` resolves the entire tree
-  # (including externals of transitive sibling packages) into a fresh global
-  # cache, and only the content-addressed package store p/ is kept.
+  # fixed-output derivation: `zig build --fetch=all` resolves the entire tree
+  # (including externals of transitive sibling packages, lazy ones too — in
+  # --system mode a missing lazy dep is a hard error) into the package store,
+  # and only that content-addressed store is kept as $out/p.
+  # Since 0.17 the store is no longer $ZIG_GLOBAL_CACHE_DIR/p but
+  # <build root>/zig-pkg (overridable with --pkg-dir / ZIG_LOCAL_PKG_DIR).
   # Consumed with `zig build --system <out>/p`, which forbids any fetching.
   emptyZigDeps = pkgs.runCommandLocal "zig-deps-empty" { } "mkdir -p $out/p";
 
+  # The zig version is part of the derivation name on purpose: a FOD's store
+  # path is a function of (name, hash) only, so after a toolchain bump an
+  # unchanged depsHash would silently resolve to the previous toolchain's
+  # already-built output instead of re-running the fetch.
   mkZigDeps = { name, workspace, relPath, depsHash }:
     if depsHash == null then emptyZigDeps
     else
       pkgs.stdenvNoCC.mkDerivation {
-        name = "${name}-zig-deps";
+        name = "${name}-zig-deps-${zig.version}";
         nativeBuildInputs = [ zig ];
         outputHashAlgo = "sha256";
         outputHashMode = "recursive";
@@ -134,10 +145,10 @@ rec {
         SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         buildCommand = ''
           ${unpackWorkspace workspace relPath}
-          zig build --fetch
+          zig build --fetch=all
           mkdir -p $out/p
-          if [ -d "$ZIG_GLOBAL_CACHE_DIR/p" ]; then
-            cp -r "$ZIG_GLOBAL_CACHE_DIR/p/." "$out/p/"
+          if [ -d zig-pkg ]; then
+            cp -r zig-pkg/. "$out/p/"
           fi
         '';
       };
@@ -158,7 +169,7 @@ rec {
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         zig build --system ${zigDeps}/p \
-          -Doptimize=ReleaseFast \
+          -Doptimize=fast \
           ${lib.escapeShellArgs buildFlags} \
           --prefix "$out" -j"$NIX_BUILD_CORES"
         mkdir -p $out
