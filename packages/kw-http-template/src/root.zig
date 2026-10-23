@@ -29,7 +29,7 @@ fn negotiate(comptime Enum: type, accept: ?[]const u8, def: Enum) Enum {
     if (accept) |header| {
         var it = std.mem.splitScalar(u8, header, ',');
         while (it.next()) |raw| {
-            const semi = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
+            const semi = std.mem.findScalar(u8, raw, ';') orelse raw.len;
             const range = std.mem.trim(u8, raw[0..semi], " \t");
             if (std.meta.stringToEnum(Enum, range)) |e| return e;
         }
@@ -136,7 +136,7 @@ pub fn WithTemplates(
     comptime routes: []const type,
     comptime exclude: []const []const u8,
 ) []const type {
-    var nroutes: [routes.len]type = undefined;
+    comptime var nroutes: [routes.len]type = undefined;
 
     for (routes, 0..) |R, i| {
         R.requires(.response);
@@ -182,7 +182,8 @@ pub fn WithTemplates(
         }
     }
 
-    return &nroutes;
+    const out = nroutes;
+    return &out;
 }
 
 comptime {
