@@ -33,7 +33,7 @@ pub fn wire(b: *std.Build, app: *std.Build.Module, migrations_dir: []const u8) v
 
     const snapshot: std.Build.LazyPath = blk: {
         const rel = b.pathJoin(&.{ migrations_dir, "schema.zon" });
-        if (b.build_root.handle.access(rel, .{})) |_| {
+        if (b.root.access(b.graph.io, rel, .{})) |_| {
             break :blk b.path(rel);
         } else |_| {
             break :blk wf.add("schema.zon", ".{ .version = 1, .tables = .{} }\n");
@@ -52,7 +52,7 @@ fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
 
 fn generateEmbedded(b: *std.Build, migrations_dir: []const u8) []const u8 {
     const a = b.allocator;
-    var src = std.ArrayList(u8){};
+    var src = std.ArrayList(u8).empty;
     src.appendSlice(a,
         \\pub const Migration = struct {
         \\    version: []const u8,
@@ -63,12 +63,16 @@ fn generateEmbedded(b: *std.Build, migrations_dir: []const u8) []const u8 {
         \\
     ) catch @panic("OOM");
 
-    var names = std.ArrayList([]const u8){};
+    var names = std.ArrayList([]const u8).empty;
+    // The configure phase is cached: declare the scan so adding or removing a
+    // migration file re-runs this configuration.
+    b.dependOnDirectoryContents(b.path(migrations_dir));
     collect: {
-        var dir = b.build_root.handle.openDir(migrations_dir, .{ .iterate = true }) catch break :collect;
-        defer dir.close();
+        const io = b.graph.io;
+        var dir = b.root.openDir(io, migrations_dir, .{ .iterate = true }) catch break :collect;
+        defer dir.close(io);
         var it = dir.iterate();
-        while (it.next() catch @panic("failed to iterate the migrations directory")) |f| {
+        while (it.next(io) catch @panic("failed to iterate the migrations directory")) |f| {
             if (f.kind == .file and std.mem.endsWith(u8, f.name, ".up.sql")) {
                 names.append(a, a.dupe(u8, f.name) catch @panic("OOM")) catch @panic("OOM");
             }
@@ -95,7 +99,7 @@ fn generateEmbedded(b: *std.Build, migrations_dir: []const u8) []const u8 {
 
 fn readMigration(b: *std.Build, migrations_dir: []const u8, name: []const u8) []const u8 {
     const rel = b.pathJoin(&.{ migrations_dir, name });
-    return b.build_root.handle.readFileAlloc(b.allocator, rel, 1024 * 1024) catch
+    return b.root.root_dir.handle.readFileAlloc(b.graph.io, b.root.joinString(b.allocator, rel) catch @panic("OOM"), b.allocator, .limited(1024 * 1024)) catch
         @panic(b.fmt("failed to read migration file '{s}' (every .up.sql needs a matching .down.sql)", .{rel}));
 }
 

@@ -38,6 +38,7 @@
 //! `comptime` block at the bottom of this file).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
@@ -154,7 +155,7 @@ fn TableDefs(comptime Rs: []const type) []const type {
 }
 
 pub fn DriverBuilder(
-    comptime driver_key: @Type(.enum_literal),
+    comptime driver_key: @EnumLiteral(),
     comptime config: []const u8,
     comptime listen: bool,
     comptime _jobs: comptime_int,
@@ -237,6 +238,7 @@ pub fn DriverBuilder(
                         const Self = @This();
 
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
                         db: Db,
 
                         pub const accepts = server.genAccepts(ET, EventType);
@@ -267,6 +269,7 @@ pub fn DriverBuilder(
                                 }
 
                                 _ = self.parent.queue.?.tryPush(
+                                    self.parent.io,
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
@@ -323,8 +326,8 @@ pub fn DriverBuilder(
                                 // this for every route of a large driver.
                                 args: @FieldType(CallContext, @tagName(tag)),
                                 inj: *dep.DepCtx,
-                            ) anyerror!Routes[@intFromEnum(tag)].Result {
-                                const R = Routes[@intFromEnum(tag)];
+                            ) anyerror!Routes[@backingInt(tag)].Result {
+                                const R = Routes[@backingInt(tag)];
                                 const props = try inj.require(*EventProperties);
                                 const saved = props.*;
                                 defer props.* = saved;
@@ -350,7 +353,7 @@ pub fn DriverBuilder(
                             if (comptime Routes.len == 0) return;
                             switch (data) {
                                 inline else => |rctx, tag| {
-                                    const R = comptime Routes[@intFromEnum(tag)];
+                                    const R = comptime Routes[@backingInt(tag)];
                                     if (comptime stamp) {
                                         _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                     }
@@ -360,9 +363,9 @@ pub fn DriverBuilder(
                             }
                         }
 
-                        pub fn init(conf: *ConfigType, tagged: TaggedAllocator) !@This() {
+                        pub fn init(io: std.Io, conf: *ConfigType, tagged: TaggedAllocator) !@This() {
                             const allocator = tagged.allocator();
-                            const path_z = try allocator.dupeZ(u8, conf.path);
+                            const path_z = try allocator.dupeSentinel(u8, conf.path, 0);
                             defer allocator.free(path_z);
                             var db = try Db.open(path_z);
                             errdefer db.close();
@@ -371,6 +374,7 @@ pub fn DriverBuilder(
                                 // first, then the build-time candidate. The
                                 // runner owns its own transaction.
                                 try orm.runner.apply(
+                                    io,
                                     &db,
                                     committed_migrations,
                                     if (comptime candidate_up.len == 0) null else .{ .up = candidate_up, .down = candidate_down },
@@ -387,7 +391,7 @@ pub fn DriverBuilder(
                                 }
                                 try db.conn.commit();
                             }
-                            return .{ .db = db };
+                            return .{ .io = io, .db = db };
                         }
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
@@ -407,14 +411,14 @@ pub fn DriverBuilder(
 
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = self;
-                            _ = wg;
-                            _ = pool;
+                            _ = io;
+                            _ = group;
                             _ = deps;
                             _ = allocator;
                             // This driver never listens: it has no background loop.
@@ -425,7 +429,7 @@ pub fn DriverBuilder(
                         }
 
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
 
                             switch (et) {
@@ -445,7 +449,7 @@ pub fn From(comptime Container: type) []type {
     comptime {
         var rp = RouteParser(){ .routes = &.{} };
         for (std.meta.declarations(Container)) |d| {
-            const decl = @field(Container, d.name);
+            const decl = @field(Container, d);
             if (@TypeOf(decl) == type) {
                 // Table definitions ride the routes slice as carriers;
                 // other pub types are none of our business.
@@ -455,7 +459,7 @@ pub fn From(comptime Container: type) []type {
                 continue;
             }
             if (@typeInfo(@TypeOf(decl)) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            rp = rp.parse(Container, d);
         }
         return rp.routes;
     }
@@ -552,7 +556,7 @@ pub fn RouteParser() type {
             comptime {
                 const f = @field(Container, fnname);
 
-                const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                const fargs = metac.params(@TypeOf(f));
                 const has_context = fargs.len > 0 and blk: {
                     const ti = @typeInfo(fargs[0].type.?);
                     switch (ti) {
@@ -595,7 +599,7 @@ pub fn RouteParser() type {
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
                                 const allocator = (try inj.require(TaggedAllocator)).allocator();
-                                return std.fmt.allocPrint(allocator, "sqlite: {s}", .{fnname});
+                                return allocator.print("sqlite: {s}", .{fnname});
                             }
 
                             pub fn call(inj: *dep.DepCtx, context: Root.CallCtx(CallContext)) anyerror!Result {
@@ -691,11 +695,11 @@ pub fn rawQuery(db: *Db, sql: []const u8, arena: std.mem.Allocator) !QueryResult
         const cells = try arena.alloc([]const u8, columns.len);
         for (cells, 0..) |*cell, i| cell.* = switch (stmt.columnType(i)) {
             .null => "NULL",
-            .int => try std.fmt.allocPrint(arena, "{d}", .{stmt.int(i)}),
-            .float => try std.fmt.allocPrint(arena, "{d}", .{stmt.float(i)}),
+            .int => try arena.print("{d}", .{stmt.int(i)}),
+            .float => try arena.print("{d}", .{stmt.float(i)}),
             // Text is only valid until the next step: copy now.
             .text => try arena.dupe(u8, stmt.text(i)),
-            .blob => try std.fmt.allocPrint(arena, "<blob {d} B>", .{stmt.columnBytes(i)}),
+            .blob => try arena.print("<blob {d} B>", .{stmt.columnBytes(i)}),
             .unknown => "?",
         };
         try rows.append(arena, cells);
@@ -720,7 +724,7 @@ pub fn rawQuery(db: *Db, sql: []const u8, arena: std.mem.Allocator) !QueryResult
 /// suppress the misleading affected-count on empty result sets; DML with a
 /// RETURNING clause is handled naturally by its rows.
 fn returnsRows(sql: []const u8) bool {
-    const t = std.mem.trimLeft(u8, sql, " \t\r\n(");
+    const t = std.mem.trimStart(u8, sql, " \t\r\n(");
     inline for (.{ "SELECT", "WITH", "VALUES", "PRAGMA", "EXPLAIN" }) |kw| {
         if (std.ascii.startsWithIgnoreCase(t, kw)) return true;
     }
@@ -796,7 +800,7 @@ fn jsonArg(comptime T: type, s: []const u8, arena: std.mem.Allocator) !T {
 /// type flows through.
 pub fn DbBridge(comptime RealScheduler: type) type {
     // Extract the driver's nested per-app types from method signatures.
-    const CallContext = @typeInfo(@TypeOf(RealScheduler.call)).@"fn".params[1].type.?;
+    const CallContext = metac.params(@TypeOf(RealScheduler.call))[1].type.?;
     const RouteKeys = std.meta.Tag(CallContext);
 
     return struct {
@@ -819,10 +823,9 @@ pub fn DbBridge(comptime RealScheduler: type) type {
             switch (tag) {
                 inline else => |ctag| {
                     const Args = @FieldType(CallContext, @tagName(ctag));
-                    const arg_fields = std.meta.fields(Args);
+                    const arg_fields = metac.fields(Args);
                     if (args.len != arg_fields.len) {
-                        return .{ .err = try std.fmt.allocPrint(
-                            arena,
+                        return .{ .err = try arena.print(
                             "expected {d} argument(s), got {d}",
                             .{ arg_fields.len, args.len },
                         ) };
@@ -830,21 +833,19 @@ pub fn DbBridge(comptime RealScheduler: type) type {
                     var call_args: Args = undefined;
                     inline for (arg_fields, 0..) |f, i| {
                         call_args[i] = convertArg(f.type, args[i], arena) catch |e| {
-                            return .{ .err = try std.fmt.allocPrint(
-                                arena,
+                            return .{ .err = try arena.print(
                                 "argument {d} ({s}): {s}",
                                 .{ i, @typeName(f.type), @errorName(e) },
                             ) };
                         };
                     }
                     const res = self.real.callImmediate(ctag, call_args, inj) catch |e| {
-                        return .{ .err = try std.fmt.allocPrint(arena, "route failed: {s}", .{@errorName(e)}) };
+                        return .{ .err = try arena.print("route failed: {s}", .{@errorName(e)}) };
                     };
                     if (comptime @TypeOf(res) == void) {
                         return .{};
                     } else {
-                        return .{ .output = try std.fmt.allocPrint(
-                            arena,
+                        return .{ .output = try arena.print(
                             "{f}",
                             .{std.json.fmt(res, .{ .whitespace = .indent_2 })},
                         ) };
@@ -893,7 +894,7 @@ pub fn defaultFor(comptime drv: server.DriverRegistry) type {
         ) Return(category, DriverConfig, @TypeOf(dephub)) {
             _ = allocator;
             const drk: drv.DriverKeys() = category;
-            const Shim = BridgeShimCtx(drv.Schedulers()[@intFromEnum(drk)]);
+            const Shim = BridgeShimCtx(drv.Schedulers()[@backingInt(drk)]);
             const H = struct {
                 var shim = Shim{};
             };
@@ -903,7 +904,7 @@ pub fn defaultFor(comptime drv: server.DriverRegistry) type {
         pub fn Return(comptime category: anytype, comptime DriverConfig: type, comptime DH: type) type {
             _ = DriverConfig;
             const drk: drv.DriverKeys() = category;
-            const Shim = BridgeShimCtx(drv.Schedulers()[@intFromEnum(drk)]);
+            const Shim = BridgeShimCtx(drv.Schedulers()[@backingInt(drk)]);
             return DH.Static(.all, *Shim);
         }
     };
@@ -1026,21 +1027,21 @@ test "MigrationSource carrier is partitioned out and publishes decls" {
     const Built = TestMigDriver(100);
     // The carrier is invisible to routing: same routes/tables as TestDriver.
     try std.testing.expectEqual(1, Built.tables.len);
-    try std.testing.expectEqual(5, @typeInfo(Built.RouteKeys).@"enum".fields.len);
+    try std.testing.expectEqual(5, metac.enumFields(Built.RouteKeys).len);
     try std.testing.expect(Built.migration_source != null);
     try std.testing.expectEqual(0, Built.committed_migrations.len);
     // Empty snapshot -> the candidate is the full schema create.
-    try std.testing.expect(std.mem.indexOf(u8, Built.candidate_up, "CREATE TABLE IF NOT EXISTS t(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, Built.candidate_down, "DROP TABLE t") != null);
+    try std.testing.expect(std.mem.find(u8, Built.candidate_up, "CREATE TABLE IF NOT EXISTS t(") != null);
+    try std.testing.expect(std.mem.find(u8, Built.candidate_down, "DROP TABLE t") != null);
     // The table-level constraint made it into the candidate DDL.
-    try std.testing.expect(std.mem.indexOf(u8, Built.candidate_up, ",UNIQUE(id,n)") != null);
+    try std.testing.expect(std.mem.find(u8, Built.candidate_up, ",UNIQUE(id,n)") != null);
     // The legacy driver publishes no source and an equivalent candidate.
     try std.testing.expect(TestDriver(100).migration_source == null);
 }
 
 test "init with a MigrationSource runs the runner instead of auto-migrate" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestMigHandler.init(&conf, testTagged());
+    var h = try TestMigHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     // The candidate (full create) was applied and recorded.
@@ -1054,12 +1055,12 @@ test "From partitions tables from routes" {
     try std.testing.expectEqual(1, Built.tables.len);
     try std.testing.expect(Built.tables[0] == TestRoutes.T);
     // simple, insert, withDI, count, insertRecord — NotATable produced nothing.
-    try std.testing.expectEqual(5, @typeInfo(Built.RouteKeys).@"enum".fields.len);
+    try std.testing.expectEqual(5, metac.enumFields(Built.RouteKeys).len);
 }
 
 const InternalTestHandler = TestRegistry.Handlers(TestET, TestEV)[0];
 
-var test_persistent = server.mem.PersistentAllocator.init(std.heap.page_allocator);
+var test_persistent = server.mem.PersistentAllocator.init(std.testing.io, std.heap.page_allocator);
 fn testTagged() TaggedAllocator {
     return test_persistent.suballocator("test") catch unreachable;
 }
@@ -1069,7 +1070,8 @@ fn testTagged() TaggedAllocator {
 /// so stampOp's user probe doesn't log a missing-dependency error.
 const ImmediateTestCtx = struct {
     props: EventProperties = .{},
-    persistent: server.mem.PersistentAllocator = .init(std.testing.allocator),
+    io: std.Io = std.testing.io,
+    persistent: server.mem.PersistentAllocator = .init(std.testing.io, std.testing.allocator),
     user: server.schema.UserInfo = .{
         .hostname = "test",
         .username = "test",
@@ -1085,7 +1087,7 @@ const ImmediateTestCtx = struct {
 
 test "init migrates the collected tables and callImmediate hits the db" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, testTagged());
+    var h = try TestHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1095,13 +1097,13 @@ test "init migrates the collected tables and callImmediate hits the db" {
     var ibuf: [8]TestEvent = undefined;
     var iocc: [8]MPMCQueue(TestEvent).Occupancy = undefined;
     var iq = MPMCQueue(TestEvent).init(&ibuf, &iocc);
-    var internal = InternalTestHandler.init();
+    var internal = InternalTestHandler.init(std.testing.io);
     internal.bind(&iq);
     var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
     var ctx = ImmediateTestCtx{ .shim = bridge.toShim() };
     defer ctx.persistent.deinit();
-    var hub_owner = server.mem.PersistentAllocator.init(arena);
-    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
+    var hub_owner = server.mem.PersistentAllocator.init(std.testing.io, arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(std.testing.io, TestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
     var inj = try hub.compile(.sqlite, .scoped, arena);
     try hub.prepare(&inj, .sqlite, .scoped, arena);
     try hub.actualize(.sqlite, .scoped, &inj);
@@ -1114,7 +1116,7 @@ test "init migrates the collected tables and callImmediate hits the db" {
     // Each immediate call relayed a `.record` wrapping the queued-shape
     // `.call` event, stamped as a fresh root of ITS route.
     inline for (.{ "insert", "insert", "count" }) |id| {
-        const w = iq.pop();
+        const w = try iq.pop(std.testing.io);
         try std.testing.expectEqual(@field(TestET, "record"), w.event_type);
         const payload = w.event_data.internal.record;
         const carried: *TestEvent = @ptrCast(@alignCast(payload.ptr));
@@ -1167,7 +1169,7 @@ const redacted_marker = "MARKER-DO-NOT-RECORD-7f3a";
 
 test "callImmediate: a Redacted route argument reaches the record as {len,blake3}, not content" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try RedactedTestHandler.init(&conf, testTagged());
+    var h = try RedactedTestHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1177,20 +1179,20 @@ test "callImmediate: a Redacted route argument reaches the record as {len,blake3
     var ibuf: [4]RedactedTestEvent = undefined;
     var iocc: [4]MPMCQueue(RedactedTestEvent).Occupancy = undefined;
     var iq = MPMCQueue(RedactedTestEvent).init(&ibuf, &iocc);
-    var internal = RedactedTestInternal.init();
+    var internal = RedactedTestInternal.init(std.testing.io);
     internal.bind(&iq);
     var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
     var ctx = ImmediateTestCtx{ .shim = bridge.toShim() };
     defer ctx.persistent.deinit();
-    var hub_owner = server.mem.PersistentAllocator.init(arena);
-    var hub = dep.DependencyContainer(struct {}).newBlank(RedactedTestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
+    var hub_owner = server.mem.PersistentAllocator.init(std.testing.io, arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(std.testing.io, RedactedTestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
     var inj = try hub.compile(.sqlite, .scoped, arena);
     try hub.prepare(&inj, .sqlite, .scoped, arena);
     try hub.actualize(.sqlite, .scoped, &inj);
 
     try h.scheduler().callImmediate(.login, .{ "alice", .init(redacted_marker) }, &inj);
     try std.testing.expectEqual(@as(i64, redacted_marker.len), try h.db.scalarInt("SELECT n FROM t"));
-    const w = iq.pop();
+    const w = try iq.pop(std.testing.io);
     try std.testing.expectEqual(@field(RedactedTestET, "record"), w.event_type);
     const payload = w.event_data.internal.record;
     const carried: *RedactedTestEvent = @ptrCast(@alignCast(payload.ptr));
@@ -1213,8 +1215,8 @@ test "callImmediate: a Redacted route argument reaches the record as {len,blake3
         .{ redacted_marker.len, &std.fmt.bytesToHex(digest, .lower) },
     );
     try std.testing.expectEqualStrings(expected, data);
-    try std.testing.expect(std.mem.indexOf(u8, data, redacted_marker) == null);
-    try std.testing.expect(std.mem.indexOf(u8, data, "\"alice\"") != null);
+    try std.testing.expect(std.mem.find(u8, data, redacted_marker) == null);
+    try std.testing.expect(std.mem.find(u8, data, "\"alice\"") != null);
 
     const op = comptime server.correlation.CorrelationID.opHash("test", "sqlite", "login");
     try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
@@ -1222,7 +1224,7 @@ test "callImmediate: a Redacted route argument reaches the record as {len,blake3
 
 test "callLater builds the event without queueing" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, testTagged());
+    var h = try TestHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     const ev = try h.scheduler().callLater(.{ .insert = .{1} }, .{});
@@ -1233,7 +1235,7 @@ test "callLater builds the event without queueing" {
 
 test "rawQuery renders SELECT rows, DML affected count, and errors" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, testTagged());
+    var h = try TestHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1270,7 +1272,7 @@ test "rawQuery renders SELECT rows, DML affected count, and errors" {
 
 test "DbShim runs named routes with string args and arbitrary SQL" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, testTagged());
+    var h = try TestHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1282,13 +1284,13 @@ test "DbShim runs named routes with string args and arbitrary SQL" {
     var ibuf: [8]TestEvent = undefined;
     var iocc: [8]MPMCQueue(TestEvent).Occupancy = undefined;
     var iq = MPMCQueue(TestEvent).init(&ibuf, &iocc);
-    var internal = InternalTestHandler.init();
+    var internal = InternalTestHandler.init(std.testing.io);
     internal.bind(&iq);
     var ibridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
     var ctx = ImmediateTestCtx{ .shim = ibridge.toShim() };
     defer ctx.persistent.deinit();
-    var hub_owner = server.mem.PersistentAllocator.init(arena);
-    var hub = dep.DependencyContainer(struct {}).newBlank(TestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
+    var hub_owner = server.mem.PersistentAllocator.init(std.testing.io, arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(std.testing.io, TestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
     var inj = try hub.compile(.sqlite, .scoped, arena);
     try hub.prepare(&inj, .sqlite, .scoped, arena);
     try hub.actualize(.sqlite, .scoped, &inj);
@@ -1296,7 +1298,7 @@ test "DbShim runs named routes with string args and arbitrary SQL" {
     var bridge = DbBridge(@TypeOf(h.scheduler())){ .real = h.scheduler() };
     const shim = bridge.toShim();
     // Successful runs relay `.record`s onto the internal queue; free them.
-    defer while (iq.tryPop(std.time.ns_per_ms)) |w| {
+    defer while (iq.tryPop(std.testing.io, std.time.ns_per_ms)) |w| {
         const payload = w.event_data.internal.record;
         payload.allocator.destroy(@as(*TestEvent, @ptrCast(@alignCast(payload.ptr))));
     };
@@ -1352,7 +1354,7 @@ test "convertArg parses enums and JSON composites" {
 }
 
 test "routes expose meta.raw across renames" {
-    const Rts = From(TestRoutes);
+    const Rts = comptime From(TestRoutes);
     const R1 = comptime blk: {
         for (Rts) |R| {
             if (!isTableCarrier(R)) break :blk R;
@@ -1368,7 +1370,7 @@ test "routes expose meta.raw across renames" {
 
 test "call pushes onto the bound queue" {
     var conf: Config = .{ .path = ":memory:" };
-    var h = try TestHandler.init(&conf, testTagged());
+    var h = try TestHandler.init(std.testing.io, &conf, testTagged());
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
@@ -1377,7 +1379,7 @@ test "call pushes onto the bound queue" {
     h.bind(&q);
 
     try h.scheduler().call(.{ .insert = .{9} }, .{});
-    const popped = q.tryPop(std.time.ns_per_ms).?;
+    const popped = q.tryPop(std.testing.io, std.time.ns_per_ms).?;
     try std.testing.expectEqual(@field(TestET, "sqlite_call"), popped.event_type);
     const data = @field(popped.event_data, "sqlite");
     try std.testing.expectEqual(@as(i64, 9), data.call.insert[0]);
