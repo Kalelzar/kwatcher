@@ -83,7 +83,7 @@ pub fn IndexedContext(
         const MetaTable = if (key_type == .hash)
             std.ArrayHashMapUnmanaged(u64, *Node(void), RawHashContext, false)
         else
-            std.AutoArrayHashMapUnmanaged(u64, *Node(void));
+            std.array_hash_map.Auto(u64, *Node(void));
 
         name: []const u8,
         buf: StorageContext,
