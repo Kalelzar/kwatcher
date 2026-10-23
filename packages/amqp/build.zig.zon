@@ -1,6 +1,6 @@
 .{
     .name = .kw_amqp,
-    .version = "0.1.2",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x1d0d539c4fe4ddc3,
     .dependencies = .{
