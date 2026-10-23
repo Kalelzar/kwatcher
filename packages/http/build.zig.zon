@@ -1,6 +1,6 @@
 .{
     .name = .kw_http,
-    .version = "0.1.2",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0xe8570ac62c74f73,
     .dependencies = .{
