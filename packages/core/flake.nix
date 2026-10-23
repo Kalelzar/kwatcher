@@ -15,6 +15,6 @@
     dirName = "core";
     deps = [ inputs.kw-zettel ];
     vendorGrafts."vendor/zettel" = inputs.kw-zettel;
-    depsHash = "sha256-hRDDt6wTtYb/EzC1JWFXxwlv794Zyt9OnL1c/SJEPiI=";
+    depsHash = "sha256-J2Ks6b6kraxKtzK56kGvv5Z0778dod5FUPyasGxHNIw=";
   };
 }
