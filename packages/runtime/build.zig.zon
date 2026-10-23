@@ -1,6 +1,6 @@
 .{
     .name = .kwatcher,
-    .version = "0.1.2",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0xc7405a56c64f8555,
     .dependencies = .{
