@@ -27,6 +27,7 @@
 //! emits `DriverInfo`/`drivers` and the `Http*` projection.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 
 /// Called once for the cron kind by the docgen framework, with every driver in the
@@ -117,7 +118,7 @@ fn emitJob(w: *std.Io.Writer, comptime R: type, doc_index: *const docindex.DocIn
 /// the first line break), trimmed. Used as the short `summary`.
 fn firstSentence(text: []const u8) []const u8 {
     var end = text.len;
-    if (std.mem.indexOfScalar(u8, text, '\n')) |nl| end = nl;
+    if (std.mem.findScalar(u8, text, '\n')) |nl| end = nl;
     var i: usize = 0;
     while (i < end) : (i += 1) {
         if (text[i] == '.') {
@@ -128,7 +129,7 @@ fn firstSentence(text: []const u8) []const u8 {
             }
         }
     }
-    return std.mem.trimRight(u8, text[0..end], " \t");
+    return std.mem.trimEnd(u8, text[0..end], " \t");
 }
 
 /// Write `s` as a Zig string literal (with surrounding quotes), escaping the bytes
@@ -140,7 +141,7 @@ fn emitStr(w: *std.Io.Writer, s: []const u8) !void {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test "firstSentence stops at the first period" {

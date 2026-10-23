@@ -164,8 +164,8 @@ fn snapshot(job: anytype, now: i64, allocator: std.mem.Allocator) !JobVM {
         .summary = job.summary,
         .description = job.description,
         .next_fire_at = try formatUtc(allocator, next),
-        .next_fire_in = try std.fmt.allocPrint(allocator, "{d}s", .{in_s}),
-        .poll_delay = try std.fmt.allocPrint(allocator, "{d}", .{in_s + poll_buffer_s}),
+        .next_fire_in = try allocator.print("{d}s", .{in_s}),
+        .poll_delay = try allocator.print("{d}", .{in_s + poll_buffer_s}),
     };
 }
 
@@ -175,7 +175,7 @@ fn formatUtc(allocator: std.mem.Allocator, ts: i64) ![]const u8 {
     const year_day = day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     const day_seconds = es.getDaySeconds();
-    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{
+    return allocator.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{
         year_day.year,
         month_day.month.numeric(),
         month_day.day_index + 1,
@@ -195,17 +195,17 @@ fn dynamicSnapshot(ji: cron.JobInfo, now: i64, allocator: std.mem.Allocator) !Jo
         .name = ji.id,
         .kind = "dynamic",
         .expression = switch (ji.source) {
-            .delay => |d| try std.fmt.allocPrint(allocator, "+{d}s", .{d}),
+            .delay => |d| try allocator.print("+{d}s", .{d}),
             .schedule => "(dynamic schedule)",
         },
         .summary = ji.on_invoke_action,
         .description = "",
         .next_fire_at = try formatUtc(allocator, ji.scheduled_for),
-        .next_fire_in = try std.fmt.allocPrint(allocator, "{d}s", .{in_s}),
+        .next_fire_in = try allocator.print("{d}s", .{in_s}),
         // The timers pane refreshes whole-pane and ignores this, but the
         // per-job fragment route can also serve dynamic jobs — give it a real
         // delay so a standalone fragment never re-polls in a tight loop.
-        .poll_delay = try std.fmt.allocPrint(allocator, "{d}", .{in_s + poll_buffer_s}),
+        .poll_delay = try allocator.print("{d}", .{in_s + poll_buffer_s}),
     };
 }
 
@@ -215,7 +215,7 @@ fn dynamicSnapshot(ji: cron.JobInfo, now: i64, allocator: std.mem.Allocator) !Jo
 /// can't see it).
 fn instanceId(depctx: *core.deps.DepCtx, allocator: core.mem.ScopedAllocator) ![]const u8 {
     const properties = try depctx.require(core.event.Properties);
-    return std.fmt.allocPrint(allocator.value, "{f}", .{properties.correlation_id});
+    return allocator.value.print("{f}", .{properties.correlation_id});
 }
 
 fn notFound(comptime Docs: type, instance: []const u8) http.data.ApiResult(CronNext(Docs), http.data.ProblemDetails, &.{ 200, 404 }) {
@@ -253,7 +253,7 @@ fn Routes(comptime Docs: type) type {
             // Next-fire is time-sensitive: never let the browser reuse a stale fragment.
             body.response.header("Cache-Control", "no-cache");
 
-            const now = std.time.timestamp();
+            const now = std.Io.Clock.real.now(try depctx.require(std.Io)).toSeconds();
             const doc = findCronDocument(Docs, body.captures.key) orelse return .{
                 .value = .{ .ok = .{ .key = body.captures.key, .jobs = &.{}, .cancelled = &.{} } },
             };
@@ -358,7 +358,7 @@ fn Routes(comptime Docs: type) type {
         ) !http.data.Html(CronTimers(Docs), &.{200}) {
             body.response.header("Cache-Control", "no-cache");
             const a = allocator.value;
-            const now = std.time.timestamp();
+            const now = std.Io.Clock.real.now(try depctx.require(std.Io)).toSeconds();
 
             const shim = depctx.require(cron.SchedulerShim) catch {
                 return .{ .value = .{ .ok = .{
@@ -399,7 +399,7 @@ fn Routes(comptime Docs: type) type {
             return .{ .value = .{ .ok = .{
                 .key = body.captures.key,
                 .timers = rows,
-                .refresh_delay = try std.fmt.allocPrint(a, "{d}", .{delay}),
+                .refresh_delay = try a.print("{d}", .{delay}),
                 .status = if (rows.len == 0) "No dynamic timers pending." else "",
             } } };
         }
@@ -415,7 +415,7 @@ fn Routes(comptime Docs: type) type {
         ) !http.data.Html(CronNext(Docs), &.{ 200, 404 }) {
             body.response.header("Cache-Control", "no-cache");
 
-            const now = std.time.timestamp();
+            const now = std.Io.Clock.real.now(try depctx.require(std.Io)).toSeconds();
             if (findCronDocument(Docs, body.captures.key)) |doc| {
                 for (doc.jobs) |job| {
                     if (std.mem.eql(u8, job.name, body.captures.name)) {
