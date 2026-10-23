@@ -26,6 +26,6 @@
     deps = [ inputs.kw-core inputs.kw-cache ];
     vendorGrafts."vendor/zamqp" = inputs.zamqp;
     vendorGrafts."vendor/zamqp/vendor/rabbitmq-c" = inputs.rabbitmq-c;
-    depsHash = "sha256-EGh7ULjKJsWvSRTwP343/36kMoxZy5uaa91UqUngjuQ=";
+    depsHash = "sha256-J2Ks6b6kraxKtzK56kGvv5Z0778dod5FUPyasGxHNIw=";
   };
 }
