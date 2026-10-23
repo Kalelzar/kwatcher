@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
 const Response = @import("../http.zig").Response;
 const Request = @import("../http.zig").Request;
 const Result = @import("./response.zig");
@@ -23,6 +24,7 @@ fn makeResult(
     comptime title: []const u8,
     comptime status: u10,
     res: *Response,
+    io: std.Io,
 ) void {
     const stat = comptime Result.toStatus(status);
     const R = Result.Json(void, .{status});
@@ -35,13 +37,13 @@ fn makeResult(
     });
     const r = R{ .value = i };
     res.status = 404;
-    r.write(res.writer(), res) catch {
+    r.write(io, res.writer(), res) catch {
         res.written = true;
     };
 }
 
 pub const DefaultErrorHandler = struct {
-    pub fn preQueue(e: anyerror, req: *Request, res: *Response) void {
+    pub fn preQueue(io: std.Io, e: anyerror, req: *Request, res: *Response) void {
         _ = req;
         if (res.written) return;
         switch (e) {
@@ -50,24 +52,33 @@ pub const DefaultErrorHandler = struct {
                 "Not Found",
                 404,
                 res,
+                io,
             ),
             error.MethodNotAllowed => |fe| makeResult(
                 fe,
                 "Method not allowed",
                 405,
                 res,
+                io,
             ),
             error.QueueFull => |fe| makeResult(
                 fe,
                 "Service is unavailable",
                 503,
                 res,
+                io,
             ),
-            else => makeResult(e, "Unexpected Error", 500, res),
+            else => makeResult(
+                e,
+                "Unexpected Error",
+                500,
+                res,
+                io,
+            ),
         }
     }
 
-    pub fn postQueue(e: anyerror, req: *Request, res: *Response) ?anyerror {
+    pub fn postQueue(io: std.Io, e: anyerror, req: *Request, res: *Response) ?anyerror {
         _ = req;
         if (res.written) return e;
         switch (e) {
@@ -76,18 +87,21 @@ pub const DefaultErrorHandler = struct {
                 "Not Found",
                 404,
                 res,
+                io,
             ),
             error.Unauthorized => |fe| makeResult(
                 fe,
                 "Unauthorized",
                 401,
                 res,
+                io,
             ),
             error.Forbidden => |fe| makeResult(
                 fe,
                 "Forbidden",
                 403,
                 res,
+                io,
             ),
             else => |fe| {
                 makeResult(
@@ -95,6 +109,7 @@ pub const DefaultErrorHandler = struct {
                     "Unexpected Error",
                     500,
                     res,
+                    io,
                 );
                 return fe;
             },

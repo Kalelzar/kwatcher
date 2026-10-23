@@ -96,35 +96,29 @@ fn terminalSegments(
 }
 
 fn Enumize(comptime strs: []const RouteGroup) type {
-    var enum_fields: [strs.len + 1]std.builtin.Type.EnumField = undefined;
-    enum_fields[0] = .{
-        .name = "$__none_%_reserved__",
-        .value = 0,
-    };
+    var names: [strs.len + 1][:0]const u8 = undefined;
+    var values: [strs.len + 1]u8 = undefined;
+    names[0] = "$__none_%_reserved__";
+    values[0] = 0;
     for (strs, 1..) |str, i| {
-        const name: [:0]const u8 = @ptrCast(str.prefix ++ .{0});
-        enum_fields[i] = .{
-            .name = name,
-            .value = i,
-        };
+        names[i] = @ptrCast(str.prefix ++ .{0});
+        values[i] = i;
     }
 
-    return @Type(
-        .{
-            .@"enum" = .{
-                .decls = &.{},
-                .fields = &enum_fields,
-                .is_exhaustive = true,
-                .tag_type = u8,
-            },
-        },
+    const field_names = names;
+    const field_values = values;
+    return @Enum(
+        u8,
+        .exhaustive,
+        &field_names,
+        &field_values,
     );
 }
 
 fn Map(comptime strs: []const RouteGroup) std.StaticStringMap(Enumize(strs)) {
     var res: [strs.len]struct { []const u8, Enumize(strs) } = undefined;
     for (strs, 0..) |str, i| {
-        res[i] = .{ str.prefix, @enumFromInt(i + 1) };
+        res[i] = .{ str.prefix, @fromBackingInt(@intCast(i + 1)) };
     }
 
     return .initComptime(res);
@@ -138,7 +132,7 @@ pub fn route(
     incoming: []const u8,
     runtime_offs: usize,
 ) ?struct { key: []const u8, captures: []const []const u8 } {
-    const terminal, const nonterminal = terminalSegments(routes, offs);
+    const terminal, const nonterminal = comptime terminalSegments(routes, offs);
     if (comptime terminal.len > 1) {
         comptime var affected: []const u8 = "";
         inline for (terminal) |T| {
@@ -166,7 +160,7 @@ pub fn route(
     }
 
     const groups = comptime groupBySegments(nonterminal, offs);
-    const boundary_offs = std.mem.indexOf(u8, incoming[runtime_offs..], "/") orelse incoming.len - runtime_offs;
+    const boundary_offs = std.mem.find(u8, incoming[runtime_offs..], "/") orelse incoming.len - runtime_offs;
     const raw = incoming[runtime_offs .. runtime_offs + boundary_offs];
 
     const state: RouteState = .static;
@@ -195,7 +189,7 @@ pub fn route(
             switch (match.?) {
                 inline else => |m| {
                     // std.log.debug("Segment {d} matched against {t}", .{ offs, m });
-                    const g = @intFromEnum(m) -| 1;
+                    const g = @backingInt(m) -| 1;
                     return route(
                         groups.static[g].routes,
                         offs + 1,

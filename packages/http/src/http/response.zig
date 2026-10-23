@@ -58,9 +58,10 @@ pub fn Json(
         pub const ContentType = "application/json";
         value: ApiResult(Result, ProblemDetails, expected_statuses),
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
+        pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
+            _ = io;
             res.content_type = .JSON;
-            res.status = @intFromEnum(std.meta.activeTag(self.value));
+            res.status = @backingInt(std.meta.activeTag(self.value));
             // NOTE: We might want to set content_type to application/problem+json for 400+ codes
             switch (self.value) {
                 inline else => |payload| {
@@ -97,11 +98,11 @@ pub fn toStatus(status: anytype) std.http.Status {
             const int = std.fmt.parseInt(u10, status, 10) catch {
                 @compileError("Expected status to be either the canonical name or a status code.");
             };
-            const numerically: std.http.Status = @enumFromInt(int);
+            const numerically: std.http.Status = @fromBackingInt(@intCast(int));
             break :blk numerically;
         },
-        usize, u64, u32, u16, isize, i64, i32, i16, u10, comptime_int => @enumFromInt(status),
-        @Type(.enum_literal) => @field(std.http.Status, @tagName(status)),
+        usize, u64, u32, u16, isize, i64, i32, i16, u10, comptime_int => @fromBackingInt(@intCast(status)),
+        @EnumLiteral() => @field(std.http.Status, @tagName(status)),
         else => {
             const ti = @typeInfo(S);
             typedef: switch (ti) {
@@ -114,7 +115,7 @@ pub fn toStatus(status: anytype) std.http.Status {
                     const ti2 = @typeInfo(p.child);
 
                     switch (ti2) {
-                        .array => |_| {
+                        .array => {
                             continue :typedef ti2;
                         },
                         else => @compileError("Unsupported pointer status type: " ++ @typeName(S)),
@@ -130,23 +131,17 @@ pub fn toStatus(status: anytype) std.http.Status {
 pub fn Enumize(comptime statuses: anytype) type {
     @setEvalBranchQuota(20000);
     comptime {
-        var fields: [statuses.len]std.builtin.Type.EnumField = undefined;
+        var names: [statuses.len][:0]const u8 = undefined;
+        var values: [statuses.len]u10 = undefined;
         for (statuses, 0..) |status, i| {
             const stringly = toStatus(status);
-            fields[i] = .{
-                .name = @tagName(stringly),
-                .value = @intFromEnum(stringly),
-            };
+            names[i] = @tagName(stringly);
+            values[i] = @backingInt(stringly);
         }
 
-        return @Type(.{
-            .@"enum" = .{
-                .decls = &.{},
-                .fields = &fields,
-                .tag_type = u10,
-                .is_exhaustive = true,
-            },
-        });
+        const field_names = names;
+        const field_values = values;
+        return @Enum(u10, .exhaustive, &field_names, &field_values);
     }
 }
 
@@ -157,12 +152,13 @@ pub fn Unionize(
     comptime Error: type,
 ) type {
     @setEvalBranchQuota(5000);
-    var fields: [statuses.len]std.builtin.Type.UnionField = undefined;
+    var names: [statuses.len][:0]const u8 = undefined;
+    var types: [statuses.len]type = undefined;
     for (statuses, 0..) |status, i| {
         const stringly = toStatus(status);
 
         // God only knows if this is correct
-        const T = switch (@intFromEnum(stringly)) {
+        const T = switch (@backingInt(stringly)) {
             100...203, 205...299 => Result,
             204 => void,
             300...399 => void,
@@ -170,21 +166,14 @@ pub fn Unionize(
             else => void,
         };
 
-        fields[i] = .{
-            .name = @tagName(stringly),
-            .type = T,
-            .alignment = @alignOf(T),
-        };
+        names[i] = @tagName(stringly);
+        types[i] = T;
     }
 
-    return @Type(.{
-        .@"union" = .{
-            .decls = &.{},
-            .fields = &fields,
-            .tag_type = Tag,
-            .layout = .auto,
-        },
-    });
+    const field_names = names;
+    const field_types = types;
+    const attrs: [field_names.len]std.lang.Type.Union.FieldAttributes = @splat(.{});
+    return @Union(.auto, Tag, &field_names, &field_types, &attrs);
 }
 
 pub fn Request(comptime Body: ?type) type {
@@ -207,7 +196,8 @@ pub fn File(
         pub const ContentType = _ContentType;
         value: std.fs.File,
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
+        pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
+            _ = io;
             _ = writer;
             defer self.value.close();
             res.header("Content-Type", ContentType);
@@ -281,7 +271,8 @@ pub fn InternalFile(
         value: []const u8,
         tag: ?[]const u8 = null,
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
+        pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
+            _ = io;
             if (self.tag) |t| res.header("ETag", t);
             res.content_type = null;
             res.header("Content-Type", ContentType);
@@ -297,7 +288,7 @@ pub fn Gzip(
         pub const ContentType = Inner.ContentType;
         value: @FieldType(Inner, "value"),
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
+        pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
             var buf: [1024]u8 = undefined;
             var compressor = std.compress.flate.Compress.init(writer, &buf, .{
                 .container = .gzip,
@@ -308,7 +299,7 @@ pub fn Gzip(
                 .value = self.value,
             };
 
-            try inner.write(wi, res);
+            try inner.write(io, wi, res);
             try compressor.endUnflushed();
 
             if (!res.written) {
@@ -323,28 +314,22 @@ pub fn Gzip(
 /// type with a `pub const ContentType: []const u8` and a `write(self, writer, res)` (e.g. `Json`,
 /// or the template formatter in `kw-http-template`).
 pub fn ContentTypes(comptime Formatters: []const type) type {
-    const result: []const std.builtin.Type.EnumField = comptime blk: {
-        var result: [Formatters.len]std.builtin.Type.EnumField = undefined;
+    const Tag = core.meta.UIntShrink(Formatters.len);
+    const names, const values = comptime blk: {
+        var names: [Formatters.len][:0]const u8 = undefined;
+        var values: [Formatters.len]Tag = undefined;
         for (Formatters, 0..) |F, i| {
             // TODO: Formally verify no duplicate content type?
             // This will error out anyway but might as well give a sane error maybe?
-            result[i] = .{
-                .name = F.ContentType,
-                .value = i,
-            };
+            names[i] = F.ContentType;
+            values[i] = i;
         }
-
-        break :blk &result;
+        const out_names = names;
+        const out_values = values;
+        break :blk .{ out_names, out_values };
     };
 
-    return @Type(.{
-        .@"enum" = .{
-            .decls = &.{},
-            .fields = result,
-            .is_exhaustive = true,
-            .tag_type = core.meta.UIntShrink(Formatters.len),
-        },
-    });
+    return @Enum(Tag, .exhaustive, &names, &values);
 }
 
 /// A response value that can be rendered as one of several content types. `to` selects which
@@ -359,15 +344,15 @@ pub fn Many(comptime T: type, comptime Formatters: []const type) type {
 
         pub const AllowedTypes = CTs;
 
-        pub fn write(self: *const @This(), writer: *std.Io.Writer, res: *http.Response) !void {
+        pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
             switch (self.to) {
                 inline else => |t| {
-                    const i = comptime @intFromEnum(t);
+                    const i = comptime @backingInt(t);
                     const F = Formatters[i];
                     const f: F = .{
                         .value = self.value,
                     };
-                    try f.write(writer, res);
+                    try f.write(io, writer, res);
                 },
             }
 
@@ -429,58 +414,23 @@ pub fn FullRequest(comptime Body: ?type, comptime Query: ?type) type {
 /// The general request context: `request`, `response`, plus `body`, `query`
 /// and `captures` fields for whichever of the three types are given.
 pub fn RequestWith(comptime Body: ?type, comptime Query: ?type, comptime Captures: ?type) type {
-    const S = std.builtin.Type.StructField;
-    comptime var fields: []const S = &.{};
-    fields = fields ++ .{S{
-        .name = "request",
-        .type = *http.Request,
-        .is_comptime = false,
-        .alignment = @alignOf(*http.Request),
-        .default_value_ptr = null,
-    }};
-    fields = fields ++ .{S{
-        .name = "response",
-        .type = *http.Response,
-        .is_comptime = false,
-        .alignment = @alignOf(*http.Response),
-        .default_value_ptr = null,
-    }};
+    comptime var names: []const [:0]const u8 = &.{ "request", "response" };
+    comptime var types: []const type = &.{ *http.Request, *http.Response };
     if (Body) |B| {
-        fields = fields ++ .{S{
-            .name = "body",
-            .type = B,
-            .is_comptime = false,
-            .alignment = @alignOf(B),
-            .default_value_ptr = null,
-        }};
+        names = names ++ .{"body"};
+        types = types ++ .{B};
     }
     if (Query) |Q| {
-        fields = fields ++ .{S{
-            .name = "query",
-            .type = Q,
-            .is_comptime = false,
-            .alignment = @alignOf(Q),
-            .default_value_ptr = null,
-        }};
+        names = names ++ .{"query"};
+        types = types ++ .{Q};
     }
     if (Captures) |C| {
-        fields = fields ++ .{S{
-            .name = "captures",
-            .type = C,
-            .is_comptime = false,
-            .alignment = @alignOf(C),
-            .default_value_ptr = null,
-        }};
+        names = names ++ .{"captures"};
+        types = types ++ .{C};
     }
 
-    return @Type(
-        .{
-            .@"struct" = .{
-                .decls = &.{},
-                .fields = fields,
-                .is_tuple = false,
-                .layout = .auto,
-            },
-        },
-    );
+    const field_names = names;
+    const field_types = types;
+    const attrs: [field_names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{});
+    return @Struct(.auto, null, field_names, field_types, &attrs);
 }

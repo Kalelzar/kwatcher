@@ -24,6 +24,7 @@
 //! Runtime auth discovery (scheme registries, login clients) is an
 //! introspection-UI concern and lives in kw-introspect, not here.
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 /// What flavor of scheme a requirement describes. Maps onto OpenAPI
 /// `securitySchemes` types; only bearer exists today.
@@ -40,5 +41,5 @@ pub const SecurityRequirement = struct {
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
