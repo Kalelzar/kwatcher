@@ -1,6 +1,6 @@
 .{
     .name = .kw_asyncapi,
-    .version = "0.1.2",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x11351690a3756c49,
     .dependencies = .{
