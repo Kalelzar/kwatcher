@@ -18,6 +18,6 @@
     name = "kw-http-client";
     dirName = "http-client";
     deps = [ inputs.kw-core inputs.kw-cache inputs.kw-http-core ];
-    depsHash = "sha256-hRDDt6wTtYb/EzC1JWFXxwlv794Zyt9OnL1c/SJEPiI=";
+    depsHash = "sha256-J2Ks6b6kraxKtzK56kGvv5Z0778dod5FUPyasGxHNIw=";
   };
 }
