@@ -23,6 +23,7 @@
 //! kernel. Nothing here is tied to a single broker protocol — that lives in
 //! `bindings`.
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 pub const model = @import("model.zig");
 pub const bindings = @import("bindings.zig");
@@ -45,7 +46,7 @@ pub const parseVersion = version.parse;
 pub const serialize = asyncapi.serialize;
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test {

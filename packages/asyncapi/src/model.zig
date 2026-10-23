@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const version = @import("version.zig");
 const bindings = @import("bindings.zig");
 const docschema = @import("kw-docschema");
@@ -81,7 +82,7 @@ pub const Message = struct {
 
 pub const Components = struct {
     /// Message name -> message, referenced as `#/components/messages/<name>`.
-    messages: std.StringArrayHashMapUnmanaged(Message) = .empty,
+    messages: std.array_hash_map.String(Message) = .empty,
     /// Payload schemas, referenced as `#/components/schemas/<name>`. This is the
     /// same registry `kw-docschema`'s reflection writes into, so a backend points
     /// its `reflect.Ctx.components` straight at `&doc.components.schemas`.
@@ -89,5 +90,5 @@ pub const Components = struct {
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
