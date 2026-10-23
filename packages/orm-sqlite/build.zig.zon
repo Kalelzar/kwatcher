@@ -1,12 +1,12 @@
 .{
     .name = .kw_orm_sqlite,
     .version = "0.1.0",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0x3469dd5d5d738483,
     .dependencies = .{
         .zqlite = .{
-            .url = "git+https://github.com/karlseguin/zqlite.zig.git#74e661633ffe04fadc214ad07857633fa339f79c",
-            .hash = "zqlite-0.0.0-RWLaY81-lQAbR_uUQJeKmTzYi16C9Zvl-BjrBOavQfeK",
+            .url = "git+https://github.com/karlseguin/zqlite.zig.git#865223b734a5113f731ab1eb1d7d81c8ac252913",
+            .hash = "zqlite-0.0.1-RWLaY4Y8nADz2l5aBE-JVyDyM3sZzHjq0agNykuVZKqQ",
         },
         .sqlite3 = .{
             .path = "vendor/sqlite3",

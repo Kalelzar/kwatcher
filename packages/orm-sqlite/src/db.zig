@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const zqlite = @import("zsqlite");
 
 /// A connection to a sqlite database. Thin owner over `zqlite.Conn` that pins
@@ -141,7 +142,7 @@ pub fn execDml(db: *Db, sql_text: []const u8, args: anytype) !void {
 /// Frees the allocator-owned text fields of a materialized row (error-path
 /// cleanup for execDmlReturning).
 fn freeRowText(comptime RowT: type, row: RowT, allocator: std.mem.Allocator) void {
-    inline for (std.meta.fields(RowT)) |f| {
+    inline for (metac.fields(RowT)) |f| {
         switch (f.type) {
             []const u8, []u8 => allocator.free(@field(row, f.name)),
             else => switch (@typeInfo(f.type)) {
@@ -181,7 +182,7 @@ pub fn execDmlReturning(
     errdefer if (result) |r| freeRowText(RowT, r, allocator);
     if (try stmt.step()) {
         var row: RowT = undefined;
-        inline for (std.meta.fields(RowT), 0..) |f, i| {
+        inline for (metac.fields(RowT), 0..) |f, i| {
             @field(row, f.name) = try readColumn(f.type, stmt, i, allocator);
         }
         result = row;
@@ -214,7 +215,7 @@ pub fn execNext(
     const stmt = stmt_slot.*.?;
     if (try stmt.step()) {
         var row: RowT = undefined;
-        inline for (std.meta.fields(RowT), 0..) |f, i| {
+        inline for (metac.fields(RowT), 0..) |f, i| {
             @field(row, f.name) = try readColumn(f.type, stmt, i, allocator);
         }
         return row;

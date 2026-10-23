@@ -22,6 +22,7 @@
 //! chain (query.zig) and run against a connection (db.zig) that wraps zqlite.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 pub const model = @import("model.zig");
 pub const ir = @import("ir.zig");
@@ -679,7 +680,7 @@ test "composite unique: adding a group forces a rebuild" {
         comptime renderMigration(ops, .up),
     );
     // The down direction recreates the unconstrained shape.
-    try std.testing.expect(std.mem.indexOf(u8, comptime renderMigration(ops, .down), "UNIQUE(") == null);
+    try std.testing.expect(std.mem.find(u8, comptime renderMigration(ops, .down), "UNIQUE(") == null);
 }
 
 test "composite unique: unrelated column changes stay cheap; group members do not" {
@@ -722,11 +723,13 @@ test "composite unique: ZON snapshot round-trips" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
     try std.zon.stringify.serialize(schema, .{}, &out.writer);
-    const text = try std.testing.allocator.dupeZ(u8, out.writer.buffered());
+    const text = try std.testing.allocator.dupeSentinel(u8, out.writer.buffered(), 0);
     defer std.testing.allocator.free(text);
 
-    const parsed = try std.zon.parse.fromSlice(Schema, std.testing.allocator, text, null, .{});
-    defer std.zon.parse.free(std.testing.allocator, parsed);
+    var zon_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer zon_arena.deinit();
+    var zon_diag: std.zon.parse.Diagnostics = undefined;
+    const parsed = try std.zon.parse.fromSlice(Schema, .{ .gpa = std.testing.allocator, .arena = zon_arena.allocator(), .source = text, .diagnostics = &zon_diag });
 
     try std.testing.expectEqual(schema.tables.len, parsed.tables.len);
     const pt = parsed.tables[1];
@@ -852,10 +855,10 @@ const cand_b = runner.Candidate{
 test "runner: applies committed migrations once, in order" {
     var conn = try Db.open(":memory:");
     defer conn.close();
-    try runner.apply(&conn, &.{ mig_one, mig_two }, null, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{ mig_one, mig_two }, null, std.testing.allocator);
     try conn.exec("INSERT INTO box (label, size) VALUES ('a', 3)");
     // Idempotent re-run.
-    try runner.apply(&conn, &.{ mig_one, mig_two }, null, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{ mig_one, mig_two }, null, std.testing.allocator);
     try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM box"));
     try std.testing.expectEqual(@as(i64, 2), try conn.scalarInt("SELECT COUNT(*) FROM _db_migrations"));
 }
@@ -863,9 +866,9 @@ test "runner: applies committed migrations once, in order" {
 test "runner: committed migrations are immutable (CRC check)" {
     var conn = try Db.open(":memory:");
     defer conn.close();
-    try runner.apply(&conn, &.{mig_one}, null, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{mig_one}, null, std.testing.allocator);
     const tampered = runner.Committed{ .version = mig_one.version, .up = "CREATE TABLE box(id INTEGER PRIMARY KEY NOT NULL)" };
-    try std.testing.expectError(error.CrcMismatch, runner.apply(&conn, &.{tampered}, null, std.testing.allocator));
+    try std.testing.expectError(error.CrcMismatch, runner.apply(std.testing.io, &conn, &.{tampered}, null, std.testing.allocator));
 }
 
 test "runner: candidate lifecycle — bring up, keep, supersede, tear down" {
@@ -873,20 +876,20 @@ test "runner: candidate lifecycle — bring up, keep, supersede, tear down" {
     defer conn.close();
 
     // Bring up candidate A.
-    try runner.apply(&conn, &.{mig_one}, cand_a, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{mig_one}, cand_a, std.testing.allocator);
     try conn.exec("INSERT INTO box (label, colour) VALUES ('a', 'red')");
 
     // Same candidate again: nothing happens, data survives.
-    try runner.apply(&conn, &.{mig_one}, cand_a, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{mig_one}, cand_a, std.testing.allocator);
     try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM box WHERE colour = 'red'"));
 
     // Candidate changed: A is torn down (colour dropped), B applied.
-    try runner.apply(&conn, &.{mig_one}, cand_b, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{mig_one}, cand_b, std.testing.allocator);
     try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM box WHERE weight = 0"));
     try std.testing.expect(std.meta.isError(conn.scalarInt("SELECT colour FROM box")));
 
     // Candidate gone: B torn down, only the committed migration remains.
-    try runner.apply(&conn, &.{mig_one}, null, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{mig_one}, null, std.testing.allocator);
     try std.testing.expect(std.meta.isError(conn.scalarInt("SELECT weight FROM box")));
     try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM _db_migrations"));
 }
@@ -896,12 +899,12 @@ test "runner: committing a candidate promotes the row and keeps its data" {
     defer conn.close();
 
     // Dev loop: candidate applied, data written under it.
-    try runner.apply(&conn, &.{mig_one}, cand_a, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{mig_one}, cand_a, std.testing.allocator);
     try conn.exec("INSERT INTO box (label, colour) VALUES ('a', 'red')");
 
     // Commit: the same SQL is now migration 0002; no candidate anymore.
     const committed_a = runner.Committed{ .version = "0002.add_colour", .up = cand_a.up };
-    try runner.apply(&conn, &.{ mig_one, committed_a }, null, std.testing.allocator);
+    try runner.apply(std.testing.io, &conn, &.{ mig_one, committed_a }, null, std.testing.allocator);
 
     // Promoted, not torn down: the row and its data survived.
     try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM box WHERE colour = 'red'"));
@@ -922,5 +925,5 @@ test "getAllKinds returns both kinds for parent 1" {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const model = @import("model.zig");
 const ir = @import("ir.zig");
 const dbm = @import("db.zig");
@@ -84,15 +85,15 @@ fn resolveOut(comptime s: QState, comptime out: []const u8) Resolved {
     @compileError("Unknown output alias '" ++ out ++ "'. Aliases come from select().");
 }
 
-fn OutType(comptime s: QState, comptime col: @Type(.enum_literal)) type {
+fn OutType(comptime s: QState, comptime col: @EnumLiteral()) type {
     return resolveOut(s, @tagName(col)).T;
 }
 
-fn whereFrag(comptime s: QState, comptime col: @Type(.enum_literal), comptime op: Op) []const u8 {
+fn whereFrag(comptime s: QState, comptime col: @EnumLiteral(), comptime op: Op) []const u8 {
     return resolveOut(s, @tagName(col)).sql ++ " " ++ opSql(op) ++ " ?";
 }
 
-fn orderFrag(comptime s: QState, comptime col: @Type(.enum_literal), comptime dir: Dir) []const u8 {
+fn orderFrag(comptime s: QState, comptime col: @EnumLiteral(), comptime dir: Dir) []const u8 {
     return resolveOut(s, @tagName(col)).sql ++ switch (dir) {
         .asc => " ASC",
         .desc => " DESC",
@@ -114,26 +115,19 @@ fn buildSql(comptime s: QState, comptime where_frag: ?[]const u8, comptime order
 /// The result-row struct for a projection: field names are the output
 /// aliases, field types come from the underlying columns.
 pub fn RowType(comptime s: QState) type {
-    comptime var fields: [s.selects.len]std.builtin.Type.StructField = undefined;
+    comptime var names: [s.selects.len][:0]const u8 = undefined;
+    comptime var types: [s.selects.len]type = undefined;
     for (s.selects, 0..) |sel, i| {
-        const T = columnZigType(tableByAlias(s, sel.table), sel.column);
-        fields[i] = .{
-            .name = sel.out,
-            .type = T,
-            .default_value_ptr = null,
-            .is_comptime = false,
-            .alignment = @alignOf(T),
-        };
+        names[i] = sel.out;
+        types[i] = columnZigType(tableByAlias(s, sel.table), sel.column);
     }
-    return @Type(.{ .@"struct" = .{
-        .layout = .auto,
-        .fields = &fields,
-        .decls = &.{},
-        .is_tuple = false,
-    } });
+    const field_names = names;
+    const field_types = types;
+    const attrs: [s.selects.len]std.lang.Type.Struct.FieldAttributes = @splat(.{});
+    return @Struct(.auto, null, &field_names, &field_types, &attrs);
 }
 
-fn fromState(comptime alias: @Type(.enum_literal), comptime T: type) QState {
+fn fromState(comptime alias: @EnumLiteral(), comptime T: type) QState {
     model.assertTable(T);
     const a = @tagName(alias);
     return .{
@@ -153,7 +147,7 @@ fn appendJoin(comptime s: QState, comptime a: []const u8, comptime T: type, comp
     };
 }
 
-fn joinState(comptime s: QState, comptime alias: @Type(.enum_literal), comptime T: type) QState {
+fn joinState(comptime s: QState, comptime alias: @EnumLiteral(), comptime T: type) QState {
     model.assertTable(T);
     const a = @tagName(alias);
     // Infer the join condition from FK metadata, in either direction.
@@ -182,7 +176,7 @@ fn joinState(comptime s: QState, comptime alias: @Type(.enum_literal), comptime 
     return appendJoin(s, a, T, candidates[0]);
 }
 
-fn joinOnState(comptime s: QState, comptime alias: @Type(.enum_literal), comptime T: type, comptime fk_col: @Type(.enum_literal)) QState {
+fn joinOnState(comptime s: QState, comptime alias: @EnumLiteral(), comptime T: type, comptime fk_col: @EnumLiteral()) QState {
     model.assertTable(T);
     const a = @tagName(alias);
     const colname = @tagName(fk_col);
@@ -210,10 +204,10 @@ fn joinOnState(comptime s: QState, comptime alias: @Type(.enum_literal), comptim
 
 fn selectState(comptime s: QState, comptime proj: anytype) QState {
     comptime var sels: []const QSelect = &.{};
-    for (std.meta.fields(@TypeOf(proj))) |tf| {
+    for (metac.fields(@TypeOf(proj))) |tf| {
         const T = tableByAlias(s, tf.name);
         const inner = @field(proj, tf.name);
-        for (std.meta.fields(@TypeOf(inner))) |cf| {
+        for (metac.fields(@TypeOf(inner))) |cf| {
             if (!@hasField(@FieldType(T, "data"), cf.name)) {
                 @compileError("Table alias '" ++ tf.name ++ "' has no column '" ++ cf.name ++ "'");
             }
@@ -233,13 +227,13 @@ fn selectState(comptime s: QState, comptime proj: anytype) QState {
 fn FromQuery(comptime s: QState) type {
     return struct {
         const Self = @This();
-        pub fn join(self: Self, comptime alias: @Type(.enum_literal), comptime T: type) FromQuery(joinState(s, alias, T)) {
+        pub fn join(self: Self, comptime alias: @EnumLiteral(), comptime T: type) FromQuery(joinState(s, alias, T)) {
             _ = self;
             return .{};
         }
         /// Explicit FK-column pick for when join() would be ambiguous
         /// (several FKs between the two tables).
-        pub fn joinOn(self: Self, comptime alias: @Type(.enum_literal), comptime T: type, comptime fk_col: @Type(.enum_literal)) FromQuery(joinOnState(s, alias, T, fk_col)) {
+        pub fn joinOn(self: Self, comptime alias: @EnumLiteral(), comptime T: type, comptime fk_col: @EnumLiteral()) FromQuery(joinOnState(s, alias, T, fk_col)) {
             _ = self;
             return .{};
         }
@@ -255,11 +249,11 @@ fn SelectedQuery(comptime s: QState) type {
         const Self = @This();
         pub const Row = RowType(s);
         stmt: ?Stmt = null,
-        pub fn where(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: OutType(s, col)) WhereQuery(s, whereFrag(s, col, op), &.{OutType(s, col)}) {
+        pub fn where(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: OutType(s, col)) WhereQuery(s, whereFrag(s, col, op), &.{OutType(s, col)}) {
             _ = self;
             return .{ .args = .{value} };
         }
-        pub fn orderby(self: Self, comptime col: @Type(.enum_literal), comptime dir: Dir) OrderedQuery(s, null, orderFrag(s, col, dir), &.{}) {
+        pub fn orderby(self: Self, comptime col: @EnumLiteral(), comptime dir: Dir) OrderedQuery(s, null, orderFrag(s, col, dir), &.{}) {
             _ = self;
             return .{ .args = .{} };
         }
@@ -282,23 +276,23 @@ fn WhereQuery(comptime s: QState, comptime where_frag: []const u8, comptime Vs: 
     return struct {
         const Self = @This();
         pub const Row = RowType(s);
-        args: std.meta.Tuple(Vs),
+        args: @Tuple(Vs),
         stmt: ?Stmt = null,
         // Conditions chain flat, so SQL precedence applies (AND binds
         // tighter than OR); grouping/parens are a later feature.
-        pub fn andWhere(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: OutType(s, col)) WhereQuery(s, where_frag ++ " AND " ++ whereFrag(s, col, op), Vs ++ &[_]type{OutType(s, col)}) {
-            var args: std.meta.Tuple(Vs ++ &[_]type{OutType(s, col)}) = undefined;
+        pub fn andWhere(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: OutType(s, col)) WhereQuery(s, where_frag ++ " AND " ++ whereFrag(s, col, op), Vs ++ &[_]type{OutType(s, col)}) {
+            var args: @Tuple(Vs ++ &[_]type{OutType(s, col)}) = undefined;
             inline for (0..Vs.len) |i| args[i] = self.args[i];
             args[Vs.len] = value;
             return .{ .args = args };
         }
-        pub fn orWhere(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: OutType(s, col)) WhereQuery(s, where_frag ++ " OR " ++ whereFrag(s, col, op), Vs ++ &[_]type{OutType(s, col)}) {
-            var args: std.meta.Tuple(Vs ++ &[_]type{OutType(s, col)}) = undefined;
+        pub fn orWhere(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: OutType(s, col)) WhereQuery(s, where_frag ++ " OR " ++ whereFrag(s, col, op), Vs ++ &[_]type{OutType(s, col)}) {
+            var args: @Tuple(Vs ++ &[_]type{OutType(s, col)}) = undefined;
             inline for (0..Vs.len) |i| args[i] = self.args[i];
             args[Vs.len] = value;
             return .{ .args = args };
         }
-        pub fn orderby(self: Self, comptime col: @Type(.enum_literal), comptime dir: Dir) OrderedQuery(s, where_frag, orderFrag(s, col, dir), Vs) {
+        pub fn orderby(self: Self, comptime col: @EnumLiteral(), comptime dir: Dir) OrderedQuery(s, where_frag, orderFrag(s, col, dir), Vs) {
             return .{ .args = self.args };
         }
         pub fn sql(self: Self) []const u8 {
@@ -320,7 +314,7 @@ fn OrderedQuery(comptime s: QState, comptime where_frag: ?[]const u8, comptime o
     return struct {
         const Self = @This();
         pub const Row = RowType(s);
-        args: std.meta.Tuple(Vs),
+        args: @Tuple(Vs),
         stmt: ?Stmt = null,
         // Deliberately no where(): WHERE cannot follow ORDER BY.
         pub fn sql(self: Self) []const u8 {
@@ -349,7 +343,7 @@ fn OrderedQuery(comptime s: QState, comptime where_frag: ?[]const u8, comptime o
 //   Query.delete(T).where(...).exec(db)
 // DML where() takes raw column names (there is no projection to alias).
 
-fn ColType(comptime T: type, comptime col: @Type(.enum_literal)) type {
+fn ColType(comptime T: type, comptime col: @EnumLiteral()) type {
     const name = @tagName(col);
     if (!@hasField(@FieldType(T, "data"), name)) {
         @compileError("Table '" ++ @tagName(T.name) ++ "' has no column '" ++ name ++ "'");
@@ -357,7 +351,7 @@ fn ColType(comptime T: type, comptime col: @Type(.enum_literal)) type {
     return columnZigType(T, name);
 }
 
-fn dmlWhereFrag(comptime T: type, comptime col: @Type(.enum_literal), comptime op: Op) []const u8 {
+fn dmlWhereFrag(comptime T: type, comptime col: @EnumLiteral(), comptime op: Op) []const u8 {
     _ = ColType(T, col); // column-existence check
     return @tagName(col) ++ " " ++ opSql(op) ++ " ?";
 }
@@ -366,7 +360,7 @@ fn dmlWhereFrag(comptime T: type, comptime col: @Type(.enum_literal), comptime o
 /// validated against the table. Order = literal order = bind order.
 fn dmlCols(comptime T: type, comptime V: type) []const []const u8 {
     comptime var cols: []const []const u8 = &.{};
-    for (std.meta.fields(V)) |f| {
+    for (metac.fields(V)) |f| {
         if (!@hasField(@FieldType(T, "data"), f.name)) {
             @compileError("Table '" ++ @tagName(T.name) ++ "' has no column '" ++ f.name ++ "'");
         }
@@ -416,7 +410,7 @@ fn deleteSql(comptime T: type, comptime where_frag: ?[]const u8) []const u8 {
 /// constraint (PK or UNIQUE) — sqlite requires the target to match a unique
 /// index, so a plain column would only fail at runtime.
 // TODO(later): tuple targets for composite unique keys.
-fn conflictTarget(comptime T: type, comptime target: @Type(.enum_literal)) []const u8 {
+fn conflictTarget(comptime T: type, comptime target: @EnumLiteral()) []const u8 {
     const name = @tagName(target);
     _ = ColType(T, target); // existence + not-a-relation
     const t = comptime ir.TableIrOf(T);
@@ -434,13 +428,13 @@ fn conflictTarget(comptime T: type, comptime target: @Type(.enum_literal)) []con
 /// " ON CONFLICT(kid) DO UPDATE SET updated_at = excluded.updated_at"
 fn upsertFrag(comptime T: type, comptime cols: []const []const u8, comptime target: []const u8, comptime upd: anytype) []const u8 {
     const U = @TypeOf(upd);
-    if (@typeInfo(U) != .@"struct" or !@typeInfo(U).@"struct".is_tuple or std.meta.fields(U).len == 0) {
+    if (@typeInfo(U) != .@"struct" or !@typeInfo(U).@"struct".is_tuple or metac.fields(U).len == 0) {
         @compileError("doUpdate takes a non-empty tuple of column names, e.g. .{ .updated_at }");
     }
     comptime var res: []const u8 = " ON CONFLICT(" ++ target ++ ") DO UPDATE SET ";
     comptime var seen: []const []const u8 = &.{};
     inline for (upd, 0..) |col, i| {
-        if (@TypeOf(col) != @Type(.enum_literal)) {
+        if (@TypeOf(col) != @EnumLiteral()) {
             @compileError("doUpdate entries must be column enum literals.");
         }
         const name = @tagName(col);
@@ -471,17 +465,17 @@ fn upsertFrag(comptime T: type, comptime cols: []const []const u8, comptime targ
 /// non-empty tuple of them (row-struct result). Sentinel-terminated names
 /// feed RetRow's @Type fields directly.
 fn retColsOf(comptime T: type, comptime spec: anytype) []const [:0]const u8 {
-    if (@TypeOf(spec) == @Type(.enum_literal)) {
+    if (@TypeOf(spec) == @EnumLiteral()) {
         _ = ColType(T, spec);
         return &.{@tagName(spec)};
     }
     const S = @TypeOf(spec);
-    if (@typeInfo(S) != .@"struct" or !@typeInfo(S).@"struct".is_tuple or std.meta.fields(S).len == 0) {
+    if (@typeInfo(S) != .@"struct" or !@typeInfo(S).@"struct".is_tuple or metac.fields(S).len == 0) {
         @compileError("returning takes a column enum literal or a non-empty tuple of them: .id or .{ .id, .updated_at }");
     }
     comptime var cols: []const [:0]const u8 = &.{};
     inline for (spec) |col| {
-        if (@TypeOf(col) != @Type(.enum_literal)) {
+        if (@TypeOf(col) != @EnumLiteral()) {
             @compileError("returning entries must be column enum literals.");
         }
         _ = ColType(T, col);
@@ -497,23 +491,16 @@ fn retColsOf(comptime T: type, comptime spec: anytype) []const [:0]const u8 {
 /// names, field types come from the underlying columns (same construction
 /// as RowType).
 fn RetRow(comptime T: type, comptime rcols: []const [:0]const u8) type {
-    comptime var fields: [rcols.len]std.builtin.Type.StructField = undefined;
+    comptime var names: [rcols.len][:0]const u8 = undefined;
+    comptime var types: [rcols.len]type = undefined;
     for (rcols, 0..) |c, i| {
-        const CT = columnZigType(T, c);
-        fields[i] = .{
-            .name = c,
-            .type = CT,
-            .default_value_ptr = null,
-            .is_comptime = false,
-            .alignment = @alignOf(CT),
-        };
+        names[i] = c;
+        types[i] = columnZigType(T, c);
     }
-    return @Type(.{ .@"struct" = .{
-        .layout = .auto,
-        .fields = &fields,
-        .decls = &.{},
-        .is_tuple = false,
-    } });
+    const field_names = names;
+    const field_types = types;
+    const attrs: [rcols.len]std.lang.Type.Struct.FieldAttributes = @splat(.{});
+    return @Struct(.auto, null, &field_names, &field_types, &attrs);
 }
 
 fn returningSql(comptime rcols: []const [:0]const u8) []const u8 {
@@ -526,7 +513,7 @@ fn returningSql(comptime rcols: []const [:0]const u8) []const u8 {
 }
 
 fn ReturningFor(comptime T: type, comptime cols: []const []const u8, comptime base: []const u8, comptime spec: anytype) type {
-    return ReturningQuery(T, cols, base, retColsOf(T, spec), @TypeOf(spec) == @Type(.enum_literal));
+    return ReturningQuery(T, cols, base, retColsOf(T, spec), @TypeOf(spec) == @EnumLiteral());
 }
 
 fn ReturningQuery(comptime T: type, comptime cols: []const []const u8, comptime base: []const u8, comptime rcols: []const [:0]const u8, comptime scalar: bool) type {
@@ -534,7 +521,7 @@ fn ReturningQuery(comptime T: type, comptime cols: []const []const u8, comptime 
         const Self = @This();
         pub const Row = RetRow(T, rcols);
         pub const Out = if (scalar) columnZigType(T, rcols[0]) else Row;
-        args: std.meta.Tuple(colTypes(T, cols)),
+        args: @Tuple(colTypes(T, cols)),
         pub fn sql(self: Self) []const u8 {
             _ = self;
             return comptime base ++ returningSql(rcols);
@@ -552,7 +539,7 @@ fn ReturningQuery(comptime T: type, comptime cols: []const []const u8, comptime 
 
 fn UpsertDo(comptime T: type, comptime cols: []const []const u8, comptime target: []const u8) type {
     return struct {
-        args: std.meta.Tuple(colTypes(T, cols)),
+        args: @Tuple(colTypes(T, cols)),
         /// SET col = excluded.col for each listed column: the attempted
         /// insert's values win on conflict; unlisted columns keep the
         /// existing row's values.
@@ -565,7 +552,7 @@ fn UpsertDo(comptime T: type, comptime cols: []const []const u8, comptime target
 fn UpsertQuery(comptime T: type, comptime cols: []const []const u8, comptime frag: []const u8) type {
     return struct {
         const Self = @This();
-        args: std.meta.Tuple(colTypes(T, cols)),
+        args: @Tuple(colTypes(T, cols)),
         pub fn sql(self: Self) []const u8 {
             _ = self;
             return comptime insertSql(T, cols, false) ++ frag;
@@ -582,7 +569,7 @@ fn UpsertQuery(comptime T: type, comptime cols: []const []const u8, comptime fra
 fn InsertQuery(comptime T: type, comptime cols: []const []const u8, comptime or_ignore: bool) type {
     return struct {
         const Self = @This();
-        args: std.meta.Tuple(colTypes(T, cols)),
+        args: @Tuple(colTypes(T, cols)),
         pub fn sql(self: Self) []const u8 {
             _ = self;
             return comptime insertSql(T, cols, or_ignore);
@@ -593,7 +580,7 @@ fn InsertQuery(comptime T: type, comptime cols: []const []const u8, comptime or_
         /// Upsert: insert, or update the chosen columns from excluded.* when
         /// a row with the same unique key exists. Mutually exclusive with
         /// orIgnore() — pick one conflict policy.
-        pub fn onConflict(self: Self, comptime target: @Type(.enum_literal)) UpsertDo(T, cols, conflictTarget(T, target)) {
+        pub fn onConflict(self: Self, comptime target: @EnumLiteral()) UpsertDo(T, cols, conflictTarget(T, target)) {
             comptime if (or_ignore) @compileError("onConflict() cannot follow orIgnore(): pick one conflict policy.");
             return .{ .args = self.args };
         }
@@ -617,8 +604,8 @@ fn InsertInto(comptime T: type, comptime or_ignore: bool) type {
         /// (e.g. an omitted INTEGER PRIMARY KEY gets the next rowid).
         pub fn values(self: Self, vals: anytype) InsertQuery(T, dmlCols(T, @TypeOf(vals)), or_ignore) {
             _ = self;
-            var args: std.meta.Tuple(colTypes(T, dmlCols(T, @TypeOf(vals)))) = undefined;
-            inline for (std.meta.fields(@TypeOf(vals)), 0..) |f, i| {
+            var args: @Tuple(colTypes(T, dmlCols(T, @TypeOf(vals)))) = undefined;
+            inline for (metac.fields(@TypeOf(vals)), 0..) |f, i| {
                 args[i] = @field(vals, f.name);
             }
             return .{ .args = args };
@@ -629,9 +616,9 @@ fn InsertInto(comptime T: type, comptime or_ignore: bool) type {
 fn UpdateSet(comptime T: type, comptime cols: []const []const u8) type {
     return struct {
         const Self = @This();
-        args: std.meta.Tuple(colTypes(T, cols)),
-        pub fn where(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: ColType(T, col)) UpdateWhere(T, cols, dmlWhereFrag(T, col, op), colTypes(T, cols) ++ &[_]type{ColType(T, col)}) {
-            var args: std.meta.Tuple(colTypes(T, cols) ++ &[_]type{ColType(T, col)}) = undefined;
+        args: @Tuple(colTypes(T, cols)),
+        pub fn where(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: ColType(T, col)) UpdateWhere(T, cols, dmlWhereFrag(T, col, op), colTypes(T, cols) ++ &[_]type{ColType(T, col)}) {
+            var args: @Tuple(colTypes(T, cols) ++ &[_]type{ColType(T, col)}) = undefined;
             inline for (0..cols.len) |i| args[i] = self.args[i];
             args[cols.len] = value;
             return .{ .args = args };
@@ -650,15 +637,15 @@ fn UpdateSet(comptime T: type, comptime cols: []const []const u8) type {
 fn UpdateWhere(comptime T: type, comptime cols: []const []const u8, comptime where_frag: []const u8, comptime Vs: []const type) type {
     return struct {
         const Self = @This();
-        args: std.meta.Tuple(Vs),
-        pub fn andWhere(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: ColType(T, col)) UpdateWhere(T, cols, where_frag ++ " AND " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
-            var args: std.meta.Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
+        args: @Tuple(Vs),
+        pub fn andWhere(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: ColType(T, col)) UpdateWhere(T, cols, where_frag ++ " AND " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
+            var args: @Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
             inline for (0..Vs.len) |i| args[i] = self.args[i];
             args[Vs.len] = value;
             return .{ .args = args };
         }
-        pub fn orWhere(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: ColType(T, col)) UpdateWhere(T, cols, where_frag ++ " OR " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
-            var args: std.meta.Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
+        pub fn orWhere(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: ColType(T, col)) UpdateWhere(T, cols, where_frag ++ " OR " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
+            var args: @Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
             inline for (0..Vs.len) |i| args[i] = self.args[i];
             args[Vs.len] = value;
             return .{ .args = args };
@@ -677,8 +664,8 @@ fn UpdateTable(comptime T: type) type {
     return struct {
         pub fn set(self: @This(), vals: anytype) UpdateSet(T, dmlCols(T, @TypeOf(vals))) {
             _ = self;
-            var args: std.meta.Tuple(colTypes(T, dmlCols(T, @TypeOf(vals)))) = undefined;
-            inline for (std.meta.fields(@TypeOf(vals)), 0..) |f, i| {
+            var args: @Tuple(colTypes(T, dmlCols(T, @TypeOf(vals)))) = undefined;
+            inline for (metac.fields(@TypeOf(vals)), 0..) |f, i| {
                 args[i] = @field(vals, f.name);
             }
             return .{ .args = args };
@@ -689,7 +676,7 @@ fn UpdateTable(comptime T: type) type {
 fn DeleteQuery(comptime T: type) type {
     return struct {
         const Self = @This();
-        pub fn where(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: ColType(T, col)) DeleteWhere(T, dmlWhereFrag(T, col, op), &.{ColType(T, col)}) {
+        pub fn where(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: ColType(T, col)) DeleteWhere(T, dmlWhereFrag(T, col, op), &.{ColType(T, col)}) {
             _ = self;
             return .{ .args = .{value} };
         }
@@ -707,15 +694,15 @@ fn DeleteQuery(comptime T: type) type {
 fn DeleteWhere(comptime T: type, comptime where_frag: []const u8, comptime Vs: []const type) type {
     return struct {
         const Self = @This();
-        args: std.meta.Tuple(Vs),
-        pub fn andWhere(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: ColType(T, col)) DeleteWhere(T, where_frag ++ " AND " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
-            var args: std.meta.Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
+        args: @Tuple(Vs),
+        pub fn andWhere(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: ColType(T, col)) DeleteWhere(T, where_frag ++ " AND " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
+            var args: @Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
             inline for (0..Vs.len) |i| args[i] = self.args[i];
             args[Vs.len] = value;
             return .{ .args = args };
         }
-        pub fn orWhere(self: Self, comptime col: @Type(.enum_literal), comptime op: Op, value: ColType(T, col)) DeleteWhere(T, where_frag ++ " OR " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
-            var args: std.meta.Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
+        pub fn orWhere(self: Self, comptime col: @EnumLiteral(), comptime op: Op, value: ColType(T, col)) DeleteWhere(T, where_frag ++ " OR " ++ dmlWhereFrag(T, col, op), Vs ++ &[_]type{ColType(T, col)}) {
+            var args: @Tuple(Vs ++ &[_]type{ColType(T, col)}) = undefined;
             inline for (0..Vs.len) |i| args[i] = self.args[i];
             args[Vs.len] = value;
             return .{ .args = args };
@@ -731,7 +718,7 @@ fn DeleteWhere(comptime T: type, comptime where_frag: []const u8, comptime Vs: [
 }
 
 pub const Query = struct {
-    pub fn from(comptime alias: @Type(.enum_literal), comptime T: type) FromQuery(fromState(alias, T)) {
+    pub fn from(comptime alias: @EnumLiteral(), comptime T: type) FromQuery(fromState(alias, T)) {
         return .{};
     }
     pub fn insertInto(comptime T: type) InsertInto(T, false) {
@@ -749,5 +736,5 @@ pub const Query = struct {
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
