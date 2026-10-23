@@ -428,11 +428,25 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                                 ev,
                                 maybe_next,
                                 inj_ctx,
-                            }) catch |e| {
-                                // Record the properties as stamped at
-                                // dispatch even when the handler fails.
-                                maybe_next.properties = props.*;
-                                break :fail e;
+                            }) catch |e| switch (e) {
+                                // The route cancelled itself (an optional
+                                // result came back null, so nothing was
+                                // published/answered) or its blocking wait
+                                // was canceled. That is a normal outcome,
+                                // not a failure: name it at debug and record
+                                // the event like any other.
+                                error.Canceled => {
+                                    log.debug("[{s}] route cancelled; nothing emitted", .{@tagName(maybe_next.event_type)});
+                                    maybe_next.properties = props.*;
+                                    try rec.append(maybe_next);
+                                    break :fail {};
+                                },
+                                else => {
+                                    // Record the properties as stamped at
+                                    // dispatch even when the handler fails.
+                                    maybe_next.properties = props.*;
+                                    break :fail e;
+                                },
                             };
 
                             // Record the properties as stamped at dispatch.
