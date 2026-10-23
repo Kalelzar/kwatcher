@@ -1,6 +1,6 @@
 .{
     .name = .kw_auth_oidc,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0xa51136616e9ff891,
     .dependencies = .{
