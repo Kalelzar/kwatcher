@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const build_config = @import("build_config");
 
 const docindex = @import("kw-docindex");
@@ -30,7 +31,8 @@ const extract = @import("extract.zig");
 /// build option). The result is written to `asyncapi-<name>-<driver_key>-<version>.json`.
 pub fn docgen(
     comptime Driver: type,
-    out_dir: std.fs.Dir,
+    io: std.Io,
+    out_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     doc_index: *const docindex.DocIndex,
     name: []const u8,
@@ -52,7 +54,7 @@ pub fn docgen(
 
     const doc = try extract.buildDocument(Driver, info, ver, doc_index, a);
 
-    const file_name = try std.fmt.allocPrint(a, "asyncapi-{s}-{s}-{s}.json", .{
+    const file_name = try a.print("asyncapi-{s}-{s}-{s}.json", .{
         info.title,
         @tagName(Driver.key),
         info.version,
@@ -60,10 +62,10 @@ pub fn docgen(
 
     std.log.info("docgen-amqp: writing AsyncAPI {s} to '{s}'.", .{ ver.toString(), file_name });
 
-    var file = try out_dir.createFile(file_name, .{});
-    defer file.close();
+    var file = try out_dir.createFile(io, file_name, .{});
+    defer file.close(io);
     var buf: [4096]u8 = undefined;
-    var writer = file.writer(&buf);
+    var writer = file.writer(io, &buf);
     const wi = &writer.interface;
     try asyncapi.serialize(doc, wi);
     try wi.writeByte('\n');
@@ -71,7 +73,7 @@ pub fn docgen(
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test {

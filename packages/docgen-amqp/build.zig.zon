@@ -1,7 +1,7 @@
 .{
     .name = .kw_docgen_amqp,
     .version = "0.1.2",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0x109078ca4cc58282,
     .dependencies = .{
         .kw_docindex = .{

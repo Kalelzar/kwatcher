@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 const asyncapi = @import("kw-asyncapi");
 const reflect = @import("kw-docschema").reflect;
@@ -38,8 +39,8 @@ pub fn buildDocument(
     var components: model.Components = .{};
     var ctx: reflect.Ctx = .{ .allocator = arena, .components = &components.schemas, .doc_index = doc_index };
 
-    var channels: std.StringArrayHashMapUnmanaged(ChannelBuild) = .empty;
-    var operations: std.ArrayListUnmanaged(Operation) = .empty;
+    var channels: std.array_hash_map.String(ChannelBuild) = .empty;
+    var operations: std.ArrayList(Operation) = .empty;
 
     inline for (Driver.Routes) |R| {
         try addRoute(R, &channels, &operations, &components, &ctx, arena);
@@ -63,7 +64,7 @@ const ChannelBuild = struct {
     id: []const u8,
     address: ?[]const u8,
     exchange: ?[]const u8,
-    messages: std.StringArrayHashMapUnmanaged(void) = .empty,
+    messages: std.array_hash_map.String(void) = .empty,
 
     fn finish(self: *ChannelBuild, arena: std.mem.Allocator) !model.Channel {
         const bindings: model.Bindings = if (self.exchange) |ex| .{ .amqp = .{
@@ -81,8 +82,8 @@ const ChannelBuild = struct {
 
 fn addRoute(
     comptime R: type,
-    channels: *std.StringArrayHashMapUnmanaged(ChannelBuild),
-    operations: *std.ArrayListUnmanaged(Operation),
+    channels: *std.array_hash_map.String(ChannelBuild),
+    operations: *std.ArrayList(Operation),
     components: *model.Components,
     ctx: *reflect.Ctx,
     arena: std.mem.Allocator,
@@ -204,7 +205,7 @@ fn operationId(comptime meta: anytype, comptime action: model.Action) []const u8
 // --- string helpers ----------------------------------------------------------
 
 fn basename(ref: []const u8) []const u8 {
-    const i = std.mem.lastIndexOfScalar(u8, ref, '/') orelse return ref;
+    const i = std.mem.findScalarLast(u8, ref, '/') orelse return ref;
     return ref[i + 1 ..];
 }
 
@@ -221,7 +222,7 @@ fn replaceSlash(comptime s: []const u8) []const u8 {
 /// the first line break), trimmed.
 fn firstSentence(text: []const u8) []const u8 {
     var end = text.len;
-    if (std.mem.indexOfScalar(u8, text, '\n')) |nl| end = nl;
+    if (std.mem.findScalar(u8, text, '\n')) |nl| end = nl;
     var i: usize = 0;
     while (i < end) : (i += 1) {
         if (text[i] == '.') {
@@ -232,11 +233,11 @@ fn firstSentence(text: []const u8) []const u8 {
             }
         }
     }
-    return std.mem.trimRight(u8, text[0..end], " \t");
+    return std.mem.trimEnd(u8, text[0..end], " \t");
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 // --- tests -------------------------------------------------------------------
