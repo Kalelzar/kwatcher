@@ -16,6 +16,6 @@
     name = "kw-runtime";
     dirName = "runtime";
     deps = [ inputs.kw-core inputs.kw-kwev ];
-    depsHash = "sha256-fM2uSyWywyVAvNtYXv6B27K/cZ93qWG6qdl0w0rRVuw=";
+    depsHash = "sha256-nMjLzNZGAtGWf3qD1ghOEkooZLfPT2JaMP2/a+eBYHE=";
   };
 }
