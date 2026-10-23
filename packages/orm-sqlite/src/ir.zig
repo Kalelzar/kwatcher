@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const model = @import("model.zig");
 
 // Plain serializable data: no types, no comptime-only constructs. The
@@ -151,7 +152,7 @@ fn columnIr(comptime fname: []const u8, comptime T: type, comptime Owner: type) 
 pub fn TableIrOf(comptime Tbl: type) TableIr {
     model.assertTable(Tbl);
 
-    const fields = std.meta.fields(@FieldType(Tbl, "data"));
+    const fields = metac.fields(@FieldType(Tbl, "data"));
     if (comptime fields.len == 0) {
         @compileError("Table '" ++ @tagName(Tbl.name) ++ "' has no columns.");
     }
@@ -191,5 +192,5 @@ pub fn SchemaIr(comptime tables: anytype) Schema {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

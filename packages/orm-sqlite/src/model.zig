@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const ir = @import("ir.zig");
 
 // Column and table shape is expressed with marker structs (PK/FK/Table).
@@ -190,7 +191,7 @@ pub fn Cascade(comptime T: type) type {
     return OnDelete(.cascade, T);
 }
 
-pub fn Table(comptime table_name: @Type(.enum_literal), comptime T: type) type {
+pub fn Table(comptime table_name: @EnumLiteral(), comptime T: type) type {
     return struct {
         pub const kind: Kind = .table;
         pub const name = table_name;
@@ -200,7 +201,7 @@ pub fn Table(comptime table_name: @Type(.enum_literal), comptime T: type) type {
 
 pub fn PrimaryOf(comptime T: type) []const u8 {
     assertTable(T);
-    inline for (std.meta.fields(@FieldType(T, "data"))) |f| {
+    inline for (metac.fields(@FieldType(T, "data"))) |f| {
         if (comptime isMarker(f.type, .primary_key)) return f.name;
     }
     @compileError("Table '" ++ @tagName(T.name) ++ "' has no primary key.");
@@ -228,7 +229,7 @@ pub fn uniqueGroupsOf(comptime Tbl: type) []const []const []const u8 {
     if (@typeInfo(C) != .@"struct" or @typeInfo(C).@"struct".is_tuple) {
         @compileError(tbl ++ ": constraints must be a struct literal like .{ .unique = .{ .{ .a, .b } } }");
     }
-    inline for (std.meta.fields(C)) |f| {
+    inline for (metac.fields(C)) |f| {
         if (!std.mem.eql(u8, f.name, "unique")) {
             @compileError(tbl ++ ": unknown constraint '" ++ f.name ++ "' (supported: unique).");
         }
@@ -236,7 +237,7 @@ pub fn uniqueGroupsOf(comptime Tbl: type) []const []const []const u8 {
     if (!@hasField(C, "unique")) return &.{};
     const list = cons.unique;
     const L = @TypeOf(list);
-    if (@typeInfo(L) != .@"struct" or !@typeInfo(L).@"struct".is_tuple or std.meta.fields(L).len == 0) {
+    if (@typeInfo(L) != .@"struct" or !@typeInfo(L).@"struct".is_tuple or metac.fields(L).len == 0) {
         @compileError(tbl ++ ": constraints.unique must be a non-empty tuple of column groups, e.g. .{ .{ .a, .b } }");
     }
     comptime var groups: []const []const []const u8 = &.{};
@@ -247,7 +248,7 @@ pub fn uniqueGroupsOf(comptime Tbl: type) []const []const []const u8 {
         }
         comptime var names: []const []const u8 = &.{};
         inline for (group) |el| {
-            if (@TypeOf(el) != @Type(.enum_literal)) {
+            if (@TypeOf(el) != @EnumLiteral()) {
                 @compileError(tbl ++ ": unique group entries must be column enum literals (e.g. .wanted_id).");
             }
             for (names) |n| {
@@ -304,7 +305,7 @@ pub fn stripMarker(comptime T: type) type {
 /// no such column. Only safe at schema-gen time (resolves Target's fields).
 pub fn FKFor(comptime Target: type, comptime Owner: type) ?type {
     assertTable(Target);
-    inline for (std.meta.fields(@FieldType(Target, "data"))) |f| {
+    inline for (metac.fields(@FieldType(Target, "data"))) |f| {
         const Bare = Unwrap(f.type);
         if (comptime (isMarker(Bare, .foreign_key) and Bare.Target == Owner)) {
             return f.type;
@@ -317,7 +318,7 @@ pub fn FKFor(comptime Target: type, comptime Owner: type) ?type {
 /// Unlike FKFor this ignores slice FKs: only singular FKs can carry a join.
 pub fn fkFieldNames(comptime Target: type, comptime Owner: type) []const []const u8 {
     comptime var res: []const []const u8 = &.{};
-    inline for (std.meta.fields(@FieldType(Target, "data"))) |f| {
+    inline for (metac.fields(@FieldType(Target, "data"))) |f| {
         if (comptime isSingularFk(f.type)) {
             const Bare = if (@typeInfo(f.type) == .optional) @typeInfo(f.type).optional.child else f.type;
             if (comptime Bare.Target == Owner) res = res ++ &[_][]const u8{f.name};
@@ -327,5 +328,5 @@ pub fn fkFieldNames(comptime Target: type, comptime Owner: type) []const []const
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

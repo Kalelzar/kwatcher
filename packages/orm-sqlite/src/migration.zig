@@ -25,6 +25,7 @@
 //! PRAGMA foreign_keys=OFF.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const ir = @import("ir.zig");
 const generator = @import("generator.zig");
 
@@ -249,5 +250,5 @@ pub fn renderMigration(comptime ops: []const MigrationOp, comptime direction: Di
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

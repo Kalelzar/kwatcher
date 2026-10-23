@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const ir = @import("ir.zig");
 
 // Rendering: IR -> DDL. Pure functions over IR data; no type information.
@@ -81,5 +82,5 @@ pub fn TableGen(comptime Tbl: type) []const u8 {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

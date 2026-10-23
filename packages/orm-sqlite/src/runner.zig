@@ -35,6 +35,7 @@
 //! is the migrations' own payload.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const model = @import("model.zig");
 const generator = @import("generator.zig");
 const Query = @import("query.zig").Query;
@@ -72,7 +73,7 @@ fn sqlErr(e: anyerror, comptime fmt: []const u8, db: *Db) anyerror {
     return e;
 }
 
-pub fn apply(db: *Db, committed: []const Committed, candidate: ?Candidate, allocator: std.mem.Allocator) !void {
+pub fn apply(io: std.Io, db: *Db, committed: []const Committed, candidate: ?Candidate, allocator: std.mem.Allocator) !void {
     db.exec(comptime generator.TableGen(DbMigrations)) catch |e|
         return sqlErr(e, "Failed to create the migration table: {s}", db);
 
@@ -159,7 +160,7 @@ pub fn apply(db: *Db, committed: []const Committed, candidate: ?Candidate, alloc
         db.execAll(m.up) catch |e| return sqlErr(e, "Failed to apply the migration: {s}", db);
         Query.insertInto(DbMigrations).values(.{
             .version = m.version,
-            .applied_at = std.time.timestamp(),
+            .applied_at = std.Io.Clock.real.now(io).toSeconds(),
             .crc = crc,
             .down_sql = null,
         }).exec(db) catch |e| return sqlErr(e, "Failed to record the migration: {s}", db);
@@ -174,7 +175,7 @@ pub fn apply(db: *Db, committed: []const Committed, candidate: ?Candidate, alloc
             db.execAll(cnd.up) catch |e| return sqlErr(e, "Failed to apply the candidate migration: {s}", db);
             Query.insertInto(DbMigrations).values(.{
                 .version = candidate_version,
-                .applied_at = std.time.timestamp(),
+                .applied_at = std.Io.Clock.real.now(io).toSeconds(),
                 .crc = crc,
                 .down_sql = cnd.down,
             }).exec(db) catch |e| return sqlErr(e, "Failed to record the candidate migration: {s}", db);
@@ -185,5 +186,5 @@ pub fn apply(db: *Db, committed: []const Committed, candidate: ?Candidate, alloc
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
