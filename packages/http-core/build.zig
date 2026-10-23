@@ -53,7 +53,7 @@ pub fn build(b: *std.Build) !void {
     });
 
     const fmt = b.addFmt(.{
-        .paths = &.{ "src", "build.zig" },
+        .paths = b.pathList(&.{ "src", "build.zig" }),
         .check = true,
     });
 
