@@ -57,7 +57,7 @@ const PreflightRouteHandlers = struct {
     pub fn create(comptime cache: Statuses) type {
         comptime var method_payload: []const u8 = "";
         for (0..@bitSizeOf(Statuses)) |i| {
-            const tag: http.Parser.HttpVerb = @enumFromInt(i);
+            const tag: http.Parser.HttpVerb = @fromBackingInt(@intCast(i));
             const name = @tagName(tag);
             const v = @field(cache, name);
             if (v == 1) {
@@ -240,7 +240,7 @@ pub fn WithCors(comptime routes: []const type) []const type {
             const cache = map.get(route.canonic()) orelse @compileError("Bug: Route not registered in map");
             const flags: u9 = @bitCast(cache);
             const earliest = @ctz(flags);
-            const tag: http.Parser.HttpVerb = @enumFromInt(earliest);
+            const tag: http.Parser.HttpVerb = @fromBackingInt(@intCast(earliest));
             if (cache.options == 0 and cur == tag) {
                 var new_route = route;
                 new_route.method = .options;

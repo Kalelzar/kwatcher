@@ -80,7 +80,7 @@ pub const RouteGen = struct {
                 const modifiers = route.modifiers;
                 const identifier = route.identifier orelse template;
                 const path = route.path;
-                const Segments = genRoute(Context, fn_typeinfo, path, &.{});
+                const Segments = comptime genRoute(Context, fn_typeinfo, path, &.{});
                 const R = Route{
                     .method = method,
                     .modifiers = modifiers,
@@ -94,7 +94,7 @@ pub const RouteGen = struct {
         }
     }
 
-    fn genRoute(comptime Context: type, comptime Fn: std.builtin.Type.Fn, comptime path: *const Parser.Node, comptime segments: []const Segment) []const Segment {
+    fn genRoute(comptime Context: type, comptime Fn: std.lang.Type.Fn, comptime path: *const Parser.Node, comptime segments: []const Segment) []const Segment {
         switch (path.*) {
             .root => return segments,
             .static_path_segment => |s| {
@@ -107,8 +107,8 @@ pub const RouteGen = struct {
                 return next;
             },
             .path_capture => |c| {
-                if (comptime Fn.params.len < 1) @compileError("Cannot capture without a target.");
-                const Head = Fn.params[0].type orelse @compileError("Invalid capture type");
+                if (comptime Fn.param_types.len < 1) @compileError("Cannot capture without a target.");
+                const Head = Fn.param_types[0] orelse @compileError("Invalid capture type");
                 const CaptureType = Resolver(Head).resolveType("captures." ++ c.pattern);
 
                 // TODO: We should verify that the type is parsable from a string.
@@ -130,7 +130,7 @@ pub const RouteGen = struct {
                 const ParameterType = Resolver(Context).resolveType(c.pattern);
 
                 if (comptime c.spread) {
-                    const ti: std.builtin.Type = @typeInfo(ParameterType);
+                    const ti: std.lang.Type = @typeInfo(ParameterType);
                     switch (ti) {
                         .pointer => |p| {
                             if (p.size != .slice) @compileError("Invalid context spread type: " ++ @typeName(ParameterType));
@@ -154,8 +154,8 @@ pub const RouteGen = struct {
                 return next;
             },
             .composite_segment => |c| {
-                const s1 = genRoute(Context, Fn, c.left, &.{});
-                const s2 = genRoute(Context, Fn, c.right, s1);
+                const s1 = comptime genRoute(Context, Fn, c.left, &.{});
+                const s2 = comptime genRoute(Context, Fn, c.right, s1);
                 const s: []const Segment = s2[0..2];
                 const rest = s2[2..];
                 return segments ++ .{Segment{
@@ -175,7 +175,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "GET /api/v1/route");
+        const route = comptime gen(struct {}, H, "GET /api/v1/route");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("GET /api/v1/route", route.identifier);
@@ -191,7 +191,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "GET /");
+        const route = comptime gen(struct {}, H, "GET /");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("GET /", route.identifier);
@@ -212,7 +212,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "GET /api/v1/route/{id}");
+        const route = comptime gen(struct {}, H, "GET /api/v1/route/{id}");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("GET /api/v1/route/{id}", route.identifier);
@@ -240,7 +240,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "GET /api/v1/route/{id}${*action}");
+        const route = comptime gen(struct {}, H, "GET /api/v1/route/{id}${*action}");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("GET /api/v1/route/{id}${*action}", route.identifier);
@@ -248,7 +248,7 @@ pub const RouteGen = struct {
         try std.testing.expectEqualStrings("api", route.path[0].static);
         try std.testing.expectEqualStrings("v1", route.path[1].static);
         try std.testing.expectEqualStrings("route", route.path[2].static);
-        const compound = route.path[3].compound;
+        const compound = comptime route.path[3].compound;
         try std.testing.expectEqual(2, compound.len);
         try std.testing.expectEqualStrings("id", compound[0].capture.name);
         try std.testing.expectEqual(u64, compound[0].capture.type);
@@ -271,7 +271,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(Context, H, "GET /api/v1/route/[id]");
+        const route = comptime gen(Context, H, "GET /api/v1/route/[id]");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("GET /api/v1/route/[id]", route.identifier);
@@ -294,7 +294,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(Context, H, "GET /api/v1/route/[user_id]-[...id]/get");
+        const route = comptime gen(Context, H, "GET /api/v1/route/[user_id]-[...id]/get");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("GET /api/v1/route/[user_id]-[...id]/get", route.identifier);
@@ -302,7 +302,7 @@ pub const RouteGen = struct {
         try std.testing.expectEqualStrings("api", route.path[0].static);
         try std.testing.expectEqualStrings("v1", route.path[1].static);
         try std.testing.expectEqualStrings("route", route.path[2].static);
-        const compound = route.path[3].compound;
+        const compound = comptime route.path[3].compound;
         try std.testing.expectEqual(2, compound.len);
         try std.testing.expectEqualStrings("user_id", compound[0].parameter.name);
         try std.testing.expectEqual([]const u8, compound[0].parameter.type);
@@ -325,7 +325,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "POST /api/v1/resource");
+        const route = comptime gen(struct {}, H, "POST /api/v1/resource");
         try std.testing.expectEqual(.post, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqualStrings("POST /api/v1/resource", route.identifier);
@@ -347,7 +347,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "DELETE /api/v1/resource/{id}");
+        const route = comptime gen(struct {}, H, "DELETE /api/v1/resource/{id}");
         try std.testing.expectEqual(.delete, route.method);
         try std.testing.expectEqual(false, route.modifiers.provider);
         try std.testing.expectEqual(4, route.path.len);
@@ -363,7 +363,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "PUT /resource");
+        const route = comptime gen(struct {}, H, "PUT /resource");
         try std.testing.expectEqual(.put, route.method);
     }
 
@@ -376,7 +376,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "PATCH /resource");
+        const route = comptime gen(struct {}, H, "PATCH /resource");
         try std.testing.expectEqual(.patch, route.method);
     }
 
@@ -389,7 +389,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "PROVIDE GET /api/v1/config");
+        const route = comptime gen(struct {}, H, "PROVIDE GET /api/v1/config");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(true, route.modifiers.provider);
         try std.testing.expectEqualStrings("PROVIDE GET /api/v1/config", route.identifier);
@@ -405,7 +405,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "GET /api/v1/users @listUsers");
+        const route = comptime gen(struct {}, H, "GET /api/v1/users @listUsers");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqualStrings("listUsers", route.identifier);
         try std.testing.expectEqual(3, route.path.len);
@@ -423,7 +423,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(struct {}, H, "GET /files/{*path}");
+        const route = comptime gen(struct {}, H, "GET /files/{*path}");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(2, route.path.len);
         try std.testing.expectEqualStrings("files", route.path[0].static);
@@ -442,7 +442,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(Context, H, "GET /api/items/[...ids]");
+        const route = comptime gen(Context, H, "GET /api/items/[...ids]");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(3, route.path.len);
         try std.testing.expectEqualStrings("api", route.path[0].static);
@@ -465,7 +465,7 @@ pub const RouteGen = struct {
             }
         };
 
-        const route = gen(Context, H, "GET /api/[version]/resource/{id}");
+        const route = comptime gen(Context, H, "GET /api/[version]/resource/{id}");
         try std.testing.expectEqual(.get, route.method);
         try std.testing.expectEqual(4, route.path.len);
         try std.testing.expectEqualStrings("api", route.path[0].static);

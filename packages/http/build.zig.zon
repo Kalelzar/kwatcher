@@ -1,7 +1,7 @@
 .{
     .name = .kw_http,
     .version = "0.1.2",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0xe8570ac62c74f73,
     .dependencies = .{
         .kw_core = .{
@@ -17,12 +17,12 @@
         },
         .kw_cache_vendored = .{ .path = "vendor/cache" },
         .klib = .{
-            .url = "git+https://github.com/Kalelzar/klib.git#a81bd4406c9517ad18bfea391733df29fc85a8ca",
-            .hash = "klib-0.0.0-vum4ZE-TAAAQBM7CM-zftirjIOFLrms-j6bzgaWdMPF-",
+            .url = "git+https://github.com/Kalelzar/klib.git#abf93dac4f9b0fcb62b6a1bdcda1e26b08b1451d",
+            .hash = "klib-0.0.0-vum4ZBKWAADl8pjPnjIVV2FBkRMTepxz5Gw19tY4u5Dx",
         },
         .httpz = .{
-            .url = "git+https://github.com/karlseguin/http.zig?ref=master#1a4d53b95bc4ac6c84cbc081727428de40c8c635",
-            .hash = "httpz-0.0.0-PNVzrNVOBwDlxyffzwONpI9j9dYqKWXxopU1ZCLt4C09",
+            .url = "git+https://github.com/karlseguin/http.zig?ref=master#e8272bfd5727aade0dcee3e2aba6c50f57c374b6",
+            .hash = "httpz-0.0.0-PNVzrNAXCQDHb-rRH2jq07A3Ekv3GS6XOTkiqZJtKeqv",
         },
     },
     .paths = .{

@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
@@ -72,14 +73,14 @@ pub const Config = struct {
     port: u16 = 2000,
     /// When set, bind a Unix-domain stream socket at this absolute path
     /// instead of host:port. A stale socket file is unlinked first.
-    /// POSIX targets only (and Windows >= 10 1803 per std.net.has_unix_sockets).
+    /// POSIX targets only (and Windows >= 10 1803 per std.Io.net.has_unix_sockets).
     unix_path: ?[]const u8 = null,
     // The amount of threads to spawn for the httpz worker pool.
     workers: u16 = 8,
 };
 
 pub fn DriverBuilder(
-    comptime driver_key: @Type(.enum_literal),
+    comptime driver_key: @EnumLiteral(),
     comptime config: []const u8,
     comptime listen: bool,
     comptime _jobs: comptime_int,
@@ -116,8 +117,8 @@ pub fn DriverBuilder(
                     req: *httpz.Request,
                     res: *httpz.Response,
                     captures: []const []const u8,
-                    cond: *std.Thread.Condition,
-                    mutex: *std.Thread.Mutex,
+                    cond: *std.Io.Condition,
+                    mutex: *std.Io.Mutex,
                     ready: *State,
 
                     pub fn write(self: RequestData, w: *std.Io.Writer) !void {
@@ -140,6 +141,7 @@ pub fn DriverBuilder(
                     const E = Event(ET, EV);
                     return struct {
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
                         //TODO: This should be replaced with a custom event loop as httpz does not support
                         // our use case very well and requires some ugly cludges.
                         server: ?*httpz.Server(*Handler) = null,
@@ -149,7 +151,7 @@ pub fn DriverBuilder(
                             self: *Self,
                             pub fn handle(this: *Handler, req: *httpz.Request, res: *httpz.Response) void {
                                 this.self.handleRequest(req, res) catch |e| {
-                                    ErrorHandler.preQueue(e, req, res);
+                                    ErrorHandler.preQueue(this.self.io, e, req, res);
                                 };
                             }
                         };
@@ -161,8 +163,8 @@ pub fn DriverBuilder(
                             parent: *Self,
                         };
 
-                        pub fn init() @This() {
-                            return .{};
+                        pub fn init(io: std.Io) @This() {
+                            return .{ .io = io };
                         }
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
@@ -185,14 +187,22 @@ pub fn DriverBuilder(
 
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: TaggedAllocator,
                         ) anyerror!void {
                             if (!listen or jobs == 0) return;
 
-                            pool.spawnWg(wg, watch_inner, .{ self, deps, allocator });
+                            const HandlerSelf = @This();
+                            // `Io.Group.concurrent` needs a non-generic function
+                            // (it builds an ArgsTuple), so bind the deps type here.
+                            const Runner = struct {
+                                fn run(s: *HandlerSelf, d: @TypeOf(deps), a: @TypeOf(allocator)) void {
+                                    s.watch_inner(d, a);
+                                }
+                            };
+                            try group.concurrent(io, Runner.run, .{ self, deps, allocator });
                         }
 
                         pub fn watch_inner(self: *@This(), deps: anytype, allocator: TaggedAllocator) void {
@@ -211,8 +221,8 @@ pub fn DriverBuilder(
                             };
                             const conf = inj.require(*Config) catch unreachable;
 
-                            const address: httpz.Config.AddressConfig = if (conf.unix_path) |p| blk: {
-                                if (comptime !std.net.has_unix_sockets) {
+                            const address: httpz.Config.Address = if (conf.unix_path) |p| blk: {
+                                if (comptime !std.Io.net.has_unix_sockets) {
                                     std.log.err(
                                         "[{s}] unix_path set but the target has no unix sockets; http driver not started.",
                                         .{@tagName(key)},
@@ -228,18 +238,19 @@ pub fn DriverBuilder(
                                 }
                                 break :blk .{ .unix = p };
                             } else blk: {
-                                const addr = std.net.Address.parseIp(conf.host, conf.port) catch {
+                                const addr = std.Io.net.IpAddress.parse(conf.host, conf.port) catch {
                                     std.log.err(
                                         "[{s}] Invalid http bind address '{s}'; http driver not started.",
                                         .{ @tagName(key), conf.host },
                                     );
                                     return;
                                 };
-                                break :blk .{ .addr = addr };
+                                break :blk .{ .ip = addr };
                             };
 
                             var handler = Handler{ .self = self };
                             const _server = httpz.Server(*Handler).init(
+                                self.io,
                                 alloc,
                                 .{ .address = address, .thread_pool = .{ .count = conf.workers } },
                                 &handler,
@@ -312,11 +323,14 @@ pub fn DriverBuilder(
                             // FIXME: This will be returned as an enum directly after the rest of the refactor
                             const id = std.meta.stringToEnum(RouteKeys, match.?.key).?;
 
-                            var cond = std.Thread.Condition{};
-                            var mut = std.Thread.Mutex{};
+                            // The waiter is an httpz worker thread (not one of the Io's
+                            // own), which `Io.Threaded` supports: the wait blocks the
+                            // thread, it just cannot be canceled.
+                            var cond: std.Io.Condition = .init;
+                            var mut: std.Io.Mutex = .init;
                             var ready = State.waiting;
-                            mut.lock();
-                            defer mut.unlock();
+                            mut.lockUncancelable(self.io);
+                            defer mut.unlock(self.io);
 
                             const val = @unionInit(
                                 EV,
@@ -338,6 +352,7 @@ pub fn DriverBuilder(
                             const correlation = req.header("x-correlation-id");
 
                             const slot = self.queue.?.tryPush(
+                                self.io,
                                 .{
                                     .event_type = @field(ET, @tagName(key) ++ "_recv"),
                                     .event_data = val,
@@ -350,7 +365,7 @@ pub fn DriverBuilder(
 
                             //FIXME: This should be able to time out.
                             while (@atomicLoad(State, &ready, .acquire) != .done) {
-                                cond.wait(&mut);
+                                try cond.wait(self.io, &mut);
                             }
 
                             if (@atomicLoad(State, &ready, .acquire) == .waiting) {
@@ -370,13 +385,13 @@ pub fn DriverBuilder(
                                     // cleanly cancel the in-flight request after the timeout
                                     // until then, this is fine so long as we don't introduce
                                     // routes that take a while.
-                                    cond.wait(&mut);
+                                    try cond.wait(self.io, &mut);
                                 }
                             }
                         }
 
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
 
                             const ep = EventPropertiesEx{
@@ -401,28 +416,27 @@ pub fn DriverBuilder(
                             evprop: EventPropertiesEx,
                             injector: *dep.DepCtx,
                         ) anyerror!void {
-                            _ = self;
                             @atomicStore(State, event.ready, .accepted, .release);
                             const route = event.id;
                             // FIXME: We should only signal on the last attempt
                             defer {
-                                event.mutex.lock();
+                                event.mutex.lockUncancelable(self.io);
                                 event.ready.* = .done;
-                                event.cond.signal();
-                                event.mutex.unlock();
+                                event.cond.signal(self.io);
+                                event.mutex.unlock(self.io);
                             }
 
                             var evp = evprop;
                             if (comptime Routes.len != 0) {
                                 switch (route) {
                                     inline else => |e| {
-                                        const R = comptime Routes[@intFromEnum(e)];
+                                        const R = comptime Routes[@backingInt(e)];
                                         evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                     },
                                 }
                             }
 
-                            event.res.header("x-correlation-id", try std.fmt.allocPrint(event.res.arena, "{f}", .{evp.correlation_id}));
+                            event.res.header("x-correlation-id", try event.res.arena.print("{f}", .{evp.correlation_id}));
 
                             dispatchRequest(
                                 route,
@@ -430,7 +444,7 @@ pub fn DriverBuilder(
                                 evp,
                                 @constCast(&event),
                             ) catch |e| {
-                                const final = ErrorHandler.postQueue(e, event.req, event.res);
+                                const final = ErrorHandler.postQueue(self.io, e, event.req, event.res);
                                 if (final) |f| return f;
                             };
                         }
@@ -444,7 +458,7 @@ pub fn DriverBuilder(
                             if (comptime Routes.len == 0) return error.NoRoutes;
                             switch (k) {
                                 inline else => |e| {
-                                    const idx = comptime @intFromEnum(e);
+                                    const idx = comptime @backingInt(e);
                                     const R = comptime Routes[idx];
                                     const RCtx = comptime @FieldType(CallContext, @tagName(e));
                                     var rctx: RCtx = undefined;
@@ -475,7 +489,7 @@ pub fn DriverBuilder(
                                         rctx.query = std.mem.zeroInit(Query, .{});
                                         const required_params = comptime blk: {
                                             var i = 0;
-                                            for (@typeInfo(Query).@"struct".fields) |field| {
+                                            for (metac.fields(Query)) |field| {
                                                 const is_required = field.defaultValue() == null;
                                                 i += if (is_required) 1 else 0;
                                             }
@@ -489,7 +503,7 @@ pub fn DriverBuilder(
                                         }
                                         var it = q.iterator();
                                         outer: while (it.next()) |kv| {
-                                            inline for (std.meta.fields(Query)) |field| {
+                                            inline for (metac.fields(Query)) |field| {
                                                 if (std.mem.eql(u8, field.name, kv.key)) {
                                                     switch (field.type) {
                                                         []const u8, []u8 => {
@@ -573,7 +587,7 @@ pub fn DriverBuilder(
                                     if (comptime @typeInfo(R.Return) == .@"struct" and
                                         @hasDecl(R.Return, "write"))
                                     {
-                                        try typed.write(event.res.writer(), event.res);
+                                        try typed.write(try inj.require(std.Io), event.res.writer(), event.res);
                                     } else {
                                         try event.res.json(typed, .{});
                                     }
@@ -633,7 +647,7 @@ pub fn RouteBase(
     comptime route: HttpTemplate.RouteGen.Route,
     comptime HandlerFac: anytype,
     comptime ReturnType: type,
-    comptime ev_id: @Type(.enum_literal),
+    comptime ev_id: @EnumLiteral(),
     comptime md: anytype,
 ) type {
     return struct {
@@ -773,8 +787,8 @@ pub fn From(comptime Container: type, comptime Context: type) []type {
         var rp = RouteParser(Context){ .routes = &.{} };
 
         for (std.meta.declarations(Container)) |d| {
-            if (@typeInfo(@TypeOf(@field(Container, d.name))) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            if (@typeInfo(@TypeOf(@field(Container, d))) != .@"fn") continue;
+            rp = rp.parse(Container, d);
         }
 
         break :blk rp.routes;
@@ -819,7 +833,7 @@ pub fn RouteParser(comptime Context: type) type {
             comptime route: HttpTemplate.RouteGen.Route,
             comptime f: anytype,
         ) @This() {
-            const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+            const fargs = metac.params(@TypeOf(f));
 
             const __CallContext = fargs[0].type orelse
                 @compileError("HTTP routes NEED to pass a context parameter.");
@@ -863,8 +877,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(TaggedAllocator)).allocator();
-                            return std.fmt.allocPrint(
-                                allocator,
+                            return allocator.print(
                                 "http: {t} {s}",
                                 .{
                                     Base.method,
@@ -884,7 +897,7 @@ pub fn RouteParser(comptime Context: type) type {
                             _ = evprop;
                             var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
                             const ReturnType = klib.meta.Result(f);
-                            if (comptime std.meta.fields(@TypeOf(args)).len == 0) {
+                            if (comptime metac.fields(@TypeOf(args)).len == 0) {
                                 @compileError("HTTP routes need at least one parameter for the request context");
                             }
 
@@ -1231,7 +1244,7 @@ test "parseAs builds routes from comptimePrint-computed templates" {
             return "";
         }
     };
-    const FromRts = From(Decl, Context);
+    const FromRts = comptime From(Decl, Context);
     try std.testing.expectEqualStrings(FromRts[0].id, Get.id);
     try std.testing.expectEqualStrings(FromRts[0].inner.raw, Get.inner.raw);
     try std.testing.expectEqual(FromRts[0].inner.path.len, Get.inner.path.len);
