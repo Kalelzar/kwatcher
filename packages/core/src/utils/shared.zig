@@ -18,6 +18,7 @@
 /// a meta subfolder with more focused grouping could be nice.
 /// Also, it is not clear why this is different from meta.zig?
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const PersistentAllocator = @import("../mem/mem.zig").PersistentAllocator;
 const meta = @import("meta.zig");
 const klib = @import("klib");
@@ -30,7 +31,7 @@ const arc = @import("arc.zig");
 
 /// The options required to construct a driver.
 pub const DriverOptions = union(enum) {
-    key: @Type(.enum_literal),
+    key: @EnumLiteral(),
     config_path: []const u8,
     listen: bool,
     jobs: comptime_int,
@@ -63,15 +64,13 @@ pub fn DriverBuilder(comptime Driver: anytype, comptime requires_config: bool) t
             }
         }
 
-        pub fn new(comptime key: @Type(.enum_literal)) Self {
-            const opts = blk: {
-                var opts: [1]Opts = .{
+        pub fn new(comptime key: @EnumLiteral()) Self {
+            comptime {
+                const opts: [1]Opts = .{
                     .{ .key = key },
                 };
-                break :blk &opts;
-            };
-
-            return comptime .{ .opts = opts };
+                return .{ .opts = @constCast(&opts) };
+            }
         }
 
         pub fn config(comptime self: Self, comptime config_path: []const u8) Self {
@@ -96,7 +95,7 @@ pub fn DriverBuilder(comptime Driver: anytype, comptime requires_config: bool) t
 
         pub fn build(comptime self: Self) *const fn (comptime u12) type {
             var has_key = false;
-            var k: @Type(.enum_literal) = .none;
+            var k: @EnumLiteral() = .none;
             var config_path: []const u8 = "";
             var has_config = false;
             var j: comptime_int = 0;
@@ -157,30 +156,31 @@ pub fn DriverBuilder(comptime Driver: anytype, comptime requires_config: bool) t
     };
 }
 
+/// The route enum of a driver with no routes (see `EnumerateRoutes`).
+pub const EmptyRoutes = enum(noreturn) {};
+
 /// Create an enum of all route ids of the given routes.
 /// Gives us a free uniqueness check.
 pub fn EnumerateRoutes(comptime Routes: []const type) type {
-    var defs: [Routes.len]std.builtin.Type.EnumField = undefined;
+    // 0.17: an empty exhaustive enum must be backed by `noreturn`, and
+    // `[0]noreturn` is not a type; one shared empty enum serves every
+    // route-less driver.
+    if (Routes.len == 0) return EmptyRoutes;
+    const Tag = meta.UIntShrink(Routes.len);
+    var names: [Routes.len][:0]const u8 = undefined;
+    var values: [Routes.len]Tag = undefined;
 
     var i: u64 = 0;
 
     inline for (Routes) |R| {
         defer i += 1;
-        const name: [:0]const u8 = @ptrCast(R.id ++ .{0});
-        defs[i] = .{
-            .value = i,
-            .name = name,
-        };
+        names[i] = @ptrCast(R.id ++ .{0});
+        values[i] = i;
     }
 
-    return @Type(.{
-        .@"enum" = .{
-            .decls = &.{},
-            .fields = &defs,
-            .is_exhaustive = true,
-            .tag_type = meta.UIntShrink(i),
-        },
-    });
+    const field_names = names;
+    const field_values = values;
+    return @Enum(Tag, .exhaustive, &field_names, &field_values);
 }
 
 /// Constructs a union of all CallContexts of the routes.
@@ -189,28 +189,21 @@ pub fn UniteCallContext(comptime Routes: []const type) type {
     // We should accept this from outside. Yes, it makes calling it uglier.
     // No, we should not torture the compiler.
     const E = EnumerateRoutes(Routes);
-    var defs: [Routes.len]std.builtin.Type.UnionField = undefined;
+    var names: [Routes.len][:0]const u8 = undefined;
+    var types: [Routes.len]type = undefined;
 
     var i: u64 = 0;
 
     inline for (Routes) |R| {
         defer i += 1;
-        const name: [:0]const u8 = @ptrCast(R.id ++ .{0});
-        defs[i] = .{
-            .name = name,
-            .type = R.CallContext,
-            .alignment = @alignOf(R.CallContext),
-        };
+        names[i] = @ptrCast(R.id ++ .{0});
+        types[i] = R.CallContext;
     }
 
-    return @Type(.{
-        .@"union" = .{
-            .decls = &.{},
-            .fields = &defs,
-            .layout = .auto,
-            .tag_type = E,
-        },
-    });
+    const field_names = names;
+    const field_types = types;
+    const attrs: [Routes.len]std.lang.Type.Union.FieldAttributes = @splat(.{});
+    return @Union(.auto, E, &field_names, &field_types, &attrs);
 }
 
 // FIXME: This desperately needs a better name.
@@ -250,7 +243,7 @@ pub inline fn SetUnion(comptime T: type, comptime As: []const T, comptime Bs: []
 /// Duplicate in Bs are skipped.
 pub fn SetUnionEql(comptime T: type, comptime As: anytype, comptime Bs: anytype, comptime EqlCtx: type) []const T {
     @setEvalBranchQuota((As.len + Bs.len) * 200);
-    var len: usize = 0;
+    comptime var len: usize = 0;
     const buf = comptime blk: {
         var buf: [As.len + Bs.len]T = undefined;
         for (As, 0..) |A, i| {
@@ -278,7 +271,7 @@ pub fn MergeDeps(comptime Routes: []const type, comptime extra: []const type) []
     comptime var total: usize = extra.len;
     inline for (Routes) |R| total += R.Dependencies.len;
     @setEvalBranchQuota(total * total * 4 + 2000);
-    var len: usize = 0;
+    comptime var len: usize = 0;
     const buf = comptime blk: {
         var buf: [8192]type = undefined;
         for (Routes) |R| {
@@ -342,7 +335,7 @@ pub fn FreeTemplate(
         break :blk &types;
     };
 
-    const ArgType = std.meta.Tuple(types);
+    const ArgType = @Tuple(types);
 
     return struct {
         pub const TemplateType = .free;
@@ -408,7 +401,7 @@ pub fn DependantTemplate(
         break :blk &types;
     };
 
-    const ArgType = std.meta.Tuple(types);
+    const ArgType = @Tuple(types);
 
     return struct {
         pub const TemplateType = .dependant;
@@ -423,7 +416,7 @@ pub fn DependantTemplate(
         pub fn get(self: *@This(), inj: *dep.DepCtx, alloc: std.mem.Allocator) !*DTValue {
             const ctx = try inj.require(*Context);
             if (self.revision == null) {
-                self.revision = try .init(alloc, 8);
+                self.revision = try .init(try inj.require(std.Io), alloc, 8);
             }
 
             var args: ArgType = undefined;
@@ -441,7 +434,7 @@ pub fn DependantTemplate(
                 } else {
                     self.revision.?.next(.{
                         .invariant = invariant,
-                        .value = try std.fmt.allocPrint(alloc, fmt, args),
+                        .value = try alloc.print(fmt, args),
                         .alloc = alloc,
                     });
                     return self.revision.?.get().?;
@@ -449,7 +442,7 @@ pub fn DependantTemplate(
             }
             self.revision.?.next(.{
                 .invariant = invariant,
-                .value = try std.fmt.allocPrint(alloc, fmt, args),
+                .value = try alloc.print(fmt, args),
                 .alloc = alloc,
             });
             return self.revision.?.get().?;
@@ -472,11 +465,11 @@ pub fn ComptimeTemplate(
 // Ref all decls — instantiate the template generics (the route/driver builder
 // helpers are exercised by the driver packages with real Routes).
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
     const Ctx = struct { x: u8 };
-    std.testing.refAllDeclsRecursive(FreeTemplate(Ctx, "k", "{d}", &.{"x"}));
-    std.testing.refAllDeclsRecursive(DependantTemplate(Ctx, "k", "{d}", &.{"x"}));
-    std.testing.refAllDeclsRecursive(LinkedTemplate("k"));
-    std.testing.refAllDeclsRecursive(ComptimeTemplate("k"));
+    metac.refAllDeclsRecursive(FreeTemplate(Ctx, "k", "{d}", &.{"x"}));
+    metac.refAllDeclsRecursive(DependantTemplate(Ctx, "k", "{d}", &.{"x"}));
+    metac.refAllDeclsRecursive(LinkedTemplate("k"));
+    metac.refAllDeclsRecursive(ComptimeTemplate("k"));
     _ = DTValue;
 }

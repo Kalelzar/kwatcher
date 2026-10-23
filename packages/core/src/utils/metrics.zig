@@ -22,6 +22,7 @@
 // In the future this will be reworked for V2. The work is deferred for the moment.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const m = @import("metrics");
 const klib = @import("klib");
 const meta = klib.meta;
@@ -175,6 +176,7 @@ pub fn setClientId(id: []const u8) void {
 
 pub fn initialize(
     allocator: std.mem.Allocator,
+    io: std.Io,
     client_name: []const u8,
     client_version: []const u8,
     client_host: []const u8,
@@ -190,168 +192,196 @@ pub fn initialize(
     metrics = .{
         .total_memory_allocated = try Metrics.MemUsage.init(
             buf_alloc.allocator(),
+            io,
             "kwatcher_total_memory_bytes",
             .{ .help = "The total allocated memory by the kwatcher" },
             opts,
         ),
         .peak_memory_allocated = try Metrics.MemUsage.init(
             buf_alloc.allocator(),
+            io,
             "kwatcher_peak_memory_bytes",
             .{ .help = "The maximum allocated memory by the kwatcher" },
             opts,
         ),
         .published_messages = try Metrics.Publish.init(
             allocator,
+            io,
             "kwatcher_published",
             .{ .help = "The total messages published to a specific queue over a given exchange." },
             opts,
         ),
         .total_published_messages = try Metrics.TotalPublish.init(
             allocator,
+            io,
             "kwatcher_published_total",
             .{ .help = "The total messages published by the watcher." },
             opts,
         ),
         .consumed_messages = try Metrics.Consume.init(
             allocator,
+            io,
             "kwatcher_consumed",
             .{ .help = "The total messages consumed from a specific queue." },
             opts,
         ),
         .acked_messages = try Metrics.Acked.init(
             allocator,
+            io,
             "kwatcher_acked",
             .{ .help = "The total messages consumed from a specific queue that were acknowledged." },
             opts,
         ),
         .rejected_messages = try Metrics.Rejected.init(
             allocator,
+            io,
             "kwatcher_rejected",
             .{ .help = "The total messages consumed from a specific queue that were rejected." },
             opts,
         ),
         .channels = try Metrics.Channels.init(
             allocator,
+            io,
             "kwatcher_channels",
             .{ .help = "The total number of channels opened by the watcher." },
             opts,
         ),
         .queues = try Metrics.Queues.init(
             allocator,
+            io,
             "kwatcher_queues",
             .{ .help = "The total number of queues this watcher interacts with." },
             opts,
         ),
         .consumed_cycle = try Metrics.ConsumedCycle.init(
             allocator,
+            io,
             "kwatcher_consumed_cycle",
             .{ .help = "The number of messages this watcher consumed over the last cycle from a specific queue." },
             opts,
         ),
         .published_cycle = try Metrics.PublishedCycle.init(
             allocator,
+            io,
             "kwatcher_published_cycle",
             .{ .help = "The number of messages this watcher published over the last cycle to a specific queue over a given exchange." },
             opts,
         ),
         .publish_errors = try Metrics.PublishError.init(
             allocator,
+            io,
             "kwatcher_publish_errors",
             .{ .help = "The number of errors this watcher encountered while publishing messages to a specific queue over a given exchange." },
             opts,
         ),
         .consume_errors = try Metrics.ConsumeError.init(
             allocator,
+            io,
             "kwatcher_consume_errors",
             .{ .help = "The number of errors this watcher encountered while consuming messages from a specific queue." },
             opts,
         ),
         .time_per_cycle = try Metrics.Cycle.init(
             allocator,
+            io,
             "kwatcher_cycle_duration",
             .{ .help = "The time (in microseconds) that the last cycle took." },
             opts,
         ),
         .publishing_on = try Metrics.PublishQueue.init(
             allocator,
+            io,
             "kwatcher_queue_publish",
             .{ .help = "The queues (per exchange) over which this watcher publishes messages." },
             opts,
         ),
         .consuming_from = try Metrics.ConsumeQueue.init(
             allocator,
+            io,
             "kwatcher_queue_consume",
             .{ .help = "The queues from which this watcher consumesx messages." },
             opts,
         ),
         .recordings_created = try Metrics.RecordingsCreated.init(
             allocator,
+            io,
             "kwatcher_recordings_created_total",
             .{ .help = "The total number of recording files created by this watcher." },
             opts,
         ),
         .recordings_replayed = try Metrics.RecordingsReplayed.init(
             allocator,
+            io,
             "kwatcher_recordings_replayed_total",
             .{ .help = "The total number of recording files successfully replayed by this watcher." },
             opts,
         ),
         .recording_failures = try Metrics.RecordingFailures.init(
             allocator,
+            io,
             "kwatcher_recording_failures_total",
             .{ .help = "The total number of recording failures encountered by this watcher." },
             opts,
         ),
         .replay_failures = try Metrics.ReplayFailures.init(
             allocator,
+            io,
             "kwatcher_replay_failures_total",
             .{ .help = "The total number of replay failures encountered by this watcher." },
             opts,
         ),
         .replay_resumptions = try Metrics.ReplayResumptions.init(
             allocator,
+            io,
             "kwatcher_replay_resumptions_total",
             .{ .help = "The total number of replay resumptions from checkpoints by this watcher." },
             opts,
         ),
         .recording_file_size_bytes = try Metrics.RecordingFileSize.init(
             allocator,
+            io,
             "kwatcher_recording_file_size_bytes",
             .{ .help = "The current size in bytes of the active recording file." },
             opts,
         ),
         .replay_duration_us = try Metrics.ReplayDuration.init(
             allocator,
+            io,
             "kwatcher_replay_duration_microseconds",
             .{ .help = "The duration in microseconds of the last completed replay operation." },
             opts,
         ),
         .recorded_operations = try Metrics.RecordedOperations.init(
             allocator,
+            io,
             "kwatcher_recorded_operations_total",
             .{ .help = "The total number of operations recorded by type." },
             opts,
         ),
         .cache_hits = try .init(
             allocator,
+            io,
             "kwatcher_cache_hits",
             .{ .help = "The total amount of cache hits" },
             opts,
         ),
         .cache_misses = try .init(
             allocator,
+            io,
             "kwatcher_cache_misses",
             .{ .help = "The total amount of cache misses" },
             opts,
         ),
         .cache_size = try .init(
             allocator,
+            io,
             "kwatcher_cache_size",
             .{ .help = "The total amount of elements in the cache" },
             opts,
         ),
         .action_latency = try .init(
             allocator,
+            io,
             "kwatcher_action_latency",
             .{ .help = "The latency in us of an action." },
             opts,
@@ -554,18 +584,18 @@ pub fn cacheShrink(cache: []const u8, cache_type: []const u8) !void {
     try metrics.cache_size.incrBy(label, -1);
 }
 
-pub fn write(writer: *std.io.Writer) !void {
+pub fn write(writer: *std.Io.Writer) !void {
     return m.write(&metrics, writer);
 }
 
-pub fn v1(arena_allocator: std.mem.Allocator, client_info: schema.Client.V1, user_info: schema.User.V1) !schema.Metrics.V1() {
-    var writer = std.io.Writer.Allocating.init(arena_allocator);
+pub fn v1(io: std.Io, arena_allocator: std.mem.Allocator, client_info: schema.Client.V1, user_info: schema.User.V1) !schema.Metrics.V1() {
+    var writer = std.Io.Writer.Allocating.init(arena_allocator);
     defer writer.deinit();
     // NOTE: It feels like we are copying the buffer one too many times here... I am sure that can be improved.
 
     try write(&writer.writer);
     return .{
-        .timestamp = std.time.microTimestamp(),
+        .timestamp = @intCast(@divTrunc(std.Io.Clock.real.now(io).toNanoseconds(), std.time.ns_per_us)),
         .client = client_info,
         .user = user_info,
         .metrics = try writer.toOwnedSlice(),
@@ -625,5 +655,5 @@ pub fn recordedOperation(operation: []const u8) !void {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

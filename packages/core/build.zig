@@ -66,11 +66,11 @@ pub fn build(b: *std.Build) !void {
     );
 
     const fmt = b.addFmt(.{
-        .paths = &.{
+        .paths = b.pathList(&.{
             "src/",
             "build.zig",
             "build.zig.zon",
-        },
+        }),
         .check = true,
     });
 
@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) !void {
     // Debug, deliberately: the schema compiler runs in ~50ms on these inputs,
     // while a ReleaseSafe build of it costs ~50s of LLVM at the head of the
     // build graph. Debug also skips LLVM entirely (self-hosted backend).
-    const zettel_dep = kwDependency(b, "zettel_sibling", "zettel", "zettel", .{ .optimize = .Debug });
+    const zettel_dep = kwDependency(b, "zettel_sibling", "zettel", "zettel", .{ .optimize = .debug });
     const kw_core_schema = zettel.schemaModule(b, zettel_dep, .{
         .source_dir = b.path("schema"),
         .root_module = "kwatcher:core",
@@ -154,13 +154,13 @@ pub fn build(b: *std.Build) !void {
 
 // FIXME: This should be reused from somewhere
 fn kwWorkspace(b: *std.Build) bool {
-    b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
+    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
 // FIXME: This should be reused from somewhere
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.build_root.handle.access(path, .{}) catch return false;
+    b.root.access(b.graph.io, path, .{}) catch return false;
     return true;
 }
 

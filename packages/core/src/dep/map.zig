@@ -101,7 +101,7 @@ pub fn DepMap(comptime _Categories: []const type, _Lifetime: type) type {
             return null;
         }
 
-        pub fn cat(comptime tag: @Type(.enum_literal)) type {
+        pub fn cat(comptime tag: @EnumLiteral()) type {
             var res = Categories;
             for (Ls) |lifetime| {
                 const Cat = find(tag, lifetime);

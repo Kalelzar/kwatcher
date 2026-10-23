@@ -38,10 +38,11 @@ pub fn Reader(comptime Ops: type) type {
             return self.point >= self.buffer.len;
         }
 
-        pub fn init(allocator: std.mem.Allocator, path: []const u8) !Self {
-            const file = try std.fs.cwd().openFile(path, .{});
-            defer file.close();
-            const buffer = try file.readToEndAlloc(allocator, 128 * 1024 * 1024 * 1024);
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Self {
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            var file_reader = file.reader(io, &.{});
+            const buffer = try file_reader.interface.allocRemaining(allocator, .unlimited);
             errdefer allocator.free(buffer);
             return .{
                 .buffer = buffer,
@@ -82,7 +83,7 @@ pub fn Reader(comptime Ops: type) type {
         pub fn op(self: *Self) ReadError!Ops {
             const bytes = try self.readBytes(OpLength);
             const value = std.mem.bytesToValue(OpTag, bytes);
-            return std.meta.intToEnum(Ops, value) catch error.InvalidRecording;
+            return std.enums.fromInt(Ops, value) orelse error.InvalidRecording;
         }
 
         pub fn str(self: *Self) ReadError![]const u8 {
@@ -115,7 +116,7 @@ test "reader round-trips recorder output" {
     const Recorder = @import("recorder.zig").Recorder;
     var buf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    var rec = try Recorder(TestOps).init(std.testing.allocator, &w);
+    var rec = try Recorder(TestOps).init(std.testing.io, std.testing.allocator, &w);
     try rec.op(.ping);
     try rec.str("hello");
     try rec.strOpt(null);
@@ -140,7 +141,7 @@ test "reader errors on truncated input instead of panicking" {
     const Recorder = @import("recorder.zig").Recorder;
     var buf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    var rec = try Recorder(TestOps).init(std.testing.allocator, &w);
+    var rec = try Recorder(TestOps).init(std.testing.io, std.testing.allocator, &w);
     try rec.op(.ping);
     try rec.str("hello");
 

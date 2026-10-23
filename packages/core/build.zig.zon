@@ -1,16 +1,16 @@
 .{
     .name = .kw_core,
     .version = "0.1.2",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0xf270f8511e2c040a,
     .dependencies = .{
         .metrics = .{
-            .url = "git+https://github.com/karlseguin/metrics.zig#13d8706e1ae921a8cc0d2f88283c1b5412c73e2f",
-            .hash = "metrics-0.0.0-W7G4eP2_AQBKsaql3dhLJ-pkf-RdP-zV3vflJy4N34jC",
+            .url = "git+https://github.com/karlseguin/metrics.zig#3676413b54c8b36c3aca2c22500aaf065ff2b45d",
+            .hash = "metrics-0.0.0-W7G4eIqtAQDVZUfnac9O7sSc12T4Mf4E0wVrbQMJzAPu",
         },
         .klib = .{
-            .url = "git+https://github.com/Kalelzar/klib.git#a81bd4406c9517ad18bfea391733df29fc85a8ca",
-            .hash = "klib-0.0.0-vum4ZE-TAAAQBM7CM-zftirjIOFLrms-j6bzgaWdMPF-",
+            .url = "git+https://github.com/Kalelzar/klib.git#abf93dac4f9b0fcb62b6a1bdcda1e26b08b1451d",
+            .hash = "klib-0.0.0-vum4ZBKWAADl8pjPnjIVV2FBkRMTepxz5Gw19tY4u5Dx",
         },
         .zettel = .{ .path = "vendor/zettel" },
         .zettel_sibling = .{ .path = "../zettel" },

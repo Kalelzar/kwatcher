@@ -49,22 +49,24 @@ pub const PoolAllocator = struct {
     };
 
     metrics: if (metrics_enabled) Metrics else void = if (metrics_enabled) .{} else {},
+    io: std.Io,
     underlying: std.mem.Allocator,
     free: std.ArrayList(*Block),
     used: std.ArrayList(*Block),
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
 
-    pub fn init(allocator: std.mem.Allocator) PoolAllocator {
+    pub fn init(io: std.Io, allocator: std.mem.Allocator) PoolAllocator {
         return .{
+            .io = io,
             .underlying = allocator,
-            .free = .{},
-            .used = .{},
+            .free = .empty,
+            .used = .empty,
         };
     }
 
     pub fn suballocator(self: *PoolAllocator) !std.mem.Allocator {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const next = self.free.pop();
         if (next) |b| {
@@ -87,8 +89,8 @@ pub const PoolAllocator = struct {
     /// FIXME: This doesn't currently work because we create a block of a weird size and then the regular creation will lease that block out instead of the normal one.
     /// This needs whole lot more piping.
     pub fn suballocatorCustom(self: *PoolAllocator, size: usize) !std.mem.Allocator {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const next = self.free.pop();
         if (next) |b| {
@@ -112,8 +114,8 @@ pub const PoolAllocator = struct {
     /// Foreign/non-live allocators are rejected without dereferencing their context.
     pub fn identify(self: *PoolAllocator, alloc: std.mem.Allocator, operation: Operation) !void {
         if (!metrics_enabled) return;
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         for (self.used.items) |block| {
             if (alloc.ptr == @as(*anyopaque, @ptrCast(block)) and alloc.vtable == block.allocator().vtable) {
                 if (block.owner == null) block.owner = operation;
@@ -158,8 +160,8 @@ pub const PoolAllocator = struct {
     /// Rewinds a leased suballocator for reuse without returning it to the pool.
     /// The caller keeps the lease; everything allocated from it so far is invalidated.
     pub fn recycle(self: *PoolAllocator, alloc: std.mem.Allocator) !std.mem.Allocator {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const block: *Block = @ptrCast(@alignCast(alloc.ptr));
 
@@ -175,8 +177,8 @@ pub const PoolAllocator = struct {
     }
 
     pub fn reset(self: *PoolAllocator, alloc: std.mem.Allocator) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const block: *Block = @ptrCast(@alignCast(alloc.ptr));
 
@@ -197,8 +199,8 @@ pub const PoolAllocator = struct {
     pub fn deinit(self: *PoolAllocator) void {
         // WARNING: This does not wait for users to be done with their allocator before freeing
         // This can and will segfault in multithreaded scenarios at shutdown.
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (metrics_enabled) {
             for (self.used.items) |b| self.sample(b);
@@ -287,7 +289,7 @@ pub const PoolAllocator = struct {
 };
 
 test "recycle rewinds the block but keeps the lease" {
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
 
     const lease = try pool.suballocator();
@@ -308,7 +310,7 @@ test "recycle rewinds the block but keeps the lease" {
 }
 
 test "recycle rejects an allocator that is not a live lease" {
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
 
     const lease = try pool.suballocator();
@@ -319,7 +321,7 @@ test "recycle rejects an allocator that is not a live lease" {
 
 test "metrics count intervals, retain first owner, and clear returned ownership" {
     if (!metrics_enabled) return error.SkipZigTest;
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
     const a = comptime PoolAllocator.Operation.route("test", "http", "http", "a");
     const b = comptime PoolAllocator.Operation.route("test", "http", "http", "b");
@@ -352,7 +354,7 @@ test "metrics count intervals, retain first owner, and clear returned ownership"
 
 test "metrics reject foreign allocators and distinguish operation zero" {
     if (!metrics_enabled) return error.SkipZigTest;
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
     try std.testing.expectError(error.InvalidAllocator, pool.identify(std.testing.allocator, .{ .id = 0 }));
     const lease = try pool.suballocatorCustom(256);
@@ -365,7 +367,7 @@ test "metrics reject foreign allocators and distinguish operation zero" {
 test "metrics allocation failure does not prevent returning a block" {
     if (!metrics_enabled) return error.SkipZigTest;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var pool = PoolAllocator.init(failing.allocator());
+    var pool = PoolAllocator.init(std.testing.io, failing.allocator());
     defer pool.deinit();
     const lease = try pool.suballocator();
     _ = try lease.alloc(u8, 8);
@@ -382,7 +384,7 @@ test "metrics allocation failure does not prevent returning a block" {
 
 test "metrics serialize concurrent lease returns" {
     if (!metrics_enabled) return error.SkipZigTest;
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
     const Worker = struct {
         fn run(p: *PoolAllocator) void {
@@ -413,7 +415,7 @@ test "metrics disabled carries no bookkeeping" {
     if (metrics_enabled) return error.SkipZigTest;
     try std.testing.expectEqual(0, @sizeOf(@FieldType(PoolAllocator, "metrics")));
     try std.testing.expectEqual(0, @sizeOf(@FieldType(PoolAllocator.Block, "owner")));
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     defer pool.deinit();
     const lease = try pool.suballocator();
     try pool.identify(lease, .{ .id = 1 });
@@ -422,7 +424,7 @@ test "metrics disabled carries no bookkeeping" {
 }
 
 test "teardown reports outstanding leases once and frees all bookkeeping" {
-    var pool = PoolAllocator.init(std.testing.allocator);
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
     const returned = try pool.suballocator();
     try pool.identify(returned, comptime PoolAllocator.Operation.route("test", "test", "shutdown", "returned"));
     _ = try returned.alloc(u8, 13);

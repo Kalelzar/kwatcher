@@ -15,6 +15,23 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
+const compat = @import("meta_compat.zig");
+
+// Array-of-structs views over 0.17's struct-of-arrays `@typeInfo` (see meta_compat.zig).
+pub const Field = compat.Field;
+pub const fields = compat.fields;
+pub const EnumField = compat.EnumField;
+pub const enumFields = compat.enumFields;
+pub const isExhaustive = compat.isExhaustive;
+pub const Param = compat.Param;
+pub const params = compat.params;
+pub const declNames = compat.declNames;
+pub const repeat = compat.repeat;
+pub const fieldsOf = compat.fieldsOf;
+pub const enumFieldsOf = compat.enumFieldsOf;
+pub const paramsOf = compat.paramsOf;
+pub const refAllDeclsRecursive = compat.refAllDeclsRecursive;
 
 /// Constructs a new list that is in reverse.
 /// FIXME: Consider implementing a variation that constructs a
@@ -62,7 +79,7 @@ pub fn UIntShrink(comptime i: anytype) type {
     comptime {
         const leading_zeroes = @clz(i);
 
-        return std.meta.Int(.unsigned, @bitSizeOf(@TypeOf(i)) - leading_zeroes);
+        return @Int(.unsigned, @bitSizeOf(@TypeOf(i)) - leading_zeroes);
     }
 }
 
@@ -77,12 +94,11 @@ pub inline fn shrinkEnum(comptime e: type, comptime max: anytype) type {
     const ti = @typeInfo(e);
     switch (ti) {
         .@"enum" => |et| {
-            @Type(.{ .@"enum" = .{
-                .decls = .{},
-                .fields = et.fields,
-                .is_exhaustive = et.is_exhaustive,
-                .tag_type = UIntShrink(max),
-            } });
+            const Tag = UIntShrink(max);
+            var values: [et.field_values.len]Tag = undefined;
+            for (et.field_values, 0..) |v, i| values[i] = v;
+            const field_values = values;
+            return @Enum(Tag, et.mode, et.field_names, &field_values);
         },
         else => @compileError("Only enums can have their underlying type shrunk."),
     }
@@ -101,10 +117,10 @@ pub fn tagOf(comptime Enum: type) type {
 
 /// Gets the max value of an enum.
 pub fn lastOf(comptime Enum: type) tagOf(Enum) {
-    const fields = @typeInfo(Enum).@"enum".fields;
-    if (fields.len == 0) return 0;
+    const enum_fields = metac.enumFields(Enum);
+    if (enum_fields.len == 0) return 0;
     var max: tagOf(Enum) = std.math.minInt(tagOf(Enum));
-    inline for (fields) |f| {
+    inline for (enum_fields) |f| {
         max = @max(max, f.value);
     }
     return max;
@@ -112,40 +128,28 @@ pub fn lastOf(comptime Enum: type) tagOf(Enum) {
 
 /// Gets the amount of elements in an enum.
 pub fn count(comptime Enum: type) tagOf(Enum) {
-    const fields = @typeInfo(Enum).@"enum".fields;
-    return fields.len;
+    return @typeInfo(Enum).@"enum".field_names.len;
 }
 
 /// Gets the min value of an enum.
 pub fn firstOf(comptime Enum: type) tagOf(Enum) {
-    const fields = @typeInfo(Enum).@"enum".fields;
-    if (fields.len == 0) return 0;
+    const values = @typeInfo(Enum).@"enum".field_values;
+    if (values.len == 0) return 0;
     var min: tagOf(Enum) = std.math.maxInt(tagOf(Enum));
-    inline for (fields) |f| {
-        min = @min(min, f.value);
+    inline for (values) |v| {
+        min = @min(min, v);
     }
     return min;
 }
 
 /// Constructs an enum containing a single literal from a string.
 pub fn EnumLiteral(comptime string: []const u8) type {
-    const field = std.builtin.Type.EnumField{
-        .name = @ptrCast(string ++ .{0}),
-        .value = 0,
-    };
-
-    return @Type(.{
-        .@"enum" = .{
-            .decls = &.{},
-            .fields = &.{field},
-            .is_exhaustive = true,
-            .tag_type = u1,
-        },
-    });
+    const name: [:0]const u8 = @ptrCast(string ++ .{0});
+    return @Enum(u1, .exhaustive, &.{name}, &[_]u1{0});
 }
 
 pub fn enumLiteral(comptime string: []const u8) EnumLiteral(string) {
-    return @enumFromInt(0);
+    return @fromBackingInt(@intCast(0));
 }
 
 /// Verifies that an enum contains the given key.
@@ -160,7 +164,7 @@ pub fn hasKey(comptime E: type, comptime v: anytype) bool {
     switch (eTi) {
         .@"enum" => |e| {
             const vname = @tagName(v);
-            inline for (e.fields) |f| {
+            inline for (metac.enumFieldsOf(e)) |f| {
                 if (std.mem.eql(u8, f.name, vname)) {
                     return true;
                 }
@@ -177,9 +181,9 @@ pub fn arrayFromEnum(comptime E: type) []const E {
     switch (ti) {
         inline .@"enum" => |e| {
             const array = blk: {
-                var array: [e.fields.len]E = undefined;
-                for (e.fields, 0..) |f, i| {
-                    array[i] = @enumFromInt(f.value);
+                var array: [metac.enumFieldsOf(e).len]E = undefined;
+                for (metac.enumFieldsOf(e), 0..) |f, i| {
+                    array[i] = @fromBackingInt(@intCast(f.value));
                 }
                 break :blk array;
             };
@@ -200,6 +204,7 @@ pub fn Bare(comptime T: type) type {
         .@"opaque",
         .@"struct",
         .@"union",
+        .spirv,
         .array,
         .bool,
         .comptime_float,
@@ -224,5 +229,5 @@ pub fn Bare(comptime T: type) type {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

@@ -34,12 +34,14 @@ pub fn Recorder(comptime Ops: type) type {
         const Self = @This();
         const OpLength = @sizeOf(@typeInfo(Ops).@"enum".tag_type);
 
+        io: std.Io,
         writer: *std.Io.Writer,
         allocator: std.mem.Allocator,
         anchor_key: u64 = 0,
 
-        pub fn init(allocator: std.mem.Allocator, writer: *std.Io.Writer) !Self {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, writer: *std.Io.Writer) !Self {
             var self: Self = .{
+                .io = io,
                 .writer = writer,
                 .allocator = allocator,
             };
@@ -51,7 +53,7 @@ pub fn Recorder(comptime Ops: type) type {
 
         /// Returns a unique placeholder name, owned by the caller.
         pub fn anchor(self: *Self) ![]const u8 {
-            const buf = try std.fmt.allocPrint(self.allocator, "anchor #{}", .{self.anchor_key});
+            const buf = try self.allocator.print("anchor #{}", .{self.anchor_key});
             self.anchor_key += 1;
             return buf;
         }
@@ -64,7 +66,7 @@ pub fn Recorder(comptime Ops: type) type {
         fn header(self: *Self) !void {
             try self.writer.writeAll("KWRC");
             const h = RecordingHeader{
-                .timestamp = std.time.timestamp(),
+                .timestamp = std.Io.Clock.real.now(self.io).toSeconds(),
             };
 
             try self.byte(u8, h.version);
@@ -72,7 +74,7 @@ pub fn Recorder(comptime Ops: type) type {
         }
 
         pub fn op(self: *Self, operation: Ops) !void {
-            const value = @intFromEnum(operation);
+            const value = @backingInt(operation);
             try self.writeBytes(value);
         }
 
@@ -108,13 +110,13 @@ test "recorder writes the KWRC header and records through the given writer" {
     const TestOps = enum { unknown, ping };
     var buf: [64]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    var r = try Recorder(TestOps).init(std.testing.allocator, &w);
+    var r = try Recorder(TestOps).init(std.testing.io, std.testing.allocator, &w);
     try r.op(.ping);
     try r.str("hi");
     try std.testing.expectEqualStrings("KWRC", buf[0..4]);
     try std.testing.expectEqual(@as(u8, 3), buf[4]);
     // 4 magic + 1 version + 8 timestamp, then 1 op byte
-    try std.testing.expectEqual(@as(u8, @intFromEnum(TestOps.ping)), buf[13]);
+    try std.testing.expectEqual(@as(u8, @backingInt(TestOps.ping)), buf[13]);
     // usize length prefix + payload
     try std.testing.expectEqual(@as(usize, 2), std.mem.bytesToValue(usize, buf[14..22]));
     try std.testing.expectEqualStrings("hi", buf[22..24]);

@@ -30,7 +30,12 @@ pub const mem = @import("mem/mem.zig");
 
 // utils
 pub const config = @import("utils/config.zig");
-pub const metrics = @import("utils/metrics.zig");
+// The deprecated V1 metrics surface is only compiled in with `-Dmetrics`;
+// otherwise it is a no-op shim with the same API.
+pub const metrics = if (@import("build_config").enable_metrics)
+    @import("utils/metrics.zig")
+else
+    @import("utils/metrics_noop.zig");
 pub const InternFmtCache = @import("utils/intern_fmt_cache.zig");
 pub const recorder = @import("utils/recorder.zig");
 pub const reader = @import("utils/reader.zig");
@@ -38,6 +43,9 @@ pub const json = @import("utils/json.zig");
 pub const meta = @import("utils/meta.zig");
 pub const shared = @import("utils/shared.zig");
 pub const queue = @import("utils/queue.zig");
+pub const sync = @import("utils/sync.zig");
+pub const IoCtx = @import("io_ctx.zig").IoCtx;
+pub const EnvCtx = @import("io_ctx.zig").EnvCtx;
 pub const resolver = @import("utils/resolver.zig");
 pub const arc = @import("utils/arc.zig");
 pub const pool = @import("utils/pool.zig");

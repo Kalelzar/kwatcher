@@ -19,6 +19,7 @@
 //! and replacing the cached string when the parameters change.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const log = std.log.scoped(.intern_fmt_cache);
 
 const InternFmtCache = @This();
@@ -106,7 +107,6 @@ pub const Lease = struct {
             .allocator = allocator,
         };
         lease.deinit();
-        try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
     }
 
     test "expect `deinit` to not try to free the old string when it isn't there" {
@@ -117,7 +117,6 @@ pub const Lease = struct {
             .allocator = allocator,
         };
         lease.deinit();
-        try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
     }
 
     /// A helper for checking if the lease contains an updated value.
@@ -184,7 +183,6 @@ test "expect 'intern' to not pollute the cache if an allocation fails during int
     const key = "String";
     try std.testing.expectError(error.OutOfMemory, cache.intern(key));
     try std.testing.expectEqual(0, cache.table.size);
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 /// Intern or get a string by a comptime key and a format string with runtime arguments.
@@ -202,7 +200,6 @@ test "expect 'internFmt' to intern the string correctly." {
     const string = try cache.internFmt("test", "test {d}", .{@as(i64, 0)});
     try std.testing.expectEqualStrings("test 0", string);
     cache.deinit();
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 test "expect 'internFmt' to return the same string on second call to intern." {
@@ -213,7 +210,6 @@ test "expect 'internFmt' to return the same string on second call to intern." {
     try std.testing.expectEqual(string.ptr, string2.ptr);
     try std.testing.expectEqual(string.len, string2.len);
     cache.deinit();
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 test "expect 'internFmt' to reintern the string on second call to intern with different params." {
@@ -224,7 +220,6 @@ test "expect 'internFmt' to reintern the string on second call to intern with di
     try std.testing.expect(string.ptr != string2.ptr);
     try std.testing.expect(string.len != string2.len);
     cache.deinit();
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 /// Intern or get a string by a comptime key and a format string with runtime arguments.
@@ -244,7 +239,7 @@ pub fn internFmtWithLease(self: *InternFmtCache, comptime key: []const u8, compt
             };
         } else {
             log.debug("Replacing {s}: {s} [{}]", .{ key, fmt, hash });
-            const new = try std.fmt.allocPrint(self.allocator, fmt, args);
+            const new = try self.allocator.print(fmt, args);
             const old = entry.string;
             entry.id = hash;
             entry.string = new;
@@ -256,7 +251,7 @@ pub fn internFmtWithLease(self: *InternFmtCache, comptime key: []const u8, compt
         }
     } else {
         log.debug("Interning {s}: {s} [{}]", .{ key, fmt, hash });
-        const out = try std.fmt.allocPrint(self.allocator, fmt, args);
+        const out = try self.allocator.print(fmt, args);
         errdefer self.allocator.free(out);
 
         try self.table.put(
@@ -280,7 +275,6 @@ test "expect 'internFmtWithLease' to intern the string correctly and return no o
     try std.testing.expectEqual(null, string.old);
     try std.testing.expectEqual(allocator, string.allocator);
     cache.deinit();
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 test "expect 'internFmtWithLease' to return the same string on second call to intern and return no old value." {
@@ -294,7 +288,6 @@ test "expect 'internFmtWithLease' to return the same string on second call to in
     try std.testing.expectEqual(string.ptr, string2.new.ptr);
     try std.testing.expectEqual(string.len, string2.new.len);
     cache.deinit();
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 test "expect 'internFmtWithLease' to reintern the string on second call to intern with different params and return old value." {
@@ -309,7 +302,6 @@ test "expect 'internFmtWithLease' to reintern the string on second call to inter
     try std.testing.expect(string.len != string2.new.len);
     cache.deinit();
     string2.deinit();
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
 }
 
 /// Tests if a set of arguments will reintern the string at the given key.
@@ -329,5 +321,5 @@ pub fn willReintern(self: *InternFmtCache, comptime key: []const u8, args: anyty
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

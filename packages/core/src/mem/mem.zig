@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("../utils/meta_compat.zig");
 const klib = @import("klib");
 
 /// FIXME: Why is this here?
@@ -35,6 +36,6 @@ pub const ScopedAllocator = Keyed(std.mem.Allocator, .scoped);
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
-    std.testing.refAllDeclsRecursive(Keyed(u8, .ref));
+    metac.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(Keyed(u8, .ref));
 }

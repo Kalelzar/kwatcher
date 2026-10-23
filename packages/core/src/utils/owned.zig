@@ -24,6 +24,7 @@
 //! allocators, `std.json.Value`).
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -102,7 +103,7 @@ fn reject(comptime T: type, comptime path: []const u8, comptime visited: []const
         },
         .array => |a| return reject(a.child, path ++ "[N]", seen),
         .@"struct" => |s| {
-            for (s.fields) |f| {
+            for (metac.fieldsOf(s)) |f| {
                 if (f.is_comptime) continue;
                 if (reject(f.type, path ++ "." ++ f.name, seen)) |msg| return msg;
             }
@@ -110,7 +111,7 @@ fn reject(comptime T: type, comptime path: []const u8, comptime visited: []const
         },
         .@"union" => |u| {
             if (u.tag_type == null) return path ++ ": untagged union; deepDupe cannot pick the active field";
-            for (u.fields) |f| {
+            for (metac.fieldsOf(u)) |f| {
                 if (reject(f.type, path ++ "." ++ f.name, seen)) |msg| return msg;
             }
             return null;
@@ -160,15 +161,15 @@ fn dupeInner(alloc: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
             return result;
         },
         .@"struct" => |s| {
-            if (comptime s.fields.len == 0) return value;
+            if (comptime metac.fieldsOf(s).len == 0) return value;
             var result = value;
             var completed: usize = 0;
             errdefer {
-                inline for (s.fields, 0..) |f, i| {
+                inline for (metac.fieldsOf(s), 0..) |f, i| {
                     if (!f.is_comptime and i < completed) freeInner(alloc, @field(result, f.name));
                 }
             }
-            inline for (s.fields, 0..) |f, i| {
+            inline for (metac.fieldsOf(s), 0..) |f, i| {
                 if (!f.is_comptime) {
                     @field(result, f.name) = try dupeInner(alloc, @field(value, f.name));
                 }
@@ -200,7 +201,7 @@ fn freeInner(alloc: Allocator, value: anytype) void {
                 for (value) |item| freeInner(alloc, item);
             }
         },
-        .@"struct" => |s| inline for (s.fields) |f| {
+        .@"struct" => |s| inline for (metac.fieldsOf(s)) |f| {
             if (!f.is_comptime) freeInner(alloc, @field(value, f.name));
         },
         .@"union" => switch (value) {

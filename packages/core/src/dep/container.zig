@@ -1,3 +1,4 @@
+const metac = @import("../utils/meta_compat.zig");
 // This file is part of the kwatcher project.
 //
 // Copyright (C) 2025-2026 Borislav Atanasov
@@ -24,5 +25,5 @@ pub fn DependencyContainer(comptime Config: type) type {
 }
 
 comptime {
-    @import("std").testing.refAllDeclsRecursive(DependencyContainer(struct {}));
+    metac.refAllDeclsRecursive(DependencyContainer(struct {}));
 }
