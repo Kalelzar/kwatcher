@@ -66,11 +66,11 @@ pub fn build(b: *std.Build) !void {
     );
 
     const fmt = b.addFmt(.{
-        .paths = &.{
+        .paths = b.pathList(&.{
             "src/",
             "build.zig",
             "build.zig.zon",
-        },
+        }),
         .check = true,
     });
 
@@ -114,7 +114,7 @@ pub fn build(b: *std.Build) !void {
     // one Context/ZettelError.
     // Debug for build speed — must stay in lockstep with kw-core's zettel
     // dependency so the two instantiations dedup into one.
-    const zettel_dep = kwDependency(b, "zettel_sibling", "zettel", "zettel", .{ .optimize = .Debug });
+    const zettel_dep = kwDependency(b, "zettel_sibling", "zettel", "zettel", .{ .optimize = .debug });
     const core_schema = zettel.SchemaImport{
         .name = "kw-core-schema",
         .dir = kw_core_dep.namedLazyPath("schema-dir"),
@@ -147,12 +147,12 @@ pub fn build(b: *std.Build) !void {
 }
 
 fn kwWorkspace(b: *std.Build) bool {
-    b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
+    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.build_root.handle.access(path, .{}) catch return false;
+    b.root.access(b.graph.io, path, .{}) catch return false;
     return true;
 }
 

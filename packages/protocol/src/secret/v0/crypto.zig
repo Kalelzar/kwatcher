@@ -94,8 +94,7 @@ pub fn buildAad(
     kid_hex: []const u8,
     secret_identifier: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
+    return allocator.print(
         aad_domain ++ "\x00{s}\x00{s}",
         .{ kid_hex, secret_identifier },
     );
@@ -138,6 +137,7 @@ pub const Sealed = struct {
 /// Store side: seal a secret to a registered Ed25519 public key.
 /// A fresh ephemeral keypair is generated per call.
 pub fn seal(
+    io: std.Io,
     allocator: std.mem.Allocator,
     plaintext: []const u8,
     recipient_ed_pub: [public_key_len]u8,
@@ -148,7 +148,7 @@ pub fn seal(
     const recipient_x = X25519.publicKeyFromEd25519(recipient_pk) catch
         return error.InvalidPublicKey;
 
-    const eph = X25519.KeyPair.generate();
+    const eph = X25519.KeyPair.generate(io);
     var shared = X25519.scalarmult(eph.secret_key, recipient_x) catch
         return error.InvalidPublicKey;
     defer std.crypto.secureZero(u8, &shared);
@@ -213,12 +213,12 @@ pub fn open(
 
 test "seal/open round-trip" {
     const allocator = std.testing.allocator;
-    const kp = Ed25519.KeyPair.generate();
+    const kp = Ed25519.KeyPair.generate(std.testing.io);
 
     const aad = try buildAad(allocator, &kidHex(deriveKid(kp.public_key.bytes)), "api/example");
     defer allocator.free(aad);
 
-    const sealed = try seal(allocator, "hunter2", kp.public_key.bytes, aad);
+    const sealed = try seal(std.testing.io, allocator, "hunter2", kp.public_key.bytes, aad);
     defer allocator.free(sealed.ciphertext);
 
     const plaintext = try open(allocator, sealed.ephemeral_public_key, sealed.ciphertext, kp, aad);
@@ -228,9 +228,9 @@ test "seal/open round-trip" {
 
 test "open rejects a mismatched aad" {
     const allocator = std.testing.allocator;
-    const kp = Ed25519.KeyPair.generate();
+    const kp = Ed25519.KeyPair.generate(std.testing.io);
 
-    const sealed = try seal(allocator, "hunter2", kp.public_key.bytes, "aad-one");
+    const sealed = try seal(std.testing.io, allocator, "hunter2", kp.public_key.bytes, "aad-one");
     defer allocator.free(sealed.ciphertext);
 
     try std.testing.expectError(
@@ -241,9 +241,9 @@ test "open rejects a mismatched aad" {
 
 test "open rejects tampered ciphertext" {
     const allocator = std.testing.allocator;
-    const kp = Ed25519.KeyPair.generate();
+    const kp = Ed25519.KeyPair.generate(std.testing.io);
 
-    const sealed = try seal(allocator, "hunter2", kp.public_key.bytes, "aad");
+    const sealed = try seal(std.testing.io, allocator, "hunter2", kp.public_key.bytes, "aad");
     defer allocator.free(sealed.ciphertext);
     sealed.ciphertext[0] ^= 0x01;
 
@@ -255,10 +255,10 @@ test "open rejects tampered ciphertext" {
 
 test "open rejects a foreign keypair" {
     const allocator = std.testing.allocator;
-    const kp = Ed25519.KeyPair.generate();
-    const other = Ed25519.KeyPair.generate();
+    const kp = Ed25519.KeyPair.generate(std.testing.io);
+    const other = Ed25519.KeyPair.generate(std.testing.io);
 
-    const sealed = try seal(allocator, "hunter2", kp.public_key.bytes, "aad");
+    const sealed = try seal(std.testing.io, allocator, "hunter2", kp.public_key.bytes, "aad");
     defer allocator.free(sealed.ciphertext);
 
     try std.testing.expectError(
@@ -269,11 +269,11 @@ test "open rejects a foreign keypair" {
 
 test "seal generates a fresh ephemeral keypair per call" {
     const allocator = std.testing.allocator;
-    const kp = Ed25519.KeyPair.generate();
+    const kp = Ed25519.KeyPair.generate(std.testing.io);
 
-    const a = try seal(allocator, "hunter2", kp.public_key.bytes, "aad");
+    const a = try seal(std.testing.io, allocator, "hunter2", kp.public_key.bytes, "aad");
     defer allocator.free(a.ciphertext);
-    const b = try seal(allocator, "hunter2", kp.public_key.bytes, "aad");
+    const b = try seal(std.testing.io, allocator, "hunter2", kp.public_key.bytes, "aad");
     defer allocator.free(b.ciphertext);
 
     try std.testing.expect(!std.mem.eql(u8, &a.ephemeral_public_key, &b.ephemeral_public_key));
@@ -284,7 +284,7 @@ test "seal generates a fresh ephemeral keypair per call" {
 // hex). The same vector appears in the RFC appendix (SECRET.md) — keep the
 // two in sync.
 test "deterministic kid vector" {
-    const kp = try Ed25519.KeyPair.generateDeterministic([_]u8{0x42} ** 32);
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x42));
     const kid = kidHex(deriveKid(kp.public_key.bytes));
     try std.testing.expectEqualStrings(
         "26e88ab5574ac2e825b8747d05aeca98c53e4457da600e43e77164fd768d84c1",
@@ -297,7 +297,7 @@ test "deterministic kid vector" {
 // appendix (SECRET.md) — keep the two in sync.
 test "deterministic sealed-box vector opens" {
     const allocator = std.testing.allocator;
-    const kp = try Ed25519.KeyPair.generateDeterministic([_]u8{0x42} ** 32);
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x42));
 
     const eph = try decodeKey("BLzS4NAPLM5f6PHGwvvsXAf6VuOqXIilaJl12Is/zgU=");
     var ciphertext: [7 + tag_len]u8 = undefined;
@@ -316,11 +316,12 @@ test "deterministic sealed-box vector opens" {
 }
 
 test "key wire encoding round-trips" {
-    const kp = Ed25519.KeyPair.generate();
+    const kp = Ed25519.KeyPair.generate(std.testing.io);
     const b64 = encodeKey(kp.public_key.bytes);
     const decoded = try decodeKey(&b64);
     try std.testing.expectEqualSlices(u8, &kp.public_key.bytes, &decoded);
 
     try std.testing.expectError(error.InvalidEncoding, decodeKey("too-short"));
-    try std.testing.expectError(error.InvalidEncoding, decodeKey("!" ** public_key_b64_len));
+    const bangs: [public_key_b64_len]u8 = @splat('!');
+    try std.testing.expectError(error.InvalidEncoding, decodeKey(&bangs));
 }

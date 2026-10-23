@@ -35,9 +35,11 @@ pub fn @"publish!:secret-register amq.topic/secret.registration"(
     persistent: TaggedAllocator,
     reg: *SecretRegistry,
     config: *Config,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
 ) !base_schema.Message(schema.Secret.Register.V0) {
     const allocator = persistent.allocator();
-    _ = try reg.ensureKeys(allocator, config.key_path);
+    _ = try reg.ensureKeys(io, environ, allocator, config.key_path);
     reg.state = .announced;
 
     log.info(
@@ -80,7 +82,7 @@ pub fn @"publish!:secret-get amq.topic/secret.request"(
 ) !base_schema.Message(schema.Secret.Get.V0) {
     const allocator = persistent.allocator();
     const secret_identifier = request[0];
-    _ = try reg.ensureKeys(allocator, config.key_path);
+    _ = try reg.ensureKeys(try inj.require(std.Io), try inj.require(*const std.process.Environ.Map), allocator, config.key_path);
 
     if (reg.state == .unannounced) {
         const scheduler = try inj.require(@import("secret.zig").Scheduler);
@@ -123,7 +125,7 @@ pub fn @"consume:secret-response amq.topic/secret.v0.{client.id}"(
     inj: *dep.DepCtx,
 ) !void {
     const allocator = persistent.allocator();
-    const keypair = try reg.ensureKeys(allocator, config.key_path);
+    const keypair = try reg.ensureKeys(try inj.require(std.Io), try inj.require(*const std.process.Environ.Map), allocator, config.key_path);
 
     if (!std.mem.eql(u8, res.scheme, crypto.scheme_v0)) {
         log.warn("Dropping secret '{s}': unknown scheme '{s}'.", .{ res.secret_identifier, res.scheme });
@@ -164,7 +166,7 @@ pub fn @"consume:secret-response amq.topic/secret.v0.{client.id}"(
     };
     errdefer allocator.free(plaintext);
 
-    try reg.put(allocator, res.secret_identifier, plaintext);
+    try reg.put(try inj.require(std.Io), allocator, res.secret_identifier, plaintext);
     log.info(
         "Received secret '{s}' from [{s}:{s}].",
         .{ res.secret_identifier, res.store.name, res.store.version },
@@ -173,7 +175,7 @@ pub fn @"consume:secret-response amq.topic/secret.v0.{client.id}"(
     // Drain strictly after put, so a drained handler that immediately
     // calls getOrRequest hits the cache.
     const internal = try inj.require(@import("kw-core").scheduler.InternalSchedulerShim);
-    reg.dispatchPending(allocator, res.secret_identifier, internal);
+    reg.dispatchPending(try inj.require(std.Io), allocator, res.secret_identifier, internal);
 }
 
 /// Responds to a store-initiated registration request (e.g. a store that

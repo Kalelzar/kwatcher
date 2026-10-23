@@ -42,7 +42,7 @@ pub fn ClientInfoCtx(comptime Context: type) type {
         pub fn clientInfoFac(inj: *DepCtx, context: *Context, base: base_schema.Client.V1) !base_schema.ClientInfo {
             const reg = try ContextResolver.resolveRef(inj, "client", context);
             return .{
-                .id = reg.assigned_id orelse reg.placeholder(base.name),
+                .id = reg.assigned_id orelse reg.placeholder(try inj.require(std.Io), base.name),
                 .name = base.name,
                 .version = base.version,
             };
@@ -81,7 +81,7 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
             const drk: drv.DriverKeys() = category;
             const Shim = amqp.BridgeShimCtx(
                 Scheduler,
-                drv.Schedulers()[@intFromEnum(drk)],
+                drv.Schedulers()[@backingInt(drk)],
             );
             const H = struct {
                 var fixme_move_elsewhere_cache = Static(Context, Config){};
@@ -105,7 +105,7 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
             const drk: drv.DriverKeys() = category;
             const Shim = amqp.BridgeShimCtx(
                 Scheduler,
-                drv.Schedulers()[@intFromEnum(drk)],
+                drv.Schedulers()[@backingInt(drk)],
             );
             return DH.Static(category, *Static(Context, Config))
                 .Static(.all, *Shim)

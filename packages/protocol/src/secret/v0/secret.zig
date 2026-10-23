@@ -80,9 +80,9 @@ test "secret.get v0 wire shape" {
     try json.format(&allocating.writer);
     const body = allocating.written();
 
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_name\":\"secret.get\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_version\":0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"secret_identifier\":\"api/example\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"kid\":\"abc123\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_name\":\"client\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_name\":\"secret.get\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_version\":0") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"secret_identifier\":\"api/example\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"kid\":\"abc123\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_name\":\"client\"") != null);
 }

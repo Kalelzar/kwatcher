@@ -32,7 +32,7 @@ state: RegistrationState = .unregistered,
 assigned_id: ?[]const u8,
 placeholder_buf: [placeholder_capacity]u8 = undefined,
 placeholder_ready: std.atomic.Value(bool) = .init(false),
-placeholder_mutex: std.Thread.Mutex = .{},
+placeholder_mutex: std.Io.Mutex = .init,
 
 pub fn id(self: *const ClientRegistry, client: schema.ClientInfo) []const u8 {
     if (self.assigned_id) |aid| {
@@ -49,19 +49,21 @@ pub fn id(self: *const ClientRegistry, client: schema.ClientInfo) []const u8 {
 /// clients must not share a binding (a direct exchange delivers to every
 /// queue bound with the matching key, so a shared placeholder lets clients
 /// adopt each other's assigned ids).
-pub fn placeholder(self: *ClientRegistry, name: []const u8) []const u8 {
+pub fn placeholder(self: *ClientRegistry, io: std.Io, name: []const u8) []const u8 {
     // Double-checked: the acquire load pairs with the release store below,
     // so a reader that sees `true` also sees the filled buffer. The mutex
     // is only ever taken on the one-time init path.
     if (!self.placeholder_ready.load(.acquire)) {
-        self.placeholder_mutex.lock();
-        defer self.placeholder_mutex.unlock();
+        self.placeholder_mutex.lockUncancelable(io);
+        defer self.placeholder_mutex.unlock(io);
         if (!self.placeholder_ready.load(.unordered)) {
             const truncated = name[0..@min(name.len, placeholder_capacity - placeholder_overhead)];
+            var nonce: u64 = undefined;
+            io.random(std.mem.asBytes(&nonce));
             const written = std.fmt.bufPrint(
                 &self.placeholder_buf,
                 "anon_{s}_{x:0>16}",
-                .{ truncated, std.crypto.random.int(u64) },
+                .{ truncated, nonce },
             ) catch unreachable;
             @memset(self.placeholder_buf[written.len..], placeholder_pad);
             self.placeholder_ready.store(true, .release);
@@ -72,8 +74,8 @@ pub fn placeholder(self: *ClientRegistry, name: []const u8) []const u8 {
 
 test "placeholder is stable across calls and fixed-width" {
     var reg: ClientRegistry = .{ .assigned_id = null };
-    const first = reg.placeholder("kwatcher-test");
-    const second = reg.placeholder("kwatcher-test");
+    const first = reg.placeholder(std.testing.io, "kwatcher-test");
+    const second = reg.placeholder(std.testing.io, "kwatcher-test");
     try std.testing.expectEqualStrings(first, second);
     try std.testing.expectEqual(placeholder_capacity, first.len);
     try std.testing.expect(std.mem.startsWith(u8, first, "anon_kwatcher-test_"));
@@ -83,13 +85,13 @@ test "placeholder is stable across calls and fixed-width" {
 test "placeholder differs between registries" {
     var a: ClientRegistry = .{ .assigned_id = null };
     var b: ClientRegistry = .{ .assigned_id = null };
-    try std.testing.expect(!std.mem.eql(u8, a.placeholder("kwatcher-test"), b.placeholder("kwatcher-test")));
+    try std.testing.expect(!std.mem.eql(u8, a.placeholder(std.testing.io, "kwatcher-test"), b.placeholder(std.testing.io, "kwatcher-test")));
 }
 
 test "placeholder truncates long names to capacity" {
     var reg: ClientRegistry = .{ .assigned_id = null };
-    const long_name = "x" ** 128;
-    const result = reg.placeholder(long_name);
+    const long_name: [128]u8 = @splat('x');
+    const result = reg.placeholder(std.testing.io, &long_name);
     try std.testing.expectEqual(placeholder_capacity, result.len);
-    try std.testing.expect(std.mem.indexOfScalar(u8, result, placeholder_pad) == null);
+    try std.testing.expect(std.mem.findScalar(u8, result, placeholder_pad) == null);
 }
