@@ -77,22 +77,22 @@ pub fn store(
     if (core.event.currentOperation(inj)) |operation|
         try palloc.identify(tiny_allocator, operation);
 
-    const copy = try std.zon.parse.fromSlice(
-        Schema,
-        tiny_allocator,
-        try wr.toOwnedSliceSentinel(0),
-        null,
-        .{},
-    );
+    var zon_diag: std.zon.parse.Diagnostics = undefined;
+    const copy = try std.zon.parse.fromSlice(Schema, .{
+        .gpa = tiny_allocator,
+        .arena = tiny_allocator,
+        .source = try wr.toOwnedSliceSentinel(0),
+        .diagnostics = &zon_diag,
+    });
 
     _ = try cch.push(.{
         .value = copy,
-        .fetched_at = std.time.milliTimestamp(),
+        .fetched_at = std.Io.Clock.real.now(try inj.require(std.Io)).toMilliseconds(),
         .allocator = tiny_allocator,
     }, slot);
 }
 
-fn EnsureProvider(comptime key: @Type(.enum_literal), comptime Schema: type) type {
+fn EnsureProvider(comptime key: @EnumLiteral(), comptime Schema: type) type {
     return struct {
         const Container = cache.context.memory.Container(
             cache.context.memory.Cache(Provided(Schema), single_slot)
@@ -135,7 +135,7 @@ fn EnsureProvider(comptime key: @Type(.enum_literal), comptime Schema: type) typ
 
 /// The driver's `DependencyContext`: one cache container + injection facade
 /// per PROVIDE route, auto-applied at `.all` by the DepHub.
-pub fn ProvideAll(comptime key: @Type(.enum_literal), comptime Schemas: []const type) type {
+pub fn ProvideAll(comptime key: @EnumLiteral(), comptime Schemas: []const type) type {
     return struct {
         fn applyNext(
             dephub: anytype,

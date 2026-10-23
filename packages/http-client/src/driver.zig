@@ -32,6 +32,7 @@
 //! `comptime` block at the bottom of this file).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
@@ -62,14 +63,14 @@ fn zonSerializable(comptime T: type) bool {
         .array => |a| zonSerializable(a.child),
         .pointer => |p| p.size == .slice and zonSerializable(p.child),
         .@"struct" => |s| blk: {
-            for (s.fields) |f| {
+            for (metac.fieldsOf(s)) |f| {
                 if (!zonSerializable(f.type)) break :blk false;
             }
             break :blk true;
         },
         .@"union" => |u| blk: {
             if (u.tag_type == null) break :blk false;
-            for (u.fields) |f| {
+            for (metac.fieldsOf(u)) |f| {
                 if (!zonSerializable(f.type)) break :blk false;
             }
             break :blk true;
@@ -134,14 +135,14 @@ pub fn From(comptime Container: type, comptime Context: type) []const type {
         @setEvalBranchQuota(std.meta.declarations(Container).len * 400 + 4000);
         var rts: []const type = &.{};
         for (std.meta.declarations(Container)) |d| {
-            if (!Route.looksLikeRoute(d.name)) continue;
-            const parsed = Route.parse(d.name);
-            const decl = @field(Container, d.name);
+            if (!Route.looksLikeRoute(d)) continue;
+            const parsed = Route.parse(d);
+            const decl = @field(Container, d);
             const T = @TypeOf(decl);
             if (T == type) {
                 rts = rts ++ .{routes.OperationRoute(parsed, decl, Context)};
             } else if (@typeInfo(T) == .@"fn") {
-                @compileError("egress route '" ++ d.name ++
+                @compileError("egress route '" ++ d ++
                     "' must be a const declaration (simple form: `pub const \"...\": Schema = undefined;`, " ++
                     "operation form: `pub const \"...\" = struct { ... };`), not a fn");
             } else {
@@ -155,7 +156,7 @@ pub fn From(comptime Container: type, comptime Context: type) []const type {
 pub const Driver = shared.DriverBuilder(DriverBuilder, true);
 
 pub fn DriverBuilder(
-    comptime driver_key: @Type(.enum_literal),
+    comptime driver_key: @EnumLiteral(),
     comptime config: []const u8,
     comptime listen: bool,
     comptime _jobs: comptime_int,
@@ -233,7 +234,7 @@ pub fn DriverBuilder(
                         }
                         switch (self.data) {
                             inline else => |rctx, tag| {
-                                const R = comptime Routes[@intFromEnum(tag)];
+                                const R = comptime Routes[@backingInt(tag)];
                                 try w.writeAll(".{ .route = \"");
                                 try w.writeAll(R.id);
                                 try w.writeAll("\"");
@@ -241,7 +242,7 @@ pub fn DriverBuilder(
                                     try w.writeAll(", .invoked = true }");
                                     return;
                                 }
-                                inline for (std.meta.fields(@TypeOf(rctx))) |f| {
+                                inline for (metac.fields(@TypeOf(rctx))) |f| {
                                     try w.writeAll(", ." ++ f.name ++ " = ");
                                     if (comptime zonSerializable(f.type)) {
                                         try std.zon.stringify.serializeArbitraryDepth(
@@ -284,6 +285,7 @@ pub fn DriverBuilder(
                         };
 
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
                         conf: *ConfigType,
                         transport: Transport,
                         req_buf: []Pending,
@@ -323,6 +325,7 @@ pub fn DriverBuilder(
                                 }
 
                                 _ = self.parent.queue.?.tryPush(
+                                    self.parent.io,
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
@@ -392,8 +395,8 @@ pub fn DriverBuilder(
                                 // a large driver.
                                 args: @FieldType(CallContext, @tagName(tag)),
                                 extra: struct { inj: *dep.DepCtx },
-                            ) anyerror!Routes[@intFromEnum(tag)].Result {
-                                const R = Routes[@intFromEnum(tag)];
+                            ) anyerror!Routes[@backingInt(tag)].Result {
+                                const R = Routes[@backingInt(tag)];
                                 const previous_operation = extra.inj.operation;
                                 defer extra.inj.operation = previous_operation;
                                 server.event.attributeOperation(extra.inj, comptime server.mem.PoolAllocator.Operation.route(client_name, @tagName(Root.kind), @tagName(key), R.id));
@@ -401,7 +404,7 @@ pub fn DriverBuilder(
                                 const hopped = if (props.correlation_id.isUnset())
                                     CorrelationID.unset
                                 else
-                                    props.correlation_id.hop(comptime CorrelationID.opHash(client_name, @tagName(key), R.id));
+                                    props.correlation_id.hop(try extra.inj.require(std.Io), comptime CorrelationID.opHash(client_name, @tagName(key), R.id));
                                 // Through R.call, like the async path: any
                                 // middleware wrapped around the route
                                 // intercepts sync invokes too.
@@ -464,7 +467,7 @@ pub fn DriverBuilder(
                             }
                         };
 
-                        pub fn init(conf: *ConfigType, tagged: TaggedAllocator, tp: Transport) !@This() {
+                        pub fn init(io: std.Io, conf: *ConfigType, tagged: TaggedAllocator, tp: Transport) !@This() {
                             const allocator = tagged.allocator();
                             const n = conf.queue_size;
                             const buf = try allocator.alloc(Pending, n);
@@ -472,6 +475,7 @@ pub fn DriverBuilder(
                             const occ = try allocator.alloc(MPMCQueue(Pending).Occupancy, n);
                             errdefer allocator.free(occ);
                             return .{
+                                .io = io,
                                 .conf = conf,
                                 .transport = tp,
                                 .req_buf = buf,
@@ -499,25 +503,35 @@ pub fn DriverBuilder(
 
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: TaggedAllocator,
                         ) anyerror!void {
+                            const HandlerSelf = @This();
+                            // `Io.Group.concurrent` needs a non-generic function
+                            // (it builds an ArgsTuple), so bind the deps type here.
+                            const Runner = struct {
+                                fn run(s: *HandlerSelf, d: @TypeOf(deps), a: std.mem.Allocator) void {
+                                    s.watchInner(d, a);
+                                }
+                            };
+                            // Long-lived worker loops: always `concurrent`, never `async`.
                             for (0..jobs) |_| {
-                                pool.spawnWg(wg, watchInner, .{ self, deps, allocator.allocator() });
+                                try group.concurrent(io, Runner.run, .{ self, deps, allocator.allocator() });
                             }
                         }
 
                         fn watchInner(self: *@This(), deps: anytype, allocator: std.mem.Allocator) void {
                             while (@atomicLoad(bool, &self.should_run, .acquire)) {
-                                const pending = self.req_queue.tryPop(250 * std.time.ns_per_ms) orelse continue;
+                                const pending = self.req_queue.tryPop(self.io, 250 * std.time.ns_per_ms) orelse continue;
                                 var sc = dep.scope(deps, key, allocator) catch |e| {
                                     log.err(
                                         "[{s},{d}] failed to actualize scoped context: {t}; egress request dropped",
                                         .{ @tagName(key), std.Thread.getCurrentId(), e },
                                     );
-                                    std.Thread.sleep(500 * std.time.ns_per_ms);
+                                    // A canceled sleep means the server is tearing down: leave the loop.
+                                    self.io.sleep(.fromMilliseconds(500), .awake) catch return;
                                     continue;
                                 };
                                 defer sc.deinit();
@@ -542,7 +556,7 @@ pub fn DriverBuilder(
                             props.* = pending.properties;
                             switch (pending.data) {
                                 inline else => |rctx, tag| {
-                                    const R = comptime Routes[@intFromEnum(tag)];
+                                    const R = comptime Routes[@backingInt(tag)];
                                     server.event.attributeOperation(inj, comptime server.mem.PoolAllocator.Operation.route(client_name, @tagName(Root.kind), @tagName(key), R.id));
                                     _ = R.call(inj, .{
                                         .transport = self.transport,
@@ -565,7 +579,7 @@ pub fn DriverBuilder(
                         }
 
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
 
                             switch (et) {
@@ -573,13 +587,13 @@ pub fn DriverBuilder(
                                     if (comptime Routes.len == 0) return;
                                     switch (ev.call.data) {
                                         inline else => |_, tag| {
-                                            const R = comptime Routes[@intFromEnum(tag)];
+                                            const R = comptime Routes[@backingInt(tag)];
                                             // Stamp here, in the event's own
                                             // scope, so the kwev record
                                             // carries the route hop; the pool
                                             // worker gets a copy.
                                             const props = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
-                                            _ = self.req_queue.tryPush(.{
+                                            _ = self.req_queue.tryPush(self.io, .{
                                                 .data = ev.call.data,
                                                 .properties = props,
                                             }, std.time.ns_per_ms) catch |e| switch (e) {
@@ -628,7 +642,7 @@ pub fn ClientSchedulerShim(comptime Routes: []const type) type {
 /// FIXME: This does not belong here.
 pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
     // Extract the real CallContext type from the Scheduler's request method signature.
-    const RealCallContext = @typeInfo(@TypeOf(RealScheduler.request)).@"fn".params[1].type.?;
+    const RealCallContext = metac.params(@TypeOf(RealScheduler.request))[1].type.?;
 
     return struct {
         real: RealScheduler,
@@ -786,13 +800,13 @@ comptime {
 
     // Simple routes: Result is the schema; empty CallContext.
     if (R1.Result != TestSchema) @compileError("BUG: simple route Result must be the declared schema");
-    if (@typeInfo(R1.CallContext).@"struct".fields.len != 0) @compileError("BUG: simple route CallContext must be empty");
+    if (metac.fields(R1.CallContext).len != 0) @compileError("BUG: simple route CallContext must be empty");
     if (!R1.meta.provide and Rts[1].meta.provide) {} else @compileError("BUG: provide flags wrong");
 
     // Operation route: ResultOf union over response handlers (failed excluded).
     const Op = Rts[3];
     if (!std.mem.eql(u8, Op.id, "getThing")) @compileError("BUG: wrong operation id: " ++ Op.id);
-    const ResultTags = std.meta.fields(std.meta.Tag(Op.Result));
+    const ResultTags = metac.fields(std.meta.Tag(Op.Result));
     if (ResultTags.len != 3) @compileError("BUG: expected 3 ResultOf members (failed excluded)");
     if (@FieldType(Op.Result, "ok") != u64) @compileError("BUG: ok payload must be u64");
     if (@FieldType(Op.Result, "not_found") != void) @compileError("BUG: not_found payload must be void");
@@ -975,7 +989,7 @@ const TestHandler = TestRegistry.Handlers(TestET, TestEV)[1];
 const TestEvent = Event(TestET, TestEV);
 
 var test_conf = Config{ .base_uri = "http://upstream.test", .queue_size = 4 };
-var test_persistent = server.mem.PersistentAllocator.init(std.heap.page_allocator);
+var test_persistent = server.mem.PersistentAllocator.init(std.testing.io, std.heap.page_allocator);
 fn testTagged() TaggedAllocator {
     return test_persistent.suballocator("test") catch unreachable;
 }
@@ -990,6 +1004,7 @@ const TestInjector = struct {
         scoped: server.mem.ScopedAllocator,
         persistent: server.mem.PersistentAllocator,
         props: EventProperties = .{},
+        io: std.Io = std.testing.io,
         route_ctx: TestContext = .{ .client = .{ .id = "client-1" } },
         user: server.schema.UserInfo,
         pool: server.mem.PoolAllocator,
@@ -1008,7 +1023,7 @@ const TestInjector = struct {
     const Builder = TestRegistry.drivers[1];
 
     const Hub = @TypeOf(dep.DependencyContainer(HubConfig)
-        .newBlank(TestRegistry, @as(TaggedAllocator, undefined))
+        .newBlank(std.testing.io, TestRegistry, @as(TaggedAllocator, undefined))
         .static(.all, @as(*Ctx, undefined))
         .with(.all, Builder.DependencyContext, @as(TaggedAllocator, undefined)));
 
@@ -1019,13 +1034,13 @@ const TestInjector = struct {
     fn init(self: *TestInjector, arena: std.mem.Allocator) !void {
         self.ctx = .{
             .scoped = .{ .value = arena },
-            .persistent = .init(arena),
+            .persistent = .init(std.testing.io, arena),
             .user = .{ .hostname = "test", .username = "test", .id = "test", .allocator = arena },
-            .pool = server.mem.PoolAllocator.init(arena),
+            .pool = server.mem.PoolAllocator.init(std.testing.io, arena),
             .internal_shim = FakeInternalShim.shim(),
         };
         self.hub = dep.DependencyContainer(HubConfig)
-            .newBlank(TestRegistry, try self.ctx.persistent.suballocator("test"))
+            .newBlank(std.testing.io, TestRegistry, try self.ctx.persistent.suballocator("test"))
             .static(.all, &self.ctx)
             .with(.all, Builder.DependencyContext, try self.ctx.persistent.suballocator("test"));
         self.cm = try self.hub.compile(.http_client, .scoped, arena);
@@ -1075,7 +1090,7 @@ fn resetObservations() void {
 
 test "request pushes onto the bound queue with the driver-prefixed event type" {
     var canned = CannedTransport{};
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
@@ -1084,7 +1099,7 @@ test "request pushes onto the bound queue with the driver-prefixed event type" {
     h.bind(&q);
 
     try h.scheduler().request(.{ .index = .{} }, .{});
-    const popped = q.tryPop(std.time.ns_per_ms).?;
+    const popped = q.tryPop(std.testing.io, std.time.ns_per_ms).?;
     try std.testing.expectEqual(@field(TestET, "http_client_call"), popped.event_type);
     const data = @field(popped.event_data, "http_client");
     try std.testing.expect(data.call.data == .index);
@@ -1092,7 +1107,7 @@ test "request pushes onto the bound queue with the driver-prefixed event type" {
 
 test "requestLater builds the event without queueing" {
     var canned = CannedTransport{};
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const ev = try h.scheduler().requestLater(.{ .getThing = .{
@@ -1113,7 +1128,7 @@ test "handle stamps and queues; dispatchPooled runs the matched handler" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
@@ -1124,10 +1139,10 @@ test "handle stamps and queues; dispatchPooled runs the matched handler" {
     try h.scheduler().request(.{ .getThing = .{
         .captures = .{ .owner = "kalelzar", .id = 7 },
     } }, .{});
-    const ev = q.tryPop(std.time.ns_per_ms).?;
+    const ev = q.tryPop(std.testing.io, std.time.ns_per_ms).?;
     try h.handle(@field(TestET, "http_client_call"), ev, &ti.cm);
 
-    const pending = h.req_queue.tryPop(std.time.ns_per_ms).?;
+    const pending = h.req_queue.tryPop(std.testing.io, std.time.ns_per_ms).?;
     // handle() stamped a fresh root (props were unset).
     try std.testing.expect(!pending.properties.correlation_id.isUnset());
 
@@ -1161,7 +1176,7 @@ test "runtime routing: unlisted 4xx falls to the class handler" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .teapot, .body = "{}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     h.dispatchPooled(.{ .data = .{ .getThing = .{
@@ -1180,7 +1195,7 @@ test "transport failure runs the failed handler and stays silent" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .fail_with = error.ConnectionRefused };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     h.dispatchPooled(.{ .data = .{ .getThing = .{
@@ -1201,7 +1216,7 @@ test "unrouted non-2xx goes to the ErrorHandler" {
 
     // 5xx: getThing declares no server_error/error/any handler.
     var canned = CannedTransport{ .status = .internal_server_error, .body = "{}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     h.dispatchPooled(.{ .data = .{ .getThing = .{
@@ -1221,7 +1236,7 @@ test "full request queue reports queue_full and drops" {
 
     var tiny_conf = Config{ .base_uri = "http://upstream.test", .queue_size = 1 };
     var canned = CannedTransport{};
-    var h = try TestHandler.init(&tiny_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &tiny_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const ev_data = TestEV{ .http_client = .{ .call = .{ .data = .{ .index = .{} } } } };
@@ -1243,7 +1258,7 @@ test "invoke returns the typed result union per branch" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const res = try h.scheduler().invoke(.getThing, .{
@@ -1269,7 +1284,7 @@ test "invoke propagates transport failure after running failed" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .fail_with = error.ConnectionRefused };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     try std.testing.expectError(error.ConnectionRefused, h.scheduler().invoke(.getThing, .{
@@ -1287,7 +1302,7 @@ test "invoke on a simple route returns the decoded schema" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const index = try h.scheduler().invoke(.index, .{}, .{ .inj = &ti.cm });
@@ -1303,7 +1318,7 @@ test "PROVIDE stores the freshest value and Provided(T) injects it" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     // Never-fetched: the dependency cannot be actualized.
@@ -1348,7 +1363,7 @@ test "middleware wraps intercept BOTH async dispatch and sync invoke" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     // Async path crosses the wrap.
@@ -1379,7 +1394,7 @@ test "spread segments splice the resolved path literally" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     _ = try h.scheduler().invoke(.discovery, .{}, .{ .inj = &ti.cm });
@@ -1401,16 +1416,16 @@ test "CallPayload.write serializes zon-able ctx fields and marks the rest" {
     } } };
     try rich.write(&w.writer);
     const out = w.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, ".route = \"getThing\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "kalelzar") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".route = \"getThing\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "kalelzar") != null);
 
     // A reader-bearing ctx records the route + a marker, never garbage.
     var w2 = std.Io.Writer.Allocating.init(arena.allocator());
     const opaque_payload = CallPayload{ .data = .{ .upload = .{ .body = undefined } } };
     try opaque_payload.write(&w2.writer);
     const out2 = w2.written();
-    try std.testing.expect(std.mem.indexOf(u8, out2, ".route = \"upload\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out2, ".body = .unserializable") != null);
+    try std.testing.expect(std.mem.find(u8, out2, ".route = \"upload\"") != null);
+    try std.testing.expect(std.mem.find(u8, out2, ".body = .unserializable") != null);
 }
 
 test "CallPayload.write on an invoked record emits only the route id" {
@@ -1424,10 +1439,10 @@ test "CallPayload.write on an invoked record emits only the route id" {
     } }, .invoked = true };
     try hop.write(&w.writer);
     const out = w.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, ".route = \"getThing\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, ".invoked = true") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".route = \"getThing\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".invoked = true") != null);
     // The args are never serialized — their lifetime ended with the caller.
-    try std.testing.expect(std.mem.indexOf(u8, out, "kalelzar") == null);
+    try std.testing.expect(std.mem.find(u8, out, "kalelzar") == null);
 }
 
 test "invoke relays a redacted record backing its wire hop" {
@@ -1437,10 +1452,10 @@ test "invoke relays a redacted record backing its wire hop" {
     var ti: TestInjector = undefined;
     try ti.init(arena.allocator());
     defer ti.ctx.persistent.deinit();
-    ti.ctx.props.correlation_id = CorrelationID.newRoot(1, 0xcafe);
+    ti.ctx.props.correlation_id = CorrelationID.newRoot(std.testing.io, 1, 0xcafe);
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     const res = try h.scheduler().invoke(.getThing, .{
@@ -1479,7 +1494,7 @@ test "invoke without a correlation id relays no record" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     _ = try h.scheduler().invoke(.getThing, .{
@@ -1497,7 +1512,7 @@ test "[param] segments resolve from the injected route context" {
     defer ti.ctx.persistent.deinit();
 
     var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
-    var h = try TestHandler.init(&test_conf, testTagged(), canned.asTransport());
+    var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
     defer h.deinit(std.testing.allocator);
 
     _ = try h.scheduler().invoke(.profile, .{}, .{ .inj = &ti.cm });

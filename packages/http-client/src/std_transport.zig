@@ -44,15 +44,17 @@ const Exchange = transport_mod.Exchange;
 const Header = transport_mod.Header;
 
 pub const StdTransport = struct {
+    io: std.Io,
     client: std.http.Client,
     /// Persistent allocator for per-exchange holders: they carry the
     /// transfer + decompression buffers (~72KiB), far too big for the pooled
     /// scope arenas the engine allocates from.
     allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator, conf: *const config_mod.Config) !StdTransport {
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config) !StdTransport {
         var self = StdTransport{
-            .client = .{ .allocator = allocator },
+            .io = io,
+            .client = .{ .allocator = allocator, .io = io },
             .allocator = allocator,
         };
         errdefer self.client.deinit();
@@ -64,13 +66,15 @@ pub const StdTransport = struct {
         // not per-request.
         const tls = conf.tls;
         if (tls.ca_bundle_paths.len > 0 or tls.ca_bundle_dirs.len > 0) {
+            const now = std.Io.Clock.real.now(io);
             for (tls.ca_bundle_paths) |path| {
-                try self.client.ca_bundle.addCertsFromFilePath(allocator, std.fs.cwd(), path);
+                try self.client.ca_bundle.addCertsFromFilePath(allocator, io, now, .cwd(), path);
             }
             for (tls.ca_bundle_dirs) |dir| {
-                try self.client.ca_bundle.addCertsFromDirPath(allocator, std.fs.cwd(), dir);
+                try self.client.ca_bundle.addCertsFromDirPath(allocator, io, .cwd(), dir);
             }
-            @atomicStore(bool, &self.client.next_https_rescan_certs, false, .release);
+            // A set `now` tells the client the bundle is loaded: no system rescan.
+            self.client.now = now;
         }
 
         return self;
@@ -120,23 +124,23 @@ pub const StdTransport = struct {
     /// surfaces as a read/write failure (=> transport failure upstream).
     fn setSocketTimeouts(conn: *std.http.Client.Connection, timeout_ms: u64) void {
         if (builtin.os.tag == .windows) return; // timeval-based setsockopt is POSIX-only
-        const stream = conn.stream_reader.getStream();
+        const stream = conn.stream_reader.stream;
         const tv = std.posix.timeval{
             .sec = @intCast(timeout_ms / std.time.ms_per_s),
             .usec = @intCast((timeout_ms % std.time.ms_per_s) * std.time.us_per_ms),
         };
         const bytes = std.mem.asBytes(&tv);
-        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
-        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
     }
 
     fn sameOrigin(a: std.Uri, b: std.Uri) bool {
         if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
-        var abuf: [std.Uri.host_name_max]u8 = undefined;
-        var bbuf: [std.Uri.host_name_max]u8 = undefined;
-        const ahost = a.getHost(&abuf) catch return false;
-        const bhost = b.getHost(&bbuf) catch return false;
-        if (!std.ascii.eqlIgnoreCase(ahost, bhost)) return false;
+        var abuf: [std.Io.net.HostName.max_len]u8 = undefined;
+        var bbuf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const ahost = std.Io.net.HostName.fromUri(a, &abuf) catch return false;
+        const bhost = std.Io.net.HostName.fromUri(b, &bbuf) catch return false;
+        if (!std.ascii.eqlIgnoreCase(ahost.bytes, bhost.bytes)) return false;
         return a.port == b.port;
     }
 
@@ -167,13 +171,13 @@ pub const StdTransport = struct {
             // connection — whereas a fresh connection failing is a real error.
             const protocol = std.http.Client.Protocol.fromUri(uri) orelse
                 return error.UnsupportedUriScheme;
-            var host_buf: [std.Uri.host_name_max]u8 = undefined;
-            const conn_host = try uri.getHost(&host_buf);
+            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const conn_host = try std.Io.net.HostName.fromUri(uri, &host_buf);
             const conn_port: u16 = uri.port orelse switch (protocol) {
                 .plain => 80,
                 .tls => 443,
             };
-            const pooled = self.client.connection_pool.findConnection(.{
+            const pooled = try self.client.connection_pool.findConnection(self.io, .{
                 .host = conn_host,
                 .port = conn_port,
                 .protocol = protocol,
@@ -198,7 +202,7 @@ pub const StdTransport = struct {
                 // would otherwise be stranded on the pool's used list.
                 if (pooled) |conn| {
                     conn.closing = true;
-                    self.client.connection_pool.release(conn);
+                    self.client.connection_pool.release(conn, self.io);
                 }
                 return err;
             };
@@ -206,7 +210,7 @@ pub const StdTransport = struct {
             errdefer if (req_alive) holder.req.deinit();
 
             // No zstd: our decompress window buffer is flate-sized.
-            holder.req.accept_encoding[@intFromEnum(std.http.ContentEncoding.zstd)] = false;
+            holder.req.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = false;
 
             if (wire.timeout_ms > 0) {
                 if (holder.req.connection) |conn| setSocketTimeouts(conn, wire.timeout_ms);
@@ -267,7 +271,7 @@ pub const StdTransport = struct {
             }
             const status = holder.response.head.status;
 
-            if (status.class() == .redirect and !wire.redirects.claims(@intFromEnum(status))) {
+            if (status.class() == .redirect and !wire.redirects.claims(@backingInt(status))) {
                 if (redirects_left == 0) return error.TooManyRedirects;
                 redirects_left -= 1;
 
@@ -357,16 +361,16 @@ const TestHandlerFn = *const fn (req: *std.http.Server.Request, port: u16) anyer
 
 /// Serve exactly `total` requests across however many connections the
 /// client opens, then exit.
-fn serveN(listener: *std.net.Server, total: usize, handler: TestHandlerFn, port: u16) void {
+fn serveN(listener: *std.Io.net.Server, total: usize, handler: TestHandlerFn, port: u16) void {
     var served: usize = 0;
     while (served < total) {
-        const conn = listener.accept() catch return;
-        defer conn.stream.close();
+        const conn = listener.accept(t.io) catch return;
+        defer conn.close(t.io);
         var recv_buf: [8192]u8 = undefined;
         var send_buf: [8192]u8 = undefined;
-        var reader = conn.stream.reader(&recv_buf);
-        var writer = conn.stream.writer(&send_buf);
-        var server = std.http.Server.init(reader.interface(), &writer.interface);
+        var reader = conn.reader(t.io, &recv_buf);
+        var writer = conn.writer(t.io, &send_buf);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
         while (served < total) {
             var req = server.receiveHead() catch break;
             served += 1;
@@ -379,16 +383,16 @@ fn serveN(listener: *std.net.Server, total: usize, handler: TestHandlerFn, port:
 /// connection right after its response WITHOUT a `connection: close` header —
 /// the silent idle-close a reverse proxy's keepalive timeout produces. The
 /// client pools such a connection believing it is still alive.
-fn serveOnePerConn(listener: *std.net.Server, total: usize, handler: TestHandlerFn, port: u16) void {
+fn serveOnePerConn(listener: *std.Io.net.Server, total: usize, handler: TestHandlerFn, port: u16) void {
     var served: usize = 0;
     while (served < total) {
-        const conn = listener.accept() catch return;
-        defer conn.stream.close();
+        const conn = listener.accept(t.io) catch return;
+        defer conn.close(t.io);
         var recv_buf: [8192]u8 = undefined;
         var send_buf: [8192]u8 = undefined;
-        var reader = conn.stream.reader(&recv_buf);
-        var writer = conn.stream.writer(&send_buf);
-        var server = std.http.Server.init(reader.interface(), &writer.interface);
+        var reader = conn.reader(t.io, &recv_buf);
+        var writer = conn.writer(t.io, &send_buf);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
         var req = server.receiveHead() catch continue;
         served += 1;
         handler(&req, port) catch return;
@@ -396,16 +400,16 @@ fn serveOnePerConn(listener: *std.net.Server, total: usize, handler: TestHandler
 }
 
 const Upstream = struct {
-    listener: std.net.Server,
+    listener: std.Io.net.Server,
     thread: std.Thread,
     port: u16,
 
     fn start(total: usize, handler: TestHandlerFn) !*Upstream {
         const self = try t.allocator.create(Upstream);
         errdefer t.allocator.destroy(self);
-        const addr = try std.net.Address.parseIp("127.0.0.1", 0);
-        self.listener = try addr.listen(.{ .reuse_address = true });
-        self.port = self.listener.listen_address.in.getPort();
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.listener = try addr.listen(t.io, .{ .reuse_address = true });
+        self.port = self.listener.socket.address.getPort();
         self.thread = try std.Thread.spawn(.{}, serveN, .{ &self.listener, total, handler, self.port });
         return self;
     }
@@ -413,21 +417,21 @@ const Upstream = struct {
     fn startSilentClose(total: usize, handler: TestHandlerFn) !*Upstream {
         const self = try t.allocator.create(Upstream);
         errdefer t.allocator.destroy(self);
-        const addr = try std.net.Address.parseIp("127.0.0.1", 0);
-        self.listener = try addr.listen(.{ .reuse_address = true });
-        self.port = self.listener.listen_address.in.getPort();
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.listener = try addr.listen(t.io, .{ .reuse_address = true });
+        self.port = self.listener.socket.address.getPort();
         self.thread = try std.Thread.spawn(.{}, serveOnePerConn, .{ &self.listener, total, handler, self.port });
         return self;
     }
 
     fn stop(self: *Upstream) void {
         self.thread.join();
-        self.listener.deinit();
+        self.listener.deinit(t.io);
         t.allocator.destroy(self);
     }
 
     fn url(self: *Upstream, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}{s}", .{ self.port, path });
+        return allocator.print("http://127.0.0.1:{d}{s}", .{ self.port, path });
     }
 };
 
@@ -460,7 +464,7 @@ test "plain 200 with body and headers" {
     const up = try Upstream.start(1, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     const target = try up.url(arena.allocator(), "/api/thing");
@@ -489,7 +493,7 @@ test "stale pooled connection is destroyed and retried, not re-pooled" {
     const up = try Upstream.startSilentClose(3, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     // On failure the serve thread would block in accept() and deadlock
@@ -497,14 +501,15 @@ test "stale pooled connection is destroyed and retried, not re-pooled" {
     var completed = false;
     defer if (!completed) {
         for (0..3) |_| {
-            const conn = std.net.tcpConnectToHost(t.allocator, "127.0.0.1", up.port) catch break;
+            const addr = std.Io.net.IpAddress.parse("127.0.0.1", up.port) catch break;
+            const conn = addr.connect(t.io, .{ .mode = .stream }) catch break;
             var send_buf: [128]u8 = undefined;
-            var w = conn.writer(&send_buf);
+            var w = conn.writer(t.io, &send_buf);
             w.interface.writeAll("GET / HTTP/1.1\r\nhost: x\r\n\r\n") catch {};
             w.interface.flush() catch {};
             // No read: a connect that lands after the serve thread exits is
             // never accepted, and reading it would block forever.
-            conn.close();
+            conn.close(t.io);
         }
     };
 
@@ -543,7 +548,7 @@ test "unclaimed redirect is followed transparently" {
     const up = try Upstream.start(2, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     const target = try up.url(arena.allocator(), "/start");
@@ -569,14 +574,14 @@ test "claimed redirect is delivered raw" {
     const up = try Upstream.start(1, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     const target = try up.url(arena.allocator(), "/start");
     const ex = try tp.transport().open(testWire(target, .none, .{
         .max = 3,
         .cross_origin = false,
-        .claimed = &.{@intFromEnum(std.http.Status.found)},
+        .claimed = &.{@backingInt(std.http.Status.found)},
     }), arena.allocator());
     try t.expectEqual(std.http.Status.found, ex.status);
     var view = false;
@@ -605,7 +610,7 @@ test "redirect limit surfaces as TooManyRedirects" {
     const up = try Upstream.start(3, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     const target = try up.url(arena.allocator(), "/loop");
@@ -630,7 +635,7 @@ test "cross-origin redirect is refused by default" {
     const up = try Upstream.start(1, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     const target = try up.url(arena.allocator(), "/start");
@@ -665,7 +670,7 @@ test "303 rewrites the method to GET and drops the body" {
     const up = try Upstream.start(2, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     var payload = "form data".*;
@@ -696,7 +701,7 @@ test "content-length upload" {
     const up = try Upstream.start(1, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     var payload = "hello world".*;
@@ -727,7 +732,7 @@ test "chunked streaming upload" {
     const up = try Upstream.start(1, H.handle);
     defer up.stop();
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     var fixed = std.Io.Reader.fixed("streamed bytes");
@@ -754,21 +759,24 @@ test "body on a bodiless method is rejected, not asserted" {
     const up = try Upstream.start(1, H.handle);
     // The client never sends a request; unblock the serve thread manually.
     defer {
-        const conn = std.net.tcpConnectToHost(t.allocator, "127.0.0.1", up.port) catch null;
+        const conn: ?std.Io.net.Stream = blk: {
+            const addr = std.Io.net.IpAddress.parse("127.0.0.1", up.port) catch break :blk null;
+            break :blk addr.connect(t.io, .{ .mode = .stream }) catch null;
+        };
         if (conn) |c| {
             var send_buf: [128]u8 = undefined;
-            var w = c.writer(&send_buf);
+            var w = c.writer(t.io, &send_buf);
             w.interface.writeAll("GET / HTTP/1.1\r\nhost: x\r\n\r\n") catch {};
             w.interface.flush() catch {};
             var recv: [256]u8 = undefined;
-            var r = c.reader(&recv);
-            _ = r.interface().readSliceShort(&recv) catch {};
-            c.close();
+            var r = c.reader(t.io, &recv);
+            _ = r.interface.readSliceShort(&recv) catch {};
+            c.close(t.io);
         }
         up.stop();
     }
 
-    var tp = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp.deinit();
 
     var payload = "nope".*;
@@ -785,20 +793,20 @@ test "body on a bodiless method is rejected, not asserted" {
 test "TLS pinning wiring: pinned bundle disables the system rescan" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "pinned.pem", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pinned.pem", .data = "" });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const pem_path = try tmp.dir.realpath("pinned.pem", &path_buf);
+    const pem_path = path_buf[0..try tmp.dir.realPathFile(t.io, "pinned.pem", &path_buf)];
 
-    var tp = try StdTransport.init(t.allocator, &.{
+    var tp = try StdTransport.init(t.io, t.allocator, &.{
         .base_uri = "unused",
         .tls = .{ .ca_bundle_paths = &.{pem_path} },
     });
     defer tp.deinit();
 
-    try t.expect(!tp.client.next_https_rescan_certs);
+    try t.expect(tp.client.now != null);
 
     // Default config keeps std behavior (rescan on first HTTPS use).
-    var tp2 = try StdTransport.init(t.allocator, &.{ .base_uri = "unused" });
+    var tp2 = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp2.deinit();
-    try t.expect(tp2.client.next_https_rescan_certs);
+    try t.expect(tp2.client.now == null);
 }

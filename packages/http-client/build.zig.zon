@@ -1,7 +1,7 @@
 .{
     .name = .kw_http_client,
     .version = "0.1.2",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0x2c871fdc3cf4031e,
     .dependencies = .{
         .kw_core = .{
@@ -17,8 +17,8 @@
         },
         .kw_http_core_vendored = .{ .path = "vendor/http-core" },
         .klib = .{
-            .url = "git+https://github.com/Kalelzar/klib.git#a81bd4406c9517ad18bfea391733df29fc85a8ca",
-            .hash = "klib-0.0.0-vum4ZE-TAAAQBM7CM-zftirjIOFLrms-j6bzgaWdMPF-",
+            .url = "git+https://github.com/Kalelzar/klib.git#abf93dac4f9b0fcb62b6a1bdcda1e26b08b1451d",
+            .hash = "klib-0.0.0-vum4ZBKWAADl8pjPnjIVV2FBkRMTepxz5Gw19tY4u5Dx",
         },
     },
     .paths = .{

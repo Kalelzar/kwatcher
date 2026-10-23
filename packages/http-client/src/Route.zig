@@ -36,6 +36,7 @@
 //!   design).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const grammar = @import("kw-http-core").grammar;
 
 pub const Segment = union(enum) {
@@ -271,7 +272,7 @@ test "looksLikeRoute accepts routes and rejects helpers" {
 }
 
 test {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 // Rejections that are compile-errors-by-construction (Zig has no
