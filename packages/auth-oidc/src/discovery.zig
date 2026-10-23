@@ -30,8 +30,8 @@ pub const WellKnown = struct {
     token_endpoint: ?[]const u8 = null,
 };
 
-pub fn fetchWellKnown(allocator: std.mem.Allocator, well_known_uri: []const u8) !std.json.Parsed(WellKnown) {
-    return fetchJson(WellKnown, allocator, well_known_uri) catch |e| {
+pub fn fetchWellKnown(io: std.Io, allocator: std.mem.Allocator, well_known_uri: []const u8) !std.json.Parsed(WellKnown) {
+    return fetchJson(WellKnown, io, allocator, well_known_uri) catch |e| {
         log.err(
             "Failed to acquire the .well-known configuration of the OIDC provider.\n Url: {s}",
             .{well_known_uri},
@@ -40,8 +40,8 @@ pub fn fetchWellKnown(allocator: std.mem.Allocator, well_known_uri: []const u8) 
     };
 }
 
-pub fn fetchKeySet(allocator: std.mem.Allocator, jwks_uri: []const u8) !std.json.Parsed(jwk.KeySet) {
-    return fetchJson(jwk.KeySet, allocator, jwks_uri) catch |e| {
+pub fn fetchKeySet(io: std.Io, allocator: std.mem.Allocator, jwks_uri: []const u8) !std.json.Parsed(jwk.KeySet) {
+    return fetchJson(jwk.KeySet, io, allocator, jwks_uri) catch |e| {
         log.err(
             "Failed to acquire the jwk key set of the OIDC provider.\n Url: {s}",
             .{jwks_uri},
@@ -50,10 +50,10 @@ pub fn fetchKeySet(allocator: std.mem.Allocator, jwks_uri: []const u8) !std.json
     };
 }
 
-fn fetchJson(comptime T: type, allocator: std.mem.Allocator, url: []const u8) !std.json.Parsed(T) {
-    var client = std.http.Client{ .allocator = allocator };
+fn fetchJson(comptime T: type, io: std.Io, allocator: std.mem.Allocator, url: []const u8) !std.json.Parsed(T) {
+    var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
-    var w = std.io.Writer.Allocating.init(allocator);
+    var w = std.Io.Writer.Allocating.init(allocator);
     defer w.deinit();
 
     const request = try client.fetch(.{

@@ -21,6 +21,7 @@
 //! every pub fn decl as a factory, so the registered contexts here are thin
 //! field-carriers; behavior lives on the payload types.
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const discovery = @import("discovery.zig");
 const jwk = @import("jwk.zig");
 const settings_mod = @import("settings.zig");
@@ -64,7 +65,7 @@ pub const AuthState = struct {
 pub const DiscoveryStore = struct {
     /// Persistent allocator, set by the app before registration.
     alloc: ?std.mem.Allocator = null,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     well_known: ?std.json.Parsed(discovery.WellKnown) = null,
     well_known_raw: []const u8 = "",
     keysets: std.ArrayList(std.json.Parsed(jwk.KeySet)) = .empty,
@@ -73,9 +74,9 @@ pub const DiscoveryStore = struct {
     /// Wall-clock ms of the last demand-driven refresh kick.
     last_kick_ms: i64 = 0,
 
-    pub fn installWellKnown(self: *DiscoveryStore, bytes: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn installWellKnown(self: *DiscoveryStore, io: std.Io, bytes: []const u8) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const alloc = self.alloc orelse return error.NotInitialized;
 
         if (self.well_known != null and std.mem.eql(u8, self.well_known_raw, bytes)) return;
@@ -96,9 +97,9 @@ pub const DiscoveryStore = struct {
         self.well_known_raw = raw;
     }
 
-    pub fn installKeys(self: *DiscoveryStore, bytes: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn installKeys(self: *DiscoveryStore, io: std.Io, bytes: []const u8) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const alloc = self.alloc orelse return error.NotInitialized;
 
         if (self.keysets.items.len != 0 and std.mem.eql(u8, self.keyset_raw, bytes)) return;
@@ -116,26 +117,26 @@ pub const DiscoveryStore = struct {
         self.keyset_raw = raw;
     }
 
-    pub fn wellKnown(self: *DiscoveryStore) ?discovery.WellKnown {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn wellKnown(self: *DiscoveryStore, io: std.Io) ?discovery.WellKnown {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         return if (self.well_known) |p| p.value else null;
     }
 
     /// Demand-driven-refresh gate: returns true at most once per cooldown
     /// window, so a burst of rejected tokens (or a bogus-kid flood) cannot
     /// hammer the IdP through the middleware.
-    pub fn shouldKickRefresh(self: *DiscoveryStore, now_ms: i64, cooldown_ms: i64) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn shouldKickRefresh(self: *DiscoveryStore, io: std.Io, now_ms: i64, cooldown_ms: i64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (now_ms - self.last_kick_ms < cooldown_ms) return false;
         self.last_kick_ms = now_ms;
         return true;
     }
 
-    pub fn latestKeys(self: *DiscoveryStore) ?jwk.KeySet {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn latestKeys(self: *DiscoveryStore, io: std.Io) ?jwk.KeySet {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.keysets.items.len == 0) return null;
         return self.keysets.items[self.keysets.items.len - 1].value;
     }
@@ -197,5 +198,5 @@ pub const AuthCtx = struct {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

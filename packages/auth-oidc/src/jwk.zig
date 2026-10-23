@@ -20,6 +20,7 @@
 //! crypto dependency. The alg dispatch is structured so EC (ES256 via
 //! `std.crypto.sign.ecdsa`) can slot in later without reshaping the API.
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const rsa = std.crypto.Certificate.rsa;
 
 pub const KeyType = enum {
@@ -160,9 +161,9 @@ pub const JWK = union(KeyType) {
             const sig = rsa.PKCS1v1_5Signature.fromBytes(modulus_len, signature);
             const sha2 = std.crypto.hash.sha2;
             switch (algo) {
-                .RS256 => rsa.PKCS1v1_5Signature.verify(modulus_len, sig, msg, key, sha2.Sha256) catch return error.BadSignature,
-                .RS384 => rsa.PKCS1v1_5Signature.verify(modulus_len, sig, msg, key, sha2.Sha384) catch return error.BadSignature,
-                .RS512 => rsa.PKCS1v1_5Signature.verify(modulus_len, sig, msg, key, sha2.Sha512) catch return error.BadSignature,
+                .RS256 => rsa.PKCS1v1_5Signature.verify(modulus_len, &sig, msg, key, sha2.Sha256) catch return error.BadSignature,
+                .RS384 => rsa.PKCS1v1_5Signature.verify(modulus_len, &sig, msg, key, sha2.Sha384) catch return error.BadSignature,
+                .RS512 => rsa.PKCS1v1_5Signature.verify(modulus_len, &sig, msg, key, sha2.Sha512) catch return error.BadSignature,
             }
         }
     };
@@ -170,5 +171,5 @@ pub const JWK = union(KeyType) {
 
 // Ref all decls
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

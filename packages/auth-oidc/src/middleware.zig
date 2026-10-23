@@ -46,7 +46,8 @@ const kick_cooldown_ms = 30 * std.time.ms_per_s;
 /// `egress.deps`) or a full queue just skips the kick — the cron schedule
 /// remains the backstop.
 fn kickKeysRefresh(inj: *dep.DepCtx, store: *state_mod.DiscoveryStore) void {
-    if (!store.shouldKickRefresh(std.time.milliTimestamp(), kick_cooldown_ms)) return;
+    const io = inj.require(std.Io) catch return;
+    if (!store.shouldKickRefresh(io, std.Io.Clock.real.now(io).toMilliseconds(), kick_cooldown_ms)) return;
     const sched = inj.require(egress.Scheduler) catch return;
     sched.request(.{ .oidcJwks = .{} }, .{ .inj = inj }) catch {};
 }
@@ -72,13 +73,13 @@ pub fn stripBearer(header: []const u8) ?[]const u8 {
     const prefix = "Bearer ";
     if (header.len <= prefix.len) return null;
     if (!std.ascii.startsWithIgnoreCase(header, prefix)) return null;
-    return std.mem.trimLeft(u8, header[prefix.len..], " ");
+    return std.mem.trimStart(u8, header[prefix.len..], " ");
 }
 
 pub fn WithAuth(comptime routes: []const type, comptime opts: Opts) []const type {
     if (comptime routes.len == 0) return routes;
 
-    var nroutes: [routes.len]type = undefined;
+    comptime var nroutes: [routes.len]type = undefined;
     inline for (routes, 0..) |R, i| {
         nroutes[i] = R.wrapWith(WrapRouteHandlers(opts).create, http.security.SecurityRequirement{
             .scheme = opts.scheme,
@@ -87,7 +88,8 @@ pub fn WithAuth(comptime routes: []const type, comptime opts: Opts) []const type
         });
     }
 
-    return &nroutes;
+    const out = nroutes;
+    return &out;
 }
 
 fn WrapRouteHandlers(comptime opts: Opts) type {
@@ -141,7 +143,7 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             // JWKS refresh onto the queue so recovery is
                             // request-driven instead of waiting out the cron
                             // cadence.
-                            var keyset = store.latestKeys() orelse {
+                            var keyset = store.latestKeys(try inj.require(std.Io)) orelse {
                                 kickKeysRefresh(inj, store);
                                 return fail(res, null);
                             };
@@ -154,10 +156,10 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                                 else => return fail(res, "invalid_token"),
                             };
 
-                            const wk = store.wellKnown() orelse
+                            const wk = store.wellKnown(try inj.require(std.Io)) orelse
                                 return fail(res, null);
                             jwt.validate(&parsed.claims, .{
-                                .now = std.time.timestamp(),
+                                .now = std.Io.Clock.real.now(try inj.require(std.Io)).toSeconds(),
                                 .issuer = wk.issuer,
                                 .audience = settings.audience,
                             }) catch return fail(res, "invalid_token");
