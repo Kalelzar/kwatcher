@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const Crc32c = @import("crc.zig").Crc32c;
 pub const Writer = @import("writer.zig").Writer;
 pub const Reader = @import("reader.zig").Reader;
@@ -30,21 +31,22 @@ const redact = @import("kw-core").redact;
 pub const KWEV = struct {
     file: MappedFile,
 
-    pub fn init(rel: []const u8, max_len: isize) !KWEV {
+    pub fn init(io: std.Io, rel: []const u8, max_len: isize) !KWEV {
         return .{
             .file = try .init(
+                io,
                 rel,
                 max_len,
             ),
         };
     }
 
-    pub fn finalize(self: *KWEV, final_size: usize) !void {
-        try self.file.truncate(final_size);
+    pub fn finalize(self: *KWEV, io: std.Io, final_size: usize) !void {
+        try self.file.truncate(io, final_size);
     }
 
-    pub fn deinit(self: *KWEV) void {
-        self.file.deinit(true);
+    pub fn deinit(self: *KWEV, io: std.Io) void {
+        self.file.deinit(io, true);
     }
 };
 
@@ -117,7 +119,7 @@ fn writeRecordProperties(w: *std.Io.Writer, props: anytype, redacted: bool) !voi
 fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     const size_target = try w.writableArray(4);
     const body_start = w.end;
-    try w.writeInt(u16, @intFromEnum(evt.event_type), .big);
+    try w.writeInt(u16, @backingInt(evt.event_type), .big);
     const data_len_target = try w.writableArray(2);
     const prop_len_target = try w.writableArray(2);
     const data_start = w.end;
@@ -152,7 +154,7 @@ fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     try w.writeInt(u32, crc.final(), .big);
 }
 
-pub fn inscribe(kwev: *KWEV, driver: drivers.Drivers) !usize {
+pub fn inscribe(kwev: *KWEV, comptime driver: drivers.Drivers) !usize {
     var io_writer = kwev.file.writer();
     var writer = Writer{ .writer = &io_writer };
     const chunks = comptime blk: {
@@ -185,8 +187,8 @@ pub fn inscribe(kwev: *KWEV, driver: drivers.Drivers) !usize {
             var ev: []const structures.EventType.Mapping = &.{};
             switch (ti) {
                 .@"enum" => |e| {
-                    if (!e.is_exhaustive) @compileError("EventType must be exhaustive!");
-                    for (e.fields) |f| {
+                    if (!(e.mode == .exhaustive)) @compileError("EventType must be exhaustive!");
+                    for (metac.enumFieldsOf(e)) |f| {
                         ev = ev ++ .{structures.EventType.Mapping{
                             .identifier = f.name,
                             .value = f.value,
@@ -209,7 +211,7 @@ pub fn inscribe(kwev: *KWEV, driver: drivers.Drivers) !usize {
             // app's lifecycle (START/END) routes, which may be none.
             if (@hasDecl(drv, "RouteKeys")) {
                 var ops: []const structures.RouteOpHash.Mapping = &.{};
-                for (@typeInfo(drv.RouteKeys).@"enum".fields) |f| {
+                for (metac.enumFields(drv.RouteKeys)) |f| {
                     ops = ops ++ .{structures.RouteOpHash.Mapping{
                         .hash = correlation.CorrelationID.opHash(client_name, @tagName(drv.key), f.name),
                         .identifier = f.name,
@@ -402,7 +404,7 @@ test "append: a Redacted argument is recorded as {len,blake3}, never as content,
         .properties = .{ .attempts = 1, .correlation_id = test_cid },
     });
 
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), redacted_marker) == null);
+    try std.testing.expect(std.mem.find(u8, w.buffered(), redacted_marker) == null);
 
     const sevt = try readStream(w.buffered(), arena.allocator());
     try std.testing.expect(sevt.sealed);
@@ -420,9 +422,9 @@ test "append: a Redacted argument is recorded as {len,blake3}, never as content,
         .{ redacted_marker.len, &std.fmt.bytesToHex(digest, .lower) },
     );
     try std.testing.expectEqualStrings(expected, rec.data);
-    try std.testing.expect(std.mem.indexOf(u8, rec.data, ".user=\"alice\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rec.data, ".attempt=2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rec.data, redacted_marker) == null);
+    try std.testing.expect(std.mem.find(u8, rec.data, ".user=\"alice\"") != null);
+    try std.testing.expect(std.mem.find(u8, rec.data, ".attempt=2") != null);
+    try std.testing.expect(std.mem.find(u8, rec.data, redacted_marker) == null);
     try std.testing.expectEqualStrings(
         ".{.attempts=1,.correlation_id=\"" ++ test_cid_hex ++ "\",.redacted=true}",
         rec.properties,
@@ -430,15 +432,21 @@ test "append: a Redacted argument is recorded as {len,blake3}, never as content,
     const cid = (try tools.inspection.recordCid(arena.allocator(), rec.properties)).?;
     try std.testing.expectEqual(test_cid, cid);
     const Args = @FieldType(@FieldType(@FieldType(RedactedTestEvent, "event_data"), "fake"), "login");
-    const source = try arena.allocator().dupeZ(u8, rec.data);
+    const source = try arena.allocator().dupeSentinel(u8, rec.data, 0);
+    var zon_diag: std.zon.parse.Diagnostics = undefined;
     try std.testing.expectError(
         error.ParseZon,
-        std.zon.parse.fromSlice(Args, arena.allocator(), source, null, .{}),
+        std.zon.parse.fromSlice(Args, .{
+            .gpa = arena.allocator(),
+            .arena = arena.allocator(),
+            .source = source,
+            .diagnostics = &zon_diag,
+        }),
     );
 }
 
 // Ref all decls — kwev is generic-free, so this reaches the whole package
 // (KWEV, Writer, Reader, MappedFile, structures, recorder, and the free fns).
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

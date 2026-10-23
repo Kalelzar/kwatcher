@@ -55,7 +55,7 @@ const FILE_MAP_READ: windows.DWORD = 0x0004;
 /// always `writer().flush()` -> `truncate(len)` -> `deinit(sync)` -> `rename`,
 /// which is what lets the deferred truncate below work.
 pub const MappedFile = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     /// The section object backing `mapping`. Must outlive the view and be
     /// closed after it is unmapped.
     section: windows.HANDLE,
@@ -63,17 +63,17 @@ pub const MappedFile = struct {
     /// Recorded by `truncate`, applied by `deinit`. See `truncate`.
     final_size: ?usize = null,
 
-    pub fn init(rel: []const u8, flen: isize) !MappedFile {
+    pub fn init(io: std.Io, rel: []const u8, flen: isize) !MappedFile {
         // Same flags as the linux implementation: the recorder re-opens its
         // own files and the caller renames them out from under the lock once
         // closed. Windows takes the lock as a byte-range `LockFileEx` with
         // FILE_SHARE_* left open, so it does not obstruct that rename.
-        const file = try std.fs.cwd().createFile(rel, .{
+        const file = try std.Io.Dir.cwd().createFile(io, rel, .{
             .exclusive = false,
             .lock = .exclusive,
             .read = true,
         });
-        errdefer file.close();
+        errdefer file.close(io);
 
         const len: u64 = @intCast(flen);
 
@@ -83,7 +83,7 @@ pub const MappedFile = struct {
         const section = CreateFileMappingW(
             file.handle,
             null,
-            windows.PAGE_READWRITE,
+            @bitCast(windows.PAGE{ .READWRITE = true }),
             @truncate(len >> 32),
             @truncate(len & 0xffff_ffff),
             null,
@@ -119,19 +119,20 @@ pub const MappedFile = struct {
     /// only as the last act before `deinit`, so the two platforms are
     /// indistinguishable in practice — but a caller that truncated and then
     /// kept reading through `mapping` would see the untruncated window here.
-    pub fn truncate(self: *MappedFile, final_size: usize) !void {
+    pub fn truncate(self: *MappedFile, io: std.Io, final_size: usize) !void {
+        _ = io;
         self.final_size = final_size;
     }
 
     /// Ordering is load-bearing: the view must be unmapped and the section
     /// closed before the file can be resized, and the file handle must be
     /// closed before callers can rename the result.
-    pub fn deinit(self: *MappedFile, should_sync: bool) void {
+    pub fn deinit(self: *MappedFile, io: std.Io, should_sync: bool) void {
         if (should_sync) _ = FlushViewOfFile(self.mapping.ptr, self.mapping.len);
         _ = UnmapViewOfFile(self.mapping.ptr);
         windows.CloseHandle(self.section);
-        if (self.final_size) |size| self.file.setEndPos(size) catch {};
-        self.file.close();
+        if (self.final_size) |size| self.file.setLength(io, size) catch {};
+        self.file.close(io);
     }
 
     pub fn writer(self: *MappedFile) std.Io.Writer {
@@ -159,5 +160,5 @@ pub const MappedFile = struct {
 /// the whole mapping, and flushing a view needs nothing but its address and
 /// length, so no access to the `MappedFile` itself is required here.
 fn flushView(w: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (FlushViewOfFile(w.buffer.ptr, w.buffer.len) == 0) return error.WriteFailed;
+    if (FlushViewOfFile(w.buffer.ptr, w.buffer.len) == .FALSE) return error.WriteFailed;
 }

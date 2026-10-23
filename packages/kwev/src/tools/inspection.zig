@@ -18,6 +18,7 @@
 //! its referential integrity — shared by every strict tool.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const core = @import("kw-core");
 
@@ -32,20 +33,20 @@ pub const Inspection = struct {
     /// From the single expected DRVS chunk (index = driver id); any further
     /// DRVS chunk is noted (diagnostics) and ignored.
     drivers: []const kwev.structures.Drivers.Driver = &.{},
-    etyps: std.ArrayList(kwev.structures.EventType) = .{},
-    rophs: std.ArrayList(kwev.structures.RouteOpHash) = .{},
-    dicts: std.ArrayList(kwev.structures.Dict) = .{},
+    etyps: std.ArrayList(kwev.structures.EventType) = .empty,
+    rophs: std.ArrayList(kwev.structures.RouteOpHash) = .empty,
+    dicts: std.ArrayList(kwev.structures.Dict) = .empty,
     /// Events from the primary file only; linked files contribute
     /// definitions, not payloads.
-    batches: std.ArrayList(Batch) = .{},
+    batches: std.ArrayList(Batch) = .empty,
     /// Batch sources in file order, collected during the walk. EVNC
     /// decompression is deferred so independent groups can expand in
     /// parallel; `expandPending` flattens this into `batches`.
-    pending: std.ArrayList(BatchSource) = .{},
+    pending: std.ArrayList(BatchSource) = .empty,
     /// Linked definition files that were loaded.
-    sources: std.ArrayList([]const u8) = .{},
+    sources: std.ArrayList([]const u8) = .empty,
     /// Links that were not followed (unsupported kind, depth, read failure).
-    skipped: std.ArrayList([]const u8) = .{},
+    skipped: std.ArrayList([]const u8) = .empty,
     /// Total uncompressed bytes expanded out of EVNC chunks — output-size
     /// budgeting must count these on top of the input file sizes.
     expanded_bytes: usize = 0,
@@ -111,7 +112,7 @@ pub fn load(
 ) anyerror!void {
     // A missing or unreadable file is a hard error even for linked
     // definition files: without its definitions the events are opaque.
-    const chunks = archive.readChunks(ctx.arena, ctx.dir, path) catch |e| {
+    const chunks = archive.readChunks(ctx.arena, ctx.io, ctx.dir, path) catch |e| {
         try ctx.diag.err("failed to read {s}: {t}", .{ path, e });
         return e;
     };
@@ -166,13 +167,11 @@ pub fn load(
             .link => |l| switch (l) {
                 .rel => |rel| try followLink(ctx, insp, try archive.resolveRelative(ctx.arena, path, rel), depth),
                 .abs => |abs| try followLink(ctx, insp, abs, depth),
-                .jump => |j| try insp.skipped.append(ctx.arena, try std.fmt.allocPrint(
-                    ctx.arena,
+                .jump => |j| try insp.skipped.append(ctx.arena, try ctx.arena.print(
                     "jump to {s} at offset {d} (unsupported)",
                     .{ j.name, j.offset },
                 )),
-                .http => |url| try insp.skipped.append(ctx.arena, try std.fmt.allocPrint(
-                    ctx.arena,
+                .http => |url| try insp.skipped.append(ctx.arena, try ctx.arena.print(
                     "http {s} (unsupported)",
                     .{url},
                 )),
@@ -224,7 +223,7 @@ fn expandPending(ctx: tools.Ctx, insp: *Inspection) !void {
             i += 1;
         }
     }
-    try parallel.forEach(ctx.arena, ctx.pool, ExpandTask, expands, expandTask);
+    try parallel.forEach(ctx.io, ExpandTask, expands, expandTask);
 
     var i: usize = 0;
     for (insp.pending.items) |s| switch (s) {
@@ -336,8 +335,13 @@ pub fn recordCid(
             attempts: u8 = 0,
             correlation_id: []const u8 = "",
         };
-        const source = try scratch.dupeZ(u8, props);
-        const parsed = std.zon.parse.fromSlice(Wire, scratch, source, null, .{
+        const source = try scratch.dupeSentinel(u8, props, 0);
+        var zon_diag: std.zon.parse.Diagnostics = undefined;
+        const parsed = std.zon.parse.fromSlice(Wire, .{
+            .gpa = scratch,
+            .arena = scratch,
+            .source = source,
+            .diagnostics = &zon_diag,
             .ignore_unknown_fields = true,
         }) catch |e| switch (e) {
             error.ParseZon => return null,
@@ -354,7 +358,7 @@ pub fn recordCid(
 /// unexpected returns null and `recordCid` falls back to std.zon.
 fn parseCidFast(props: []const u8) ?core.correlation.CorrelationID {
     const marker = ".correlation_id=\"";
-    const start = (std.mem.indexOf(u8, props, marker) orelse return null) + marker.len;
+    const start = (std.mem.find(u8, props, marker) orelse return null) + marker.len;
     if (props.len < start + 65 or props[start + 64] != '"') return null;
     return core.correlation.CorrelationID.parse(props[start .. start + 64]);
 }
@@ -394,5 +398,5 @@ test "recordCid falls back to a zon parse for non-canonical properties" {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

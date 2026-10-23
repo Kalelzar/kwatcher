@@ -19,6 +19,7 @@
 //! process cwd.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const kwev = @import("../kwev.zig");
 
@@ -26,13 +27,14 @@ const Diagnostics = @import("diagnostics.zig").Diagnostics;
 
 pub fn readChunks(
     allocator: std.mem.Allocator,
-    dir: std.fs.Dir,
+    io: std.Io,
+    dir: std.Io.Dir,
     path: []const u8,
 ) ![]const kwev.structures.ChunkData {
     // No size cap: consolidated archives grow without bound and the whole
     // tool is built around whole-file buffers (see the streaming TODO in
     // kwev's writer.zig — a streaming reader is the same future work).
-    const data = try dir.readFileAlloc(allocator, path, std.math.maxInt(usize));
+    const data = try dir.readFileAlloc(io, path, allocator, .unlimited);
     var fixed = std.Io.Reader.fixed(data);
     var reader = kwev.Reader{ .reader = &fixed };
     return reader.readAll(allocator);
@@ -48,20 +50,22 @@ pub fn resolveRelative(allocator: std.mem.Allocator, base_file: []const u8, rel:
 /// file.
 pub fn writeAtomic(
     allocator: std.mem.Allocator,
-    dir: std.fs.Dir,
+    io: std.Io,
+    dir: std.Io.Dir,
     output: []const u8,
     data: []const u8,
 ) !void {
-    const part = try std.fmt.allocPrint(allocator, "{s}.part", .{output});
-    try dir.writeFile(.{ .sub_path = part, .data = data });
-    try dir.rename(part, output);
+    const part = try allocator.print("{s}.part", .{output});
+    try dir.writeFile(io, .{ .sub_path = part, .data = data });
+    try dir.rename(part, dir, output, io);
 }
 
 /// Serialize chunks into a `capacity`-byte buffer and atomically write the
 /// result to `output`. Returns the serialized size.
 pub fn writeArchive(
     allocator: std.mem.Allocator,
-    dir: std.fs.Dir,
+    io: std.Io,
+    dir: std.Io.Dir,
     output: []const u8,
     chunks: []const kwev.structures.ChunkData,
     capacity: usize,
@@ -70,7 +74,7 @@ pub fn writeArchive(
     var w = std.Io.Writer.fixed(buf);
     var writer = kwev.Writer{ .writer = &w };
     const size = try writer.writeAll(chunks);
-    try writeAtomic(allocator, dir, output, buf[0..size]);
+    try writeAtomic(allocator, io, dir, output, buf[0..size]);
     return size;
 }
 
@@ -84,18 +88,19 @@ pub fn writeArchive(
 /// scanned, or tolerate the transient window.
 pub fn collectInputs(
     allocator: std.mem.Allocator,
-    base: std.fs.Dir,
+    io: std.Io,
+    base: std.Io.Dir,
     inputs: []const []const u8,
     diag: *Diagnostics,
 ) ![]const []const u8 {
-    var files = std.ArrayList([]const u8){};
+    var files = std.ArrayList([]const u8).empty;
     for (inputs) |input| {
-        if (base.openDir(input, .{ .iterate = true })) |d| {
+        if (base.openDir(io, input, .{ .iterate = true })) |d| {
             var dir = d;
-            defer dir.close();
-            var names = std.ArrayList([]const u8){};
+            defer dir.close(io);
+            var names = std.ArrayList([]const u8).empty;
             var it = dir.iterate();
-            while (try it.next()) |entry| {
+            while (try it.next(io)) |entry| {
                 if (entry.kind != .file) continue;
                 if (!std.mem.endsWith(u8, entry.name, ".kwev") and
                     !std.mem.endsWith(u8, entry.name, ".kwev.part")) continue;
@@ -121,23 +126,23 @@ fn stringLessThan(_: void, a: []const u8, b: []const u8) bool {
 test "collectInputs expands directories sorted and filtered" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "b.kwev", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "a.kwev", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "c.kwev.part", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "noise.txt", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.kwev", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.kwev", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.kwev.part", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "noise.txt", .data = "" });
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diagnostics.init(arena.allocator());
 
-    const files = try collectInputs(arena.allocator(), tmp.dir, &.{"."}, &diag);
+    const files = try collectInputs(arena.allocator(), std.testing.io, tmp.dir, &.{"."}, &diag);
     try std.testing.expectEqual(@as(usize, 3), files.len);
     try std.testing.expectEqualStrings("./a.kwev", files[0]);
     try std.testing.expectEqualStrings("./b.kwev", files[1]);
     try std.testing.expectEqualStrings("./c.kwev.part", files[2]);
 
     // Plain file arguments pass through untouched, even nonexistent ones.
-    const passthrough = try collectInputs(arena.allocator(), tmp.dir, &.{"missing.kwev"}, &diag);
+    const passthrough = try collectInputs(arena.allocator(), std.testing.io, tmp.dir, &.{"missing.kwev"}, &diag);
     try std.testing.expectEqual(@as(usize, 1), passthrough.len);
     try std.testing.expectEqualStrings("missing.kwev", passthrough[0]);
 }
@@ -145,17 +150,17 @@ test "collectInputs expands directories sorted and filtered" {
 test "collectInputs reports empty input sets" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "noise.txt", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "noise.txt", .data = "" });
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diagnostics.init(arena.allocator());
 
-    try std.testing.expectError(error.NoInputs, collectInputs(arena.allocator(), tmp.dir, &.{"."}, &diag));
+    try std.testing.expectError(error.NoInputs, collectInputs(arena.allocator(), std.testing.io, tmp.dir, &.{"."}, &diag));
     try std.testing.expectEqual(@as(usize, 1), diag.messages.items.len);
     try std.testing.expectEqualStrings("no input files", diag.messages.items[0].text);
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

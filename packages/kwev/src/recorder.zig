@@ -18,6 +18,7 @@ const std = @import("std");
 const kwev = @import("kwev.zig");
 
 pub const Recorder = struct {
+    io: std.Io,
     kwfile: kwev.KWEV,
     writer: std.Io.Writer,
     salt: [32]u8 = undefined,
@@ -41,12 +42,14 @@ pub const Recorder = struct {
 
     pub fn initPinned(
         self: *Recorder,
+        io: std.Io,
         id: u64,
         max_len: isize,
         stamp: i64,
         dir: []const u8,
         link_target: []const u8,
     ) !void {
+        self.io = io;
         self.index = 0;
         self.id = id;
         self.max_len = max_len;
@@ -77,11 +80,11 @@ pub const Recorder = struct {
             .{ self.dir_buf[0..self.dir_len], self.stamp, self.id, self.index },
         );
         self.name_len = file.len;
-        self.kwfile = try kwev.KWEV.init(file, self.max_len);
+        self.kwfile = try kwev.KWEV.init(self.io, file, self.max_len);
         self.writer = self.kwfile.file.writer();
         // The salt must be fresh per SEVT chunk (and never all-zero, which
         // crypto random cannot produce in practice).
-        std.crypto.random.bytes(&self.salt);
+        self.io.random(&self.salt);
         try kwev.next(&self.writer, self.header(), self.salt);
     }
 
@@ -90,9 +93,9 @@ pub const Recorder = struct {
         // sealing needs no extra write, only trimming the mapping to size
         // and dropping the ".part" staging suffix.
         self.writer.flush() catch {};
-        self.kwfile.finalize(self.writer.end) catch {};
-        self.kwfile.deinit();
-        std.fs.cwd().rename(self.partName(), self.finalName()) catch |e| {
+        self.kwfile.finalize(self.io, self.writer.end) catch {};
+        self.kwfile.deinit(self.io);
+        std.Io.Dir.cwd().rename(self.partName(), .cwd(), self.finalName(), self.io) catch |e| {
             std.log.warn("could not rename {s}: {t}", .{ self.partName(), e });
         };
     }

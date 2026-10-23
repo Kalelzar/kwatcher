@@ -19,6 +19,7 @@
 //! formats are part of the tools' contract.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const kwev = @import("../kwev.zig");
 const tools = @import("../tools.zig");
@@ -303,5 +304,5 @@ pub fn graphSummary(w: *std.Io.Writer, output: []const u8, r: @import("graph.zig
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

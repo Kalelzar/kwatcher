@@ -20,12 +20,13 @@
 //! logger deciding for it.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 pub const Diagnostics = struct {
     /// Single-threaded by design: only the coordinating thread appends —
     /// pool workers keep reporting through their task's `err`/result field.
     arena: std.mem.Allocator,
-    messages: std.ArrayList(Message) = .{},
+    messages: std.ArrayList(Message) = .empty,
 
     pub const Severity = enum { note, warning, err };
 
@@ -44,7 +45,7 @@ pub const Diagnostics = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) error{OutOfMemory}!void {
-        const text = try std.fmt.allocPrint(self.arena, fmt, args);
+        const text = try self.arena.print(fmt, args);
         try self.messages.append(self.arena, .{ .severity = severity, .text = text });
     }
 
@@ -75,5 +76,5 @@ test "diagnostics collect severity and formatted text" {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

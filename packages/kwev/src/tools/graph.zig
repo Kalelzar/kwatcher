@@ -23,6 +23,7 @@
 //! caller's business.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const core = @import("kw-core");
 
@@ -52,12 +53,12 @@ pub fn run(ctx: tools.Ctx, inputs: []const []const u8) !Result {
     // growth (no-op frees on every resize) retained gigabytes.
     const gpa = ctx.gpa;
 
-    const files = try archive.collectInputs(ctx.arena, ctx.dir, inputs, ctx.diag);
+    const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
     // Load every input (EVNC groups already expand in parallel inside
     // loadValidated) and flatten its batches into extraction tasks.
     var op_names = std.AutoHashMap(u32, []const u8).init(ctx.arena);
-    var tasks = std.ArrayList(ExtractTask){};
+    var tasks = std.ArrayList(ExtractTask).empty;
     var total_records: usize = 0;
     for (files) |path| {
         const insp = try ctx.arena.create(Inspection);
@@ -84,7 +85,7 @@ pub fn run(ctx: tools.Ctx, inputs: []const []const u8) !Result {
 
     // Intern the per-file client names (sorted + deduped) so records carry a
     // small id; sorted assignment keeps the output independent of input order.
-    var client_names = std.ArrayList([]const u8){};
+    var client_names = std.ArrayList([]const u8).empty;
     for (tasks.items) |t| {
         for (client_names.items) |n| {
             if (std.mem.eql(u8, n, t.client_name)) break;
@@ -112,7 +113,7 @@ pub fn run(ctx: tools.Ctx, inputs: []const []const u8) !Result {
             offset += t.records.len;
         }
     }
-    try parallel.forEach(ctx.arena, ctx.pool, ExtractTask, tasks.items, extractTask);
+    try parallel.forEach(ctx.io, ExtractTask, tasks.items, extractTask);
 
     var uncorrelated: usize = 0;
     var extracted: usize = 0;
@@ -128,7 +129,7 @@ pub fn run(ctx: tools.Ctx, inputs: []const []const u8) !Result {
     // shard counts, so all writes land in disjoint slots.
     const sharded = try gpa.alloc(GraphItem, extracted);
     defer gpa.free(sharded);
-    var shard_totals: [shard_count]usize = [_]usize{0} ** shard_count;
+    var shard_totals: [shard_count]usize = @splat(0);
     for (tasks.items) |t| {
         for (t.shard_counts, 0..) |c, w| shard_totals[w] += c;
     }
@@ -146,7 +147,7 @@ pub fn run(ctx: tools.Ctx, inputs: []const []const u8) !Result {
         s.* = .{ .src = t.out[0..t.len], .cursors = cursors, .dst = sharded };
         for (t.shard_counts, 0..) |c, w| cursors[w] += c;
     }
-    try parallel.forEach(ctx.arena, ctx.pool, ScatterTask, scatters, scatterTask);
+    try parallel.forEach(ctx.io, ScatterTask, scatters, scatterTask);
 
     // Sort + aggregate each shard in parallel, then merge the per-shard
     // maps — they are tiny (distinct ops, not records), so the merge is
@@ -155,7 +156,7 @@ pub fn run(ctx: tools.Ctx, inputs: []const []const u8) !Result {
     for (&shards, shard_starts, shard_totals) |*st, start, total| {
         st.* = .{ .items = sharded[start..][0..total], .gpa = gpa };
     }
-    try parallel.forEach(ctx.arena, ctx.pool, ShardTask, &shards, shardTask);
+    try parallel.forEach(ctx.io, ShardTask, &shards, shardTask);
 
     var agg = TraceAggregation{
         .nodes = std.AutoHashMap(NodeKey, NodeInfo).init(gpa),
@@ -234,7 +235,7 @@ const ExtractTask = struct {
     /// are written compactly from the start.
     out: []GraphItem,
     len: usize = 0,
-    shard_counts: [shard_count]u32 = [_]u32{0} ** shard_count,
+    shard_counts: [shard_count]u32 = @splat(0),
     uncorrelated: usize = 0,
     err: ?anyerror = null,
 };
@@ -468,17 +469,17 @@ fn renderDot(
     client_names: []const []const u8,
     agg: *const TraceAggregation,
 ) !RenderedDot {
-    var node_keys = std.ArrayList(NodeKey){};
+    var node_keys = std.ArrayList(NodeKey).empty;
     var nk_it = agg.nodes.keyIterator();
     while (nk_it.next()) |k| try node_keys.append(allocator, k.*);
     std.mem.sort(NodeKey, node_keys.items, {}, nodeKeyLessThan);
 
-    var edge_keys = std.ArrayList(EdgeKey){};
+    var edge_keys = std.ArrayList(EdgeKey).empty;
     var ek_it = agg.edges.keyIterator();
     while (ek_it.next()) |k| try edge_keys.append(allocator, k.*);
     std.mem.sort(EdgeKey, edge_keys.items, {}, edgeKeyLessThan);
 
-    var root_ops = std.ArrayList(u32){};
+    var root_ops = std.ArrayList(u32).empty;
     for (node_keys.items) |k| {
         if (root_ops.items.len == 0 or root_ops.items[root_ops.items.len - 1] != k.root_op) {
             try root_ops.append(allocator, k.root_op);
@@ -562,5 +563,5 @@ fn renderDot(
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

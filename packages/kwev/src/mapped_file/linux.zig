@@ -35,36 +35,39 @@ fn errnoToError(errno: std.os.linux.E) !void {
     };
 }
 
-fn fallocate(fd: i32, mode: i32, offset: i64, length: i64) !void {
-    const errno = std.os.linux.E.init(std.os.linux.fallocate(fd, mode, offset, length));
+fn fallocate(fd: std.posix.fd_t, mode: std.os.linux.mode_t, offset: i64, length: i64) !void {
+    const errno = std.os.linux.errno(std.os.linux.fallocate(fd, mode, offset, length));
     return errnoToError(errno);
 }
 
-fn preallocate(file: std.fs.File, offset: i64, length: i64) !void {
+fn preallocate(file: std.Io.File, offset: i64, length: i64) !void {
     return fallocate(file.handle, 0, offset, length);
 }
 
-fn mapFile(file: std.fs.File, length: usize, prot: u32, flags: std.posix.MAP, offset: u64) ![]align(std.heap.page_size_min) u8 {
+fn mapFile(file: std.Io.File, length: usize, prot: std.posix.PROT, flags: std.posix.MAP, offset: u64) ![]align(std.heap.page_size_min) u8 {
     return std.posix.mmap(null, length, prot, flags, file.handle, offset);
 }
 
+/// Memory-mapped recording file. Stays on raw `std.posix` mmap/madvise/msync
+/// on purpose: `std.Io.File.MemoryMap` (0.17) has no msync flag control, no
+/// madvise, and may silently fall back to a copy-based implementation.
 pub const MappedFile = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     mapping: []align(std.heap.page_size_min) u8,
 
-    pub fn init(rel: []const u8, flen: isize) !MappedFile {
-        const file = try std.fs.cwd().createFile(rel, .{
+    pub fn init(io: std.Io, rel: []const u8, flen: isize) !MappedFile {
+        const file = try std.Io.Dir.cwd().createFile(io, rel, .{
             .exclusive = false,
             .lock = .exclusive,
             .read = true,
         });
-        errdefer file.close();
+        errdefer file.close(io);
 
         try preallocate(file, 0, flen);
         const buf = try mapFile(
             file,
             @intCast(flen),
-            std.posix.PROT.WRITE | std.posix.PROT.READ,
+            .{ .WRITE = true, .READ = true },
             std.posix.MAP{
                 .TYPE = .SHARED,
                 .POPULATE = true,
@@ -80,14 +83,14 @@ pub const MappedFile = struct {
         };
     }
 
-    pub fn deinit(self: *MappedFile, should_sync: bool) void {
+    pub fn deinit(self: *MappedFile, io: std.Io, should_sync: bool) void {
         if (should_sync) std.posix.msync(self.mapping, std.posix.MSF.SYNC) catch {};
         std.posix.munmap(self.mapping);
-        self.file.close();
+        self.file.close(io);
     }
 
-    pub fn truncate(self: *MappedFile, final_size: usize) !void {
-        try std.posix.ftruncate(self.file.handle, final_size);
+    pub fn truncate(self: *MappedFile, io: std.Io, final_size: usize) !void {
+        try self.file.setLength(io, final_size);
     }
 
     pub fn writer(self: *MappedFile) std.Io.Writer {

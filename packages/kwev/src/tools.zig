@@ -20,6 +20,7 @@
 //! exactly these entry points).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 pub const Diagnostics = @import("tools/diagnostics.zig").Diagnostics;
 pub const parallel = @import("tools/parallel.zig");
@@ -45,17 +46,17 @@ pub const render = @import("tools/render.zig");
 /// the process.
 pub const Ctx = struct {
     arena: std.mem.Allocator,
-    /// Thread-safe allocator for pool workers and their results.
+    /// Thread-safe allocator for fan-out workers and their results.
     gpa: std.mem.Allocator,
+    /// The I/O instance every file operation and fan-out goes through.
+    io: std.Io,
     /// Base directory every relative path resolves against (the CLI passes
-    /// `std.fs.cwd()`).
-    dir: std.fs.Dir,
-    /// Shared thread pool; null fans out on a transient per-call pool.
-    pool: ?*std.Thread.Pool = null,
+    /// `std.Io.Dir.cwd()`).
+    dir: std.Io.Dir,
     /// Collected human-readable detail for returned errors and warnings.
     diag: *Diagnostics,
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
