@@ -12,7 +12,63 @@ let
   lib = pkgs.lib;
   zig = pkgs.zig_0_17;
 
+  # zig compiles its build driver (the "maker") into the global cache the
+  # first time `zig build` runs — about a minute of CPU — and every
+  # derivation here starts from an empty $TMPDIR cache, so each fetch, build
+  # and check paid that again. Warm a cache once, in a throwaway project,
+  # and seed every sandbox from it. The cache is relocatable: entries key on
+  # the zig lib path (a stable /nix/store path) and file contents, never on
+  # the cache directory itself. Both optimize modes the builders use are
+  # exercised so compiler_rt and friends for the native target land in the
+  # seed as well. The maker is compiled for the build host's CPU; on a host
+  # with different features zig's manifest misses and recompiles, so sharing
+  # this through a binary cache is safe, merely slower there.
+  zigMakerCache = pkgs.runCommand "zig-${zig.version}-maker-cache"
+    { nativeBuildInputs = [ zig ]; }
+    ''
+      mkdir -p proj/src && cd proj
+      cat > build.zig.zon <<'ZON'
+      .{
+          .name = .probe,
+          .version = "0.0.0",
+          .fingerprint = 0xd75e6f2ab9e31185,
+          .minimum_zig_version = "${zig.version}",
+          .dependencies = .{},
+          .paths = .{ "build.zig", "build.zig.zon", "src" },
+      }
+      ZON
+      cat > build.zig <<'ZIG'
+      const std = @import("std");
+      pub fn build(b: *std.Build) void {
+          const target = b.standardTargetOptions(.{});
+          const optimize = b.standardOptimizeOption(.{});
+          const mod = b.createModule(.{
+              .root_source_file = b.path("src/main.zig"),
+              .target = target,
+              .optimize = optimize,
+          });
+          b.installArtifact(b.addExecutable(.{ .name = "probe", .root_module = mod }));
+          b.step("test", "").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+      }
+      ZIG
+      cat > src/main.zig <<'ZIG'
+      const std = @import("std");
+      pub fn main() void {}
+      test "probe" {
+          try std.testing.expect(true);
+      }
+      ZIG
+      export ZIG_GLOBAL_CACHE_DIR="$out"
+      export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+      export TERM=dumb NO_COLOR=1
+      zig build -Doptimize=fast --prefix "$TMPDIR/probe-out"
+      zig build test
+      rm -rf "$out/tmp"
+    '';
+
   zigEnv = ''
+    cp -r ${zigMakerCache} "$TMPDIR/zig-global"
+    chmod -R u+w "$TMPDIR/zig-global"
     export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
     export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
     # Nix runs builders under a pty, so zig thinks it has an interactive
