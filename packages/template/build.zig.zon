@@ -1,6 +1,6 @@
 .{
     .name = .kw_placeholder,
-    .version = "0.1.2",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     // the fingerprint encodes the package name; after renaming, `zig build` will
     // reject this value and print the correct one to paste in here.
