@@ -17,6 +17,6 @@
     dirName = "orm-sqlite";
     deps = [ ];
     vendorGrafts."vendor/sqlite3" = inputs.sqlite3;
-    depsHash = "sha256-AnlIsWxjJd8dS8K3kCF8eRhWSyktxUhTTE+0DS5psLA=";
+    depsHash = "sha256-3vWW54CgS5yfpHZBg+BlWQktXJzjEBS6kHuQoe4ym7M=";
   };
 }
