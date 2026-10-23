@@ -25,6 +25,7 @@
 //! `pub const signal_documents` literal, importing nothing.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 
 /// Appends the runtime types + the `signal_documents` array to the manifest writer.
@@ -93,7 +94,7 @@ fn emitDocument(
         inline for (comptime uniqueSignals(Drv.Routes)) |s| {
             try w.writeAll("        .{ .name = ");
             try emitStr(w, @tagName(s));
-            try w.print(", .signum = {d}, .handlers = &.{{\n", .{@intFromEnum(s)});
+            try w.print(", .signum = {d}, .handlers = &.{{\n", .{@backingInt(s)});
             inline for (Drv.Routes) |R| {
                 if (comptime R.signum == s) try emitHandler(w, R, doc_index);
             }
@@ -126,7 +127,7 @@ fn emitHandler(w: *std.Io.Writer, comptime R: type, doc_index: *const docindex.D
 /// Used as the short `summary`.
 fn firstSentence(text: []const u8) []const u8 {
     var end = text.len;
-    if (std.mem.indexOfScalar(u8, text, '\n')) |nl| end = nl;
+    if (std.mem.findScalar(u8, text, '\n')) |nl| end = nl;
     var i: usize = 0;
     while (i < end) : (i += 1) {
         if (text[i] == '.') {
@@ -137,7 +138,7 @@ fn firstSentence(text: []const u8) []const u8 {
             }
         }
     }
-    return std.mem.trimRight(u8, text[0..end], " \t");
+    return std.mem.trimEnd(u8, text[0..end], " \t");
 }
 
 fn emitStr(w: *std.Io.Writer, s: []const u8) !void {
@@ -147,7 +148,7 @@ fn emitStr(w: *std.Io.Writer, s: []const u8) !void {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test "firstSentence stops at the first period" {

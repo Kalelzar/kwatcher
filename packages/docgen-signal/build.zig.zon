@@ -1,7 +1,7 @@
 .{
     .name = .kw_docgen_signal,
     .version = "0.1.0",
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0xcea4305916d87110,
     .dependencies = .{
         .kw_docindex = .{
