@@ -18,6 +18,6 @@
     name = "kw-auth-oidc";
     dirName = "auth-oidc";
     deps = [ inputs.kw-core inputs.kw-http inputs.kw-http-client ];
-    depsHash = "sha256-iBxnwOcWaP/tvH5rlFAKzayczCXcuoalKCytJtK62lQ=";
+    depsHash = "sha256-Bv25YtxJ50XdmssYH6ghlQ68/gi4envu4NoeN7H22SY=";
   };
 }
