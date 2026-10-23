@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 const model = @import("schema.zig");
 
@@ -78,8 +79,8 @@ pub fn schemaFor(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Sche
 
         .@"enum" => |info| {
             const values = comptime blk: {
-                var v: [info.fields.len][]const u8 = undefined;
-                for (info.fields, 0..) |f, i| v[i] = f.name;
+                var v: [metac.fieldsOf(info).len][]const u8 = undefined;
+                for (metac.fieldsOf(info), 0..) |f, i| v[i] = f.name;
                 const frozen = v;
                 break :blk &frozen;
             };
@@ -110,8 +111,8 @@ pub fn schemaFor(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Sche
         .@"struct" => return try structSchema(T, ctx),
 
         .@"union" => |info| {
-            const variants = try ctx.allocator.alloc(model.Schema, info.fields.len);
-            inline for (info.fields, 0..) |f, i| {
+            const variants = try ctx.allocator.alloc(model.Schema, metac.fieldsOf(info).len);
+            inline for (metac.fieldsOf(info), 0..) |f, i| {
                 variants[i] = try schemaFor(f.type, ctx);
             }
             return .{ .kind = .one_of, .one_of = variants };
@@ -126,7 +127,7 @@ pub fn schemaFor(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Sche
 
 fn structSchema(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Schema {
     if (componentNameFor(T, ctx)) |name| {
-        const ref = try std.fmt.allocPrint(ctx.allocator, "#/components/schemas/{s}", .{name});
+        const ref = try ctx.allocator.print("#/components/schemas/{s}", .{name});
         // Already registered (or registering) — just reference it.
         if (ctx.components.schemas.contains(name)) return .{ .kind = .ref, .ref = ref };
         // Reserve the slot before recursing so self-referential types terminate.
@@ -168,8 +169,8 @@ fn objectSchema(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Schem
     const name = comptime docKey(@typeName(T));
     const names = comptime fieldNames(T);
 
-    const props = try ctx.allocator.alloc(model.Property, info.fields.len);
-    inline for (info.fields, 0..) |f, i| {
+    const props = try ctx.allocator.alloc(model.Property, metac.fieldsOf(info).len);
+    inline for (metac.fieldsOf(info), 0..) |f, i| {
         props[i] = .{
             .name = f.name,
             .schema = try schemaFor(f.type, ctx),
@@ -178,12 +179,12 @@ fn objectSchema(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Schem
     }
 
     comptime var required_count = 0;
-    inline for (info.fields) |f| {
+    inline for (metac.fieldsOf(info)) |f| {
         if (comptime isRequired(f)) required_count += 1;
     }
     const required = try ctx.allocator.alloc([]const u8, required_count);
     var ri: usize = 0;
-    inline for (info.fields) |f| {
+    inline for (metac.fieldsOf(info)) |f| {
         if (comptime isRequired(f)) {
             required[ri] = f.name;
             ri += 1;
@@ -208,7 +209,7 @@ fn schemaIdentity(comptime T: type) ?SchemaIdentity {
     if (info != .@"struct") return null;
     comptime var name: ?[]const u8 = null;
     comptime var version: ?u32 = null;
-    inline for (info.@"struct".fields) |f| {
+    inline for (metac.fields(T)) |f| {
         if (comptime std.mem.eql(u8, f.name, "schema_name") and f.type == []const u8) {
             if (f.default_value_ptr) |p| name = @as(*const []const u8, @ptrCast(@alignCast(p))).*;
         }
@@ -284,7 +285,7 @@ fn docKey(comptime fqn: []const u8) []const u8 {
 /// The reflected struct's field names, as a comptime slice — used to disambiguate
 /// doc-index entries that collide on file-stem.
 fn fieldNames(comptime T: type) []const []const u8 {
-    const fields = @typeInfo(T).@"struct".fields;
+    const fields = metac.fields(T);
     comptime var names: [fields.len][]const u8 = undefined;
     inline for (fields, 0..) |f, i| names[i] = f.name;
     const frozen = names;
@@ -292,7 +293,7 @@ fn fieldNames(comptime T: type) []const []const u8 {
 }
 
 /// A field is required when it has no default value and is not itself optional.
-fn isRequired(comptime f: std.builtin.Type.StructField) bool {
+fn isRequired(comptime f: metac.Field) bool {
     if (f.default_value_ptr != null) return false;
     return @typeInfo(f.type) != .optional;
 }
@@ -304,7 +305,7 @@ fn componentName(comptime T: type) ?[]const u8 {
     const seg = comptime lastSegment(@typeName(T));
     const anon_markers = [_][]const u8{ "__struct_", "__union_", "__enum_", "__anon", "__opaque_" };
     inline for (anon_markers) |m| {
-        if (comptime std.mem.indexOf(u8, seg, m) != null) return null;
+        if (comptime std.mem.find(u8, seg, m) != null) return null;
     }
     return comptime sanitize(seg);
 }
@@ -316,9 +317,9 @@ fn componentName(comptime T: type) ?[]const u8 {
 /// one place means the component key (`componentName`) and the doc-lookup key
 /// (`docKey`) agree, so a documented type still matches its index entry.
 fn lastSegment(comptime full: []const u8) []const u8 {
-    const idx = comptime std.mem.lastIndexOfScalar(u8, full, '.');
+    const idx = comptime std.mem.findScalarLast(u8, full, '.');
     const seg = if (idx) |i| full[i + 1 ..] else full;
-    return comptime std.mem.trimRight(u8, seg, ")] ");
+    return comptime std.mem.trimEnd(u8, seg, ")] ");
 }
 
 /// Replace any character outside the OpenAPI component-key set with '_'.
@@ -337,7 +338,7 @@ fn sanitize(comptime s: []const u8) []const u8 {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test "primitives map to expected kinds" {
@@ -397,7 +398,7 @@ test "schema and field descriptions come from the doc index" {
     var index: docindex.DocIndex = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
     defer index.deinit();
     const ia = index.arena.allocator();
-    var entries: std.ArrayListUnmanaged(docindex.TypeEntry) = .empty;
+    var entries: std.ArrayList(docindex.TypeEntry) = .empty;
     try entries.append(ia, .{
         .doc = "A heartbeat payload.",
         .field_names = &.{ "timestamp", "count" },

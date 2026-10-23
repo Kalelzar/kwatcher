@@ -25,6 +25,7 @@
 //! `find` method) directly would poison the dependency graph — the carrier's
 //! field registration is what makes the registry type requireable.
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 /// Runtime description of a configured auth scheme — facts about the
 /// inspected application's auth setup.
@@ -96,7 +97,7 @@ pub const UiAuthCtx = struct {
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test "AuthSchemes.find" {

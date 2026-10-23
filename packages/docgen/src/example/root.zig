@@ -20,6 +20,7 @@
 //! (serialize.zig). Any docgen backend reuses both and writes only the glue to emit
 //! the resulting strings into its runtime projection.
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docschema = @import("kw-docschema");
 const Schema = docschema.Schema;
 const Components = docschema.Components;
@@ -52,14 +53,14 @@ pub fn scalarExample(
     return switch (try synthesize(schema, components, allocator)) {
         .string => |s| s,
         .bool => |b| if (b) "true" else "false",
-        .int => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
-        .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+        .int => |i| try allocator.print("{d}", .{i}),
+        .float => |f| try allocator.print("{d}", .{f}),
         else => "",
     };
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test {
@@ -79,7 +80,7 @@ test "exampleFor: JSON body, and null for unsupported content type" {
     } };
 
     const json = (try exampleFor(body, "application/json", &comps, a)).?;
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"name\": \"string\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"name\": \"string\"") != null);
     try std.testing.expect((try exampleFor(body, "text/csv", &comps, a)) == null);
 }
 

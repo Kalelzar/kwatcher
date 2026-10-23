@@ -85,7 +85,7 @@ fn Shell(comptime Docs: type) type {
             allocator: core.mem.ScopedAllocator,
         ) !http.data.Html(DriverPage, &.{ 200, 404 }) {
             const properties = try depctx.require(core.event.Properties);
-            const correlation = try std.fmt.allocPrint(allocator.value, "{f}", .{properties.correlation_id});
+            const correlation = try allocator.value.print("{f}", .{properties.correlation_id});
 
             if (findDriver(Docs, body.captures.kind, body.captures.key)) {
                 return .{ .value = .{ .ok = .{
@@ -156,7 +156,7 @@ fn InnerCore(comptime Docs: type, comptime icons: []const KindIcon) type {
             }
 
             const properties = try depctx.require(core.event.Properties);
-            const instance = try std.fmt.allocPrint(allocator.value, "{f}", .{properties.correlation_id});
+            const instance = try allocator.value.print("{f}", .{properties.correlation_id});
 
             return .{
                 .value = .{

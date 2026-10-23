@@ -81,8 +81,8 @@ test "json serializer pretty-prints; unknown content type is skipped" {
     var buf: std.Io.Writer.Allocating = .init(a);
     try std.testing.expect(try serialize("application/json", v, &buf.writer));
     const out = buf.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\": 0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\": \"string\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\": 0") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"name\": \"string\"") != null);
 
     var buf2: std.Io.Writer.Allocating = .init(a);
     try std.testing.expect(!try serialize("text/plain", v, &buf2.writer));

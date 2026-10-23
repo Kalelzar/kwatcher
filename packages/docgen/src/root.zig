@@ -20,34 +20,24 @@ const build_config = @import("build_config");
 
 pub const generator = @import("docgen.zig");
 
-pub fn juicyMain(allocator: std.mem.Allocator) !void {
-    var args = try std.process.argsWithAllocator(allocator);
-    defer args.deinit();
+pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args) !void {
+    var args = process_args.iterate();
     _ = args.next();
 
     const out_dir = args.next() orelse return error.NoOutput;
-    var roots: std.ArrayListUnmanaged([]const u8) = .empty;
+    var roots: std.ArrayList([]const u8) = .empty;
     defer roots.deinit(allocator);
     while (args.next()) |arg| try roots.append(allocator, arg);
 
-    try generator.generate(allocator, out_dir, roots.items);
+    try generator.generate(io, allocator, out_dir, roots.items);
 }
 
-pub fn main() !void {
-    if (comptime builtin.mode == .Debug) {
-        var gpa = std.heap.GeneralPurposeAllocator(.{
-            .stack_trace_frames = 10,
-        }).init;
-        const allocator = gpa.allocator();
-        juicyMain(allocator) catch |e| {
-            std.log.err("Application error: {}", .{e});
-        };
-        _ = gpa.detectLeaks();
-    } else {
-        const allocator = std.heap.smp_allocator;
-
-        try juicyMain(allocator);
-    }
+pub fn main(init: std.process.Init) !void {
+    // `init.gpa` leak-checks in Debug; `init.io` serves every file operation.
+    juicyMain(init.gpa, init.io, init.minimal.args) catch |e| {
+        std.log.err("Application error: {}", .{e});
+        return e;
+    };
 }
 
 comptime {

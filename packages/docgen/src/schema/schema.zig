@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 /// Protocol-agnostic JSON-Schema model nodes shared by every docgen backend.
 ///
@@ -27,11 +28,11 @@ const std = @import("std");
 /// to a spec version or a wire protocol.
 pub const Components = struct {
     /// Component name -> schema, referenced as `#/components/schemas/<name>`.
-    schemas: std.StringArrayHashMapUnmanaged(Schema) = .empty,
+    schemas: std.array_hash_map.String(Schema) = .empty,
     /// Scheme name -> security scheme, referenced from per-operation
     /// `security` requirements. Populated by backends whose routes carry
     /// security metadata.
-    security_schemes: std.StringArrayHashMapUnmanaged(SecurityScheme) = .empty,
+    security_schemes: std.array_hash_map.String(SecurityScheme) = .empty,
 };
 
 /// Neutral security-scheme node. Deliberately minimal: only what routes can
@@ -102,5 +103,5 @@ pub const Schema = struct {
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

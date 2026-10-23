@@ -61,7 +61,7 @@ fn synth(
             .null,
         .ref => {
             const ref = schema.ref orelse return .null;
-            const name = if (std.mem.lastIndexOfScalar(u8, ref, '/')) |i| ref[i + 1 ..] else ref;
+            const name = if (std.mem.findScalarLast(u8, ref, '/')) |i| ref[i + 1 ..] else ref;
             const target = components.schemas.get(name) orelse return .null;
             return try synth(target, components, a, depth + 1);
         },
