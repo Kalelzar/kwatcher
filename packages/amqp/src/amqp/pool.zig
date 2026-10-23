@@ -54,12 +54,12 @@ pub const ClientPool = struct {
     clients: []AmqpClient,
 
     /// Initialize a new pool of the given size.
-    pub fn init(allocator: std.mem.Allocator, configuration: *BaseConfig, pool_size: u8, timeout_ns: u64) !ClientPool {
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, configuration: *BaseConfig, pool_size: u8, timeout_ns: u64) !ClientPool {
         const buf = try allocator.alloc(AmqpClient, pool_size);
         var namebuf: [64]u8 = undefined;
-        const pool = try AmqpClientPool.initPreheated(allocator, pool_size, timeout_ns);
+        const pool = try AmqpClientPool.initPreheated(io, allocator, pool_size, timeout_ns);
         for (buf, 0..) |*amqp, i| {
-            amqp.* = try .init(allocator, configuration, try std.fmt.bufPrint(&namebuf, "amqp-{d}", .{i}));
+            amqp.* = try .init(io, allocator, configuration, try std.fmt.bufPrint(&namebuf, "amqp-{d}", .{i}));
             pool.buffer.buffer[i] = amqp.client();
         }
 

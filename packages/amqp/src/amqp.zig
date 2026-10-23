@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const core = @import("kw-core");
@@ -130,7 +131,7 @@ fn Unwrap(comptime I: type) []const type {
     switch (@typeInfo(I)) {
         .@"struct" => |s| {
             if (comptime !s.is_tuple) @compileError("Can only unwrap a tuple");
-            const fields = s.fields;
+            const fields = metac.fieldsOf(s);
             const res = comptime blk: {
                 var res: [fields.len]type = undefined;
                 for (fields, 0..) |field, i| {
@@ -145,7 +146,7 @@ fn Unwrap(comptime I: type) []const type {
 }
 
 /// FIXME: This doesn't belong here.
-fn EnsureProvider(comptime key: @Type(.enum_literal), comptime R: type, comptime I: type) type {
+fn EnsureProvider(comptime key: @EnumLiteral(), comptime R: type, comptime I: type) type {
     return struct {
         const Static = cache.context.memory.Container(
             cache.context.memory.Cache(Provided(R), Unwrap(I))
@@ -227,7 +228,7 @@ fn ProvideAll(comptime Rs: []const struct { type, type }) type {
 }
 
 pub fn DriverBuilder(
-    comptime driver_key: @Type(.enum_literal),
+    comptime driver_key: @EnumLiteral(),
     comptime config: []const u8,
     comptime listen: bool,
     comptime _jobs: comptime_int,
@@ -278,6 +279,7 @@ pub fn DriverBuilder(
                     }
 
                     fn run(
+                        io: std.Io,
                         client: Client,
                         breakers: *BreakerRegistry,
                         conf: *conftype,
@@ -296,6 +298,7 @@ pub fn DriverBuilder(
                         const replay_client = breaker.main_client;
 
                         var manager = try ReplayManager.init(
+                            io,
                             allocator,
                             conf.config.recording_dir,
                             replay_client,
@@ -484,7 +487,7 @@ pub fn DriverBuilder(
 
                     /// Called by the runtime after the event has been recorded.
                     pub fn release(self: OwnedPublishData) void {
-                        if (comptime @typeInfo(PublishData).@"union".fields.len == 0) return;
+                        if (comptime metac.fields(PublishData).len == 0) return;
                         switch (self.data) {
                             inline else => |ctx| {
                                 // A route whose context is not ownable can never
@@ -522,12 +525,13 @@ pub fn DriverBuilder(
                     return struct {
                         /// The same queue used by the server.
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
                         /// Interrupts the consumer's 500 ms retry wait after dependency scope
                         /// creation fails. `stop` broadcasts to wake waiting consumers.
-                        cond: std.Thread.Condition = .{},
+                        cond: std.Io.Condition = .init,
                         /// Mutex used for `cond` waits and held during route template cleanup.
                         /// The shutdown flag is accessed atomically, independently of this mutex.
-                        mutex: std.Thread.Mutex = .{},
+                        mutex: std.Io.Mutex = .init,
                         should_run: bool = true,
 
                         const Self = @This();
@@ -569,6 +573,7 @@ pub fn DriverBuilder(
                                 }
 
                                 _ = self.parent.queue.?.tryPush(
+                                    self.parent.io,
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
@@ -631,6 +636,7 @@ pub fn DriverBuilder(
                                 }
 
                                 _ = self.parent.queue.?.tryPush(
+                                    self.parent.io,
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
@@ -745,6 +751,7 @@ pub fn DriverBuilder(
                             /// burst. The caller's errdefers release the copies.
                             fn enqueueOwned(self: @This(), ev: E) !void {
                                 _ = self.parent.queue.?.tryPush(
+                                    self.parent.io,
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
@@ -754,13 +761,13 @@ pub fn DriverBuilder(
                             }
                         };
 
-                        pub fn init() @This() {
-                            return .{};
+                        pub fn init(io: std.Io) @This() {
+                            return .{ .io = io };
                         }
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-                            self.mutex.lock();
-                            defer self.mutex.unlock();
+                            self.mutex.lockUncancelable(self.io);
+                            defer self.mutex.unlock(self.io);
                             _ = allocator;
 
                             inline for (ConsRoutes) |CR| {
@@ -783,7 +790,7 @@ pub fn DriverBuilder(
                         ) anyerror!schema.SendMessage {
                             switch (k) {
                                 inline else => |e| {
-                                    const idx = comptime @intFromEnum(e);
+                                    const idx = comptime @backingInt(e);
                                     const R = comptime PubRoutes[idx];
                                     const rctx = @field(ctx, @tagName(e));
                                     return try @call(
@@ -805,7 +812,7 @@ pub fn DriverBuilder(
                             defer @constCast(event).internal.deinit();
                             switch (k) {
                                 inline else => |e| {
-                                    const idx = comptime @intFromEnum(e);
+                                    const idx = comptime @backingInt(e);
                                     const R = comptime UnroutedRoutes[idx];
                                     const RCtx = comptime @FieldType(UnroutedCallContext, @tagName(e));
                                     const allocator = try (try inj.require(mem.TaggedAllocator)).allocatorFor("payload");
@@ -837,7 +844,7 @@ pub fn DriverBuilder(
                             switch (k) {
                                 inline else => |e| {
                                     std.debug.assert(std.meta.activeTag(event.internal) == .incoming);
-                                    const idx = comptime @intFromEnum(e);
+                                    const idx = comptime @backingInt(e);
                                     const R = comptime ConsRoutes[idx];
                                     const RCtx = comptime @FieldType(ConsCallContext, @tagName(e));
                                     const allocator = try (try inj.require(mem.TaggedAllocator)).allocatorFor("payload");
@@ -905,15 +912,26 @@ pub fn DriverBuilder(
                         /// If not listening or jobs is 0 this is a NOOP.
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: mem.TaggedAllocator,
                         ) anyerror!void {
                             if (!listen or jobs == 0) return;
 
+                            // Long-lived consumer loops: always `concurrent`, never
+                            // `async` (which may run inline once the Io's async
+                            // limit is reached and would stall the server's fan-out).
+                            const HandlerSelf = @This();
+                            // `Io.Group.concurrent` needs a non-generic function
+                            // (it builds an ArgsTuple), so bind the deps type here.
+                            const Runner = struct {
+                                fn run(s: *HandlerSelf, d: @TypeOf(deps), a: @TypeOf(allocator)) void {
+                                    s.watch_inner(d, a);
+                                }
+                            };
                             for (0..jobs) |_| {
-                                pool.spawnWg(wg, watch_inner, .{ self, deps, allocator });
+                                try group.concurrent(io, Runner.run, .{ self, deps, allocator });
                             }
                         }
 
@@ -926,9 +944,15 @@ pub fn DriverBuilder(
                                         "[{s},{d}] Failed to actualize scoped context: {t}; retrying.",
                                         .{ @tagName(key), std.Thread.getCurrentId(), e },
                                     );
-                                    self.mutex.lock();
-                                    defer self.mutex.unlock();
-                                    self.cond.timedWait(&self.mutex, 500 * std.time.ns_per_ms) catch {};
+                                    self.mutex.lockUncancelable(self.io);
+                                    defer self.mutex.unlock(self.io);
+                                    self.cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{
+                                        .raw = .fromMilliseconds(500),
+                                        .clock = .awake,
+                                    } }) catch |wait_err| switch (wait_err) {
+                                        error.Timeout => {},
+                                        error.Canceled => return,
+                                    };
                                     continue :outer;
                                 };
 
@@ -945,7 +969,7 @@ pub fn DriverBuilder(
                                 const persistent = inj.require(*PersistentAllocator) catch unreachable;
                                 const alloc = allocator.allocator();
                                 const template_alloc = persistent.allocatorFor(comptime @tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":template") catch unreachable;
-                                var dependant_bindings = std.ArrayList(*shared.DTValue){};
+                                var dependant_bindings = std.ArrayList(*shared.DTValue).empty;
                                 defer {
                                     for (dependant_bindings.items) |arcval| {
                                         arcval.unref();
@@ -964,7 +988,7 @@ pub fn DriverBuilder(
                                         break :blk e.ref().data.value;
                                     } else e;
 
-                                    const tag: ConsRouteKeys = comptime @enumFromInt(i);
+                                    const tag: ConsRouteKeys = comptime @fromBackingInt(@intCast(i));
                                     const static = comptime @tagName(tag);
                                     const dyn = static;
                                     std.log.info("[{d},{d}] Binding {s}({s}): {s},{s}", .{
@@ -1028,7 +1052,7 @@ pub fn DriverBuilder(
                                         } else e;
 
                                         if (should_update_e or should_update_r) {
-                                            const tag: ConsRouteKeys = comptime @enumFromInt(i);
+                                            const tag: ConsRouteKeys = comptime @fromBackingInt(@intCast(i));
                                             const static = comptime @tagName(tag);
                                             const dyn = static;
                                             client.unbind(dyn, .{ .channel_name = null }) catch {};
@@ -1084,7 +1108,7 @@ pub fn DriverBuilder(
                                                 .{ .unrouted = data },
                                             );
 
-                                            _ = self.queue.?.tryPush(.{
+                                            _ = self.queue.?.tryPush(self.io, .{
                                                 .event_type = @field(ET, @tagName(key) ++ "_unrouted"),
                                                 .event_data = val,
                                                 .properties = .{
@@ -1119,7 +1143,7 @@ pub fn DriverBuilder(
                                                 .{ .recv = data },
                                             );
 
-                                            _ = self.queue.?.tryPush(.{
+                                            _ = self.queue.?.tryPush(self.io, .{
                                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
                                                 .event_data = val,
                                                 .properties = .{
@@ -1158,13 +1182,13 @@ pub fn DriverBuilder(
                         /// Still, there is a chance that it takes a full cycle for the message to arrive.
                         pub fn stop(self: *@This()) void {
                             @atomicStore(bool, &self.should_run, false, .release);
-                            self.cond.broadcast();
+                            self.cond.broadcast(self.io);
                         }
 
                         /// Handle an event.
                         /// This is techninally monomorphised to a direct call of the correct event handler.
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
 
                             const ep = EventPropertiesEx{
@@ -1272,7 +1296,7 @@ pub fn DriverBuilder(
                             var evp = evprop;
                             switch (route) {
                                 inline else => |e| {
-                                    const R = comptime PubRoutes[@intFromEnum(e)];
+                                    const R = comptime PubRoutes[@backingInt(e)];
                                     evp.correlation_id = (try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                 },
                             }
@@ -1335,7 +1359,7 @@ pub fn DriverBuilder(
                                 .{ .unrouted = data },
                             );
 
-                            _ = self.queue.?.tryPush(.{
+                            _ = self.queue.?.tryPush(self.io, .{
                                 .event_type = @field(ET, @tagName(key) ++ "_unrouted"),
                                 .event_data = val,
                                 .properties = .{
@@ -1359,7 +1383,7 @@ pub fn DriverBuilder(
                             if (comptime UnroutedRoutes.len != 0) {
                                 switch (event.publisher_tag) {
                                     inline else => |e| {
-                                        const R = comptime UnroutedRoutes[@intFromEnum(e)];
+                                        const R = comptime UnroutedRoutes[@backingInt(e)];
                                         evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                     },
                                 }
@@ -1387,7 +1411,7 @@ pub fn DriverBuilder(
                             if (comptime ConsRoutes.len != 0) {
                                 switch (route) {
                                     inline else => |e| {
-                                        const R = comptime ConsRoutes[@intFromEnum(e)];
+                                        const R = comptime ConsRoutes[@backingInt(e)];
                                         evp.correlation_id = (try core.event.stampRoute(injector, client_name, @tagName(Root.kind), @tagName(key), R.id)).correlation_id;
                                     },
                                 }
@@ -1436,8 +1460,8 @@ pub fn From(comptime Container: type, comptime Context: type) []type {
         var rp = RouteParser(Context){ .routes = &.{} };
 
         for (std.meta.declarations(Container)) |d| {
-            if (@typeInfo(@TypeOf(@field(Container, d.name))) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            if (@typeInfo(@TypeOf(@field(Container, d))) != .@"fn") continue;
+            rp = rp.parse(Container, d);
         }
 
         break :blk rp.routes;
@@ -1495,7 +1519,7 @@ pub fn RouteBase(
     comptime routing_key_template: anytype,
     comptime HandlerFac: anytype,
     comptime parsed_id: []const u8,
-    comptime ev_id: @Type(.enum_literal),
+    comptime ev_id: @EnumLiteral(),
     comptime route_meta: Meta,
 ) type {
     const ET = @TypeOf(exchange_template);
@@ -1705,7 +1729,7 @@ pub fn RouteParser(comptime Context: type) type {
                 shared.ComptimeTemplate(parsed_routing_key.raw);
             const rt_value: RtType = .{};
 
-            const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+            const fargs = metac.params(@TypeOf(f));
             const has_context = comptime fargs.len > 0 and blk: {
                 const ti = @typeInfo(fargs[0].type.?);
                 switch (ti) {
@@ -1735,8 +1759,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
-                            return std.fmt.allocPrint(
-                                allocator,
+                            return allocator.print(
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
@@ -1844,7 +1867,7 @@ pub fn RouteParser(comptime Context: type) type {
                 shared.ComptimeTemplate(parsed_routing_key.raw);
             const rt_value: RtType = .{};
 
-            const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+            const fargs = metac.params(@TypeOf(f));
 
             const __CallContext = fargs[0].type.?;
 
@@ -1864,8 +1887,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
-                            return std.fmt.allocPrint(
-                                allocator,
+                            return allocator.print(
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
@@ -1885,7 +1907,7 @@ pub fn RouteParser(comptime Context: type) type {
                             // injector.
                             _ = evprop;
                             var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
-                            if (comptime std.meta.fields(@TypeOf(args)).len == 0) {
+                            if (comptime metac.fields(@TypeOf(args)).len == 0) {
                                 @compileError("Consumer routes need at least one parameter for the incoming message");
                             }
 
@@ -1937,7 +1959,7 @@ pub fn RouteParser(comptime Context: type) type {
             comptime f: anytype,
             comptime fnname: []const u8,
         ) @This() {
-            const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+            const fargs = metac.params(@TypeOf(f));
 
             const __CallContext = fargs[0].type.?;
 
@@ -1957,8 +1979,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
-                            return std.fmt.allocPrint(
-                                allocator,
+                            return allocator.print(
                                 "ampq: {t} depends on {s},{s}",
                                 .{
                                     Base.method,
@@ -1978,7 +1999,7 @@ pub fn RouteParser(comptime Context: type) type {
                             // injector.
                             _ = evprop;
                             var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
-                            if (comptime std.meta.fields(@TypeOf(args)).len == 0) {
+                            if (comptime metac.fields(@TypeOf(args)).len == 0) {
                                 @compileError("Unrouted routes need at least one parameter for the unrouted message");
                             }
 
@@ -2049,7 +2070,7 @@ pub fn RouteParser(comptime Context: type) type {
                 shared.ComptimeTemplate(parsed_routing_key.raw);
             const rt_value: RtType = .{};
 
-            const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+            const fargs = metac.params(@TypeOf(f));
 
             const __CallContext = fargs[0].type.?;
 
@@ -2070,8 +2091,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
-                            return std.fmt.allocPrint(
-                                allocator,
+                            return allocator.print(
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
@@ -2091,7 +2111,7 @@ pub fn RouteParser(comptime Context: type) type {
                             // injector.
                             _ = evprop;
                             var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
-                            if (comptime std.meta.fields(@TypeOf(args)).len == 0) {
+                            if (comptime metac.fields(@TypeOf(args)).len == 0) {
                                 @compileError("Provider routes need at least one parameter for the incoming message");
                             }
 
@@ -2128,13 +2148,13 @@ pub fn RouteParser(comptime Context: type) type {
                             if (core.event.currentOperation(inj)) |operation|
                                 try palloc.identify(tiny_allocator, operation);
 
-                            const copy = try std.zon.parse.fromSlice(
-                                CallContext,
-                                tiny_allocator,
-                                try wr.toOwnedSliceSentinel(0),
-                                null,
-                                .{},
-                            );
+                            var zon_diag: std.zon.parse.Diagnostics = undefined;
+                            const copy = try std.zon.parse.fromSlice(CallContext, .{
+                                .gpa = tiny_allocator,
+                                .arena = tiny_allocator,
+                                .source = try wr.toOwnedSliceSentinel(0),
+                                .diagnostics = &zon_diag,
+                            });
 
                             _ = try cch.push(.init(copy, tiny_allocator), inv);
                         }
@@ -2188,7 +2208,7 @@ pub fn RouteParser(comptime Context: type) type {
                 shared.ComptimeTemplate(parsed_routing_key.raw);
             const rt_value: RtType = .{};
 
-            const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+            const fargs = metac.params(@TypeOf(f));
 
             const __CallContext = fargs[0].type.?;
 
@@ -2208,8 +2228,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
-                            return std.fmt.allocPrint(
-                                allocator,
+                            return allocator.print(
                                 "ampq: {t} {s}/{s}",
                                 .{
                                     Base.method,
@@ -2230,7 +2249,7 @@ pub fn RouteParser(comptime Context: type) type {
                             _ = evprop;
                             var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
                             const ReturnType = klib.meta.Result(f);
-                            if (comptime std.meta.fields(@TypeOf(args)).len == 0) {
+                            if (comptime metac.fields(@TypeOf(args)).len == 0) {
                                 @compileError("Reply routes need at least one parameter for the incoming message");
                             }
 
@@ -2368,7 +2387,7 @@ pub fn AmqpSchedulerShim(comptime Routes: []const type) type {
 /// FIXME: This does not belong here.
 pub fn SchedulerBridge(comptime Shim: type, comptime RealScheduler: type) type {
     // Extract the real PublishData type from the Scheduler's publish method signature.
-    const RealPublishData = @typeInfo(@TypeOf(RealScheduler.publish)).@"fn".params[1].type.?;
+    const RealPublishData = metac.params(@TypeOf(RealScheduler.publish))[1].type.?;
 
     return struct {
         real: RealScheduler,
@@ -2633,7 +2652,7 @@ test "parseAs builds routes from comptimePrint-computed templates" {
             return .{ .value = @intCast(ctx.@"0") };
         }
     };
-    const FromRts = From(Decl, Context);
+    const FromRts = comptime From(Decl, Context);
     try std.testing.expectEqualStrings(FromRts[0].id, Publish.id);
     try std.testing.expectEqualStrings(FromRts[0].meta.raw, Publish.meta.raw);
     try std.testing.expectEqualStrings(FromRts[0].meta.routing_key, Publish.meta.routing_key);
@@ -2723,8 +2742,8 @@ const owned_fixture = struct {
         fn init(self: *@This()) !void {
             // A set id: the schedulers log an error on an unset one, and
             // the test runner counts logged errors as failures.
-            self.props = .{ .correlation_id = core.event.CorrelationID.newRoot(1, 2) };
-            self.persistent = PersistentAllocator.init(std.testing.allocator);
+            self.props = .{ .correlation_id = core.event.CorrelationID.newRoot(std.testing.io, 1, 2) };
+            self.persistent = PersistentAllocator.init(std.testing.io, std.testing.allocator);
             self.binders = .{
                 .{ .ptr = @ptrCast(&self.props), .tag = "all" },
                 .{ .ptr = @ptrCast(&self.persistent), .tag = "all" },
@@ -2758,12 +2777,12 @@ test "RawData.write records the names and body length but never the body" {
     try data.write(&w);
     const out = w.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "SECRET") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, ".type=.AmqpRaw") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, ".exchange=\"amq.direct\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, ".routing_key=\"key\\\"quoted\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, ".publisher_key=\"pushway\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, ".body_len=6") != null);
+    try std.testing.expect(std.mem.find(u8, out, "SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, out, ".type=.AmqpRaw") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".exchange=\"amq.direct\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".routing_key=\"key\\\"quoted\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".publisher_key=\"pushway\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, ".body_len=6") != null);
 }
 
 test "publishRaw rejects over-long names before touching the queue" {
@@ -2775,11 +2794,11 @@ test "publishRaw rejects over-long names before touching the queue" {
     var buf: [1]F.E = undefined;
     var occ: [1]F.Queue.Occupancy = undefined;
     var queue = F.Queue.init(&buf, &occ);
-    var h = F.H.init();
+    var h = F.H.init(std.testing.io);
     h.bind(&queue);
     const sched = F.H.Scheduler{ .parent = &h };
 
-    const long = [_]u8{'x'} ** 256;
+    const long: [256]u8 = @splat('x');
     try std.testing.expectError(error.NameTooLong, sched.publishRaw(
         .{ .exchange = &long, .routing_key = "k", .body = "b" },
         "pushway",
@@ -2790,7 +2809,7 @@ test "publishRaw rejects over-long names before touching the queue" {
         "pushway",
         .{ .inj = &inj.ctx },
     ));
-    try std.testing.expect(queue.tryPop(0) == null);
+    try std.testing.expect(queue.tryPop(std.testing.io, 0) == null);
 }
 
 test "publishRaw reports a full queue and releases its copies" {
@@ -2802,8 +2821,8 @@ test "publishRaw reports a full queue and releases its copies" {
     var buf: [1]F.E = undefined;
     var occ: [1]F.Queue.Occupancy = undefined;
     var queue = F.Queue.init(&buf, &occ);
-    _ = queue.push(F.noop);
-    var h = F.H.init();
+    _ = try queue.push(std.testing.io, F.noop);
+    var h = F.H.init(std.testing.io);
     h.bind(&queue);
     const sched = F.H.Scheduler{ .parent = &h };
 
@@ -2824,7 +2843,7 @@ test "publishRaw copies at enqueue and release frees the copies" {
     var buf: [2]F.E = undefined;
     var occ: [2]F.Queue.Occupancy = undefined;
     var queue = F.Queue.init(&buf, &occ);
-    var h = F.H.init();
+    var h = F.H.init(std.testing.io);
     h.bind(&queue);
     const sched = F.H.Scheduler{ .parent = &h };
 
@@ -2837,7 +2856,7 @@ test "publishRaw copies at enqueue and release frees the copies" {
         .{ .inj = &inj.ctx },
     );
 
-    const ev = queue.pop();
+    const ev = try queue.pop(std.testing.io);
     try std.testing.expectEqual(F.ET.amqp_raw, ev.event_type);
     try std.testing.expect(ev.properties.correlation_id.sameTrace(inj.props.correlation_id));
     const raw = ev.event_data.amqp.raw;
@@ -2868,7 +2887,7 @@ test "publishOwned deep-copies the call context and release frees it" {
     var buf: [2]F.E = undefined;
     var occ: [2]F.Queue.Occupancy = undefined;
     var queue = F.Queue.init(&buf, &occ);
-    var h = F.H.init();
+    var h = F.H.init(std.testing.io);
     h.bind(&queue);
     const sched = F.H.Scheduler{ .parent = &h };
 
@@ -2879,7 +2898,7 @@ test "publishOwned deep-copies the call context and release frees it" {
         .{ .inj = &inj.ctx },
     );
 
-    const ev = queue.pop();
+    const ev = try queue.pop(std.testing.io);
     try std.testing.expectEqual(F.ET.amqp_send_owned, ev.event_type);
     const owned = ev.event_data.amqp.send_owned;
     defer owned.release();
@@ -2899,11 +2918,11 @@ test "publishOwned deep-copies the call context and release frees it" {
     var wbuf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&wbuf);
     try owned.write(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "heartbeat") != null);
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "heartbeat") != null);
 
     // A full queue releases the copy before reporting.
-    _ = queue.push(F.noop);
-    _ = queue.push(F.noop);
+    _ = try queue.push(std.testing.io, F.noop);
+    _ = try queue.push(std.testing.io, F.noop);
     try std.testing.expectError(error.QueueFull, sched.publishOwned(
         .{ .@"owned-pub" = .{ 1, "x", null } },
         .{ .inj = &inj.ctx },
@@ -2911,5 +2930,5 @@ test "publishOwned deep-copies the call context and release frees it" {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

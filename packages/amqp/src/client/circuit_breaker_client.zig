@@ -51,17 +51,22 @@ last_failure_time: i64 = 0,
 half_open_successes: u32 = 0,
 config: Config,
 /// FIXME: I don't think we need this. Clients are never used in multiple threads.
-mutex: std.Thread.Mutex = .{},
+mutex: std.Io.Mutex = .init,
+io: std.Io,
 
 pub fn init(
+    io: std.Io,
     allocator: std.mem.Allocator,
     main_client: Client,
     fallback_client: Client,
     config: Config,
 ) !CircuitBreakingClient {
+    var nonce: u64 = undefined;
+    io.random(std.mem.asBytes(&nonce));
     return .{
         .allocator = allocator,
-        .id = try std.fmt.allocPrint(allocator, "cb_{x}", .{std.crypto.random.int(u64)}),
+        .io = io,
+        .id = try allocator.print("cb_{x}", .{nonce}),
         .main_client = main_client,
         .fallback_client = fallback_client,
         .config = config,
@@ -73,20 +78,20 @@ pub fn deinit(self: *CircuitBreakingClient) void {
 }
 
 pub fn currentState(self: *CircuitBreakingClient) State {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     return self.state;
 }
 
 fn getCurrentClient(self: *CircuitBreakingClient) Client {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
 
     switch (self.state) {
         .closed, .half_open => return self.main_client,
         .open => {
             // Check if we should try half-open
-            const now = std.time.milliTimestamp();
+            const now = std.Io.Clock.real.now(self.io).toMilliseconds();
             if (now - self.last_failure_time > self.config.recovery_timeout_ms) {
                 self.state = .half_open;
                 self.half_open_successes = 0;
@@ -99,8 +104,8 @@ fn getCurrentClient(self: *CircuitBreakingClient) Client {
 }
 
 fn recordSuccess(self: *CircuitBreakingClient) !void {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
 
     switch (self.state) {
         .closed => {
@@ -129,13 +134,13 @@ fn isConnectivityError(err: anyerror) bool {
 }
 
 fn recordFailure(self: *CircuitBreakingClient, err: anyerror) !void {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     log.err("Error {t}", .{err});
 
     if (!isConnectivityError(err)) return;
 
-    self.last_failure_time = std.time.milliTimestamp();
+    self.last_failure_time = std.Io.Clock.real.now(self.io).toMilliseconds();
 
     switch (self.state) {
         .closed => {

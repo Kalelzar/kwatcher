@@ -29,6 +29,7 @@ const Response = Client.Response;
 
 const DurableCacheClient = @This();
 
+io: std.Io,
 id: []const u8,
 allocator: std.mem.Allocator,
 recording: ?*Recording = null,
@@ -37,20 +38,21 @@ config_file: config.BaseConfig,
 /// @owner client
 const Recording = struct {
     buffer: [4096]u8,
-    file: std.fs.File,
-    writer: std.fs.File.Writer,
+    file: std.Io.File,
+    writer: std.Io.File.Writer,
     recorder: Recorder(Ops),
     filepath: []const u8,
     temppath: []const u8,
 };
 
 pub const Registry = struct {
+    io: std.Io,
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     clients: std.StringHashMapUnmanaged(*DurableCacheClient) = .{},
 
-    pub fn init(allocator: std.mem.Allocator) Registry {
-        return .{ .allocator = allocator };
+    pub fn init(io: std.Io, allocator: std.mem.Allocator) Registry {
+        return .{ .io = io, .allocator = allocator };
     }
 
     pub fn deinit(self: *Registry) void {
@@ -64,15 +66,15 @@ pub const Registry = struct {
 
     ///FIXME: rename to getOrCreate
     pub fn get(self: *Registry, primary_id: []const u8, config_file: config.BaseConfig) !Client {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const gop = try self.clients.getOrPut(self.allocator, primary_id);
         if (!gop.found_existing) {
             errdefer _ = self.clients.remove(primary_id);
             const dcc = try self.allocator.create(DurableCacheClient);
             errdefer self.allocator.destroy(dcc);
-            dcc.* = try DurableCacheClient.init(self.allocator, config_file);
+            dcc.* = try DurableCacheClient.init(self.io, self.allocator, config_file);
             gop.value_ptr.* = dcc;
         }
 
@@ -80,10 +82,13 @@ pub const Registry = struct {
     }
 };
 
-pub fn init(allocator: std.mem.Allocator, config_file: config.BaseConfig) !DurableCacheClient {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config_file: config.BaseConfig) !DurableCacheClient {
+    var nonce: u128 = undefined;
+    io.random(std.mem.asBytes(&nonce));
     return .{
+        .io = io,
         .allocator = allocator,
-        .id = try std.fmt.allocPrint(allocator, "dcc_{x}", .{std.crypto.random.int(u128)}),
+        .id = try allocator.print("dcc_{x}", .{nonce}),
         .config_file = config_file,
     };
 }
@@ -96,10 +101,9 @@ pub fn deinit(self: *DurableCacheClient) void {
 /// Creates a new file for recordings
 fn nextFile(self: *DurableCacheClient) ![]const u8 {
     const file_name =
-        try std.fmt.allocPrint(
-            self.allocator,
+        try self.allocator.print(
             "{s}/{}_{s}.rcd",
-            .{ self.config_file.config.recording_dir, std.time.timestamp(), self.id },
+            .{ self.config_file.config.recording_dir, std.Io.Clock.real.now(self.io).toSeconds(), self.id },
         );
     return file_name;
 }
@@ -111,8 +115,8 @@ fn finalize(self: *DurableCacheClient) void {
     rec.writer.interface.flush() catch |e| {
         std.log.err("Failed to flush recording '{s}' with '{}'", .{ rec.temppath, e });
     };
-    rec.file.close();
-    std.fs.cwd().rename(rec.temppath, rec.filepath) catch |e| {
+    rec.file.close(self.io);
+    std.Io.Dir.cwd().rename(rec.temppath, .cwd(), rec.filepath, self.io) catch |e| {
         std.log.err("Failed to rename part file '{s}' to '{s}' with '{}'", .{ rec.temppath, rec.filepath, e });
     };
     self.allocator.free(rec.filepath);
@@ -135,7 +139,7 @@ fn getId(ptr: *anyopaque) []const u8 {
 /// it grows past the configured size.
 fn recordFlushed(self: *DurableCacheClient, rec: *Recording) !void {
     try rec.writer.interface.flush();
-    const written = rec.file.getPos() catch return;
+    const written = rec.writer.logicalPos();
     if (written >= self.config_file.config.recording_max_bytes) {
         self.finalize();
         try self.startRecording();
@@ -161,17 +165,17 @@ fn startRecording(self: *DurableCacheClient) !void {
     errdefer self.allocator.free(temppath);
 
     if (std.fs.path.dirname(filepath)) |d| {
-        try std.fs.cwd().makePath(d);
+        try std.Io.Dir.cwd().createDirPath(self.io, d);
     }
 
     const rec = try self.allocator.create(Recording);
     errdefer self.allocator.destroy(rec);
     rec.filepath = filepath;
     rec.temppath = temppath;
-    rec.file = try std.fs.cwd().createFile(temppath, .{ .exclusive = true });
-    errdefer rec.file.close();
-    rec.writer = rec.file.writerStreaming(&rec.buffer);
-    rec.recorder = try Recorder(Ops).init(self.allocator, &rec.writer.interface);
+    rec.file = try std.Io.Dir.cwd().createFile(self.io, temppath, .{ .exclusive = true });
+    errdefer rec.file.close(self.io);
+    rec.writer = rec.file.writerStreaming(self.io, &rec.buffer);
+    rec.recorder = try Recorder(Ops).init(self.io, self.allocator, &rec.writer.interface);
     try rec.writer.interface.flush();
     self.recording = rec;
 }
@@ -266,8 +270,7 @@ fn unbind(
 /// Given timeouts will be respected.
 fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Response {
     const self = getSelf(ptr);
-    _ = self;
-    if (timeout_ns > 0) std.Thread.sleep(@intCast(timeout_ns));
+    if (timeout_ns > 0) self.io.sleep(.fromNanoseconds(@intCast(timeout_ns)), .awake) catch {};
     return null;
 }
 
@@ -275,8 +278,7 @@ fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Response {
 /// Given timeouts will be respected.
 fn getReturns(ptr: *anyopaque, timeout_ns: i64) anyerror!?Client.ReturnedMessage {
     const self = getSelf(ptr);
-    _ = self;
-    if (timeout_ns > 0) std.Thread.sleep(@intCast(timeout_ns));
+    if (timeout_ns > 0) self.io.sleep(.fromNanoseconds(@intCast(timeout_ns)), .awake) catch {};
     return null;
 }
 

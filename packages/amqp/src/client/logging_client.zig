@@ -25,10 +25,12 @@ const Response = Client.Response;
 
 const LoggingClient = @This();
 
-writer: *std.io.Writer,
+writer: *std.Io.Writer,
+io: std.Io,
 
-pub fn init(writer: *std.io.Writer) LoggingClient {
+pub fn init(io: std.Io, writer: *std.Io.Writer) LoggingClient {
     return .{
+        .io = io,
         .writer = writer,
     };
 }
@@ -140,7 +142,7 @@ fn unbind(
 fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Response {
     const self = getSelf(ptr);
     _ = try self.writer.print("consume({})\n", .{timeout_ns});
-    if (timeout_ns > 0) std.Thread.sleep(@intCast(timeout_ns));
+    if (timeout_ns > 0) self.io.sleep(.fromNanoseconds(@intCast(timeout_ns)), .awake) catch {};
     return null;
 }
 
@@ -148,7 +150,7 @@ fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Response {
 pub fn getReturns(ptr: *anyopaque, timeout_ns: i64) !?Client.ReturnedMessage {
     const self = getSelf(ptr);
     _ = try self.writer.print("returns({})\n", .{timeout_ns});
-    if (timeout_ns > 0) std.Thread.sleep(@intCast(timeout_ns));
+    if (timeout_ns > 0) self.io.sleep(.fromNanoseconds(@intCast(timeout_ns)), .awake) catch {};
     return null;
 }
 
