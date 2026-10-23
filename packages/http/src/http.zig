@@ -960,7 +960,7 @@ pub fn RouteParser(comptime Context: type) type {
 
             const actual_result =
                 try @as(anyerror!ActualResultType, switch (comptime @typeInfo(ResultType)) {
-                    .optional => result orelse error.Cancelled,
+                    .optional => result orelse error.Canceled,
                     else => result,
                 });
 
