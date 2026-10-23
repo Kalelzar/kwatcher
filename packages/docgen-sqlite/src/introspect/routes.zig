@@ -183,7 +183,7 @@ fn columnVM(col: anytype, allocator: std.mem.Allocator) !ColumnVM {
         .fk = if (col.fk_table.len == 0)
             ""
         else
-            try std.fmt.allocPrint(allocator, "→ {s}.{s} · on delete {s} · on update {s}", .{
+            try allocator.print("→ {s}.{s} · on delete {s} · on update {s}", .{
                 col.fk_table, col.fk_column, col.on_delete, col.on_update,
             }),
     };
@@ -208,8 +208,8 @@ fn parseArgs(raw: []const u8, allocator: std.mem.Allocator) ![]const []const u8 
     const out = try allocator.alloc([]const u8, arr.items.len);
     for (arr.items, 0..) |v, i| out[i] = switch (v) {
         .string => |s| s,
-        .integer => |n| try std.fmt.allocPrint(allocator, "{d}", .{n}),
-        .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+        .integer => |n| try allocator.print("{d}", .{n}),
+        .float => |f| try allocator.print("{d}", .{f}),
         .bool => |b| if (b) "true" else "false",
         // Null maps to the empty string, which the converter reads as null
         // for optional elements.
@@ -217,7 +217,7 @@ fn parseArgs(raw: []const u8, allocator: std.mem.Allocator) ![]const []const u8 
         // Composite values (objects, arrays) pass through as JSON text; the
         // bridge parses them into the tuple element type. This is also what
         // a UI user types into a non-primitive param's input field.
-        else => try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(v, .{})}),
+        else => try allocator.print("{f}", .{std.json.fmt(v, .{})}),
     };
     return out;
 }
@@ -242,7 +242,7 @@ fn parseSql(raw: []const u8, allocator: std.mem.Allocator) ![]const u8 {
 /// ATTACH would widen the reachable file set. First-keyword guard, with a
 /// word boundary so e.g. a table named "endpoints" doesn't trip "END".
 fn forbiddenConsole(sql: []const u8) ?[]const u8 {
-    const t = std.mem.trimLeft(u8, sql, " \t\r\n;");
+    const t = std.mem.trimStart(u8, sql, " \t\r\n;");
     inline for (.{ "BEGIN", "COMMIT", "ROLLBACK", "END", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH" }) |kw| {
         if (std.ascii.startsWithIgnoreCase(t, kw) and
             (t.len == kw.len or !std.ascii.isAlphanumeric(t[kw.len])))
@@ -447,11 +447,11 @@ fn Routes(comptime Docs: type) type {
             }
 
             const note = if (qr.affected) |n|
-                try std.fmt.allocPrint(a, "{d} row(s) affected.", .{n})
+                try a.print("{d} row(s) affected.", .{n})
             else if (qr.truncated)
-                try std.fmt.allocPrint(a, "Showing the first {d} rows (result truncated).", .{qr.rows.len})
+                try a.print("Showing the first {d} rows (result truncated).", .{qr.rows.len})
             else
-                try std.fmt.allocPrint(a, "{d} row(s).", .{qr.rows.len});
+                try a.print("{d} row(s).", .{qr.rows.len});
 
             return .{ .value = .{ .ok = .{
                 .status = "",
