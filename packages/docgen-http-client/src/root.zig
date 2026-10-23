@@ -32,6 +32,7 @@
 //! is follow-up work; nothing here emits into the runtime manifest yet.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 
 fn jsonStr(w: *std.Io.Writer, s: []const u8) !void {
@@ -63,7 +64,7 @@ fn writeSchema(comptime T: type, w: *std.Io.Writer) anyerror!void {
         .optional => |o| try writeSchema(o.child, w),
         .@"enum" => |e| {
             try w.writeAll("{\"type\":\"string\",\"enum\":[");
-            inline for (e.fields, 0..) |f, i| {
+            inline for (metac.enumFieldsOf(e), 0..) |f, i| {
                 if (i != 0) try w.writeAll(",");
                 try jsonStr(w, f.name);
             }
@@ -87,7 +88,7 @@ fn writeSchema(comptime T: type, w: *std.Io.Writer) anyerror!void {
         },
         .@"struct" => |s| {
             try w.writeAll("{\"type\":\"object\",\"properties\":{");
-            inline for (s.fields, 0..) |f, i| {
+            inline for (metac.fieldsOf(s), 0..) |f, i| {
                 if (i != 0) try w.writeAll(",");
                 try jsonStr(w, f.name);
                 try w.writeAll(":");
@@ -95,13 +96,13 @@ fn writeSchema(comptime T: type, w: *std.Io.Writer) anyerror!void {
             }
             try w.writeAll("}");
             var required = false;
-            inline for (s.fields) |f| {
+            inline for (metac.fieldsOf(s)) |f| {
                 if (f.default_value_ptr == null and @typeInfo(f.type) != .optional) required = true;
             }
             if (required) {
                 try w.writeAll(",\"required\":[");
                 var first = true;
-                inline for (s.fields) |f| {
+                inline for (metac.fieldsOf(s)) |f| {
                     if (f.default_value_ptr == null and @typeInfo(f.type) != .optional) {
                         if (!first) try w.writeAll(",");
                         first = false;
@@ -148,7 +149,7 @@ fn writeContent(comptime T: type, w: *std.Io.Writer) anyerror!void {
 /// classes the OpenAPI range form, the catch-alls x- extensions.
 fn matchKey(comptime match: anytype, buf: []u8) []const u8 {
     return switch (match) {
-        .direct => |status| std.fmt.bufPrint(buf, "{d}", .{@intFromEnum(status)}) catch unreachable,
+        .direct => |status| std.fmt.bufPrint(buf, "{d}", .{@backingInt(status)}) catch unreachable,
         .class => |c| switch (c) {
             .success => "2XX",
             .redirect => "3XX",
@@ -163,7 +164,8 @@ fn matchKey(comptime match: anytype, buf: []u8) []const u8 {
 
 pub fn docgen(
     comptime Driver: type,
-    out_dir: std.fs.Dir,
+    io: std.Io,
+    out_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     doc_index: *const docindex.DocIndex,
     name: []const u8,
@@ -173,7 +175,7 @@ pub fn docgen(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const file_name = try std.fmt.allocPrint(a, "openapi-client-{s}-{s}-{s}.json", .{
+    const file_name = try a.print("openapi-client-{s}-{s}-{s}.json", .{
         name,
         @tagName(Driver.key),
         version_str,
@@ -181,14 +183,14 @@ pub fn docgen(
 
     std.log.info("docgen-http-client: writing egress client document to '{s}'.", .{file_name});
 
-    var file = try out_dir.createFile(file_name, .{});
-    defer file.close();
+    var file = try out_dir.createFile(io, file_name, .{});
+    defer file.close(io);
     var buf: [4096]u8 = undefined;
-    var writer = file.writer(&buf);
+    var writer = file.writer(io, &buf);
     const w = &writer.interface;
 
     try w.writeAll("{\"openapi\":\"3.2.0\",\"x-kw-document\":\"egress-client\",\"info\":{\"title\":");
-    try jsonStr(w, try std.fmt.allocPrint(a, "{s} egress client: {s}", .{ name, @tagName(Driver.key) }));
+    try jsonStr(w, try a.print("{s} egress client: {s}", .{ name, @tagName(Driver.key) }));
     try w.writeAll(",\"version\":");
     try jsonStr(w, version_str);
     try w.writeAll("},\"paths\":{");
@@ -229,7 +231,7 @@ pub fn docgen(
         // Path captures as parameters.
         if (comptime meta.Captures) |Captures| {
             try w.writeAll(",\"parameters\":[");
-            inline for (std.meta.fields(Captures), 0..) |f, i| {
+            inline for (metac.fields(Captures), 0..) |f, i| {
                 if (i != 0) try w.writeAll(",");
                 try w.writeAll("{\"name\":");
                 try jsonStr(w, f.name);
@@ -238,7 +240,7 @@ pub fn docgen(
                 try w.writeAll("}");
             }
             if (comptime meta.Query) |Query| {
-                inline for (std.meta.fields(Query)) |f| {
+                inline for (metac.fields(Query)) |f| {
                     try w.writeAll(",{\"name\":");
                     try jsonStr(w, f.name);
                     try w.print(",\"in\":\"query\",\"required\":{},\"schema\":", .{@typeInfo(f.type) != .optional and f.default_value_ptr == null});
@@ -249,7 +251,7 @@ pub fn docgen(
             try w.writeAll("]");
         } else if (comptime meta.Query) |Query| {
             try w.writeAll(",\"parameters\":[");
-            inline for (std.meta.fields(Query), 0..) |f, i| {
+            inline for (metac.fields(Query), 0..) |f, i| {
                 if (i != 0) try w.writeAll(",");
                 try w.writeAll("{\"name\":");
                 try jsonStr(w, f.name);
