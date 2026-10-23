@@ -211,11 +211,11 @@ pub fn Pool(comptime T: type, comptime Context: type) type {
         }
 
         pub fn lease(self: *Self) !T {
-            if (!@atomicLoad(bool, &self.valid, .acquire)) return error.Cancelled;
+            if (!@atomicLoad(bool, &self.valid, .acquire)) return error.Canceled;
             try self.semaphore.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(self.timeout_ns)), .clock = .awake } });
             if (!@atomicLoad(bool, &self.valid, .acquire)) {
                 self.semaphore.post(self.io);
-                return error.Cancelled;
+                return error.Canceled;
             }
 
             return self.buffer.acquire(self.io) orelse error.CorruptPool;
