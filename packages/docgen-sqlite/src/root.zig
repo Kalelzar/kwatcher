@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 
 /// Write the sqlite driver's schema as build-time artifacts: the rendered
@@ -29,7 +30,8 @@ const docindex = @import("kw-docindex");
 /// graph would not be marker-identity-compatible with the app's table types.
 pub fn docgen(
     comptime Driver: type,
-    out_dir: std.fs.Dir,
+    io: std.Io,
+    out_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     doc_index: *const docindex.DocIndex,
     name: []const u8,
@@ -48,33 +50,33 @@ pub fn docgen(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const sql_name = try std.fmt.allocPrint(a, "sqlite-schema-{s}-{s}-{s}.sql", .{
+    const sql_name = try a.print("sqlite-schema-{s}-{s}-{s}.sql", .{
         name,
         @tagName(Driver.key),
         version,
     });
     std.log.info("docgen-sqlite: writing schema DDL to '{s}'.", .{sql_name});
     {
-        var file = try out_dir.createFile(sql_name, .{});
-        defer file.close();
+        var file = try out_dir.createFile(io, sql_name, .{});
+        defer file.close(io);
         var buf: [4096]u8 = undefined;
-        var writer = file.writer(&buf);
+        var writer = file.writer(io, &buf);
         const wi = &writer.interface;
         try wi.writeAll(Driver.schema_sql);
         try wi.flush();
     }
 
-    const zon_name = try std.fmt.allocPrint(a, "sqlite-schema-{s}-{s}-{s}.zon", .{
+    const zon_name = try a.print("sqlite-schema-{s}-{s}-{s}.zon", .{
         name,
         @tagName(Driver.key),
         version,
     });
     std.log.info("docgen-sqlite: writing schema IR snapshot to '{s}'.", .{zon_name});
     {
-        var file = try out_dir.createFile(zon_name, .{});
-        defer file.close();
+        var file = try out_dir.createFile(io, zon_name, .{});
+        defer file.close(io);
         var buf: [4096]u8 = undefined;
-        var writer = file.writer(&buf);
+        var writer = file.writer(io, &buf);
         const wi = &writer.interface;
         try std.zon.stringify.serialize(Driver.schema, .{}, wi);
         try wi.writeByte('\n');
@@ -90,16 +92,16 @@ pub fn docgen(
         return;
     }
     inline for (.{ .{ "up", Driver.candidate_up }, .{ "down", Driver.candidate_down } }) |pair| {
-        const file_name = try std.fmt.allocPrint(a, "sqlite-migration-{s}-{s}-{s}.{s}.sql", .{
+        const file_name = try a.print("sqlite-migration-{s}-{s}-{s}.{s}.sql", .{
             name,
             @tagName(Driver.key),
             version,
             pair[0],
         });
-        var file = try out_dir.createFile(file_name, .{});
-        defer file.close();
+        var file = try out_dir.createFile(io, file_name, .{});
+        defer file.close(io);
         var buf: [4096]u8 = undefined;
-        var writer = file.writer(&buf);
+        var writer = file.writer(io, &buf);
         const wi = &writer.interface;
         try wi.writeAll(pair[1]);
         try wi.flush();
@@ -113,5 +115,5 @@ pub fn docgen(
 pub const emitRuntime = @import("runtime.zig").emitRuntime;
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
