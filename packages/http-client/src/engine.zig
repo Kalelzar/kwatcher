@@ -35,6 +35,7 @@
 //! - `error.UnroutedSuccess` — a 2xx nothing matched (async: debug-logged).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const core = @import("kw-core");
@@ -63,7 +64,7 @@ pub const Mode = enum {
 /// their captures/query shape inline as a nominally distinct type).
 fn convert(comptime Dst: type, src: anytype) Dst {
     var out: Dst = undefined;
-    inline for (std.meta.fields(Dst)) |f| {
+    inline for (metac.fields(Dst)) |f| {
         @field(out, f.name) = @field(src, f.name);
     }
     return out;
@@ -135,7 +136,7 @@ fn assembleHeaders(
     for (conf.default_headers) |h| try list.put(h.name, h.value);
 
     if (conf.propagate_correlation and !correlation.isUnset()) {
-        try list.put("x-correlation-id", try std.fmt.allocPrint(allocator, "{f}", .{correlation}));
+        try list.put("x-correlation-id", try allocator.print("{f}", .{correlation}));
     }
 
     // Derived Accept; an explicit one (defaults or per-request headers) wins.
@@ -205,7 +206,7 @@ fn performSimple(
     defer ex.release();
 
     if (ex.status.class() != .success) {
-        log.warn("{s}: unexpected status {d}", .{ Base.id, @intFromEnum(ex.status) });
+        log.warn("{s}: unexpected status {d}", .{ Base.id, @backingInt(ex.status) });
         return error.UnexpectedStatus;
     }
 
@@ -320,10 +321,10 @@ fn performOperation(
     }
 
     if (ex.status.class() == .success) {
-        log.debug("{s}: unrouted {d} response dropped", .{ Base.id, @intFromEnum(ex.status) });
+        log.debug("{s}: unrouted {d} response dropped", .{ Base.id, @backingInt(ex.status) });
         return error.UnroutedSuccess;
     }
-    log.warn("{s}: unrouted status {d}", .{ Base.id, @intFromEnum(ex.status) });
+    log.warn("{s}: unrouted status {d}", .{ Base.id, @backingInt(ex.status) });
     return error.UnexpectedStatus;
 }
 
@@ -363,7 +364,7 @@ fn runFailed(comptime Model: type, inj: *dep.DepCtx, err: anyerror, mode: Mode) 
         var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
         const di_start = comptime if (shape.has_ctx) 1 else 0;
         if (comptime shape.has_ctx) {
-            const CtxT = @typeInfo(@TypeOf(f)).@"fn".params[0].type.?;
+            const CtxT = metac.params(@TypeOf(f))[0].type.?;
             var c: CtxT = undefined;
             if (comptime shape.has_err) c.err = err;
             if (comptime shape.has_attempts) c.attempts = 1;
@@ -400,7 +401,7 @@ fn runHandler(
     const di_start = comptime if (shape.has_ctx) 1 else 0;
 
     if (comptime shape.has_ctx) {
-        const CtxT = @typeInfo(@TypeOf(f)).@"fn".params[0].type.?;
+        const CtxT = metac.params(@TypeOf(f))[0].type.?;
         var c: CtxT = undefined;
         if (comptime shape.Body) |B| {
             if (comptime codec.classify(B) == .stream) {
@@ -408,7 +409,7 @@ fn runHandler(
             } else {
                 c.body = codec.decodeAs(B, ex.reader, bodyAllocator(inj, allocator), ex.contentType()) catch |e| {
                     log.warn("{s}: failed to decode {d} response body as {s}: {t}", .{
-                        Base.id, @intFromEnum(ex.status), @typeName(B), e,
+                        Base.id, @backingInt(ex.status), @typeName(B), e,
                     });
                     return e;
                 };

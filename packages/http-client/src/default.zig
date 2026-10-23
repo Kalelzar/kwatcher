@@ -47,7 +47,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             "' section of the app config must be kw-http-client's Config struct");
     }
     return struct {
-        const Lock = struct { mutex: std.Thread.Mutex = .{} };
+        const Lock = struct { mutex: std.Io.Mutex = .init };
         lock: Lock = .{},
         std_transport: ?StdTransport = null,
         context: Context = .{},
@@ -63,14 +63,14 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         /// keep-alive pooled, threadsafe — the request pool's workers and
         /// sync invoke all go through it.
         /// @lifetime static
-        pub fn transportFac(self: *@This(), persistent_owner: *PersistentAllocator, config: *OurConfig) !transport_mod.Transport {
+        pub fn transportFac(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator, config: *OurConfig) !transport_mod.Transport {
             if (self.std_transport) |*tp| {
                 @branchHint(.likely);
                 return tp.transport();
             }
 
-            self.lock.mutex.lock();
-            defer self.lock.mutex.unlock();
+            try self.lock.mutex.lock(io);
+            defer self.lock.mutex.unlock(io);
 
             if (self.std_transport) |*tp| {
                 @branchHint(.cold);
@@ -78,7 +78,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             }
 
             const allocator = try persistent_owner.allocatorFor("http_client:" ++ key_name ++ ":transport");
-            self.std_transport = try StdTransport.init(allocator, config);
+            self.std_transport = try StdTransport.init(io, allocator, config);
             return self.std_transport.?.transport();
         }
 

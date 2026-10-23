@@ -22,6 +22,7 @@
 //! request, so everything is assembled straight into the scope arena.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const core = @import("kw-core");
 const dep = core.deps;
 const Resolver = core.resolver.Resolver;
@@ -30,8 +31,8 @@ const Route = @import("Route.zig");
 
 /// Does the base URI carry a path component past `scheme://host[:port]`?
 fn baseHasPath(base: []const u8) bool {
-    const scheme_end = if (std.mem.indexOf(u8, base, "://")) |i| i + 3 else 0;
-    return std.mem.indexOfScalarPos(u8, base, scheme_end, '/') != null;
+    const scheme_end = if (std.mem.find(u8, base, "://")) |i| i + 3 else 0;
+    return std.mem.findScalarPos(u8, base, scheme_end, '/') != null;
 }
 
 /// RFC 3986 unreserved characters — everything else is percent-encoded.
@@ -95,7 +96,7 @@ pub fn build(
 
     // The configured base may or may not end in '/'; path segments always
     // begin with one.
-    const base = std.mem.trimRight(u8, base_uri, "/");
+    const base = std.mem.trimEnd(u8, base_uri, "/");
     try w.writeAll(base);
 
     if (segments.len == 0) {
@@ -129,7 +130,7 @@ pub fn build(
                     // Verbatim splice: slashes intact, nothing escaped. A
                     // leading '/' is normalized away (the builder writes the
                     // separator); an empty value omits the segment entirely.
-                    const trimmed = std.mem.trimLeft(u8, value, "/");
+                    const trimmed = std.mem.trimStart(u8, value, "/");
                     if (trimmed.len != 0) {
                         try w.writeAll("/");
                         try w.writeAll(trimmed);
@@ -152,7 +153,7 @@ pub fn writeQuery(w: *std.Io.Writer, query: anytype) !void {
         @compileError("egress url: query must be a struct, got '" ++ @typeName(Q) ++ "'");
 
     var first = true;
-    inline for (std.meta.fields(Q)) |f| {
+    inline for (metac.fields(Q)) |f| {
         const raw = @field(query, f.name);
         if (@typeInfo(f.type) == .optional) {
             if (raw == null) continue;

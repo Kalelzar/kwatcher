@@ -20,6 +20,7 @@
 //! contract.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const klib = @import("klib");
 const core = @import("kw-core");
@@ -180,7 +181,7 @@ fn isCtxStruct(comptime T: type) bool {
 
 fn diDeps(comptime f: anytype, comptime start: usize) []const type {
     comptime {
-        const params = @typeInfo(@TypeOf(f)).@"fn".params;
+        const params = metac.params(@TypeOf(f));
         var deps: []const type = &.{};
         for (params[start..]) |p| {
             deps = deps ++ .{p.type orelse @compileError("egress route handlers cannot take generic parameters")};
@@ -195,7 +196,7 @@ fn checkAllowedFields(
     comptime where: []const u8,
 ) void {
     comptime {
-        for (std.meta.fields(T)) |f| {
+        for (metac.fields(T)) |f| {
             for (allowed) |a| {
                 if (std.mem.eql(u8, f.name, a)) break;
             } else {
@@ -215,8 +216,8 @@ fn sameShape(comptime A: type, comptime B: type) bool {
     comptime {
         if (A == B) return true;
         if (@typeInfo(A) != .@"struct" or @typeInfo(B) != .@"struct") return false;
-        const af = std.meta.fields(A);
-        const bf = std.meta.fields(B);
+        const af = metac.fields(A);
+        const bf = metac.fields(B);
         if (af.len != bf.len) return false;
         for (af) |f| {
             if (!@hasField(B, f.name)) return false;
@@ -237,7 +238,7 @@ fn checkCaptureSet(
             if (!@hasField(Captures, n))
                 @compileError(where ++ ": path capture '{" ++ n ++ "}' has no matching field in Ctx.captures");
         }
-        for (std.meta.fields(Captures)) |f| {
+        for (metac.fields(Captures)) |f| {
             for (parsed.capture_names) |n| {
                 if (std.mem.eql(u8, f.name, n)) break;
             } else @compileError(where ++ ": Ctx.captures field '" ++ f.name ++ "' matches no {capture} in the path");
@@ -343,7 +344,7 @@ fn shapeOf(
 ) HandlerShape {
     comptime {
         const f = @field(Op, name);
-        const params = @typeInfo(@TypeOf(f)).@"fn".params;
+        const params = metac.params(@TypeOf(f));
         const has_ctx = params.len > 0 and isCtxStruct(params[0].type.?);
         var shape = HandlerShape{
             .name = name,
@@ -412,31 +413,25 @@ fn ResultUnion(comptime shapes: []const HandlerShape) type {
         for (shapes) |s| {
             if (s.match != .failed) count += 1;
         }
-        var enum_fields: [count]std.builtin.Type.EnumField = undefined;
-        var union_fields: [count]std.builtin.Type.UnionField = undefined;
+        // 0.17: an empty exhaustive enum must be backed by `noreturn`.
+        const TagInt = if (count == 0) noreturn else std.math.IntFittingRange(0, count - 1);
+        var names: [count][:0]const u8 = undefined;
+        var values: [count]TagInt = undefined;
+        var types: [count]type = undefined;
         var i: usize = 0;
         for (shapes) |s| {
             if (s.match == .failed) continue;
-            enum_fields[i] = .{ .name = s.name ++ "\x00", .value = i };
-            union_fields[i] = .{
-                .name = s.name ++ "\x00",
-                .type = s.Payload,
-                .alignment = @alignOf(s.Payload),
-            };
+            names[i] = s.name ++ "\x00";
+            values[i] = i;
+            types[i] = s.Payload;
             i += 1;
         }
-        const Tag = @Type(.{ .@"enum" = .{
-            .tag_type = std.math.IntFittingRange(0, if (count == 0) 0 else count - 1),
-            .fields = &enum_fields,
-            .decls = &.{},
-            .is_exhaustive = true,
-        } });
-        return @Type(.{ .@"union" = .{
-            .layout = .auto,
-            .tag_type = Tag,
-            .fields = &union_fields,
-            .decls = &.{},
-        } });
+        const field_names = names;
+        const field_values = values;
+        const field_types = types;
+        const attrs: [count]std.lang.Type.Union.FieldAttributes = @splat(.{});
+        const Tag = @Enum(TagInt, .exhaustive, &field_names, &field_values);
+        return @Union(.auto, Tag, &field_names, &field_types, &attrs);
     }
 }
 
@@ -611,7 +606,7 @@ pub fn SimpleRoute(
 
                 pub fn name(inj: *dep.DepCtx) ![]const u8 {
                     const allocator = (try inj.require(core.mem.TaggedAllocator)).allocator();
-                    return std.fmt.allocPrint(allocator, "http_client: {s}", .{parsed.id});
+                    return allocator.print("http_client: {s}", .{parsed.id});
                 }
 
                 pub fn call(inj: *dep.DepCtx, bound: Bound(CallContext)) anyerror!Result {
@@ -646,7 +641,7 @@ pub fn OperationRoute(
     }
 
     // -- request anchor ----------------------------------------------------
-    const req_params = @typeInfo(@TypeOf(Op.request)).@"fn".params;
+    const req_params = metac.params(@TypeOf(Op.request));
     const has_req_ctx = req_params.len > 0 and comptime isCtxStruct(req_params[0].type.?);
     const ReqCtx = if (has_req_ctx) req_params[0].type.? else EmptyCtx;
 
@@ -674,18 +669,18 @@ pub fn OperationRoute(
         @setEvalBranchQuota(std.meta.declarations(Op).len * 400 + 4000);
         var shapes: []const HandlerShape = &.{};
         for (std.meta.declarations(Op)) |d| {
-            if (std.mem.eql(u8, d.name, "request")) continue;
-            const decl = @field(Op, d.name);
+            if (std.mem.eql(u8, d, "request")) continue;
+            const decl = @field(Op, d);
             if (@typeInfo(@TypeOf(decl)) != .@"fn") continue; // Ctx and friends
-            const match = classifyHandlerName(d.name, where);
+            const match = classifyHandlerName(d, where);
             if (match == .direct) {
                 for (shapes) |s| {
                     if (s.match == .direct and s.match.direct == match.direct)
-                        @compileError(where ++ ": handlers '" ++ s.name ++ "' and '" ++ d.name ++
-                            "' both claim status " ++ d.name);
+                        @compileError(where ++ ": handlers '" ++ s.name ++ "' and '" ++ d ++
+                            "' both claim status " ++ d);
                 }
             }
-            shapes = shapes ++ .{shapeOf(Op, d.name, match, Captures, Query, where)};
+            shapes = shapes ++ .{shapeOf(Op, d, match, Captures, Query, where)};
         }
         break :blk shapes;
     };
@@ -694,10 +689,10 @@ pub fn OperationRoute(
     const Table = struct {
         /// direct -> class -> err (4xx/5xx) -> any; first match wins.
         pub fn route(status: std.http.Status) ?usize {
-            const s: u10 = @intFromEnum(status);
+            const s: u10 = @backingInt(status);
             inline for (handler_shapes, 0..) |h, i| {
                 switch (h.match) {
-                    .direct => |d| if (@intFromEnum(d) == s) return i,
+                    .direct => |d| if (@backingInt(d) == s) return i,
                     else => {},
                 }
             }
@@ -734,7 +729,7 @@ pub fn OperationRoute(
         for (handler_shapes) |h| {
             switch (h.match) {
                 .direct => |d| {
-                    const s: u10 = @intFromEnum(d);
+                    const s: u10 = @backingInt(d);
                     if (classOfStatus(s) == .redirect) claimed = claimed ++ .{s};
                 },
                 else => {},
@@ -821,7 +816,7 @@ pub fn OperationRoute(
 
                 pub fn name(inj: *dep.DepCtx) ![]const u8 {
                     const allocator = (try inj.require(core.mem.TaggedAllocator)).allocator();
-                    return std.fmt.allocPrint(allocator, "http_client: {s}", .{parsed.id});
+                    return allocator.print("http_client: {s}", .{parsed.id});
                 }
 
                 pub fn call(inj: *dep.DepCtx, bound: Bound(CallContext)) anyerror!Result {

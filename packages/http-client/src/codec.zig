@@ -136,7 +136,7 @@ pub fn Raw(comptime content_type: []const u8) type {
 /// Strip `;charset=...`-style parameters and surrounding whitespace from a
 /// Content-Type header value.
 pub fn baseContentType(ct: []const u8) []const u8 {
-    const end = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
+    const end = std.mem.findScalar(u8, ct, ';') orelse ct.len;
     return std.mem.trim(u8, ct[0..end], " \t");
 }
 
@@ -164,33 +164,29 @@ pub fn OneOf(comptime codecs: []const type) type {
     }
 
     const TagEnum = blk: {
-        var fields: [codecs.len]std.builtin.Type.EnumField = undefined;
+        const Tag = std.math.IntFittingRange(0, codecs.len - 1);
+        var names: [codecs.len][:0]const u8 = undefined;
+        var values: [codecs.len]Tag = undefined;
         for (codecs, 0..) |C, i| {
-            fields[i] = .{ .name = C.ContentType ++ "\x00", .value = i };
+            names[i] = C.ContentType ++ "\x00";
+            values[i] = i;
         }
-        break :blk @Type(.{ .@"enum" = .{
-            .tag_type = std.math.IntFittingRange(0, codecs.len - 1),
-            .fields = &fields,
-            .decls = &.{},
-            .is_exhaustive = true,
-        } });
+        const field_names = names;
+        const field_values = values;
+        break :blk @Enum(Tag, .exhaustive, &field_names, &field_values);
     };
 
     const Union = blk: {
-        var fields: [codecs.len]std.builtin.Type.UnionField = undefined;
+        var names: [codecs.len][:0]const u8 = undefined;
+        var types: [codecs.len]type = undefined;
         for (codecs, 0..) |C, i| {
-            fields[i] = .{
-                .name = C.ContentType ++ "\x00",
-                .type = C.Value,
-                .alignment = @alignOf(C.Value),
-            };
+            names[i] = C.ContentType ++ "\x00";
+            types[i] = C.Value;
         }
-        break :blk @Type(.{ .@"union" = .{
-            .layout = .auto,
-            .tag_type = TagEnum,
-            .fields = &fields,
-            .decls = &.{},
-        } });
+        const field_names = names;
+        const field_types = types;
+        const attrs: [codecs.len]std.lang.Type.Union.FieldAttributes = @splat(.{});
+        break :blk @Union(.auto, TagEnum, &field_names, &field_types, &attrs);
     };
 
     return struct {
