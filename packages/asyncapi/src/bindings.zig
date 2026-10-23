@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 /// Protocol-specific bindings attached to a channel, operation, or message.
 ///
@@ -60,5 +61,5 @@ pub const Amqp = struct {
 };
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
