@@ -36,6 +36,7 @@
 //! so an ambiguous match never yields a wrong doc).
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const Ast = std.zig.Ast;
 
 pub const FieldDoc = struct {
@@ -74,11 +75,11 @@ pub const DocIndex = struct {
     /// Declaration name (exactly as written) → joined doc-comment text.
     decls: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Type FQN → candidate entries (more than one only on basename collision).
-    types: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(TypeEntry)) = .empty,
+    types: std.StringHashMapUnmanaged(std.ArrayList(TypeEntry)) = .empty,
     /// `schema.Schema(...)` wire name (e.g. `client`) → its reconstructed merged type(s).
     /// A name may have several versions (`client` v1 and v2), so entries are a list keyed
     /// by `schema_version`; identity is `(name, version)`.
-    schemas: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(SchemaEntry)) = .empty,
+    schemas: std.StringHashMapUnmanaged(std.ArrayList(SchemaEntry)) = .empty,
 
     pub fn deinit(self: *DocIndex) void {
         self.arena.deinit();
@@ -170,12 +171,12 @@ fn fieldSetEqual(a: []const []const u8, b: []const []const u8) bool {
 /// Build an index by walking each source root for `.zig` files and collecting every
 /// `///` (and container `//!`) doc comment. Robust by design: an unreadable root or
 /// an unparseable file is skipped with a warning rather than failing the build.
-pub fn build(gpa: std.mem.Allocator, source_roots: []const []const u8) !DocIndex {
+pub fn build(io: std.Io, gpa: std.mem.Allocator, source_roots: []const []const u8) !DocIndex {
     var index: DocIndex = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer index.arena.deinit();
 
     for (source_roots) |root| {
-        indexTree(gpa, &index, root) catch |e| {
+        indexTree(io, gpa, &index, root) catch |e| {
             std.log.warn("docindex: skipping source root '{s}': {t}", .{ root, e });
         };
     }
@@ -191,27 +192,27 @@ fn shouldSkipDir(name: []const u8) bool {
     return name.len > 1 and name[0] == '.' and !std.mem.eql(u8, name, "..");
 }
 
-fn indexTree(gpa: std.mem.Allocator, index: *DocIndex, root: []const u8) !void {
-    var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch |e| switch (e) {
+fn indexTree(io: std.Io, gpa: std.mem.Allocator, index: *DocIndex, root: []const u8) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound, error.NotDir => return,
         else => return e,
     };
-    defer dir.close();
+    defer dir.close(io);
 
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         switch (entry.kind) {
             .directory => {
                 if (shouldSkipDir(entry.name)) continue;
                 const sub = try std.fs.path.join(gpa, &.{ root, entry.name });
                 defer gpa.free(sub);
-                try indexTree(gpa, index, sub);
+                try indexTree(io, gpa, index, sub);
             },
             .file => {
                 if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
                 const full = try std.fs.path.join(gpa, &.{ root, entry.name });
                 defer gpa.free(full);
-                indexFile(gpa, index, full) catch |e| {
+                indexFile(io, gpa, index, full) catch |e| {
                     std.log.warn("docindex: skipping '{s}': {t}", .{ full, e });
                 };
             },
@@ -220,8 +221,8 @@ fn indexTree(gpa: std.mem.Allocator, index: *DocIndex, root: []const u8) !void {
     }
 }
 
-fn indexFile(gpa: std.mem.Allocator, index: *DocIndex, path: []const u8) !void {
-    const src = try std.fs.cwd().readFileAllocOptions(gpa, path, 1 << 24, null, .of(u8), 0);
+fn indexFile(io: std.Io, gpa: std.mem.Allocator, index: *DocIndex, path: []const u8) !void {
+    const src = try std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .limited(1 << 24), .of(u8), 0);
     defer gpa.free(src);
     try indexSource(gpa, index, src);
 }
@@ -229,7 +230,7 @@ fn indexFile(gpa: std.mem.Allocator, index: *DocIndex, path: []const u8) !void {
 /// Index a source buffer: function/const decls (token pass) and container types
 /// with their fields (AST pass).
 pub fn indexSource(gpa: std.mem.Allocator, index: *DocIndex, src: [:0]const u8) !void {
-    var ast = try Ast.parse(gpa, src, .zig);
+    var ast = try Ast.parse(gpa, src, .{ .mode = .zig });
     defer ast.deinit(gpa);
     const a = index.arena.allocator();
 
@@ -281,8 +282,8 @@ fn walkContainer(
     own_doc: ?[]const u8,
     merge: *MergeCtx,
 ) !void {
-    var field_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    var field_docs: std.ArrayListUnmanaged(FieldDoc) = .empty;
+    var field_names: std.ArrayList([]const u8) = .empty;
+    var field_docs: std.ArrayList(FieldDoc) = .empty;
 
     for (members) |member| {
         if (ast.fullContainerField(member)) |field| {
@@ -326,7 +327,7 @@ const SchemaDecl = struct { name: []const u8, version: u32, payload: Ast.Node.In
 /// is seen) and the list of `Schema()` decls to reconstruct.
 const MergeCtx = struct {
     decls: std.StringHashMapUnmanaged(Ast.Node.Index) = .empty,
-    pending: std.ArrayListUnmanaged(SchemaDecl) = .empty,
+    pending: std.ArrayList(SchemaDecl) = .empty,
 };
 
 /// If `init_node` is a `Schema(ver, "name", Payload)` call, record it for later
@@ -420,7 +421,7 @@ fn resolveFields(a: std.mem.Allocator, ast: Ast, node: Ast.Node.Index, merge: *M
 
 /// The `///`-documented fields directly declared in a struct body.
 fn parseStructFieldDocs(a: std.mem.Allocator, ast: Ast, members: []const Ast.Node.Index) ![]const FieldDoc {
-    var docs: std.ArrayListUnmanaged(FieldDoc) = .empty;
+    var docs: std.ArrayList(FieldDoc) = .empty;
     for (members) |member| {
         const field = ast.fullContainerField(member) orelse continue;
         if (field.ast.tuple_like) continue;
@@ -481,7 +482,7 @@ fn containerDoc(a: std.mem.Allocator, ast: Ast, members: []const Ast.Node.Index)
     while (start > 0 and ast.tokenTag(start - 1) == .container_doc_comment) start -= 1;
     if (start == first) return null;
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     var t = start;
     var is_first = true;
     while (t < first and ast.tokenTag(t) == .container_doc_comment) : (t += 1) {
@@ -504,7 +505,7 @@ fn docBefore(a: std.mem.Allocator, ast: Ast, before: Ast.TokenIndex) !?[]const u
 /// Join a contiguous run of `.doc_comment` tokens starting at `start`, stripping the
 /// leading `///` (and one space) from each line.
 fn joinDocComments(a: std.mem.Allocator, ast: Ast, start: u32) ![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     const n: u32 = @intCast(ast.tokens.len);
     var i = start;
     var first = true;
@@ -533,7 +534,7 @@ fn unquoteIdentifier(tok: []const u8) []const u8 {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test "declDoc extracts doc comments by name, including quoted route names" {
