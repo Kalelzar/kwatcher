@@ -860,7 +860,7 @@ pub fn DriverBuilder(
                                         // A null reply (optional return) is a deliberate
                                         // decline: stay silent instead of erroring out.
                                         var h = @call(.auto, R.call, .{ inj, rctx.value, evprop }) catch |err| switch (err) {
-                                            error.Cancelled => {
+                                            error.Canceled => {
                                                 std.log.debug("Reply route '{s}' declined; staying silent.", .{@tagName(e)});
                                                 return;
                                             },
@@ -1665,7 +1665,7 @@ pub fn RouteParser(comptime Context: type) type {
 
             const actual_result =
                 try @as(anyerror!ActualResultType, switch (comptime @typeInfo(ResultType)) {
-                    .optional => result orelse error.Cancelled,
+                    .optional => result orelse error.Canceled,
                     else => result,
                 });
 
@@ -1799,7 +1799,7 @@ pub fn RouteParser(comptime Context: type) type {
 
                             switch (comptime @typeInfo(ReturnType)) {
                                 .optional => {
-                                    if (result == null) return error.Cancelled;
+                                    if (result == null) return error.Canceled;
                                 },
                                 else => {},
                             }
