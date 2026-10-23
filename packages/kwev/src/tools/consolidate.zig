@@ -19,6 +19,7 @@
 //! SEVT re-encoded as EVNT chunks, torn chunks salvaged with a warning.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const kwev = @import("../kwev.zig");
 const tools = @import("../tools.zig");
@@ -68,17 +69,17 @@ pub fn run(
     }
 
     const dict: ?kwev.structures.Dict = if (opts.dict_path) |p| try loadDictFile(ctx, p) else null;
-    const files = try archive.collectInputs(ctx.arena, ctx.dir, inputs, ctx.diag);
+    const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
     var reference: ?Inspection = null;
-    var chunks = std.ArrayList(kwev.structures.ChunkData){};
-    var events = std.ArrayList(kwev.structures.ChunkData){};
+    var chunks = std.ArrayList(kwev.structures.ChunkData).empty;
+    var events = std.ArrayList(kwev.structures.ChunkData).empty;
     var total_size: usize = 0;
     var total_records: usize = 0;
     var salvaged: usize = 0;
 
     for (files) |path| {
-        total_size += (try ctx.dir.statFile(path)).size;
+        total_size += (try ctx.dir.statFile(ctx.io, path, .{})).size;
         const insp = try inspection.loadValidated(ctx, path);
         total_size += insp.expanded_bytes;
         if (reference) |*ref| {
@@ -125,7 +126,8 @@ pub fn run(
             try chunks.append(ctx.arena, .{ .link = .{ .abs = p } });
         } else {
             const out_dir = std.fs.path.dirname(output) orelse ".";
-            const rel = try std.fs.path.relative(ctx.arena, out_dir, p);
+            const cwd_path = try std.process.currentPathAlloc(ctx.io, ctx.arena);
+            const rel = try std.fs.path.relativeAlloc(ctx.arena, cwd_path, null, out_dir, p);
             try chunks.append(ctx.arena, .{ .link = .{ .rel = rel } });
         }
     }
@@ -139,7 +141,7 @@ pub fn run(
         // the output stays byte-identical to the serial path.
         const max_evnc_uncompressed = 4 * 1024 * 1024;
         const Group = struct { start: usize, end: usize };
-        var groups = std.ArrayList(Group){};
+        var groups = std.ArrayList(Group).empty;
         var start_idx: usize = 0;
         var group_size: usize = 0;
         for (events.items, 0..) |ec, idx| {
@@ -165,7 +167,7 @@ pub fn run(
                 .gpa = ctx.gpa,
             };
         }
-        try parallel.forEach(ctx.arena, ctx.pool, CompressTask, compresses, compressTask);
+        try parallel.forEach(ctx.io, CompressTask, compresses, compressTask);
         for (compresses) |t| try chunks.append(ctx.arena, .{ .evnc = try t.out });
     } else {
         try chunks.appendSlice(ctx.arena, events.items);
@@ -173,7 +175,7 @@ pub fn run(
 
     // The output is strictly smaller than its inputs (SEVT framing and
     // per-file definitions collapse); the slack covers framing and defs.
-    const size = try archive.writeArchive(ctx.arena, ctx.dir, output, chunks.items, total_size + 64 * 1024);
+    const size = try archive.writeArchive(ctx.arena, ctx.io, ctx.dir, output, chunks.items, total_size + 64 * 1024);
 
     return .{
         .files = files,
@@ -269,7 +271,7 @@ pub fn expectSameDefs(
 /// Load a standalone dictionary file (produced by `kwev train`): exactly one
 /// dictionary id must be present; the highest version of it wins.
 fn loadDictFile(ctx: tools.Ctx, path: []const u8) !kwev.structures.Dict {
-    const chunks = try archive.readChunks(ctx.arena, ctx.dir, path);
+    const chunks = try archive.readChunks(ctx.arena, ctx.io, ctx.dir, path);
     var best: ?kwev.structures.Dict = null;
     for (chunks) |c| {
         switch (c) {
@@ -315,5 +317,5 @@ fn compressTask(t: *CompressTask) void {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

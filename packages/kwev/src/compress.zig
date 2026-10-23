@@ -18,6 +18,7 @@
 //! extern declarations against the vendored libzstd (vendor/zstd) — no
 //! @cImport, so no header dependency.
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const kwev = @import("structure.zig");
 const Writer = @import("writer.zig").Writer;
 const Reader = @import("reader.zig").Reader;
@@ -233,7 +234,7 @@ pub fn expandEvnc(
         .xz, .lz4 => return error.UnsupportedCompression,
     };
 
-    var chunks = std.ArrayList(kwev.ChunkData){};
+    var chunks = std.ArrayList(kwev.ChunkData).empty;
     errdefer chunks.deinit(allocator);
     var r = std.Io.Reader.fixed(raw);
     var reader = Reader{ .reader = &r };
@@ -355,10 +356,9 @@ test "trainDict: trains on a repetitive corpus and roundtrips" {
     const a = arena.allocator();
 
     // Synthetic zon-ish records, the shape the recorder produces.
-    var samples = std.ArrayList([]const u8){};
+    var samples = std.ArrayList([]const u8).empty;
     for (0..1000) |i| {
-        try samples.append(a, try std.fmt.allocPrint(
-            a,
+        try samples.append(a, try a.print(
             ".{{.route=.heartbeat_tick,.n={d}}}.{{.correlation_id=.{{.timestamp={d},.version=1,.root_op_id=130683285}}}}",
             .{ i % 7, 1783244680203810191 + i },
         ));
@@ -386,5 +386,5 @@ test "trainDict: too few samples fails cleanly" {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

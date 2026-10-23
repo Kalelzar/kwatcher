@@ -25,6 +25,7 @@
 //! reconstruct a flow spanning several services.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const core = @import("kw-core");
 
@@ -63,13 +64,13 @@ pub fn run(
     target: core.correlation.CorrelationID,
     inputs: []const []const u8,
 ) !Result {
-    const files = try archive.collectInputs(ctx.arena, ctx.dir, inputs, ctx.diag);
+    const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
-    var matches = std.ArrayList(Match){};
+    var matches = std.ArrayList(Match).empty;
     var scanned: usize = 0;
     var uncorrelated: usize = 0;
-    var contributors = std.ArrayList(*const Inspection){};
-    var contributor_paths = std.ArrayList([]const u8){};
+    var contributors = std.ArrayList(*const Inspection).empty;
+    var contributor_paths = std.ArrayList([]const u8).empty;
 
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
@@ -131,7 +132,7 @@ pub fn writeArchive(ctx: tools.Ctx, result: *const Result, output: []const u8) !
         };
     }
 
-    var chunks = std.ArrayList(kwev.structures.ChunkData){};
+    var chunks = std.ArrayList(kwev.structures.ChunkData).empty;
     try chunks.append(ctx.arena, .{ .header_a = ref.header.? });
     try chunks.append(ctx.arena, .{ .drivers = .{ .drivers = ref.drivers } });
     for (ref.etyps.items) |e| try chunks.append(ctx.arena, .{ .event_type = e });
@@ -156,9 +157,9 @@ pub fn writeArchive(ctx: tools.Ctx, result: *const Result, output: []const u8) !
     var defs: usize = 0;
     for (ref.etyps.items) |e| defs += 64 * e.mappings.len;
     for (ref.rophs.items) |r| defs += 64 * r.mappings.len;
-    return archive.writeArchive(ctx.arena, ctx.dir, output, chunks.items, payload + defs + 64 * 1024);
+    return archive.writeArchive(ctx.arena, ctx.io, ctx.dir, output, chunks.items, payload + defs + 64 * 1024);
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

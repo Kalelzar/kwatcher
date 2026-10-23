@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) !void {
     // write) and no multi-threading (one-shot API only; drops pthreads).
     const zstd = b.dependency("zstd", .{
         .target = target,
-        .optimize = std.builtin.OptimizeMode.ReleaseFast,
+        .optimize = std.lang.Optimize.fast,
         .@"legacy-support" = @as(usize, 0),
         .@"multi-thread" = false,
     }).artifact("zstd");
@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) !void {
     // Zig optimizes per module, so when the requested mode is Debug the exe
     // gets its own ReleaseSafe instance of the module graph — the library
     // and its tests keep honest Debug.
-    const tool_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSafe else optimize;
+    const tool_optimize: std.lang.Optimize = if (optimize == .debug) .safe else optimize;
     const kw_core_tool = if (tool_optimize == optimize)
         kw_core
     else
@@ -135,11 +135,11 @@ pub fn build(b: *std.Build) !void {
     );
 
     const fmt = b.addFmt(.{
-        .paths = &.{
+        .paths = b.pathList(&.{
             "src/",
             "build.zig",
             "build.zig.zon",
-        },
+        }),
         .check = true,
     });
 
@@ -165,12 +165,12 @@ pub fn build(b: *std.Build) !void {
 }
 
 fn kwWorkspace(b: *std.Build) bool {
-    b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
+    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.build_root.handle.access(path, .{}) catch return false;
+    b.root.access(b.graph.io, path, .{}) catch return false;
     return true;
 }
 

@@ -18,6 +18,7 @@
 //! expansion failures are data in the result, not errors.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const kwev = @import("../kwev.zig");
 
@@ -38,10 +39,10 @@ pub const Result = struct {
     entries: []const Entry,
 };
 
-pub fn run(allocator: std.mem.Allocator, dir: std.fs.Dir, file: []const u8) !Result {
-    const chunks = try archive.readChunks(allocator, dir, file);
+pub fn run(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) !Result {
+    const chunks = try archive.readChunks(allocator, io, dir, file);
     var entries = try std.ArrayList(Entry).initCapacity(allocator, chunks.len);
-    var dicts = std.ArrayList(kwev.structures.Dict){};
+    var dicts = std.ArrayList(kwev.structures.Dict).empty;
     for (chunks) |c| {
         var entry = Entry{ .chunk = c };
         switch (c) {
@@ -71,7 +72,7 @@ pub fn run(allocator: std.mem.Allocator, dir: std.fs.Dir, file: []const u8) !Res
                     else => null,
                 };
                 if (target) |t| {
-                    if (archive.readChunks(allocator, dir, t)) |linked| {
+                    if (archive.readChunks(allocator, io, dir, t)) |linked| {
                         for (linked) |lc| {
                             if (lc == .dict) try dicts.append(allocator, lc.dict);
                         }
@@ -86,5 +87,5 @@ pub fn run(allocator: std.mem.Allocator, dir: std.fs.Dir, file: []const u8) !Res
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

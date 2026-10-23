@@ -143,7 +143,7 @@ pub const Writer = struct {
     pub fn writeDict(self: *Writer, d: kwev.Dict) !void {
         try self.writer.writeInt(u16, d.id, .big);
         try self.writer.writeInt(u16, d.version, .big);
-        try self.writer.writeInt(u8, @intFromEnum(d.algorithm), .big);
+        try self.writer.writeInt(u8, @backingInt(d.algorithm), .big);
         try self.writer.writeInt(u32, @intCast(d.dictionary.len), .big);
         try self.writer.writeAll(d.dictionary);
     }
@@ -151,7 +151,7 @@ pub const Writer = struct {
     /// The compressed data has no inner length field: it runs to the end of
     /// the chunk (the chunk size delimits it).
     pub fn writeEvnc(self: *Writer, e: kwev.Evnc) !void {
-        try self.writer.writeInt(u8, @intFromEnum(e.compression), .big);
+        try self.writer.writeInt(u8, @backingInt(e.compression), .big);
         try self.writer.writeInt(u16, e.dictionary_id, .big);
         try self.writer.writeInt(u16, e.dictionary_version, .big);
         try self.writer.writeInt(u64, e.uncompressed_size, .big);
@@ -159,7 +159,7 @@ pub const Writer = struct {
     }
 
     pub fn writeLink(self: *Writer, d: kwev.Link) !void {
-        try self.writer.writeInt(u16, @intFromEnum(std.meta.activeTag(d)), .big);
+        try self.writer.writeInt(u16, @backingInt(std.meta.activeTag(d)), .big);
         switch (d) {
             .rel, .abs, .http => |str| {
                 try self.writer.writeInt(u16, @truncate(str.len), .big);

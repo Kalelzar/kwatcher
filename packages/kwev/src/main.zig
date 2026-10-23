@@ -26,17 +26,10 @@ const kwev = @import("kw-kwev");
 const tools = kwev.tools;
 const render = tools.render;
 
-pub fn main() void {
-    const result = if (comptime builtin.mode == .Debug) blk: {
-        var gpa = std.heap.GeneralPurposeAllocator(.{
-            .stack_trace_frames = 10,
-        }).init;
-        const r = juicyMain(gpa.allocator());
-        _ = gpa.detectLeaks();
-        break :blk r;
-    } else juicyMain(std.heap.smp_allocator);
-
-    result catch |e| {
+pub fn main(init: std.process.Init) void {
+    // `init.gpa` is leak-checked in Debug; `init.io` is the default threaded
+    // Io the fan-out helpers and every file operation go through.
+    juicyMain(init.gpa, init.io, init.minimal.args) catch |e| {
         // usage() already printed its own diagnostic.
         if (e != error.BadArguments) std.log.err("Application error: {}", .{e});
         std.process.exit(1);
@@ -61,20 +54,21 @@ const commands = std.StaticStringMap(Cmd).initComptime(&.{
     .{ "query", .query },
 });
 
-pub fn juicyMain(allocator: std.mem.Allocator) !void {
+pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var arg_it = try std.process.argsWithAllocator(allocator);
+    // `iterate()` is POSIX-only; the allocating form works on Windows too.
+    var arg_it = try process_args.iterateAllocator(arena.allocator());
     defer arg_it.deinit();
 
     var stdout_buffer: [64 * 1024]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
     defer stdout.flush() catch {};
 
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
+    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
 
@@ -90,8 +84,8 @@ pub fn juicyMain(allocator: std.mem.Allocator) !void {
         // The tools' pool workers allocate from `gpa`, so it must be the
         // thread-safe root allocator, never the arena.
         .gpa = allocator,
-        .dir = std.fs.cwd(),
-        .pool = null,
+        .io = io,
+        .dir = .cwd(),
         .diag = &diag,
     };
     const args = try collectArgs(ctx.arena, &arg_it, file);
@@ -112,10 +106,10 @@ pub fn juicyMain(allocator: std.mem.Allocator) !void {
 
 fn collectArgs(
     allocator: std.mem.Allocator,
-    arg_it: *std.process.ArgIterator,
+    arg_it: *std.process.Args.Iterator,
     first: []const u8,
 ) ![]const []const u8 {
-    var args = std.ArrayList([]const u8){};
+    var args = std.ArrayList([]const u8).empty;
     try args.append(allocator, first);
     while (arg_it.next()) |arg| {
         try args.append(allocator, arg);
@@ -131,7 +125,7 @@ fn flagValue(arg: []const u8, comptime flag: []const u8) ?[]const u8 {
 }
 
 fn cmdDump(ctx: tools.Ctx, stdout: *std.Io.Writer, args: []const []const u8) !void {
-    const result = try tools.dump.run(ctx.arena, ctx.dir, args[0]);
+    const result = try tools.dump.run(ctx.arena, ctx.io, ctx.dir, args[0]);
     try render.dump(stdout, result);
 }
 
@@ -142,7 +136,7 @@ fn cmdInspect(ctx: tools.Ctx, stdout: *std.Io.Writer, args: []const []const u8) 
 
 fn cmdConsolidate(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, args: []const []const u8) !void {
     var opts = tools.consolidate.Options{};
-    var inputs = std.ArrayList([]const u8){};
+    var inputs = std.ArrayList([]const u8).empty;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--compress")) {
             opts.compression = .zstd;
@@ -165,7 +159,7 @@ fn cmdConsolidate(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer
 
 fn cmdTrain(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, args: []const []const u8) !void {
     var opts = tools.train.Options{};
-    var inputs = std.ArrayList([]const u8){};
+    var inputs = std.ArrayList([]const u8).empty;
     for (args) |arg| {
         if (flagValue(arg, "--dict-id")) |v| {
             opts.dict_id = try std.fmt.parseInt(u16, v, 10);
@@ -186,13 +180,13 @@ fn cmdGraph(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, args
     if (args.len < 2) return usage(stderr);
     const output = args[0];
     const result = try tools.graph.run(ctx, args[1..]);
-    try tools.archive.writeAtomic(ctx.arena, ctx.dir, output, result.dot);
+    try tools.archive.writeAtomic(ctx.arena, ctx.io, ctx.dir, output, result.dot);
     try render.graphSummary(stdout, output, result);
 }
 
 fn cmdQuery(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, args: []const []const u8) !void {
     var output: ?[]const u8 = null;
-    var rest = std.ArrayList([]const u8){};
+    var rest = std.ArrayList([]const u8).empty;
     for (args) |arg| {
         if (flagValue(arg, "--out")) |path| {
             output = path;

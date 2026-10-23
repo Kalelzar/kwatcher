@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const builtin = @import("builtin");
 
 /// CRC-32C (Castagnoli) — the polynomial every kwev chunk is framed with.
@@ -30,7 +31,7 @@ pub const Crc32c = if (builtin.cpu.arch == .x86_64 and
     builtin.zig_backend == .stage2_llvm)
     HwCrc32c
 else
-    std.hash.crc.Crc32Iscsi;
+    std.hash.crc.@"CRC-32/ISCSI";
 
 const HwCrc32c = struct {
     crc: u32 = 0xffffffff,
@@ -76,16 +77,16 @@ test "hardware CRC-32C matches std table implementation" {
     var buf: [1025]u8 = undefined;
     prng.random().bytes(&buf);
     for ([_]usize{ 0, 1, 3, 7, 8, 9, 15, 16, 63, 64, 1024, 1025 }) |len| {
-        try std.testing.expectEqual(std.hash.crc.Crc32Iscsi.hash(buf[0..len]), Crc32c.hash(buf[0..len]));
+        try std.testing.expectEqual(std.hash.crc.@"CRC-32/ISCSI".hash(buf[0..len]), Crc32c.hash(buf[0..len]));
     }
     // Split updates must equal the one-shot hash (misaligned tail carry-over).
     var c = Crc32c.init();
     c.update(buf[0..13]);
     c.update(buf[13..100]);
     c.update(buf[100..]);
-    try std.testing.expectEqual(std.hash.crc.Crc32Iscsi.hash(&buf), c.final());
+    try std.testing.expectEqual(std.hash.crc.@"CRC-32/ISCSI".hash(&buf), c.final());
 }
 
 test {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

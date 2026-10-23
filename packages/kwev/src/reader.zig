@@ -34,7 +34,7 @@ pub const Reader = struct {
 
     pub fn readAll(self: *Reader, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]const kwev.ChunkData {
         try self.readMagic();
-        var list = std.ArrayList(kwev.ChunkData){};
+        var list = std.ArrayList(kwev.ChunkData).empty;
         errdefer list.deinit(allocator);
         var streaming = false;
         while (true) {
@@ -135,7 +135,7 @@ pub const Reader = struct {
 
     pub fn readDrivers(self: *Reader, chunk: *kwev.ChunkData, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!void {
         var h = std.mem.zeroInit(kwev.Drivers, .{});
-        var d = std.ArrayList(kwev.Drivers.Driver){};
+        var d = std.ArrayList(kwev.Drivers.Driver).empty;
         errdefer d.deinit(allocator);
         const size = try self.reader.takeInt(u16, .big);
         try d.ensureUnusedCapacity(allocator, size);
@@ -159,7 +159,7 @@ pub const Reader = struct {
         allocator: std.mem.Allocator,
     ) (Error || error{OutOfMemory})!void {
         var h = std.mem.zeroInit(kwev.Event, .{});
-        var d = std.ArrayList(kwev.Event.EventData){};
+        var d = std.ArrayList(kwev.Event.EventData).empty;
         errdefer d.deinit(allocator);
         const size = try self.reader.takeInt(u16, .big);
         try d.ensureUnusedCapacity(allocator, size);
@@ -183,7 +183,7 @@ pub const Reader = struct {
         allocator: std.mem.Allocator,
     ) (Error || error{OutOfMemory})!void {
         var h = std.mem.zeroInit(kwev.EventType, .{});
-        var d = std.ArrayList(kwev.EventType.Mapping){};
+        var d = std.ArrayList(kwev.EventType.Mapping).empty;
         errdefer d.deinit(allocator);
         h.driver_id = try self.reader.takeInt(u16, .big);
         const size = try self.reader.takeInt(u16, .big);
@@ -206,7 +206,7 @@ pub const Reader = struct {
         allocator: std.mem.Allocator,
     ) (Error || error{OutOfMemory})!void {
         var h = std.mem.zeroInit(kwev.RouteOpHash, .{});
-        var d = std.ArrayList(kwev.RouteOpHash.Mapping){};
+        var d = std.ArrayList(kwev.RouteOpHash.Mapping).empty;
         errdefer d.deinit(allocator);
         h.driver_id = try self.reader.takeInt(u16, .big);
         const size = try self.reader.takeInt(u16, .big);
@@ -231,7 +231,7 @@ pub const Reader = struct {
         chunk.* = .{ .dict = .{
             .id = id,
             .version = version,
-            .algorithm = std.meta.intToEnum(kwev.DictAlgorithm, algorithm) catch
+            .algorithm = std.enums.fromInt(kwev.DictAlgorithm, algorithm) orelse
                 return error.FileCorrupt,
             .dictionary = try self.reader.take(size),
         } };
@@ -247,7 +247,7 @@ pub const Reader = struct {
         const dictionary_version = try self.reader.takeInt(u16, .big);
         const uncompressed_size = try self.reader.takeInt(u64, .big);
         chunk.* = .{ .evnc = .{
-            .compression = std.meta.intToEnum(kwev.CompressionType, compression) catch
+            .compression = std.enums.fromInt(kwev.CompressionType, compression) orelse
                 return error.FileCorrupt,
             .dictionary_id = dictionary_id,
             .dictionary_version = dictionary_version,
@@ -272,7 +272,7 @@ pub const Reader = struct {
             return error.FileCorrupt;
         }
 
-        var records = std.ArrayList(kwev.Event.EventData){};
+        var records = std.ArrayList(kwev.Event.EventData).empty;
         errdefer records.deinit(allocator);
         var sealed = false;
 
@@ -325,7 +325,7 @@ pub const Reader = struct {
 
     pub fn readLink(self: *Reader, chunk: *kwev.ChunkData) (Error || error{OutOfMemory})!void {
         const ltype = try self.reader.takeInt(u16, .big);
-        const l: kwev.LinkType = @enumFromInt(ltype);
+        const l: kwev.LinkType = @fromBackingInt(@intCast(ltype));
         switch (l) {
             inline .http, .rel, .abs => |e| {
                 const len = try self.reader.takeInt(u16, .big);
@@ -786,7 +786,8 @@ test "SEVT rejects an all-zero salt" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const bytes = "KWEV" ++ "SEVT" ++ ("\x00" ** 32);
+    const zeros: [32]u8 = @splat(0);
+    const bytes = "KWEV" ++ "SEVT" ++ zeros;
     try std.testing.expectError(
         error.FileCorrupt,
         readBack(bytes, arena.allocator()),

@@ -19,6 +19,7 @@
 //! to be shared via LINK chunks (`consolidate --dict=<this file>`).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 
 const kwev = @import("../kwev.zig");
 const tools = @import("../tools.zig");
@@ -50,11 +51,11 @@ pub fn run(
         return error.ReservedDictionaryId;
     }
 
-    const files = try archive.collectInputs(ctx.arena, ctx.dir, inputs, ctx.diag);
+    const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
     // Samples are the per-event wire bytes (header + data + properties),
     // mirroring the byte stream EVNC compresses.
-    var samples = std.ArrayList([]const u8){};
+    var samples = std.ArrayList([]const u8).empty;
     var corpus_bytes: usize = 0;
     var header: ?kwev.structures.HeaderA = null;
     for (files) |path| {
@@ -89,7 +90,7 @@ pub fn run(
             .dictionary = dict,
         } },
     };
-    _ = try archive.writeArchive(ctx.arena, ctx.dir, output, &chunks, dict.len + 4096);
+    _ = try archive.writeArchive(ctx.arena, ctx.io, ctx.dir, output, &chunks, dict.len + 4096);
 
     return .{
         .files = files.len,
@@ -100,5 +101,5 @@ pub fn run(
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
