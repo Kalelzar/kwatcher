@@ -179,7 +179,10 @@ rec {
     }:
     pkgs.stdenvNoCC.mkDerivation {
       inherit pname version;
-      nativeBuildInputs = [ zig pkgs.binutils ];
+      # llvm-strip rather than binutils' strip: it handles every target the
+      # cross-<arch> outputs are built for, where the host strip silently
+      # left foreign-arch binaries unstripped.
+      nativeBuildInputs = [ zig pkgs.llvmPackages.bintools-unwrapped ];
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         ${stageZigDeps zigDeps}
@@ -194,7 +197,7 @@ rec {
         # static libs in $out/lib keep their symbol tables for linking.
         if [ -d "$out/bin" ]; then
           for f in "$out"/bin/*; do
-            [ -f "$f" ] && [ ! -L "$f" ] && strip "$f" || true
+            [ -f "$f" ] && [ ! -L "$f" ] && llvm-strip "$f" || true
           done
         fi
       '';
