@@ -153,6 +153,20 @@ rec {
         '';
       };
 
+  # --system must be given a RELATIVE directory: 0.17 resolves a fetched
+  # package's own path dependencies (zmpl's ./vendor/zmd, ./vendor/zul) by
+  # joining them onto the package store path and then rejects the result if
+  # it is absolute ("expected path relative to build root; found absolute
+  # path"). So the prefetched store is staged into the build root as
+  # zig-pkg/ — 0.17's default store location — and referenced relatively.
+  # Copied, not symlinked: `..` through a symlink would resolve into the
+  # store.
+  stageZigDeps = zigDeps: ''
+    rm -rf zig-pkg
+    cp -r ${zigDeps}/p zig-pkg
+    chmod -R u+w zig-pkg
+  '';
+
   mkZigBuild =
     { pname
     , version
@@ -168,7 +182,8 @@ rec {
       nativeBuildInputs = [ zig pkgs.binutils ];
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
-        zig build --system ${zigDeps}/p \
+        ${stageZigDeps zigDeps}
+        zig build --system zig-pkg \
           -Doptimize=fast \
           ${lib.escapeShellArgs buildFlags} \
           --prefix "$out" -j"$NIX_BUILD_CORES"
@@ -194,7 +209,8 @@ rec {
       nativeBuildInputs = [ zig ];
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
-        zig build test --system ${zigDeps}/p -j"$NIX_BUILD_CORES"
+        ${stageZigDeps zigDeps}
+        zig build test --system zig-pkg -j"$NIX_BUILD_CORES"
         touch $out
       '';
     };
