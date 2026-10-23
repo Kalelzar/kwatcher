@@ -17,6 +17,7 @@
 //! FIXME: Same general complaints as amqp. This file is huge and unfocused and can be split apart.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
@@ -119,8 +120,8 @@ pub const SchedulerShim = struct {
 /// `stringToEnum` — deliberately not `inline else` expansion.
 pub fn SchedulerBridge(comptime RealScheduler: type) type {
     // Extract the driver's nested per-app types from method signatures.
-    const RouteKeys = @typeInfo(@TypeOf(RealScheduler.resurrect)).@"fn".params[1].type.?;
-    const Id = @typeInfo(@TypeOf(RealScheduler.cancel)).@"fn".params[1].type.?;
+    const RouteKeys = metac.params(@TypeOf(RealScheduler.resurrect))[1].type.?;
+    const Id = metac.params(@TypeOf(RealScheduler.cancel))[1].type.?;
 
     return struct {
         real: RealScheduler,
@@ -201,7 +202,7 @@ pub fn defaultFor(comptime drv: core.DriverRegistry) type {
         ) Return(category, Config, @TypeOf(dephub)) {
             _ = allocator;
             const drk: drv.DriverKeys() = category;
-            const Shim = BridgeShimCtx(drv.Schedulers()[@intFromEnum(drk)]);
+            const Shim = BridgeShimCtx(drv.Schedulers()[@backingInt(drk)]);
             const H = struct {
                 var shim = Shim{};
             };
@@ -211,7 +212,7 @@ pub fn defaultFor(comptime drv: core.DriverRegistry) type {
         pub fn Return(comptime category: anytype, comptime Config: type, comptime DH: type) type {
             _ = Config;
             const drk: drv.DriverKeys() = category;
-            const Shim = BridgeShimCtx(drv.Schedulers()[@intFromEnum(drk)]);
+            const Shim = BridgeShimCtx(drv.Schedulers()[@backingInt(drk)]);
             return DH.Static(.all, *Shim);
         }
     };
@@ -268,14 +269,14 @@ pub fn DriverBuilder(
 
                                 const parsed = comptime CronTemplate.VM.Schedule.init(schedule);
                                 const alloc = self.parent.once_allocator;
-                                const id = try std.fmt.allocPrint(alloc, "{t}_{s}once_{d}", .{
+                                const id = try alloc.print("{t}_{s}once_{d}", .{
                                     event.event_type,
                                     (if (parsed.name) |name| name ++ "_" else ""),
                                     @atomicRmw(u64, &H.seq, .Add, 1, .monotonic),
                                 });
 
-                                self.parent.mutex.lock();
-                                defer self.parent.mutex.unlock();
+                                try self.parent.mutex.lock(self.parent.io);
+                                defer self.parent.mutex.unlock(self.parent.io);
                                 const sch = Schedule{
                                     .id = .{ .anonymous = id },
                                     .alloc = alloc,
@@ -283,11 +284,11 @@ pub fn DriverBuilder(
                                     .target = .{
                                         .event = event,
                                     },
-                                    .run_at = calcNext(std.time.timestamp(), .{ .schedule = parsed }),
+                                    .run_at = calcNext(std.Io.Clock.real.now(self.parent.io).toSeconds(), .{ .schedule = parsed }),
                                     .source = .{ .schedule = parsed },
                                 };
-                                try self.parent.schedules.add(sch);
-                                self.parent.cond.broadcast();
+                                try self.parent.schedules.push(self.parent.schedules_allocator, sch);
+                                self.parent.cond.broadcast(self.parent.io);
                                 return .{ .anonymous = id };
                             }
 
@@ -296,23 +297,23 @@ pub fn DriverBuilder(
                                     var seq: u64 = 0;
                                 };
                                 const alloc = self.parent.after_allocator;
-                                const id = try std.fmt.allocPrint(alloc, "{t}_after_{d}", .{
+                                const id = try alloc.print("{t}_after_{d}", .{
                                     event.event_type,
                                     @atomicRmw(u64, &H.seq, .Add, 1, .monotonic),
                                 });
-                                self.parent.mutex.lock();
-                                defer self.parent.mutex.unlock();
+                                try self.parent.mutex.lock(self.parent.io);
+                                defer self.parent.mutex.unlock(self.parent.io);
                                 const sch = Schedule{
                                     .oneshot = true,
                                     .id = .{ .anonymous = id },
                                     .target = .{
                                         .event = event,
                                     },
-                                    .run_at = std.time.timestamp() + time_s,
+                                    .run_at = std.Io.Clock.real.now(self.parent.io).toSeconds() + time_s,
                                     .source = .{ .delay = time_s },
                                 };
-                                try self.parent.schedules.add(sch);
-                                self.parent.cond.broadcast();
+                                try self.parent.schedules.push(self.parent.schedules_allocator, sch);
+                                self.parent.cond.broadcast(self.parent.io);
                                 return .{ .anonymous = id };
                             }
 
@@ -333,40 +334,40 @@ pub fn DriverBuilder(
                             }
 
                             pub fn detach(self: @This(), target: Id) ?Schedule {
-                                self.parent.mutex.lock();
-                                defer self.parent.mutex.unlock();
+                                self.parent.mutex.lockUncancelable(self.parent.io);
+                                defer self.parent.mutex.unlock(self.parent.io);
                                 const index = self.findJob(target) orelse return null;
-                                const schedule = self.parent.schedules.removeIndex(index);
-                                self.parent.cond.broadcast();
+                                const schedule = self.parent.schedules.popIndex(index);
+                                self.parent.cond.broadcast(self.parent.io);
                                 return schedule;
                             }
 
                             pub fn resurrect(self: @This(), route: RouteKeys) !void {
-                                self.parent.mutex.lock();
-                                defer self.parent.mutex.unlock();
+                                try self.parent.mutex.lock(self.parent.io);
+                                defer self.parent.mutex.unlock(self.parent.io);
                                 const job = self.findJob(.{ .route = route });
                                 if (job != null) return;
 
-                                const now = std.time.timestamp();
+                                const now = std.Io.Clock.real.now(self.parent.io).toSeconds();
                                 const id, const schedule = blk: switch (route) {
                                     inline else => |r| {
-                                        const R = Routes[@intFromEnum(r)];
+                                        const R = Routes[@backingInt(r)];
                                         break :blk .{ R.id, R.schedule };
                                     },
                                 };
                                 const next = calcNext(now, .{ .schedule = schedule });
-                                try self.parent.schedules.add(.{
+                                try self.parent.schedules.push(self.parent.schedules_allocator, .{
                                     .id = .{ .route = route },
                                     .target = .{ .route = map.get(id).? },
                                     .run_at = next,
                                     .source = .{ .schedule = schedule },
                                 });
-                                self.parent.cond.broadcast();
+                                self.parent.cond.broadcast(self.parent.io);
                             }
 
                             pub fn query(self: @This(), job: Id, allocator: std.mem.Allocator) !?JobInfo {
-                                self.parent.mutex.lock();
-                                defer self.parent.mutex.unlock();
+                                try self.parent.mutex.lock(self.parent.io);
+                                defer self.parent.mutex.unlock(self.parent.io);
                                 const index = self.findJob(job) orelse return null;
                                 return try self.snapshotLocked(self.parent.schedules.items[index], allocator);
                             }
@@ -376,13 +377,11 @@ pub fn DriverBuilder(
                             fn snapshotLocked(self: @This(), schedule: Schedule, allocator: std.mem.Allocator) !JobInfo {
                                 _ = self;
                                 const on_invoke_action: []const u8 = try switch (schedule.target) {
-                                    .route => |r| std.fmt.allocPrint(
-                                        allocator,
+                                    .route => |r| allocator.print(
                                         "route '{t}'",
                                         .{r},
                                     ),
-                                    .event => |e| std.fmt.allocPrint(
-                                        allocator,
+                                    .event => |e| allocator.print(
                                         "trigger '{t}'", // TODO: Maybe include some event values?
                                         .{e.event_type},
                                     ),
@@ -392,8 +391,7 @@ pub fn DriverBuilder(
                                     .oneshot = schedule.oneshot,
                                     .scheduled_for = schedule.run_at,
                                     .kind = @tagName(schedule.id),
-                                    .id = try std.fmt.allocPrint(
-                                        allocator,
+                                    .id = try allocator.print(
                                         "{s}",
                                         .{switch (schedule.id) {
                                             .route => |r| @tagName(r),
@@ -410,8 +408,8 @@ pub fn DriverBuilder(
                             /// and owned by the caller; `kind` is static memory. Order is
                             /// heap order, not fire order.
                             pub fn list(self: @This(), allocator: std.mem.Allocator) ![]JobInfo {
-                                self.parent.mutex.lock();
-                                defer self.parent.mutex.unlock();
+                                try self.parent.mutex.lock(self.parent.io);
+                                defer self.parent.mutex.unlock(self.parent.io);
                                 const items = self.parent.schedules.items;
                                 const out = try allocator.alloc(JobInfo, items.len);
                                 var done: usize = 0;
@@ -434,8 +432,8 @@ pub fn DriverBuilder(
                             /// still fires at its scheduled time as well. Null = no such job.
                             pub fn trigger(self: @This(), target: Id, extra: struct { inj: ?*dep.DepCtx = null }) !?void {
                                 var ev: E = blk: {
-                                    self.parent.mutex.lock();
-                                    defer self.parent.mutex.unlock();
+                                    try self.parent.mutex.lock(self.parent.io);
+                                    defer self.parent.mutex.unlock(self.parent.io);
                                     const index = self.findJob(target) orelse return null;
                                     switch (self.parent.schedules.items[index].target) {
                                         .route => |route| break :blk .{
@@ -462,7 +460,7 @@ pub fn DriverBuilder(
                                     ev.properties.correlation_id = p.correlation_id;
                                 }
 
-                                _ = self.parent.queue.?.tryPush(ev, 100) catch |e| switch (e) {
+                                _ = self.parent.queue.?.tryPush(self.parent.io, ev, 100) catch |e| switch (e) {
                                     error.WouldBlock => {
                                         // FIXME: Words
                                         // Ideally we would want to be able to do:
@@ -530,11 +528,13 @@ pub fn DriverBuilder(
                         const SchCtx = struct {};
 
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
                         schedules: std.PriorityQueue(Schedule, SchCtx, compareSchedule),
+                        schedules_allocator: std.mem.Allocator,
                         once_allocator: std.mem.Allocator,
                         after_allocator: std.mem.Allocator,
-                        cond: std.Thread.Condition = .{},
-                        mutex: std.Thread.Mutex = .{},
+                        cond: std.Io.Condition = .init,
+                        mutex: std.Io.Mutex = .init,
                         should_run: bool = true,
                         pub const accepts = server.genAccepts(ET, EventType);
 
@@ -547,21 +547,24 @@ pub fn DriverBuilder(
                             return .gt;
                         }
 
-                        pub fn init(allocator: TaggedAllocator, persistent_owner: *PersistentAllocator) !@This() {
-                            var q = std.PriorityQueue(Schedule, SchCtx, compareSchedule).init(allocator.allocator(), .{});
+                        pub fn init(io: std.Io, allocator: TaggedAllocator, persistent_owner: *PersistentAllocator) !@This() {
+                            const schedules_allocator = allocator.allocator();
+                            var q = std.PriorityQueue(Schedule, SchCtx, compareSchedule).initContext(.{});
 
-                            const now = std.time.timestamp();
+                            const now = std.Io.Clock.real.now(io).toSeconds();
                             inline for (Routes, 0..) |R, i| {
                                 const next = calcNext(now, .{ .schedule = R.schedule });
-                                try q.add(.{
-                                    .id = .{ .route = @enumFromInt(i) },
+                                try q.push(schedules_allocator, .{
+                                    .id = .{ .route = @fromBackingInt(@intCast(i)) },
                                     .target = .{ .route = map.get(R.id).? },
                                     .run_at = next,
                                     .source = .{ .schedule = R.schedule },
                                 });
                             }
                             return .{
+                                .io = io,
                                 .schedules = q,
+                                .schedules_allocator = schedules_allocator,
                                 .once_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":once"),
                                 .after_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":after"),
                             };
@@ -569,14 +572,14 @@ pub fn DriverBuilder(
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
                             _ = allocator;
-                            self.mutex.lock();
-                            defer self.mutex.unlock();
+                            self.mutex.lockUncancelable(self.io);
+                            defer self.mutex.unlock(self.io);
                             var iter = self.schedules.iterator();
                             while (iter.next()) |*n| {
                                 // HACK: Const
                                 @constCast(n).deinit();
                             }
-                            self.schedules.deinit();
+                            self.schedules.deinit(self.schedules_allocator);
                         }
 
                         pub fn bind(self: *@This(), queue: *MPMCQueue(E)) void {
@@ -591,8 +594,8 @@ pub fn DriverBuilder(
 
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: TaggedAllocator,
                         ) anyerror!void {
@@ -602,7 +605,7 @@ pub fn DriverBuilder(
                             if (comptime jobs > 1) @compileError("Cron is only allowed 1 watch job.");
 
                             for (0..jobs) |_| {
-                                pool.spawnWg(wg, watch_inner, .{self});
+                                try group.concurrent(io, watch_inner, .{self});
                             }
                         }
 
@@ -623,28 +626,35 @@ pub fn DriverBuilder(
 
                         fn watch_failing(self: *@This()) !void {
                             const fired: Schedule = blk: {
-                                self.mutex.lock();
-                                defer self.mutex.unlock();
+                                try self.mutex.lock(self.io);
+                                defer self.mutex.unlock(self.io);
                                 while (true) {
                                     if (!@atomicLoad(bool, &self.should_run, .acquire)) return;
                                     const head = self.schedules.peek() orelse {
-                                        self.cond.wait(&self.mutex);
+                                        try self.cond.wait(self.io, &self.mutex);
                                         continue;
                                     };
-                                    const now = std.time.timestamp();
+                                    const now = std.Io.Clock.real.now(self.io).toSeconds();
                                     if (head.run_at <= now) {
-                                        const sch = self.schedules.remove();
+                                        const sch = self.schedules.pop().?;
                                         if (!sch.oneshot) {
                                             var next = sch;
                                             next.run_at = calcNext(@max(now, sch.run_at), sch.source);
                                             log.debug("Scheduling job '{s}' to fire in {d} seconds.", .{ jobName(sch), @max(0, next.run_at - now) });
-                                            self.schedules.add(next) catch unreachable;
+                                            self.schedules.push(self.schedules_allocator, next) catch unreachable;
                                         }
                                         break :blk sch;
                                     }
                                     log.debug("Job '{s}' to fire in {d} seconds.", .{ jobName(head), head.run_at - now });
-                                    self.cond.timedWait(&self.mutex, @as(u64, @intCast(head.run_at - now)) * std.time.ns_per_s) catch {
+                                    // Monotonic (`.awake`) delay, as before: the wakeup is re-evaluated against
+                                    // wall-clock time on every pass, so a clock jump is noticed one period late.
+                                    self.cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{
+                                        .raw = .fromSeconds(@max(0, head.run_at - now)),
+                                        .clock = .awake,
+                                    } }) catch |e| switch (e) {
                                         // We are using timeout to signal when we should run next rather than an error condition
+                                        error.Timeout => {},
+                                        error.Canceled => |c| return c,
                                     };
                                 }
                             };
@@ -661,14 +671,14 @@ pub fn DriverBuilder(
                                             .route = route,
                                         },
                                     });
-                                    _ = self.queue.?.push(.{
+                                    _ = try self.queue.?.push(self.io, .{
                                         .event_type = @field(ET, @tagName(key) ++ "_trigger_job"),
                                         .event_data = data,
                                     });
                                     log.debug("Job {s} queued successfully.", .{name});
                                 },
                                 .event => |event| {
-                                    _ = self.queue.?.push(event);
+                                    _ = try self.queue.?.push(self.io, event);
                                     log.debug("Event {s} queued successfully.", .{name});
                                 },
                             }
@@ -676,11 +686,11 @@ pub fn DriverBuilder(
 
                         pub fn stop(self: *@This()) void {
                             @atomicStore(bool, &self.should_run, false, .release);
-                            self.cond.broadcast();
+                            self.cond.broadcast(self.io);
                         }
 
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
                             _ = self;
 
@@ -688,7 +698,7 @@ pub fn DriverBuilder(
                                 inline .trigger_job => {
                                     switch (ev.trigger_job.route) {
                                         inline else => |r| {
-                                            const R = comptime Routes[@intFromEnum(r)];
+                                            const R = comptime Routes[@backingInt(r)];
                                             _ = try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                             try R.call(inj, .{});
                                         },
@@ -716,8 +726,8 @@ pub fn From(comptime Container: type) []type {
         var rp = RouteParser(){ .routes = &.{} };
 
         for (std.meta.declarations(Container)) |d| {
-            if (@typeInfo(@TypeOf(@field(Container, d.name))) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            if (@typeInfo(@TypeOf(@field(Container, d))) != .@"fn") continue;
+            rp = rp.parse(Container, d);
         }
 
         break :blk rp.routes;
@@ -832,7 +842,7 @@ pub fn RouteParser() type {
                 const job_name = schedule.name orelse @compileError("Cron routes must have names.");
                 const f = @field(Container, fnname);
 
-                const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                const fargs = metac.params(@TypeOf(f));
                 const has_context = fargs.len > 0 and blk: {
                     const ti = @typeInfo(fargs[0].type.?);
                     switch (ti) {
@@ -861,7 +871,7 @@ pub fn RouteParser() type {
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
                                 const allocator = (try inj.require(TaggedAllocator)).allocator();
-                                return std.fmt.allocPrint(allocator, "cron: {s}", .{job_name});
+                                return allocator.print("cron: {s}", .{job_name});
                             }
 
                             pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {
@@ -1157,7 +1167,7 @@ comptime {
 
 var test_persistent: PersistentAllocator = undefined;
 fn testTagged(backing: std.mem.Allocator) TaggedAllocator {
-    test_persistent = .init(backing);
+    test_persistent = .init(std.testing.io, backing);
     return test_persistent.suballocator("test") catch unreachable;
 }
 
@@ -1165,12 +1175,12 @@ test "once schedules the next matching second" {
     const Rs = struct {
         pub fn @"tick * * * * * *"() void {}
     };
-    const Drv = Driver.new(.cron).listen(false).jobs(0).routes(From(Rs)).build();
-    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const Drv = comptime Driver.new(.cron).listen(false).jobs(0).routes(From(Rs)).build();
+    const Ds = comptime core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
     const Handler = Ds.Handlers(ET, EV)[1];
-    var h = try Handler.init(testTagged(std.testing.allocator), &test_persistent);
+    var h = try Handler.init(std.testing.io, testTagged(std.testing.allocator), &test_persistent);
     defer h.deinit(std.testing.allocator);
     const scheduler = h.scheduler();
     const event = Event(ET, EV){
@@ -1181,9 +1191,9 @@ test "once schedules the next matching second" {
     // Retry if the wall clock crosses a second during the call, so the
     // assertion compares against the same second that once observed.
     for (0..10) |_| {
-        const before = std.time.timestamp();
+        const before = std.Io.Clock.real.now(std.testing.io).toSeconds();
         const id = try scheduler.once("* * * * * *", event);
-        const after = std.time.timestamp();
+        const after = std.Io.Clock.real.now(std.testing.io).toSeconds();
         var scheduled = scheduler.detach(id) orelse return error.TestUnexpectedResult;
         defer scheduled.deinit();
         if (before != after) continue;
@@ -1202,19 +1212,19 @@ test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
         }
     };
 
-    const Drv = Driver
+    const Drv = comptime Driver
         .new(.cron)
         .listen(false)
         .jobs(0)
         .routes(From(Rs))
         .build();
 
-    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const Ds = comptime core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
     // Index 0 is the auto-seeded internal driver; our cron handler is at 1.
     const Handler = Ds.Handlers(Ds.EventList(), Ds.EventValues())[1];
     const a = std.testing.allocator;
 
-    var h = try Handler.init(testTagged(a), &test_persistent);
+    var h = try Handler.init(std.testing.io, testTagged(a), &test_persistent);
     defer h.deinit(a);
 
     var bridge = SchedulerBridge(@TypeOf(h.scheduler())){ .real = h.scheduler() };
