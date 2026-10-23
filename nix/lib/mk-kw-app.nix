@@ -11,8 +11,8 @@
 , vendorGrafts ? { }       # "vendor/<x>" -> kw flake OR non-flake source input
 , depsHash ? null
 , packagesDir ? "../kwatcher/packages"     # where the zon expects the kw packages
-, buildFlags ? [ "-Dall" ]                 # -Dui defaults to Debug-only upstream
-, withUiFlags ? [ "-Dall" "-Dui=true" ]
+, buildFlags ? [ "-Dall" "-Dmetrics=true" ]                 # -Dui defaults to Debug-only upstream
+, withUiFlags ? [ "-Dall" "-Dmetrics=true" "-Dui=true" ]
 , mainProgram ? name
 , description ? "kwatcher application ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]

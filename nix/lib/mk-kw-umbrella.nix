@@ -5,8 +5,8 @@
 , name ? "kwatcher-example"
 , deps                     # ALL root-zon package flakes, e.g. [ inputs.kw-core ... ]
 , depsHash ? null          # covers httpz + zmpl + all transitive externals
-, buildFlags ? [ "-Dall" "-Dui=false" ]   # lean default: no introspection UI
-, withUiFlags ? [ "-Dall" ]               # -Dui defaults to true upstream
+, buildFlags ? [ "-Dall" "-Dmetrics=true" "-Dui=false" ]   # lean default: no introspection UI
+, withUiFlags ? [ "-Dall" "-Dmetrics=true" ]               # -Dui defaults to true upstream
 , mainProgram ? "kwatcher-example"
 , description ? "kwatcher example application"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]

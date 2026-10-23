@@ -7,7 +7,7 @@
 , deps ? [ ]               # direct kw dependency FLAKES, e.g. [ inputs.kw-core ]
 , vendorGrafts ? { }       # "vendor/<x>" -> kw flake OR non-flake source input
 , depsHash ? null          # sha256 of the zig-fetch FOD; null = no externals anywhere in the closure
-, buildFlags ? [ "-Dlib" ]
+, buildFlags ? [ "-Dlib" "-Dmetrics=true" ]
 , mainProgram ? null
 , description ? "kwatcher package ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
