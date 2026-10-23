@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 
 /// The OpenAPI document version we serialize to.
 ///
@@ -39,20 +40,20 @@ pub const ParseError = error{UnsupportedOpenApiVersion};
 /// so passing `-Dopenapi_version=3.1.0` fails loudly rather than silently
 /// producing a 3.2.0 document.
 pub fn parse(text: []const u8) ParseError!OpenApiVersion {
-    inline for (@typeInfo(OpenApiVersion).@"enum".fields) |field| {
-        const candidate: OpenApiVersion = @enumFromInt(field.value);
+    inline for (metac.enumFields(OpenApiVersion)) |field| {
+        const candidate: OpenApiVersion = @fromBackingInt(@intCast(field.value));
         if (std.mem.eql(u8, text, candidate.toString())) return candidate;
     }
     return error.UnsupportedOpenApiVersion;
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 test "round trips every supported version" {
-    inline for (@typeInfo(OpenApiVersion).@"enum".fields) |field| {
-        const v: OpenApiVersion = @enumFromInt(field.value);
+    inline for (metac.enumFields(OpenApiVersion)) |field| {
+        const v: OpenApiVersion = @fromBackingInt(@intCast(field.value));
         try std.testing.expectEqual(v, try parse(v.toString()));
     }
 }

@@ -29,6 +29,7 @@
 //! emits `DriverInfo`/`drivers`.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 const model = @import("model.zig");
 const extract = @import("extract.zig");
@@ -239,11 +240,11 @@ fn typeString(a: std.mem.Allocator, schema: model.Schema) error{OutOfMemory}![]c
         .one_of => "oneOf",
         .empty => "any",
         .ref => schema.ref orelse "object",
-        .integer => if (schema.format) |f| try std.fmt.allocPrint(a, "integer<{s}>", .{f}) else "integer",
-        .number => if (schema.format) |f| try std.fmt.allocPrint(a, "number<{s}>", .{f}) else "number",
+        .integer => if (schema.format) |f| try a.print("integer<{s}>", .{f}) else "integer",
+        .number => if (schema.format) |f| try a.print("number<{s}>", .{f}) else "number",
         .array => blk: {
             const item = if (schema.items) |it| try typeString(a, it.*) else "any";
-            break :blk try std.fmt.allocPrint(a, "{s}[]", .{item});
+            break :blk try a.print("{s}[]", .{item});
         },
     };
 }
@@ -269,9 +270,9 @@ fn contains(list: []const []const u8, item: []const u8) bool {
 /// The bare component name from a `$ref` JSON pointer ("#/components/schemas/Foo" →
 /// "Foo"); the components map is keyed by bare name.
 fn refName(ref: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, ref, '/')) |i| ref[i + 1 ..] else ref;
+    return if (std.mem.findScalarLast(u8, ref, '/')) |i| ref[i + 1 ..] else ref;
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

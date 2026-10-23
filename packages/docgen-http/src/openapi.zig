@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const model = @import("model.zig");
 const version = @import("version.zig");
 const v3_2_0 = @import("emit/v3_2_0.zig");
@@ -34,5 +35,5 @@ pub fn serialize(doc: Document, writer: *std.Io.Writer) !void {
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }

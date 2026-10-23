@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 const model = @import("model.zig");
 const reflect = @import("kw-docschema").reflect;
@@ -41,7 +42,7 @@ pub fn buildDocument(
 
     // Group operations by path so routes sharing a path (different methods)
     // collapse into one Path Item. Insertion order is preserved for stable output.
-    var by_path: std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(Operation)) = .empty;
+    var by_path: std.array_hash_map.String(std.ArrayList(Operation)) = .empty;
 
     inline for (Driver.Routes) |R| {
         const path = comptime routePath(R.inner.path);
@@ -77,13 +78,13 @@ fn buildOperation(
 ) !Operation {
     const CallContext = R.CallContext;
 
-    var params: std.ArrayListUnmanaged(Parameter) = .empty;
+    var params: std.ArrayList(Parameter) = .empty;
     // Path parameters, in path order (captures and `[...]` parameters alike).
     try appendPathParams(R.inner.path, ctx, arena, &params);
     // Query parameters from the handler's `query` context field, if any.
     if (@hasField(CallContext, "query")) {
         const Query = @FieldType(CallContext, "query");
-        inline for (@typeInfo(Query).@"struct".fields) |f| {
+        inline for (metac.fields(Query)) |f| {
             try params.append(arena, .{
                 .name = f.name,
                 .location = .query,
@@ -180,11 +181,11 @@ fn buildResponses(comptime Return: type, ctx: *reflect.Ctx, arena: std.mem.Alloc
     const content_types = comptime contentTypesOf(Return);
 
     if (comptime findStatusUnion(Return)) |StatusUnion| {
-        const fields = @typeInfo(StatusUnion).@"union".fields;
+        const fields = metac.fields(StatusUnion);
         const responses = try arena.alloc(Response, fields.len);
         inline for (fields, 0..) |f, i| {
             const status = std.meta.stringToEnum(std.http.Status, f.name).?;
-            const code: u16 = @intFromEnum(status);
+            const code: u16 = @backingInt(status);
             if (@typeInfo(f.type) == .void) {
                 responses[i] = .{ .status = code, .description = phraseOf(status) };
             } else {
@@ -220,7 +221,7 @@ fn contentTypesOf(comptime Return: type) []const []const u8 {
     switch (@typeInfo(Return)) {
         .@"struct", .@"union", .@"enum", .@"opaque" => {
             if (@hasDecl(Return, "AllowedTypes") and @typeInfo(Return.AllowedTypes) == .@"enum") {
-                const fields = @typeInfo(Return.AllowedTypes).@"enum".fields;
+                const fields = metac.enumFields(Return.AllowedTypes);
                 var out: [fields.len][]const u8 = undefined;
                 for (fields, 0..) |f, i| out[i] = f.name;
                 const frozen = out;
@@ -273,7 +274,7 @@ fn findStatusUnion(comptime Return: type) ?type {
             const V = @FieldType(Return, "value");
             if (comptime isStatusUnion(V)) return V;
         }
-        inline for (@typeInfo(Return).@"struct".fields) |f| {
+        inline for (metac.fields(Return)) |f| {
             if (comptime isStatusUnion(f.type)) return f.type;
         }
     }
@@ -286,8 +287,9 @@ fn isStatusUnion(comptime T: type) bool {
         .@"union" => |u| u,
         else => return false,
     };
-    if (info.fields.len == 0) return false;
-    inline for (info.fields) |f| {
+    _ = info;
+    if (metac.fields(T).len == 0) return false;
+    inline for (metac.fields(T)) |f| {
         if (std.meta.stringToEnum(std.http.Status, f.name) == null) return false;
     }
     return true;
@@ -301,7 +303,7 @@ fn phraseOf(status: std.http.Status) []const u8 {
 /// the first line break), trimmed. Used as the short OpenAPI `summary`.
 fn firstSentence(text: []const u8) []const u8 {
     var end = text.len;
-    if (std.mem.indexOfScalar(u8, text, '\n')) |nl| end = nl;
+    if (std.mem.findScalar(u8, text, '\n')) |nl| end = nl;
     var i: usize = 0;
     while (i < end) : (i += 1) {
         if (text[i] == '.') {
@@ -312,7 +314,7 @@ fn firstSentence(text: []const u8) []const u8 {
             }
         }
     }
-    return std.mem.trimRight(u8, text[0..end], " \t");
+    return std.mem.trimEnd(u8, text[0..end], " \t");
 }
 
 // --- path rendering -------------------------------------------------------
@@ -347,7 +349,7 @@ fn appendPathParams(
     comptime segs: anytype,
     ctx: *reflect.Ctx,
     arena: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(Parameter),
+    list: *std.ArrayList(Parameter),
 ) !void {
     inline for (segs) |seg| {
         switch (seg) {
@@ -387,13 +389,13 @@ fn methodUpper(comptime verb: anytype) []const u8 {
     }
 }
 
-fn fieldIsRequired(comptime f: std.builtin.Type.StructField) bool {
+fn fieldIsRequired(comptime f: metac.Field) bool {
     if (f.default_value_ptr != null) return false;
     return @typeInfo(f.type) != .optional;
 }
 
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 }
 
 // --- tests ----------------------------------------------------------------

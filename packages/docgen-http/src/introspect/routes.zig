@@ -71,7 +71,7 @@ fn findOp(comptime Docs: type, key: []const u8, operationId: []const u8) ?Docs.H
 /// can't see it).
 fn instanceId(depctx: *core.deps.DepCtx, allocator: core.mem.ScopedAllocator) ![]const u8 {
     const properties = try depctx.require(core.event.Properties);
-    return std.fmt.allocPrint(allocator.value, "{f}", .{properties.correlation_id});
+    return allocator.value.print("{f}", .{properties.correlation_id});
 }
 
 /// Routes whose templates live under the `http` prefix.
@@ -143,7 +143,7 @@ fn Browser(comptime Docs: type) type {
                     unreachable;
                 };
 
-                const port = try std.fmt.allocPrint(allocator.value, "{d}", .{cfg.port});
+                const port = try allocator.value.print("{d}", .{cfg.port});
                 return .{ .value = .{ .ok = .{ .key = body.captures.key, .operation = op, .port = port } } };
             }
 
