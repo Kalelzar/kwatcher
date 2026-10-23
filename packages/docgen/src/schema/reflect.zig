@@ -79,8 +79,8 @@ pub fn schemaFor(comptime T: type, ctx: *Ctx) std.mem.Allocator.Error!model.Sche
 
         .@"enum" => |info| {
             const values = comptime blk: {
-                var v: [metac.fieldsOf(info).len][]const u8 = undefined;
-                for (metac.fieldsOf(info), 0..) |f, i| v[i] = f.name;
+                var v: [metac.enumFieldsOf(info).len][]const u8 = undefined;
+                for (metac.enumFieldsOf(info), 0..) |f, i| v[i] = f.name;
                 const frozen = v;
                 break :blk &frozen;
             };
@@ -432,4 +432,19 @@ test "ContentType decl overrides default" {
     };
     try std.testing.expectEqualStrings("application/problem+json", contentTypeOf(Custom));
     try std.testing.expectEqualStrings("application/json", contentTypeOf(struct { x: u8 }));
+}
+
+test "enum fields reflect as enum values" {
+    // Regression: the enum branch used the struct field helper, which does
+    // not compile against `Type.Enum` on 0.17 (no `field_types`), so any
+    // documented schema with an enum field broke the docgen build.
+    const Kind = enum { editor, terminal, browser };
+    var components: model.Components = .{};
+    var ctx: Ctx = .{ .allocator = std.testing.allocator, .components = &components };
+    defer components.schemas.deinit(std.testing.allocator);
+
+    const s = try schemaFor(Kind, &ctx);
+    try std.testing.expectEqual(model.SchemaKind.@"enum", s.kind);
+    try std.testing.expectEqual(@as(usize, 3), s.enum_values.len);
+    try std.testing.expectEqualStrings("terminal", s.enum_values[1]);
 }
