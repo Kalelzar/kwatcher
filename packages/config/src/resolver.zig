@@ -34,6 +34,7 @@
 //! when no store is listening at all).
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const log = std.log.scoped(.kw_config);
@@ -153,7 +154,8 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
             const conf = try inj.require(*Config);
             const reg = try inj.require(*SecretRegistry);
             const persistent = try (try inj.require(*PersistentAllocator)).allocatorFor("kwatcher:protocol:secret:tick");
-            const now = std.time.milliTimestamp();
+            const io = try inj.require(std.Io);
+            const now = std.Io.Clock.real.now(io).toMilliseconds();
             inline for (bs, 0..) |b, i| {
                 const slot = secret_field.fieldAt(Config, b.path, conf);
                 if (!slot.isResolved()) {
@@ -182,7 +184,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
 
             // Cache catch-up: covers answers that raced the previous tick,
             // dropped callback events, and the polling-only configuration.
-            if (reg.get(slot.identifier)) |plaintext| {
+            if (reg.get(try inj.require(std.Io), slot.identifier)) |plaintext| {
                 applySlot(b, slot, plaintext, persistent);
                 return;
             }
@@ -194,7 +196,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
                 if (comptime options.schedulers) |schedulers| {
                     // First round: arm the delivery callback and request.
                     const ASched = schedulers.Action();
-                    const CallCtx = @typeInfo(@TypeOf(ASched.callLater)).@"fn".params[1].type.?;
+                    const CallCtx = metac.params(@TypeOf(ASched.callLater))[1].type.?;
                     comptime {
                         if (!@hasField(CallCtx, "kw_config_apply"))
                             @compileError("kw-config: stitch action.From(<Resolver>.Actions) into the " ++
@@ -205,7 +207,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
                     const ev = try persistent.create(@TypeOf(cb));
                     errdefer persistent.destroy(ev);
                     ev.* = cb;
-                    if (try reg.getOrRequest(persistent, slot.identifier, @ptrCast(ev), ssched, .{ .inj = inj })) |plaintext| {
+                    if (try reg.getOrRequest(try inj.require(std.Io), persistent, slot.identifier, @ptrCast(ev), ssched, .{ .inj = inj })) |plaintext| {
                         persistent.destroy(ev);
                         applySlot(b, slot, plaintext, persistent);
                         return;
@@ -244,6 +246,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
 
         fn applyIndex(idx: usize, inj: *dep.DepCtx) !void {
             if (comptime bs.len == 0) return;
+            const io = try inj.require(std.Io);
             const conf = try inj.require(*Config);
             const reg = try inj.require(*SecretRegistry);
             const persistent = try (try inj.require(*PersistentAllocator)).allocatorFor("kwatcher:protocol:secret:apply");
@@ -253,7 +256,7 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
                     if (slot.isResolved()) return;
                     // The registry puts strictly before dispatching pending
                     // events, so the plaintext is in the cache by now.
-                    const plaintext = reg.get(slot.identifier) orelse return;
+                    const plaintext = reg.get(io, slot.identifier) orelse return;
                     applySlot(b, slot, plaintext, persistent);
                     return;
                 }
@@ -363,26 +366,26 @@ pub fn Resolver(comptime Config: type, comptime options: Options) type {
             const SchemaSub = secret_field.FieldAt(Config, path);
             const Ctx = struct {
                 const CState = enum(u8) { empty, writing, ready };
-                var state = std.atomic.Value(u8).init(@intFromEnum(CState.empty));
+                var state = std.atomic.Value(u8).init(@backingInt(CState.empty));
                 var cache: Plain = undefined;
 
                 pub fn completedFac(conf: *Config) !*Plain {
-                    if (state.load(.acquire) == @intFromEnum(CState.ready)) return &cache;
+                    if (state.load(.acquire) == @backingInt(CState.ready)) return &cache;
                     var tmp: Plain = undefined;
                     try fill(Plain, SchemaSub, &tmp, secret_field.fieldAtConst(Config, path, conf));
                     if (state.cmpxchgStrong(
-                        @intFromEnum(CState.empty),
-                        @intFromEnum(CState.writing),
+                        @backingInt(CState.empty),
+                        @backingInt(CState.writing),
                         .acq_rel,
                         .acquire,
                     ) == null) {
                         cache = tmp;
-                        state.store(@intFromEnum(CState.ready), .release);
+                        state.store(@backingInt(CState.ready), .release);
                         return &cache;
                     }
                     // A concurrent actualization won the fill; its value is
                     // identical (write-once slots), just wait it out.
-                    while (state.load(.acquire) != @intFromEnum(CState.ready)) {
+                    while (state.load(.acquire) != @backingInt(CState.ready)) {
                         std.atomic.spinLoopHint();
                     }
                     return &cache;
@@ -440,7 +443,7 @@ fn fill(
         if (@typeInfo(P) != .@"struct" or @typeInfo(S) != .@"struct")
             @compileError("kw-config: cannot materialize " ++ @typeName(S) ++ " into " ++ @typeName(P));
     }
-    inline for (@typeInfo(P).@"struct".fields) |f| {
+    inline for (metac.fields(P)) |f| {
         const SF = @FieldType(S, f.name);
         if (comptime secret_field.isSecret(SF)) {
             comptime {

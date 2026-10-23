@@ -28,6 +28,7 @@
 //! referenced variable that is not set is a config error.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const log = std.log.scoped(.kw_config);
 const secret_field = @import("secret_field.zig");
 
@@ -37,25 +38,36 @@ pub const Error = error{ MissingEnvVar, UnterminatedEnvRef } || std.mem.Allocato
 /// allocating the rewritten strings from `allocator` (the config arena).
 /// Strings without a reference are left untouched. `Secret(T)` slots and
 /// non-slice pointers are skipped.
-pub fn expand(comptime T: type, allocator: std.mem.Allocator, value: *T) Error!void {
-    return expandWith(T, allocator, value, osLookup);
+pub fn expand(comptime T: type, allocator: std.mem.Allocator, environ: *const std.process.Environ.Map, value: *T) Error!void {
+    return expandWith(T, allocator, value, EnvironLookup{ .map = environ });
 }
 
-/// The variable lookup `expand` uses: the process environment. Returns an
-/// allocated copy of the value, or null when the variable is not set.
-pub fn osLookup(allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]u8 {
-    return std.process.getEnvVarOwned(allocator, name) catch |e| switch (e) {
-        error.EnvironmentVariableNotFound => null,
-        error.InvalidWtf8 => null,
-        error.OutOfMemory => error.OutOfMemory,
+/// The variable lookup `expand` uses: the process environment map handed
+/// down from `main` (Zig 0.17 has no process-global environment). Returns
+/// an allocated copy of the value, or null when the variable is not set.
+pub const EnvironLookup = struct {
+    map: *const std.process.Environ.Map,
+
+    pub fn lookup(self: EnvironLookup, allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]u8 {
+        const value = self.map.get(name) orelse return null;
+        return try allocator.dupe(u8, value);
+    }
+};
+
+/// A plain function lookup, for tests and for apps that layer their own
+/// variables; `expandWith` also accepts any value with a `lookup` method.
+pub const Lookup = *const fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error!?[]u8;
+
+fn callLookup(lookup: anytype, allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]u8 {
+    return switch (@typeInfo(@TypeOf(lookup))) {
+        .@"fn", .pointer => lookup(allocator, name),
+        else => lookup.lookup(allocator, name),
     };
 }
 
-pub const Lookup = *const fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error!?[]u8;
-
 /// `expand` with a caller-supplied lookup, for tests and for apps that want
 /// to layer their own variables over the environment.
-pub fn expandWith(comptime T: type, allocator: std.mem.Allocator, value: *T, lookup: Lookup) Error!void {
+pub fn expandWith(comptime T: type, allocator: std.mem.Allocator, value: *T, lookup: anytype) Error!void {
     if (comptime secret_field.isSecret(T)) return;
     switch (@typeInfo(T)) {
         .pointer => |p| {
@@ -71,7 +83,7 @@ pub fn expandWith(comptime T: type, allocator: std.mem.Allocator, value: *T, loo
         },
         .optional => |o| if (value.*) |*inner| try expandWith(o.child, allocator, inner, lookup),
         .array => |a| for (value) |*item| try expandWith(a.child, allocator, item, lookup),
-        .@"struct" => |s| inline for (s.fields) |f| {
+        .@"struct" => |s| inline for (metac.fieldsOf(s)) |f| {
             if (!f.is_comptime) try expandWith(f.type, allocator, &@field(value.*, f.name), lookup);
         },
         .@"union" => |u| {
@@ -84,7 +96,7 @@ pub fn expandWith(comptime T: type, allocator: std.mem.Allocator, value: *T, loo
     }
 }
 
-fn isWritableElem(comptime p: std.builtin.Type.Pointer) bool {
+fn isWritableElem(comptime p: std.lang.Type.Pointer) bool {
     return switch (@typeInfo(p.child)) {
         .pointer, .optional, .array, .@"struct", .@"union" => true,
         else => false,
@@ -92,23 +104,25 @@ fn isWritableElem(comptime p: std.builtin.Type.Pointer) bool {
 }
 
 /// Returns the expanded copy of `text`, or null when it holds no reference.
-pub fn expandString(allocator: std.mem.Allocator, text: []const u8, lookup: Lookup) Error!?[]u8 {
-    if (std.mem.indexOf(u8, text, "${") == null) return null;
+pub fn expandString(allocator: std.mem.Allocator, text: []const u8, lookup: anytype) Error!?[]u8 {
+    if (std.mem.find(u8, text, "${") == null) return null;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     var rest = text;
-    while (std.mem.indexOf(u8, rest, "${")) |start| {
+    while (std.mem.find(u8, rest, "${")) |start| {
         try out.appendSlice(allocator, rest[0..start]);
         const after = rest[start + 2 ..];
-        const end = std.mem.indexOfScalar(u8, after, '}') orelse {
-            log.err("config: unterminated environment reference in '{s}'", .{text});
+        const end = std.mem.findScalar(u8, after, '}') orelse {
+            // warn, not err: the caller gets the error; an err log would fail the
+            // 0.17 test runner for the tests that exercise these paths.
+            log.warn("config: unterminated environment reference in '{s}'", .{text});
             return error.UnterminatedEnvRef;
         };
         const name = after[0..end];
-        const val = try lookup(allocator, name) orelse {
-            log.err("config: environment variable '{s}' referenced in '{s}' is not set", .{ name, text });
+        const val = try callLookup(lookup, allocator, name) orelse {
+            log.warn("config: environment variable '{s}' referenced in '{s}' is not set", .{ name, text });
             return error.MissingEnvVar;
         };
         defer allocator.free(val);
