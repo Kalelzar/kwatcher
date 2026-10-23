@@ -57,7 +57,7 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
             const drk: drv.DriverKeys() = category;
             const Shim = amqp.BridgeShimCtx(
                 Scheduler,
-                drv.Schedulers()[@intFromEnum(drk)],
+                drv.Schedulers()[@backingInt(drk)],
             );
             const H = struct {
                 var fixme_move_elsewhere_cache = Static(Context, Config){};
@@ -80,7 +80,7 @@ pub fn default(comptime drv: Drivers, comptime Context: type) type {
             const drk: drv.DriverKeys() = category;
             const Shim = amqp.BridgeShimCtx(
                 Scheduler,
-                drv.Schedulers()[@intFromEnum(drk)],
+                drv.Schedulers()[@backingInt(drk)],
             );
             return DH.Static(.all, *Static(Context, Config))
                 .Static(.all, *Shim);

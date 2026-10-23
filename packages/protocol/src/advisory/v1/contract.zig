@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const schema = @import("kw-advisory-schema").kwatcher.protocol.advisory;
 
 /// Assert at comptime that MODULE's DECL_NAME is a valid advisory render
@@ -44,7 +45,7 @@ pub fn assertRenderRoute(comptime Module: type, comptime decl_name: []const u8) 
             @compileError("advisory: render route '" ++ decl_name ++
                 "' must be a POST — the hub delivers the advisory.data body as a POST.");
 
-        const params = info.@"fn".params;
+        const params = metac.paramsOf(info.@"fn");
         if (params.len == 0 or params[0].type == null)
             @compileError("advisory: render route '" ++ decl_name ++
                 "' has no call context parameter.");

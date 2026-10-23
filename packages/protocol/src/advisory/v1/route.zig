@@ -55,6 +55,7 @@ pub fn @"publish:advisory-create amq.topic/advisory.create"(
     request: struct { CreateRequest },
     client_info: base_schema.ClientInfo,
     config: *Config,
+    io: std.Io,
 ) !base_schema.Message(schema.Advisory.Create.V1) {
     const req = request[0];
 
@@ -77,7 +78,7 @@ pub fn @"publish:advisory-create amq.topic/advisory.create"(
                 .version = client_info.version,
             },
             .content = req.content,
-            .timestamp_ms = @intCast(std.time.milliTimestamp()),
+            .timestamp_ms = @intCast(std.Io.Clock.real.now(io).toMilliseconds()),
             .expiration = req.expiration,
         },
         .options = .{
@@ -96,6 +97,7 @@ pub fn @"publish:advisory-revoke amq.topic/advisory.revoke"(
     request: struct { RevokeRequest },
     client_info: base_schema.ClientInfo,
     config: *Config,
+    io: std.Io,
 ) !base_schema.Message(schema.Advisory.Revoke.V1) {
     const req = request[0];
 
@@ -109,7 +111,7 @@ pub fn @"publish:advisory-revoke amq.topic/advisory.revoke"(
                 .name = client_info.name,
                 .version = client_info.version,
             },
-            .timestamp_ms = @intCast(std.time.milliTimestamp()),
+            .timestamp_ms = @intCast(std.Io.Clock.real.now(io).toMilliseconds()),
         },
         .options = .{
             .expiration = config.revoke_message_expiration,

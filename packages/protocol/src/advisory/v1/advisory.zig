@@ -68,10 +68,10 @@ test "advisory.revoke v1 wire shape" {
     try json.format(&allocating.writer);
     const body = allocating.written();
 
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_name\":\"advisory.revoke\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_version\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"advisory_key\":\"secret:wanted:koreader.api_key\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_name\":\"client\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_name\":\"advisory.revoke\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_version\":1") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"advisory_key\":\"secret:wanted:koreader.api_key\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_name\":\"client\"") != null);
 }
 
 test "advisory.create v1 wire shape" {
@@ -104,12 +104,12 @@ test "advisory.create v1 wire shape" {
     try json.format(&allocating.writer);
     const body = allocating.written();
 
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_name\":\"advisory.create\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_version\":1") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_name\":\"advisory.create\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_version\":1") != null);
     // The keyword-escaped Zig member (`error_`) must not leak to the wire.
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"severity\":\"error\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"tags\":{\"env\":\"prod\"}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"target\":{\"html\":") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"auth_scheme\":{\"none\":{}}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"schema_name\":\"client\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"severity\":\"error\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tags\":{\"env\":\"prod\"}") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"target\":{\"html\":") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"auth_scheme\":{\"none\":{}}") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"schema_name\":\"client\"") != null);
 }

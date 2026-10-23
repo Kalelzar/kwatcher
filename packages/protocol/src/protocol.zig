@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const Drivers = @import("kw-core").driver.Drivers;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 
@@ -100,7 +101,7 @@ pub fn deps(
 // `use` is the generic entry point; exercise it for both supported driver kinds.
 // (`deps` is the deep DI entry point, exercised by the runtime/example build.)
 comptime {
-    std.testing.refAllDeclsRecursive(@This());
+    metac.refAllDeclsRecursive(@This());
 
     const Ctx = client_registration.ProtocolContext;
     _ = use(struct {

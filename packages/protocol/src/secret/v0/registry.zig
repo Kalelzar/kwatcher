@@ -28,7 +28,7 @@
 //! ```zig
 //! const ev = try allocator.create(App.E);
 //! ev.* = try action_sched.callLater(.{ ... }, .{ .inj = inj });
-//! if (try reg.getOrRequest(allocator, "api/token", ev, secret_sched, .{ .inj = inj })) |secret| {
+//! if (try reg.getOrRequest(std.testing.io, allocator, "api/token", ev, secret_sched, .{ .inj = inj })) |secret| {
 //!     allocator.destroy(ev); // cache hit: we still own the event
 //!     // ... use secret now
 //! }
@@ -63,7 +63,7 @@ state: AnnounceState = .unannounced,
 /// returned by `get`/`getOrRequest` is still registry-owned — a concurrent
 /// re-delivery for the same identifier frees and zeroizes it. Consumers
 /// that hold a secret across scheduling boundaries must copy it.
-mutex: std.Thread.Mutex = .{},
+mutex: std.Io.Mutex = .init,
 /// Lazily loaded so a plain `.{}` default works in ProtocolContext.
 keypair: ?Ed25519.KeyPair = null,
 /// Wire forms cached alongside the keypair; valid once keypair != null.
@@ -82,20 +82,22 @@ pending: std.StringHashMapUnmanaged(std.ArrayList(*anyopaque)) = .empty,
 /// is an error rather than a silently minted new identity.
 pub fn ensureKeys(
     self: *SecretRegistry,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
     allocator: std.mem.Allocator,
     key_path: ?[]const u8,
 ) !*const Ed25519.KeyPair {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    try self.mutex.lock(io);
+    defer self.mutex.unlock(io);
     if (self.keypair != null) return &self.keypair.?;
 
     const path = if (key_path) |p|
         try allocator.dupe(u8, p)
     else
-        try defaultKeyPath(allocator);
+        try defaultKeyPath(allocator, environ);
     defer allocator.free(path);
 
-    var seed = try loadOrCreateSeed(path);
+    var seed = try loadOrCreateSeed(io, path);
     defer std.crypto.secureZero(u8, &seed);
 
     const kp = Ed25519.KeyPair.generateDeterministic(seed) catch
@@ -112,12 +114,13 @@ pub fn ensureKeys(
 /// A previous value for the same identifier is zeroized and replaced.
 pub fn put(
     self: *SecretRegistry,
+    io: std.Io,
     allocator: std.mem.Allocator,
     identifier: []const u8,
     plaintext: []u8,
 ) !void {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
     if (self.secrets.getEntry(identifier)) |entry| {
         std.crypto.secureZero(u8, entry.value_ptr.*);
         allocator.free(entry.value_ptr.*);
@@ -130,9 +133,9 @@ pub fn put(
 }
 
 /// The app-facing read API. Null until a store has answered.
-pub fn get(self: *SecretRegistry, identifier: []const u8) ?[]const u8 {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+pub fn get(self: *SecretRegistry, io: std.Io, identifier: []const u8) ?[]const u8 {
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
     return self.secrets.get(identifier);
 }
 
@@ -150,6 +153,7 @@ pub const RequestExtra = struct { inj: ?*dep.DepCtx = null };
 /// shim where only DI is available (protocol-internal routes).
 pub fn getOrRequest(
     self: *SecretRegistry,
+    io: std.Io,
     allocator: std.mem.Allocator,
     identifier: []const u8,
     ev: *anyopaque,
@@ -157,11 +161,11 @@ pub fn getOrRequest(
     extra: RequestExtra,
 ) !?[]const u8 {
     {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.secrets.get(identifier)) |secret| return secret;
     }
-    try self.request(allocator, identifier, ev, scheduler, extra);
+    try self.request(io, allocator, identifier, ev, scheduler, extra);
     return null;
 }
 
@@ -171,6 +175,7 @@ pub fn getOrRequest(
 /// already covered by scheduling `secret-get` directly.
 pub fn request(
     self: *SecretRegistry,
+    io: std.Io,
     allocator: std.mem.Allocator,
     identifier: []const u8,
     ev: *anyopaque,
@@ -182,13 +187,13 @@ pub fn request(
     // a response sneaking in between the two only fires the callback early
     // and turns the publish into a redundant re-request.
     {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         try self.addPending(allocator, identifier, ev);
     }
     errdefer {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         self.rollbackPending(allocator, identifier);
     }
     try scheduler.publish(.{ .@"secret-get" = .{identifier} }, .{ .inj = extra.inj });
@@ -201,6 +206,7 @@ pub fn request(
 /// route calls this after a successful put.
 pub fn dispatchPending(
     self: *SecretRegistry,
+    io: std.Io,
     allocator: std.mem.Allocator,
     identifier: []const u8,
     scheduler: InternalSchedulerShim,
@@ -209,8 +215,8 @@ pub fn dispatchPending(
     // enqueueing (which can briefly block on a full queue) happens outside
     // it so other registry users are not stalled behind the event queue.
     var kv = blk: {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         break :blk self.pending.fetchRemove(identifier) orelse return;
     };
     for (kv.value.items) |ptr| {
@@ -277,33 +283,27 @@ pub fn deinit(self: *SecretRegistry, allocator: std.mem.Allocator) void {
     self.keypair = null;
 }
 
-fn defaultKeyPath(allocator: std.mem.Allocator) ![]u8 {
+fn defaultKeyPath(allocator: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]u8 {
     const basename = "secret.ed25519";
-    if (std.process.getEnvVarOwned(allocator, "XDG_CONFIG_HOME")) |xdg| {
-        defer allocator.free(xdg);
+    if (environ.get("XDG_CONFIG_HOME")) |xdg| {
         return std.fs.path.join(allocator, &.{ xdg, "kwatcher", basename });
-    } else |err| switch (err) {
-        error.EnvironmentVariableNotFound => {},
-        else => return err,
     }
-    const home = std.process.getEnvVarOwned(allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return error.NoKeyLocation,
-        else => return err,
-    };
-    defer allocator.free(home);
+    const home = environ.get("HOME") orelse return error.NoKeyLocation;
     return std.fs.path.join(allocator, &.{ home, ".config", "kwatcher", basename });
 }
 
-fn loadOrCreateSeed(path: []const u8) ![Ed25519.KeyPair.seed_length]u8 {
+fn loadOrCreateSeed(io: std.Io, path: []const u8) ![Ed25519.KeyPair.seed_length]u8 {
     var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
     // Two attempts so losing a create race falls back to reading the
     // winner's seed.
     for (0..2) |_| {
-        if (std.fs.cwd().openFile(path, .{})) |file| {
-            defer file.close();
-            const len = try file.readAll(&seed);
+        if (std.Io.Dir.cwd().openFile(io, path, .{})) |file| {
+            defer file.close(io);
+            var reader = file.reader(io, &.{});
+            const len = reader.interface.readSliceShort(&seed) catch return error.InvalidKeyFile;
             var overflow: [1]u8 = undefined;
-            if (len != seed.len or try file.readAll(&overflow) != 0)
+            const extra = reader.interface.readSliceShort(&overflow) catch return error.InvalidKeyFile;
+            if (len != seed.len or extra != 0)
                 return error.InvalidKeyFile;
             return seed;
         } else |err| switch (err) {
@@ -311,17 +311,19 @@ fn loadOrCreateSeed(path: []const u8) ![Ed25519.KeyPair.seed_length]u8 {
             else => return err,
         }
 
-        if (std.fs.path.dirname(path)) |dir| try std.fs.cwd().makePath(dir);
-        std.crypto.random.bytes(&seed);
-        const file = std.fs.cwd().createFile(path, .{
-            .mode = 0o600,
+        if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+        // Key material: always fresh entropy from outside the process.
+        try io.randomSecure(&seed);
+        const file = std.Io.Dir.cwd().createFile(io, path, .{
+            // Owner-only on POSIX; Windows permissions are attributes with no mode.
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
             .exclusive = true,
         }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,
         };
-        defer file.close();
-        try file.writeAll(&seed);
+        defer file.close(io);
+        try file.writeStreamingAll(io, &seed);
         return seed;
     }
     return error.InvalidKeyFile;
@@ -332,39 +334,42 @@ test "put/get replaces and owns values" {
     var reg = SecretRegistry{};
     defer reg.deinit(allocator);
 
-    try std.testing.expect(reg.get("api/example") == null);
+    try std.testing.expect(reg.get(std.testing.io, "api/example") == null);
 
-    try reg.put(allocator, "api/example", try allocator.dupe(u8, "first"));
-    try std.testing.expectEqualStrings("first", reg.get("api/example").?);
+    try reg.put(std.testing.io, allocator, "api/example", try allocator.dupe(u8, "first"));
+    try std.testing.expectEqualStrings("first", reg.get(std.testing.io, "api/example").?);
 
-    try reg.put(allocator, "api/example", try allocator.dupe(u8, "second"));
-    try std.testing.expectEqualStrings("second", reg.get("api/example").?);
+    try reg.put(std.testing.io, allocator, "api/example", try allocator.dupe(u8, "second"));
+    try std.testing.expectEqualStrings("second", reg.get(std.testing.io, "api/example").?);
 
-    try reg.put(allocator, "api/other", try allocator.dupe(u8, "third"));
-    try std.testing.expectEqualStrings("second", reg.get("api/example").?);
-    try std.testing.expectEqualStrings("third", reg.get("api/other").?);
+    try reg.put(std.testing.io, allocator, "api/other", try allocator.dupe(u8, "third"));
+    try std.testing.expectEqualStrings("second", reg.get(std.testing.io, "api/example").?);
+    try std.testing.expectEqualStrings("third", reg.get(std.testing.io, "api/other").?);
 }
+
+/// Empty process environment for the key-path tests (they always pass an explicit path).
+var test_environ: std.process.Environ.Map = .init(std.heap.page_allocator);
 
 test "ensureKeys creates and reloads a persisted seed" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const key_path = try std.fs.path.join(allocator, &.{ dir_path, "keys", "secret.ed25519" });
     defer allocator.free(key_path);
 
     var first = SecretRegistry{};
     defer first.deinit(allocator);
-    const kp = try first.ensureKeys(allocator, key_path);
+    const kp = try first.ensureKeys(std.testing.io, &test_environ, allocator, key_path);
     // Cached: same pointer on the second call.
-    try std.testing.expectEqual(kp, try first.ensureKeys(allocator, key_path));
+    try std.testing.expectEqual(kp, try first.ensureKeys(std.testing.io, &test_environ, allocator, key_path));
 
     // A second registry reloads the same identity from disk.
     var second = SecretRegistry{};
     defer second.deinit(allocator);
-    _ = try second.ensureKeys(allocator, key_path);
+    _ = try second.ensureKeys(std.testing.io, &test_environ, allocator, key_path);
     try std.testing.expectEqualStrings(&first.kid_hex, &second.kid_hex);
     try std.testing.expectEqualStrings(&first.public_key_b64, &second.public_key_b64);
 }
@@ -439,13 +444,13 @@ test "getOrRequest returns a cached secret without consuming the event" {
     defer reg.deinit(allocator);
     var sched = FakeSecretSched{};
 
-    try reg.put(allocator, "api/example", try allocator.dupe(u8, "hunter2"));
+    try reg.put(std.testing.io, allocator, "api/example", try allocator.dupe(u8, "hunter2"));
 
     const ev = try allocator.create(TestEvent);
     defer allocator.destroy(ev); // non-null return: we still own it
     ev.* = .{ .tag = 1 };
 
-    const secret = try reg.getOrRequest(allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
+    const secret = try reg.getOrRequest(std.testing.io, allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
     try std.testing.expectEqualStrings("hunter2", secret.?);
     try std.testing.expectEqual(@as(usize, 0), sched.published);
     try std.testing.expectEqual(@as(usize, 0), reg.pending.count());
@@ -462,14 +467,14 @@ test "getOrRequest miss stores the event, schedules secret-get, and drains on de
     const ev = try allocator.create(TestEvent);
     ev.* = .{ .tag = 7 };
 
-    const miss = try reg.getOrRequest(allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
+    const miss = try reg.getOrRequest(std.testing.io, allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
     try std.testing.expectEqual(@as(?[]const u8, null), miss);
     try std.testing.expectEqual(@as(usize, 1), sched.published);
     try std.testing.expectEqualStrings("api/example", sched.last_identifier.?);
     try std.testing.expectEqual(@as(usize, 1), reg.pending.count());
 
-    try reg.put(allocator, "api/example", try allocator.dupe(u8, "hunter2"));
-    reg.dispatchPending(allocator, "api/example", internal.shim());
+    try reg.put(std.testing.io, allocator, "api/example", try allocator.dupe(u8, "hunter2"));
+    reg.dispatchPending(std.testing.io, allocator, "api/example", internal.shim());
 
     try std.testing.expectEqual(@as(usize, 1), internal.received.items.len);
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(ev)), internal.received.items[0]);
@@ -484,14 +489,14 @@ test "request always schedules even when cached" {
     var internal = FakeInternal{};
     defer internal.deinit();
 
-    try reg.put(allocator, "api/example", try allocator.dupe(u8, "stale"));
+    try reg.put(std.testing.io, allocator, "api/example", try allocator.dupe(u8, "stale"));
 
     const ev = try allocator.create(TestEvent);
     ev.* = .{ .tag = 9 };
-    try reg.request(allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
+    try reg.request(std.testing.io, allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
     try std.testing.expectEqual(@as(usize, 1), sched.published);
 
-    reg.dispatchPending(allocator, "api/example", internal.shim());
+    reg.dispatchPending(std.testing.io, allocator, "api/example", internal.shim());
     try std.testing.expectEqual(@as(usize, 1), internal.received.items.len);
 }
 
@@ -508,15 +513,15 @@ test "multiple pending events for one identifier drain together in order" {
     const b = try allocator.create(TestEvent);
     b.* = .{ .tag = 2 };
 
-    _ = try reg.getOrRequest(allocator, "api/example", @ptrCast(a), sched.shim(), .{});
-    _ = try reg.getOrRequest(allocator, "api/example", @ptrCast(b), sched.shim(), .{});
+    _ = try reg.getOrRequest(std.testing.io, allocator, "api/example", @ptrCast(a), sched.shim(), .{});
+    _ = try reg.getOrRequest(std.testing.io, allocator, "api/example", @ptrCast(b), sched.shim(), .{});
     try std.testing.expectEqual(@as(usize, 2), sched.published);
 
     // Unknown identifier: no-op.
-    reg.dispatchPending(allocator, "api/other", internal.shim());
+    reg.dispatchPending(std.testing.io, allocator, "api/other", internal.shim());
     try std.testing.expectEqual(@as(usize, 0), internal.received.items.len);
 
-    reg.dispatchPending(allocator, "api/example", internal.shim());
+    reg.dispatchPending(std.testing.io, allocator, "api/example", internal.shim());
     try std.testing.expectEqual(@as(usize, 2), internal.received.items.len);
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(a)), internal.received.items[0]);
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(b)), internal.received.items[1]);
@@ -529,7 +534,7 @@ test "deinit releases pending bookkeeping; events intentionally leak" {
 
     const ev = try allocator.create(TestEvent);
     ev.* = .{ .tag = 3 };
-    _ = try reg.getOrRequest(allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
+    _ = try reg.getOrRequest(std.testing.io, allocator, "api/example", @ptrCast(ev), sched.shim(), .{});
 
     reg.deinit(allocator);
     // deinit freed only its keys/lists; the event is ours to free — do so
@@ -542,13 +547,13 @@ test "ensureKeys rejects a malformed seed file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(.{ .sub_path = "secret.ed25519", .data = "too short" });
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secret.ed25519", .data = "too short" });
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const key_path = try std.fs.path.join(allocator, &.{ dir_path, "secret.ed25519" });
     defer allocator.free(key_path);
 
     var reg = SecretRegistry{};
     defer reg.deinit(allocator);
-    try std.testing.expectError(error.InvalidKeyFile, reg.ensureKeys(allocator, key_path));
+    try std.testing.expectError(error.InvalidKeyFile, reg.ensureKeys(std.testing.io, &test_environ, allocator, key_path));
 }
