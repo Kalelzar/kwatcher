@@ -76,7 +76,7 @@ pub fn encodePayload(
 
 fn encodeJson(value: anytype, alloc: std.mem.Allocator) !EncodedPayload {
     const fmt = std.json.fmt(value, .{});
-    var writer = std.io.Writer.Allocating.init(alloc);
+    var writer = std.Io.Writer.Allocating.init(alloc);
     defer writer.deinit();
     try fmt.format(&writer.writer);
     return .{
@@ -112,7 +112,7 @@ fn wireFormat(content_type: ?[]const u8) WireFormat {
 /// The media type without parameters: "application/json;charset=utf-8"
 /// negotiates the same as "application/json".
 fn baseContentType(content_type: []const u8) []const u8 {
-    const end = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
+    const end = std.mem.findScalar(u8, content_type, ';') orelse content_type.len;
     return std.mem.trim(u8, content_type[0..end], " \t");
 }
 
@@ -187,7 +187,7 @@ test "encode falls back to JSON for types without zpack support" {
 
     const encoded = try encodePayload(PlainV1{ .count = 3 }, arena.allocator(), null);
     try std.testing.expectEqualStrings(schema.content_type_json, encoded.content_type);
-    try std.testing.expect(std.mem.indexOf(u8, encoded.body, "\"count\":3") != null);
+    try std.testing.expect(std.mem.find(u8, encoded.body, "\"count\":3") != null);
 
     // Requesting zpack on such a type degrades to JSON instead of failing.
     const forced = try encodePayload(PlainV1{}, arena.allocator(), .zpack);
@@ -200,7 +200,7 @@ test "encode honors a JSON override on a zpack-capable type" {
 
     const encoded = try encodePayload(sampleUser(), arena.allocator(), .json);
     try std.testing.expectEqualStrings(schema.content_type_json, encoded.content_type);
-    try std.testing.expect(std.mem.indexOf(u8, encoded.body, "\"schema_name\":\"user\"") != null);
+    try std.testing.expect(std.mem.find(u8, encoded.body, "\"schema_name\":\"user\"") != null);
 }
 
 test "decode round-trips zpack under its content type, parameters stripped" {

@@ -23,12 +23,13 @@ const CircuitBreakingClient = @import("circuit_breaker_client.zig");
 /// CircuitBreakingClient, tracked by the primary's id.
 const BreakerRegistry = @This();
 
+io: std.Io,
 allocator: std.mem.Allocator,
-mutex: std.Thread.Mutex = .{},
+mutex: std.Io.Mutex = .init,
 breakers: std.StringHashMapUnmanaged(*CircuitBreakingClient) = .{},
 
-pub fn init(allocator: std.mem.Allocator) BreakerRegistry {
-    return .{ .allocator = allocator };
+pub fn init(io: std.Io, allocator: std.mem.Allocator) BreakerRegistry {
+    return .{ .io = io, .allocator = allocator };
 }
 
 pub fn deinit(self: *BreakerRegistry) void {
@@ -43,20 +44,20 @@ pub fn deinit(self: *BreakerRegistry) void {
 /// Returns a Client routing through the persistent breaker for `primary`,
 /// keyed by `primary.id()`.
 pub fn wrap(self: *BreakerRegistry, primary: Client, fallback: Client) !Client {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
 
     const gop = try self.breakers.getOrPut(self.allocator, primary.id());
     if (!gop.found_existing) {
         errdefer _ = self.breakers.remove(primary.id());
         const breaker = try self.allocator.create(CircuitBreakingClient);
         errdefer self.allocator.destroy(breaker);
-        breaker.* = try CircuitBreakingClient.init(self.allocator, primary, fallback, .{});
+        breaker.* = try CircuitBreakingClient.init(self.io, self.allocator, primary, fallback, .{});
         gop.value_ptr.* = breaker;
     } else {
         const breaker = gop.value_ptr.*;
-        breaker.mutex.lock();
-        defer breaker.mutex.unlock();
+        breaker.mutex.lockUncancelable(breaker.io);
+        defer breaker.mutex.unlock(breaker.io);
         breaker.main_client = primary;
         breaker.fallback_client = fallback;
     }
@@ -67,8 +68,8 @@ pub fn wrap(self: *BreakerRegistry, primary: Client, fallback: Client) !Client {
 /// Resolves a Client previously returned by `wrap` back to its breaker.
 /// Returns null when `wrapped` is not a breaker-wrapped client.
 pub fn breakerOf(self: *BreakerRegistry, wrapped: Client) ?*CircuitBreakingClient {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
 
     var it = self.breakers.valueIterator();
     while (it.next()) |breaker| {

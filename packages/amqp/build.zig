@@ -65,11 +65,11 @@ pub fn build(b: *std.Build) !void {
     );
 
     const fmt = b.addFmt(.{
-        .paths = &.{
+        .paths = b.pathList(&.{
             "src/",
             "build.zig",
             "build.zig.zon",
-        },
+        }),
         .check = true,
     });
 
@@ -100,7 +100,6 @@ pub fn build(b: *std.Build) !void {
 
     // 3rd Party:
     const zamqp = b.dependency("zamqp", .{ .target = target, .optimize = optimize }).module("zamqp");
-    const uuid = b.dependency("uuid", .{ .target = target, .optimize = optimize }).module("uuid");
 
     // Imports:
     // 1st Party:
@@ -110,16 +109,15 @@ pub fn build(b: *std.Build) !void {
 
     // 3rd Party:
     kw_amqp.addImport("zamqp", zamqp);
-    kw_amqp.addImport("uuid", uuid);
 }
 
 fn kwWorkspace(b: *std.Build) bool {
-    b.build_root.handle.access("../../.kw-workspace", .{}) catch return false;
+    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
     return true;
 }
 
 fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.build_root.handle.access(path, .{}) catch return false;
+    b.root.access(b.graph.io, path, .{}) catch return false;
     return true;
 }
 

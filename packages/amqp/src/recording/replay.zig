@@ -43,15 +43,17 @@ const replay_errors = error{
 /// wedge the queue. Successfully replayed recordings are deleted.
 pub const ReplayManager = struct {
     replay_dir_path: []const u8,
-    replay_dir: std.fs.Dir,
+    io: std.Io,
+    replay_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     client: Client,
 
-    pub fn init(allocator: std.mem.Allocator, replay_dir_path: []const u8, client: Client) !ReplayManager {
-        try std.fs.cwd().makePath(replay_dir_path);
-        var dir = try std.fs.cwd().openDir(replay_dir_path, .{ .iterate = true });
-        errdefer dir.close();
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, replay_dir_path: []const u8, client: Client) !ReplayManager {
+        try std.Io.Dir.cwd().createDirPath(io, replay_dir_path);
+        var dir = try std.Io.Dir.cwd().openDir(io, replay_dir_path, .{ .iterate = true });
+        errdefer dir.close(io);
         return .{
+            .io = io,
             .replay_dir = dir,
             .client = client,
             .replay_dir_path = try allocator.dupe(u8, replay_dir_path),
@@ -60,7 +62,7 @@ pub const ReplayManager = struct {
     }
 
     pub fn deinit(self: *ReplayManager) void {
-        self.replay_dir.close();
+        self.replay_dir.close(self.io);
         self.allocator.free(self.replay_dir_path);
     }
 
@@ -69,14 +71,14 @@ pub const ReplayManager = struct {
         var oldest: ?[]const u8 = null;
         errdefer if (oldest) |o| self.allocator.free(o);
         var oldest_timestamp: ?i64 = null;
-        while (try it.next()) |entry| {
+        while (try it.next(self.io)) |entry| {
             if (entry.kind != .file) continue;
             if (!std.mem.endsWith(u8, entry.name, ".rcd")) continue;
             if (skip.contains(entry.name)) continue;
 
             // Names are `<unix_ts>_dcc_<hex>.rcd`; order by the timestamp.
             const stem = entry.name[0..(entry.name.len - 4)];
-            const ts_end = std.mem.indexOfScalar(u8, stem, '_') orelse stem.len;
+            const ts_end = std.mem.findScalar(u8, stem, '_') orelse stem.len;
             const timestamp = std.fmt.parseInt(i64, stem[0..ts_end], 10) catch continue;
 
             const isOlder = if (oldest_timestamp) |ot| ot > timestamp else true;
@@ -91,14 +93,15 @@ pub const ReplayManager = struct {
     }
 
     fn getResumePoint(self: *ReplayManager, path: []const u8) !u64 {
-        const file = self.replay_dir.openFile(path, .{}) catch |e| switch (e) {
-            std.fs.File.OpenError.FileNotFound => return 0,
+        const file = self.replay_dir.openFile(self.io, path, .{}) catch |e| switch (e) {
+            error.FileNotFound => return 0,
             else => return e,
         };
-        defer file.close();
+        defer file.close(self.io);
 
         var buf: [8]u8 = undefined;
-        const bytes = try file.read(&buf);
+        var reader = file.reader(self.io, &.{});
+        const bytes = try reader.interface.readSliceShort(&buf);
         if (bytes != 8) return error.InvalidCheckpoint;
         return std.mem.bytesToValue(u64, buf[0..]);
     }
@@ -106,20 +109,20 @@ pub const ReplayManager = struct {
     const lock_stale_ns: i128 = 5 * std.time.ns_per_min;
 
     /// Try to claim one recording via an atomically-created `<name>.lock`.
-    fn claimRecording(self: *ReplayManager, lock_path: []const u8) !?std.fs.File {
+    fn claimRecording(self: *ReplayManager, lock_path: []const u8) !?std.Io.File {
         var attempt: u2 = 0;
         while (attempt < 2) : (attempt += 1) {
-            const file = self.replay_dir.createFile(lock_path, .{ .exclusive = true }) catch |e| switch (e) {
+            const file = self.replay_dir.createFile(self.io, lock_path, .{ .exclusive = true }) catch |e| switch (e) {
                 error.PathAlreadyExists => {
-                    const stat = self.replay_dir.statFile(lock_path) catch |se| switch (se) {
+                    const stat = self.replay_dir.statFile(self.io, lock_path, .{}) catch |se| switch (se) {
                         // The holder released it between our create and stat.
                         error.FileNotFound => continue,
                         else => return se,
                     };
-                    const age = std.time.nanoTimestamp() - stat.mtime;
+                    const age: i128 = @intCast(stat.mtime.durationTo(std.Io.Clock.real.now(self.io)).toNanoseconds());
                     if (age < lock_stale_ns) return null;
                     log.warn("Breaking stale claim '{s}' (age {d}s).", .{ lock_path, @divTrunc(age, std.time.ns_per_s) });
-                    self.replay_dir.deleteFile(lock_path) catch |de| switch (de) {
+                    self.replay_dir.deleteFile(self.io, lock_path) catch |de| switch (de) {
                         error.FileNotFound => {},
                         else => return de,
                     };
@@ -137,8 +140,8 @@ pub const ReplayManager = struct {
         const bad = try std.mem.concat(self.allocator, u8, &.{ recording, ".bad" });
         defer self.allocator.free(bad);
         log.warn("Quarantining corrupt recording '{s}' as '{s}'.", .{ recording, bad });
-        try self.replay_dir.rename(recording, bad);
-        self.replay_dir.deleteFile(prog) catch |err| switch (err) {
+        try self.replay_dir.rename(recording, self.replay_dir, bad, self.io);
+        self.replay_dir.deleteFile(self.io, prog) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
@@ -166,15 +169,15 @@ pub const ReplayManager = struct {
                 continue;
             };
             defer {
-                lock.close();
-                self.replay_dir.deleteFile(lock_path) catch {};
+                lock.close(self.io);
+                self.replay_dir.deleteFile(self.io, lock_path) catch {};
             }
 
             log.info("Replaying {s} from '{s}'", .{ recording, path });
 
-            const start_time = std.time.microTimestamp();
+            const start_time = std.Io.Clock.boot.now(self.io);
 
-            var player = try Player.init(self.allocator, self.client, path);
+            var player = try Player.init(self.io, self.allocator, self.client, path);
 
             var player_open = true;
             defer if (player_open) player.deinit();
@@ -186,7 +189,7 @@ pub const ReplayManager = struct {
                 // We are promising "at least once" delivery.
                 error.InvalidCheckpoint => blk: {
                     log.warn("Corrupt checkpoint for '{s}'; replaying from the start.", .{recording});
-                    self.replay_dir.deleteFile(prog) catch {};
+                    self.replay_dir.deleteFile(self.io, prog) catch {};
                     break :blk 0;
                 },
                 else => return e,
@@ -200,9 +203,9 @@ pub const ReplayManager = struct {
             player.resumeFromCheckpoint(resumepoint) catch |e| switch (e) {
                 error.Disconnected => {
                     const checkpoint = player.reader.checkpoint();
-                    var file = try self.replay_dir.createFile(prog, .{});
-                    defer file.close();
-                    _ = try file.write(std.mem.toBytes(checkpoint)[0..]);
+                    var file = try self.replay_dir.createFile(self.io, prog, .{});
+                    defer file.close(self.io);
+                    try file.writeStreamingAll(self.io, std.mem.toBytes(checkpoint)[0..]);
                     metrics.replayFailure() catch {};
                     return e;
                 },
@@ -225,16 +228,16 @@ pub const ReplayManager = struct {
                 },
             };
 
-            const end_time = std.time.microTimestamp();
-            const duration = @as(u64, @intCast(end_time - start_time));
+            const end_time = std.Io.Clock.boot.now(self.io);
+            const duration: u64 = @intCast(@divTrunc(start_time.durationTo(end_time).toNanoseconds(), std.time.ns_per_us));
             metrics.replayDuration(duration) catch {};
             metrics.recordingReplayed() catch {};
 
             log.info("Replay successful. Deleting file...", .{});
             player.deinit();
             player_open = false;
-            try self.replay_dir.deleteFile(recording);
-            self.replay_dir.deleteFile(prog) catch |err| switch (err) {
+            try self.replay_dir.deleteFile(self.io, recording);
+            self.replay_dir.deleteFile(self.io, prog) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
             };
@@ -251,14 +254,14 @@ pub const Player = struct {
     /// Version 3 is the only format that is produced.
     version: u8 = 0,
 
-    string_cache: std.StringArrayHashMapUnmanaged([]const u8),
+    string_cache: std.array_hash_map.String([]const u8),
 
-    pub fn init(allocator: std.mem.Allocator, client: Client, path: []const u8) !Player {
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, client: Client, path: []const u8) !Player {
         const reader_ptr = try allocator.create(OpsReader);
         errdefer allocator.destroy(reader_ptr);
         const client_ptr = try allocator.create(Client);
         errdefer allocator.destroy(client_ptr);
-        reader_ptr.* = try OpsReader.init(allocator, path);
+        reader_ptr.* = try OpsReader.init(io, allocator, path);
         client_ptr.* = client;
 
         return .{
@@ -400,10 +403,10 @@ pub const Player = struct {
 const LoggingClient = @import("../client/logging_client.zig");
 const Recorder = core.recorder.Recorder;
 
-fn writeRecording(dir: std.fs.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize) !void {
+fn writeRecording(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize) !void {
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    var rec = try Recorder(AmqpOps).init(std.testing.allocator, &w);
+    var rec = try Recorder(AmqpOps).init(std.testing.io, std.testing.allocator, &w);
 
     try rec.op(.open_channel);
     try rec.str("__publish");
@@ -435,16 +438,16 @@ fn writeRecording(dir: std.fs.Dir, name: []const u8, patch_version: ?u8, include
 
     if (patch_version) |v| buf[4] = v;
 
-    const file = try dir.createFile(name, .{});
-    defer file.close();
-    try file.writeAll(buf[0 .. w.end - truncate_by]);
+    const file = try dir.createFile(std.testing.io, name, .{});
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, buf[0 .. w.end - truncate_by]);
 }
 
 fn runReplay(dir_path: []const u8, out: []u8) !usize {
     var w = std.Io.Writer.fixed(out);
-    var logging = LoggingClient.init(&w);
+    var logging = LoggingClient.init(std.testing.io, &w);
 
-    var manager = try ReplayManager.init(std.testing.allocator, dir_path, logging.client());
+    var manager = try ReplayManager.init(std.testing.io, std.testing.allocator, dir_path, logging.client());
     defer manager.deinit();
     try manager.replay();
     return w.end;
@@ -453,7 +456,7 @@ fn runReplay(dir_path: []const u8, out: []u8) !usize {
 test "replay round-trips a v3 recording and deletes it" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     try writeRecording(tmp.dir, "1000_dcc_aa.rcd", null, true, true, 0);
@@ -463,35 +466,35 @@ test "replay round-trips a v3 recording and deletes it" {
     const logged = out[0..n];
 
     // Publish went through with its recorded fields.
-    try std.testing.expect(std.mem.indexOf(u8, logged, "publish(test.route)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logged, "cafebabe") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "publish(test.route)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "cafebabe") != null);
     // Anchor #0 resolved to the logging client's ephemeral queue name.
-    try std.testing.expect(std.mem.indexOf(u8, logged, "queue(ephemeral)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "queue(ephemeral)") != null);
     // Anchor #1 resolved to the logging client's consumer tag on unbind.
-    try std.testing.expect(std.mem.indexOf(u8, logged, "unbind(consumer_tag)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "unbind(consumer_tag)") != null);
 
     // Consumed recordings are deleted.
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_aa.rcd"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_aa.rcd", .{}));
 }
 
 test "replay accepts v1 recordings without a publisher key" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     try writeRecording(tmp.dir, "1000_dcc_v1.rcd", 1, false, false, 0);
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
-    try std.testing.expect(std.mem.indexOf(u8, out[0..n], "publish(test.route)") != null);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_v1.rcd"));
+    try std.testing.expect(std.mem.find(u8, out[0..n], "publish(test.route)") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_v1.rcd", .{}));
 }
 
 test "replay accepts v2 recordings without a content type" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     try writeRecording(tmp.dir, "1000_dcc_v2.rcd", 2, true, false, 0);
@@ -499,14 +502,14 @@ test "replay accepts v2 recordings without a content type" {
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
     // The missing field defaults to JSON, matching what a v2 build published.
-    try std.testing.expect(std.mem.indexOf(u8, out[0..n], "content_type(application/json)") != null);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_v2.rcd"));
+    try std.testing.expect(std.mem.find(u8, out[0..n], "content_type(application/json)") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_v2.rcd", .{}));
 }
 
 test "corrupt recordings are quarantined and later files still replay" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     // Oldest file is truncated mid-record; the newer one is fine.
@@ -516,71 +519,71 @@ test "corrupt recordings are quarantined and later files still replay" {
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
 
-    _ = try tmp.dir.statFile("1000_dcc_bad.rcd.bad");
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_bad.rcd"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("2000_dcc_ok.rcd"));
-    try std.testing.expect(std.mem.indexOf(u8, out[0..n], "publish(test.route)") != null);
+    _ = try tmp.dir.statFile(std.testing.io, "1000_dcc_bad.rcd.bad", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_bad.rcd", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "2000_dcc_ok.rcd", .{}));
+    try std.testing.expect(std.mem.find(u8, out[0..n], "publish(test.route)") != null);
 }
 
 test "a live claim skips the file; other files still replay" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     try writeRecording(tmp.dir, "1000_dcc_claimed.rcd", null, true, true, 0);
     try writeRecording(tmp.dir, "2000_dcc_free.rcd", null, true, true, 0);
     // Another replayer holds a fresh claim on the oldest file.
-    try tmp.dir.writeFile(.{ .sub_path = "1000_dcc_claimed.rcd.lock", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "1000_dcc_claimed.rcd.lock", .data = "" });
 
     var out: [4096]u8 = undefined;
     _ = try runReplay(dir_path, &out);
 
     // The claimed file was left alone; the free one was consumed.
-    _ = try tmp.dir.statFile("1000_dcc_claimed.rcd");
-    _ = try tmp.dir.statFile("1000_dcc_claimed.rcd.lock");
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("2000_dcc_free.rcd"));
+    _ = try tmp.dir.statFile(std.testing.io, "1000_dcc_claimed.rcd", .{});
+    _ = try tmp.dir.statFile(std.testing.io, "1000_dcc_claimed.rcd.lock", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "2000_dcc_free.rcd", .{}));
 }
 
 test "a stale claim is broken and the file replays" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     try writeRecording(tmp.dir, "1000_dcc_stale.rcd", null, true, true, 0);
-    const stale_lock = try tmp.dir.createFile("1000_dcc_stale.rcd.lock", .{});
-    const past = std.time.nanoTimestamp() - 10 * std.time.ns_per_min;
-    try stale_lock.updateTimes(@intCast(past), @intCast(past));
-    stale_lock.close();
+    const stale_lock = try tmp.dir.createFile(std.testing.io, "1000_dcc_stale.rcd.lock", .{});
+    const past: std.Io.Timestamp = .fromNanoseconds(std.Io.Clock.real.now(std.testing.io).toNanoseconds() - 10 * std.time.ns_per_min);
+    try stale_lock.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = past }, .modify_timestamp = .{ .new = past } });
+    stale_lock.close(std.testing.io);
 
     var out: [4096]u8 = undefined;
     _ = try runReplay(dir_path, &out);
 
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_stale.rcd"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("1000_dcc_stale.rcd.lock"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_stale.rcd", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_stale.rcd.lock", .{}));
 }
 
 test "replay skips part, checkpoint, and bad files and orders by timestamp" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     try writeRecording(tmp.dir, "50_dcc_b.rcd", null, true, true, 0);
     try writeRecording(tmp.dir, "9_dcc_a.rcd", null, true, true, 0);
     // Distractors that must never be touched.
-    try tmp.dir.writeFile(.{ .sub_path = "77_dcc_c.rcd.part", .data = "garbage" });
-    try tmp.dir.writeFile(.{ .sub_path = "50_dcc_b.rcd.bad", .data = "garbage" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "77_dcc_c.rcd.part", .data = "garbage" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "50_dcc_b.rcd.bad", .data = "garbage" });
 
     var out: [8192]u8 = undefined;
     const n = try runReplay(dir_path, &out);
     _ = n;
 
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("9_dcc_a.rcd"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("50_dcc_b.rcd"));
-    _ = try tmp.dir.statFile("77_dcc_c.rcd.part");
-    _ = try tmp.dir.statFile("50_dcc_b.rcd.bad");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "9_dcc_a.rcd", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "50_dcc_b.rcd", .{}));
+    _ = try tmp.dir.statFile(std.testing.io, "77_dcc_c.rcd.part", .{});
+    _ = try tmp.dir.statFile(std.testing.io, "50_dcc_b.rcd.bad", .{});
 }
 
 comptime {

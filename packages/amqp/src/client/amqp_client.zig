@@ -18,7 +18,6 @@ const std = @import("std");
 const log = std.log.scoped(.amqp_client);
 
 const amqp = @import("zamqp");
-const uuid = @import("uuid");
 
 const schema = @import("kw-core").schema;
 const config = @import("kw-core").config;
@@ -62,7 +61,7 @@ const Channel = struct {
     pub fn init(ch: amqp.Channel) Channel {
         return .{
             .this = ch,
-            .bindings = .{},
+            .bindings = .empty,
         };
     }
 
@@ -86,23 +85,24 @@ const Connection = struct {
     /// While the underlying AMQP library is not thread-safe
     /// this client allows multiple threads to access the same client
     /// by synchronizing their access. Ideally you would just use a new connection per thread.
-    lock: std.Thread.Mutex = .{},
+    lock: std.Io.Mutex = .init,
+    io: std.Io,
 
     /// Initializes a new amqp connection.
     /// @borrow name
     /// @borrow configuration
     /// @borrow allocator
-    pub fn init(allocator: std.mem.Allocator, configuration: config.BaseConfig, name: []const u8) (MemError || AuthError || AmqpError)!Connection {
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, configuration: config.BaseConfig, name: []const u8) (MemError || AuthError || AmqpError)!Connection {
         log.debug("Initializing client .{s}", .{name});
         const channel_map = std.StringHashMapUnmanaged(Channel){};
 
         // Setup
         var timeout = configuration.config.timeout.toTimeval();
-        const host = try allocator.dupeZ(u8, configuration.server.host);
+        const host = try allocator.dupeSentinel(u8, configuration.server.host, 0);
         defer allocator.free(host);
-        const password = try allocator.dupeZ(u8, configuration.credentials.password);
+        const password = try allocator.dupeSentinel(u8, configuration.credentials.password, 0);
         defer allocator.free(password);
-        const username = try allocator.dupeZ(u8, configuration.credentials.username);
+        const username = try allocator.dupeSentinel(u8, configuration.credentials.username, 0);
         defer allocator.free(username);
 
         var buf = try allocator.alloc(amqp.table_entry_t, 1);
@@ -156,6 +156,7 @@ const Connection = struct {
         };
 
         return .{
+            .io = io,
             .channels = channel_map,
             .socket = socket,
             .this = connection,
@@ -182,8 +183,8 @@ const Connection = struct {
     pub fn openChannel(self: *Connection, allocator: std.mem.Allocator, channel_name: []const u8) !void {
         // We lock before the lookup to avoid a race condition where two threads attempt to create a channel
         // with the same name simultainously.
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         if (self.channels.contains(channel_name)) return;
 
         log.debug("Opening channel: {s} = {}", .{ channel_name, self.counter });
@@ -207,8 +208,8 @@ const Connection = struct {
     pub fn closeChannel(self: *Connection, channel_name: []const u8) !void {
         // We lock before the lookup to avoid a race condition where two threads attempt to create a channel
         // with the same name simultainously.
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         if (self.channels.fetchRemove(channel_name)) |entry| {
             try entry.value.this.close(.REPLY_SUCCESS);
         }
@@ -226,8 +227,8 @@ const Connection = struct {
             arguments: amqp.table_t = amqp.table_t.empty(),
         },
     ) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         const rpc_channel = self.channels.get("__rpc") orelse return error.StateCorrupted;
 
@@ -254,8 +255,8 @@ const Connection = struct {
             arguments: amqp.table_t = amqp.table_t.empty(),
         },
     ) ![]const u8 {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         const rpc_channel = self.channels.get("__rpc") orelse return error.StateCorrupted;
 
@@ -281,8 +282,8 @@ const Connection = struct {
         exchange: []const u8,
         opts: Client.BindOpts,
     ) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         var rpc_channel = self.channels.getPtr(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
 
@@ -321,8 +322,8 @@ const Connection = struct {
         consumer_tag: []const u8,
         opts: Client.ChannelOpts,
     ) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         var rpc_channel = self.channels.get(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
         const binding = rpc_channel.bindings.get(consumer_tag) orelse return error.NotAConsumer;
@@ -353,8 +354,8 @@ const Connection = struct {
         props: amqp.BasicProperties,
         opts: Client.ChannelOpts,
     ) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         const route_bytes = amqp.bytes_t.init(routing_key);
         const exchange_bytes = amqp.bytes_t.init(exchange);
@@ -372,8 +373,8 @@ const Connection = struct {
     }
 
     pub fn getReturns(self: *Connection, timeout: ?i64) !?Client.ReturnedMessage {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var timeval = std.c.timeval{
             .sec = 0,
             .usec = @truncate(@divFloor(timeout orelse 0, std.time.ns_per_us)),
@@ -426,8 +427,8 @@ const Connection = struct {
     }
 
     pub fn consume(self: *Connection, timeout: i64) !?Client.Response {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var timeval = std.c.timeval{
             .sec = 0,
             .usec = @truncate(@divFloor(timeout, std.time.ns_per_us)),
@@ -527,8 +528,8 @@ const Connection = struct {
         delivery_tag: u64,
         opts: Client.ChannelOpts,
     ) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const rpc_channel = self.channels.get(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
         try rpc_channel.this.basic_ack(delivery_tag, false);
     }
@@ -539,15 +540,15 @@ const Connection = struct {
         requeue: bool,
         opts: Client.ChannelOpts,
     ) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const rpc_channel = self.channels.get(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
         try rpc_channel.this.basic_reject(delivery_tag, requeue);
     }
 
     pub fn deinit(self: *Connection, allocator: std.mem.Allocator) void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         var channelIt = self.channels.iterator();
 
@@ -597,8 +598,10 @@ connection: ?*Connection = null,
 /// a client registry.
 id: []const u8,
 
-/// The client lock.
-mutex: std.Thread.Mutex.Recursive = .init,
+/// The client lock (re-entrant: connect/disconnect paths nest).
+mutex: @import("kw-core").sync.RecursiveMutex = .init,
+/// The I/O instance the lock and the file-backed clients go through.
+io: std.Io,
 
 /// Ensure that the current state matches the provided state or fail with `StateErrror.InvalidState`
 fn ensureState(self: *AmqpClient, state: State) anyerror!void {
@@ -615,10 +618,13 @@ fn ensureState(self: *AmqpClient, state: State) anyerror!void {
 /// @borrow allocator
 /// @borrow configuration
 /// @own name
-pub fn init(allocator: std.mem.Allocator, configuration: *config.BaseConfig, name: []const u8) MemError!AmqpClient {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, configuration: *config.BaseConfig, name: []const u8) MemError!AmqpClient {
     const own_name = try allocator.dupe(u8, name);
-    const id = try std.fmt.allocPrint(allocator, "ti_{s}_{x}", .{ own_name, std.crypto.random.int(u128) });
+    var nonce: u128 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    const id = try allocator.print("ti_{s}_{x}", .{ own_name, nonce });
     return .{
+        .io = io,
         .allocator = allocator,
         .configuration = configuration,
         .name = own_name,
@@ -647,8 +653,8 @@ pub fn reset(ptr: *anyopaque) void {
 
 pub fn connect(ptr: *anyopaque) !void {
     var self = getSelf(ptr);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     errdefer {
         log.err("Failed to connect.", .{});
     }
@@ -666,6 +672,7 @@ pub fn connect(ptr: *anyopaque) !void {
     const cptr = try self.allocator.create(Connection);
     errdefer self.allocator.destroy(cptr);
     cptr.* = Connection.init(
+        self.io,
         self.allocator,
         self.configuration.*,
         self.name,
@@ -688,8 +695,8 @@ fn ensureConnected(self: *AmqpClient) !*Connection {
 
 pub fn disconnect(ptr: *anyopaque) !void {
     var self = getSelf(ptr);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     switch (self.state) {
         .connected => {},
         .invalid => return StateError.InvalidState,
@@ -786,7 +793,7 @@ pub fn bind(
 
     const alloc = self.allocator;
     // log.info("Requested consumer tag: {?s}: {s}/{s}/{?s}", .{ opts.consumer_tag, exchange, route, queue });
-    const consumer_tag = if (opts.consumer_tag) |tag| try alloc.dupe(u8, tag) else try std.fmt.allocPrint(alloc, "{s}-{s}.{s}.{s}-{s}", .{ self.name, declared_queue, route, exchange, opts.channel_name orelse "__consume" });
+    const consumer_tag = if (opts.consumer_tag) |tag| try alloc.dupe(u8, tag) else try alloc.print("{s}-{s}.{s}.{s}-{s}", .{ self.name, declared_queue, route, exchange, opts.channel_name orelse "__consume" });
     errdefer alloc.free(consumer_tag);
 
     conn.bind(
@@ -886,7 +893,9 @@ pub fn publish(
     var self = getSelf(ptr);
     var conn = try self.ensureConnected();
 
-    const correlation_id = amqp.bytes_t.init(message.options.correlation_id orelse &uuid.urn.serialize(uuid.v7.new()));
+    // Legacy per-message correlation id: only forwarded when the caller set one.
+    // (The auto-generated UUIDv7 fallback was dropped with the uuid dependency; nothing consumed it.)
+    const correlation_id = amqp.bytes_t.init(message.options.correlation_id orelse "");
 
     const content_type = amqp.bytes_t.init(message.options.content_type);
 
@@ -979,8 +988,8 @@ fn recategorizeError(err: anyerror) anyerror {
 }
 
 fn handleDisconnect(self: *AmqpClient, err: anyerror, conn: *Connection) !void {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     return switch (recategorizeError(err)) {
         error.Disconnected,
         => {
