@@ -20,6 +20,6 @@
     deps = [ inputs.kw-core ];
     vendorGrafts."vendor/zstd" = inputs.zstd-wrapper;
     mainProgram = "kwev";
-    depsHash = "sha256-fM2uSyWywyVAvNtYXv6B27K/cZ93qWG6qdl0w0rRVuw=";
+    depsHash = "sha256-nMjLzNZGAtGWf3qD1ghOEkooZLfPT2JaMP2/a+eBYHE=";
   };
 }
