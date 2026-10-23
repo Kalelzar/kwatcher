@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const klib = @import("klib");
@@ -77,6 +78,7 @@ pub fn DriverBuilder(
                         const Self = @This();
 
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
 
                         pub const accepts = server.genAccepts(ET, EventType);
 
@@ -107,6 +109,7 @@ pub fn DriverBuilder(
                                 }
 
                                 _ = self.parent.queue.?.tryPush(
+                                    self.parent.io,
                                     ev,
                                     std.time.ns_per_ms * 1,
                                 ) catch |e| switch (e) {
@@ -176,7 +179,7 @@ pub fn DriverBuilder(
                         fn dispatch(data: CallContext, inj: *dep.DepCtx, comptime stamp: bool) anyerror!void {
                             switch (data) {
                                 inline else => |rctx, tag| {
-                                    const R = comptime Routes[@intFromEnum(tag)];
+                                    const R = comptime Routes[@backingInt(tag)];
                                     if (comptime stamp) {
                                         _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                     }
@@ -185,8 +188,8 @@ pub fn DriverBuilder(
                             }
                         }
 
-                        pub fn init() @This() {
-                            return .{};
+                        pub fn init(io: std.Io) @This() {
+                            return .{ .io = io };
                         }
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
@@ -206,14 +209,14 @@ pub fn DriverBuilder(
 
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = self;
-                            _ = wg;
-                            _ = pool;
+                            _ = io;
+                            _ = group;
                             _ = deps;
                             _ = allocator;
                             // The action driver never listens: it has no background loop.
@@ -224,7 +227,7 @@ pub fn DriverBuilder(
                         }
 
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
                             _ = self;
 
@@ -245,8 +248,8 @@ pub fn From(comptime Container: type) []type {
     comptime {
         var rp = RouteParser(){ .routes = &.{} };
         for (std.meta.declarations(Container)) |d| {
-            if (@typeInfo(@TypeOf(@field(Container, d.name))) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            if (@typeInfo(@TypeOf(@field(Container, d))) != .@"fn") continue;
+            rp = rp.parse(Container, d);
         }
         return rp.routes;
     }
@@ -345,7 +348,7 @@ pub fn RouteParser() type {
                     "action: Route '" ++ fnname ++ "' must return void or !void; found " ++ @typeName(Return),
                 );
 
-                const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                const fargs = metac.params(@TypeOf(f));
                 for (fargs, 0..) |arg, i| {
                     if (arg.type == null) @compileError(std.fmt.comptimePrint(
                         "action: Route '{s}' parameter {d} must have an explicit type; anytype is not supported",
@@ -380,7 +383,7 @@ pub fn RouteParser() type {
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
                                 const allocator = (try inj.require(TaggedAllocator)).allocator();
-                                return std.fmt.allocPrint(allocator, "action: {s}", .{fnname});
+                                return allocator.print("action: {s}", .{fnname});
                             }
 
                             pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {
@@ -492,7 +495,7 @@ const TestHandler = TestRegistry.Handlers(TestET, TestEV)[1];
 const TestEvent = Event(TestET, TestEV);
 
 test "call pushes onto the bound queue with the driver-prefixed event type" {
-    var h = TestHandler.init();
+    var h = TestHandler.init(std.testing.io);
     defer h.deinit(std.testing.allocator);
 
     var buf: [4]TestEvent = undefined;
@@ -501,14 +504,14 @@ test "call pushes onto the bound queue with the driver-prefixed event type" {
     h.bind(&q);
 
     try h.scheduler().call(.{ .ping = .{7} }, .{});
-    const popped = q.tryPop(std.time.ns_per_ms).?;
+    const popped = q.tryPop(std.testing.io, std.time.ns_per_ms).?;
     try std.testing.expectEqual(@field(TestET, "action_call"), popped.event_type);
     const data = @field(popped.event_data, "action");
     try std.testing.expectEqual(@as(i64, 7), data.call.ping[0]);
 }
 
 test "callLater builds the event without queueing" {
-    var h = TestHandler.init();
+    var h = TestHandler.init(std.testing.io);
     defer h.deinit(std.testing.allocator);
 
     const ev = try h.scheduler().callLater(.{ .ping = .{1} }, .{});
