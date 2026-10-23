@@ -15,6 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const builtin = @import("builtin");
@@ -45,38 +46,44 @@ const SIG = std.os.linux.SIG;
 // TODO: Add RT signals.
 // TODO: We should forbid handlers for signals that are unblockable and/or used by pthread on glibc/musl
 pub const Signal = enum(u32) {
-    HUP = SIG.HUP,
-    INT = SIG.INT,
-    QUIT = SIG.QUIT,
-    ILL = SIG.ILL,
-    TRAP = SIG.TRAP,
-    ABRT = SIG.ABRT,
-    FPE = SIG.FPE,
-    KILL = SIG.KILL,
-    BUS = SIG.BUS,
-    SEGV = SIG.SEGV,
-    SYS = SIG.SYS,
-    PIPE = SIG.PIPE,
-    ALRM = SIG.ALRM,
-    TERM = SIG.TERM,
-    USR1 = SIG.USR1,
-    USR2 = SIG.USR2,
-    CHLD = SIG.CHLD,
-    PWR = SIG.PWR,
-    STKFLT = SIG.STKFLT,
-    CONT = SIG.CONT,
-    STOP = SIG.STOP,
-    TSTP = SIG.TSTP,
-    TTIN = SIG.TTIN,
-    TTOU = SIG.TTOU,
-    URG = SIG.URG,
-    XCPU = SIG.XCPU,
-    XFSZ = SIG.XFSZ,
-    VTALRM = SIG.VTALRM,
-    PROF = SIG.PROF,
-    WINCH = SIG.WINCH,
-    POLL = SIG.POLL,
+    HUP = @backingInt(SIG.HUP),
+    INT = @backingInt(SIG.INT),
+    QUIT = @backingInt(SIG.QUIT),
+    ILL = @backingInt(SIG.ILL),
+    TRAP = @backingInt(SIG.TRAP),
+    ABRT = @backingInt(SIG.ABRT),
+    FPE = @backingInt(SIG.FPE),
+    KILL = @backingInt(SIG.KILL),
+    BUS = @backingInt(SIG.BUS),
+    SEGV = @backingInt(SIG.SEGV),
+    SYS = @backingInt(SIG.SYS),
+    PIPE = @backingInt(SIG.PIPE),
+    ALRM = @backingInt(SIG.ALRM),
+    TERM = @backingInt(SIG.TERM),
+    USR1 = @backingInt(SIG.USR1),
+    USR2 = @backingInt(SIG.USR2),
+    CHLD = @backingInt(SIG.CHLD),
+    PWR = @backingInt(SIG.PWR),
+    STKFLT = @backingInt(SIG.STKFLT),
+    CONT = @backingInt(SIG.CONT),
+    STOP = @backingInt(SIG.STOP),
+    TSTP = @backingInt(SIG.TSTP),
+    TTIN = @backingInt(SIG.TTIN),
+    TTOU = @backingInt(SIG.TTOU),
+    URG = @backingInt(SIG.URG),
+    XCPU = @backingInt(SIG.XCPU),
+    XFSZ = @backingInt(SIG.XFSZ),
+    VTALRM = @backingInt(SIG.VTALRM),
+    PROF = @backingInt(SIG.PROF),
+    WINCH = @backingInt(SIG.WINCH),
+    POLL = @backingInt(SIG.POLL),
 };
+
+/// The kernel signal enum for one of ours (same numbering; `Signal` is the
+/// subset we allow routes on).
+pub fn toSig(s: Signal) SIG {
+    return @fromBackingInt(@as(@typeInfo(SIG).@"enum".tag_type, @intCast(@backingInt(s))));
+}
 
 /// TODO: Support other OS's
 pub const SignalInfo = std.os.linux.siginfo_t;
@@ -118,7 +125,7 @@ pub fn routedSigset(comptime Rs: []const type) std.posix.sigset_t {
         // TODO: Trying to handle these should be a compile error IMO, maybe even the signals used by pthread on glibc/musl even if
         // don't link with libc.
         .KILL, .STOP => {},
-        else => |s| std.posix.sigaddset(&mask, @intCast(@intFromEnum(s))),
+        else => |s| std.posix.sigaddset(&mask, toSig(s)),
     };
     return mask;
 }
@@ -168,7 +175,7 @@ pub fn DriverBuilder(
 
                     pub fn write(self: SignalData, w: *std.Io.Writer) !void {
                         switch (self.signum) {
-                            inline else => |s| try w.print(".{{.signame = \"{t}\", .signum = {d}}}", .{ s, @intFromEnum(s) }),
+                            inline else => |s| try w.print(".{{.signame = \"{t}\", .signum = {d}}}", .{ s, @backingInt(s) }),
                         }
                     }
                 };
@@ -193,6 +200,7 @@ pub fn DriverBuilder(
                         const Self = @This();
 
                         queue: ?*MPMCQueue(E) = null,
+                        io: std.Io,
                         should_run: bool = true,
 
                         pub const accepts = server.genAccepts(ET, EventType);
@@ -231,8 +239,8 @@ pub fn DriverBuilder(
                             }
                         }
 
-                        pub fn init() @This() {
-                            return .{};
+                        pub fn init(io: std.Io) @This() {
+                            return .{ .io = io };
                         }
 
                         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
@@ -252,14 +260,14 @@ pub fn DriverBuilder(
 
                         pub fn watch(
                             self: *@This(),
-                            wg: *std.Thread.WaitGroup,
-                            pool: *std.Thread.Pool,
+                            io: std.Io,
+                            group: *std.Io.Group,
                             deps: anytype,
                             allocator: TaggedAllocator,
                         ) anyerror!void {
                             _ = deps;
                             _ = allocator;
-                            pool.spawnWg(wg, watch_inner, .{self});
+                            try group.concurrent(io, watch_inner, .{self});
                         }
 
                         // TODO: This should be in a linux.zig helper file with a platform.zig exporting a
@@ -279,7 +287,7 @@ pub fn DriverBuilder(
                                 @sizeOf(std.os.linux.sigset_t),
                             );
 
-                            const err = std.os.linux.E.init(res);
+                            const err = std.os.linux.errno(res);
                             return switch (err) {
                                 .SUCCESS => res,
                                 .INVAL => error.Invalid,
@@ -308,7 +316,7 @@ pub fn DriverBuilder(
                                     error.Unexpected => unreachable,
                                 };
 
-                                const signal: Signal = @enumFromInt(res);
+                                const signal: Signal = @fromBackingInt(@intCast(res));
 
                                 const data: SignalData = .{
                                     .signal_info = siginfo, // Deliberate copy
@@ -323,13 +331,15 @@ pub fn DriverBuilder(
 
                                 log.info("Got: {t}({d})", .{ signal, res });
 
-                                _ = self.queue.?.push(.{
+                                _ = self.queue.?.push(self.io, .{
                                     .event_type = @field(ET, @tagName(key) ++ "_signal"),
                                     .event_data = val,
                                     .properties = .{
                                         .correlation_id = .unset,
                                     },
-                                });
+                                }) catch |e| switch (e) {
+                                    error.Canceled => return,
+                                };
                             }
                         }
 
@@ -338,7 +348,7 @@ pub fn DriverBuilder(
                         }
 
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
-                            const et: EventType = comptime @enumFromInt(@intFromEnum(ehint));
+                            const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
                             _ = self;
 
@@ -359,8 +369,8 @@ pub fn From(comptime Container: type) []type {
     comptime {
         var rp = RouteParser(){ .routes = &.{} };
         for (std.meta.declarations(Container)) |d| {
-            if (@typeInfo(@TypeOf(@field(Container, d.name))) != .@"fn") continue;
-            rp = rp.parse(Container, d.name);
+            if (@typeInfo(@TypeOf(@field(Container, d))) != .@"fn") continue;
+            rp = rp.parse(Container, d);
         }
         return rp.routes;
     }
@@ -477,7 +487,7 @@ pub fn RouteParser() type {
                     @compileError("signal: Expected SIG to be a signal name: Found " ++ signame);
                 }
 
-                const signal: Signal = @enumFromInt(@field(SIG, signame));
+                const signal: Signal = @fromBackingInt(@as(u32, @intCast(@backingInt(@field(SIG, signame)))));
 
                 const identifier = blk: {
                     if (raw_identifier.len == 0) {
@@ -494,7 +504,7 @@ pub fn RouteParser() type {
                     break :blk raw_identifier[1..];
                 };
 
-                const fargs = @typeInfo(@TypeOf(f)).@"fn".params;
+                const fargs = metac.params(@TypeOf(f));
                 for (fargs, 0..) |arg, i| {
                     if (arg.type == null) @compileError(std.fmt.comptimePrint(
                         "signal: Route '{s}' parameter {d} must have an explicit type; anytype is not supported",
@@ -530,7 +540,7 @@ pub fn RouteParser() type {
 
                             pub fn name(inj: *dep.DepCtx) ![]const u8 {
                                 const allocator = (try inj.require(TaggedAllocator)).allocator();
-                                return std.fmt.allocPrint(allocator, "signal: {s}", .{fnname});
+                                return allocator.print("signal: {s}", .{fnname});
                             }
 
                             pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {
@@ -581,8 +591,8 @@ test "listener leaves unrelated standard and real-time signals pending" {
             _ = info;
         }
     };
-    const Drv = Driver.new(.signal).listen(true).jobs(1).routes(From(Rs)).build();
-    const Ds = server.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const Drv = comptime Driver.new(.signal).listen(true).jobs(1).routes(From(Rs)).build();
+    const Ds = comptime server.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
     const E = Event(ET, EV);
@@ -591,7 +601,7 @@ test "listener leaves unrelated standard and real-time signals pending" {
     var buffer: [4]E = undefined;
     var occupancy: [4]Queue.Occupancy = undefined;
     var queue = Queue.init(&buffer, &occupancy);
-    var handler = Handler.init();
+    var handler = Handler.init(std.testing.io);
     handler.bind(&queue);
 
     const Worker = struct {
@@ -607,17 +617,17 @@ test "listener leaves unrelated standard and real-time signals pending" {
         fn check(self: *@This()) !void {
             // Keep the signals thread-local so neither the test runner nor
             // other tests can receive them. Pending signals die with this thread.
-            const unrelated = [_]u6{ SIG.USR2, 34 };
+            const unrelated = [_]SIG{ .USR2, @fromBackingInt(34) };
             var mask = std.posix.sigemptyset();
             std.posix.sigaddset(&mask, SIG.USR1);
             for (unrelated) |sig| std.posix.sigaddset(&mask, sig);
             std.posix.sigprocmask(SIG.BLOCK, &mask, null);
             for (unrelated) |sig| {
-                try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.E.init(
+                try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(
                     std.os.linux.tkill(std.os.linux.gettid(), sig),
                 ));
             }
-            try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.E.init(
+            try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(
                 std.os.linux.tkill(std.os.linux.gettid(), SIG.USR1),
             ));
 
@@ -629,7 +639,7 @@ test "listener leaves unrelated standard and real-time signals pending" {
             for (unrelated) |sig| {
                 var pending = std.posix.sigemptyset();
                 std.posix.sigaddset(&pending, sig);
-                try std.testing.expectEqual(@as(u64, sig), try Handler.rt_sigtimedwait(&pending, null, &timeout));
+                try std.testing.expectEqual(@as(u64, @backingInt(sig)), try Handler.rt_sigtimedwait(&pending, null, &timeout));
             }
         }
     };
@@ -639,11 +649,11 @@ test "listener leaves unrelated standard and real-time signals pending" {
         defer thread.join();
         defer handler.stop();
 
-        const event = queue.tryPop(5 * std.time.ns_per_s) orelse return error.TestUnexpectedResult;
+        const event = queue.tryPop(std.testing.io, 5 * std.time.ns_per_s) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(ET.signal_signal, event.event_type);
         try std.testing.expectEqual(Signal.USR1, event.event_data.signal.signal.signum);
         // Leave the listener running long enough to attempt another wait.
-        try std.testing.expect(queue.tryPop(50 * std.time.ns_per_ms) == null);
+        try std.testing.expect(queue.tryPop(std.testing.io, 50 * std.time.ns_per_ms) == null);
     }
     if (worker.failure) |err| return err;
 }
@@ -657,12 +667,12 @@ test routedSigset {
             _ = info;
         }
     };
-    const Rts = From(Rs);
+    const Rts = comptime From(Rs);
 
     const mask = routedSigset(Rts);
-    try std.testing.expect(std.posix.sigismember(&mask, @intCast(@intFromEnum(Signal.TERM))));
-    try std.testing.expect(!std.posix.sigismember(&mask, @intCast(@intFromEnum(Signal.KILL))));
-    try std.testing.expect(!std.posix.sigismember(&mask, @intCast(@intFromEnum(Signal.INT))));
+    try std.testing.expect(std.posix.sigismember(&mask, toSig(.TERM)));
+    try std.testing.expect(!std.posix.sigismember(&mask, toSig(.KILL)));
+    try std.testing.expect(!std.posix.sigismember(&mask, toSig(.INT)));
 }
 
 // Ref all decls
