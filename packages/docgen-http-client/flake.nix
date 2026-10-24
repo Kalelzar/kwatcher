@@ -4,8 +4,8 @@
   description = "kwatcher package kw-docgen-http-client";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-docindex.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-docindex.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git?exportIgnore=1";
     kw-docindex.inputs.kw-nix.follows = "kw-nix";
   };
 
