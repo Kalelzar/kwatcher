@@ -58,7 +58,10 @@ working tree, no pushes needed), `nix/bootstrap.sh`
   (empty dir vs absent, depending on fetch path / cache state), breaking
   evals on any machine whose cache state differed from the locking one.
   Filtering them out of Nix's view fixes that for good; the synthetic
-  workspace never needed the vendored copies. Generated repos get both
+  workspace never needed the vendored copies. Hand-written apps ignore
+  each submodule path (`vendor/core export-ignore`, ...) rather than all
+  of `vendor/`, since some keep tracked prebuilt static libs there
+  (kwatcher-afk-v2, kwatcher-window). Generated repos get both
   from `gen-flakes.sh`; hand-written app repos are converted once with
   `scripts/migrate-export-ignore.sh` (see its header for the rollout
   order).

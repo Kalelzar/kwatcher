@@ -197,9 +197,15 @@ bump_pin() { # $1 = repo dir, $2 = submodule path within it, $3 = target sha
   fi
 }
 
+# Commits whatever is staged — the pin bump from the caller included — as
+# ONE commit, so a run adds a single commit per repo instead of a pin-bump
+# commit followed by a lock commit.
 nix_steps() { # cwd = repo
+  local msg="nix: bump flake locks"
+  git diff --cached --quiet || msg="chore: Bump dependencies"
   if [ ! -f flake.nix ]; then
     echo "    (no flake.nix; skipping nix steps)"
+    commit_if_staged "$msg"
     return 0
   fi
   local buildflags=(--no-link --print-build-logs)
@@ -227,7 +233,7 @@ nix_steps() { # cwd = repo
   git add flake.nix
   [ ! -f .gitattributes ] || git add .gitattributes
   [ ! -f flake.lock ] || git add flake.lock
-  commit_if_staged "nix: bump flake locks"
+  commit_if_staged "$msg"
 }
 
 sync_repo() { # cwd = repo
@@ -274,9 +280,10 @@ do_package() { # $1 = top-level submodule path
       done < <(git config -f "$gm" --get-regexp '^submodule\..*\.url$')
     fi
     if ! $DRY_RUN; then
-      commit_if_staged "chore: Bump dependencies"
-      if ! $NO_PUSH; then
-        nix_steps
+      if $NO_PUSH; then
+        commit_if_staged "chore: Bump dependencies"
+      else
+        nix_steps # commits the staged pin bump together with the relock
         git push origin "HEAD:$(repo_branch .)"
       fi
     fi
@@ -306,9 +313,10 @@ do_root() {
       bump_pin "$ROOT" "$path" "${FINAL[${PATH2URL[$path]}]}"
     done
     if ! $DRY_RUN; then
-      commit_if_staged "chore: Bump dependencies"
-      if ! $NO_PUSH; then
-        nix_steps
+      if $NO_PUSH; then
+        commit_if_staged "chore: Bump dependencies"
+      else
+        nix_steps # commits the staged pin bump together with the relock
         # the root pushes to its OWN branch (v2 for the umbrella), never master
         git push origin "HEAD:$(repo_branch .)"
       fi

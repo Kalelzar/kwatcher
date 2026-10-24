@@ -140,6 +140,9 @@ rec {
   # inputs replaces whatever the checkout carries (submodule stubs included),
   # with app source at app/ and the .kw-workspace marker in packagesDir's
   # parent — where kwDependency's sibling resolution looks for it.
+  # Only the closure's own dirs are replaced, never packagesDir wholesale:
+  # an in-tree vendor/ can also hold tracked files the app needs
+  # (kwatcher-afk-v2's prebuilt vendor/libxcb/*/*.a).
   mkAppWorkspace = { name, srcFlat, closure, packagesDir ? "../kwatcher/packages" }:
     let
       dest =
@@ -151,10 +154,10 @@ rec {
       mkdir -p $out
       cp -r ${srcFlat} $out/app
       chmod -R u+w $out/app
-      rm -rf ${dest}
       mkdir -p ${dest}
       touch "$(dirname ${dest})/.kw-workspace"
       ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
+        rm -rf ${dest}/${dir}
         cp -r ${src} ${dest}/${dir}
       '') closure)}
     '';
