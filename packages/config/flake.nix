@@ -4,10 +4,10 @@
   description = "kwatcher package kw-config";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
-    kw-protocol.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-protocol.git";
+    kw-protocol.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-protocol.git?exportIgnore=1";
     kw-protocol.inputs.kw-nix.follows = "kw-nix";
   };
 
