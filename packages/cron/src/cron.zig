@@ -1181,6 +1181,7 @@ test "once schedules the next matching second" {
     const EV = Ds.EventValues();
     const Handler = Ds.Handlers(ET, EV)[1];
     var h = try Handler.init(std.testing.io, testTagged(std.testing.allocator), &test_persistent);
+    defer test_persistent.deinit();
     defer h.deinit(std.testing.allocator);
     const scheduler = h.scheduler();
     const event = Event(ET, EV){
@@ -1225,6 +1226,7 @@ test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
     const a = std.testing.allocator;
 
     var h = try Handler.init(std.testing.io, testTagged(a), &test_persistent);
+    defer test_persistent.deinit();
     defer h.deinit(a);
 
     var bridge = SchedulerBridge(@TypeOf(h.scheduler())){ .real = h.scheduler() };
