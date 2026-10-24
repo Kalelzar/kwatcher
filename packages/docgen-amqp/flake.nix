@@ -4,12 +4,12 @@
   description = "kwatcher package kw-docgen-amqp";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-docindex.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-docindex.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git?exportIgnore=1";
     kw-docindex.inputs.kw-nix.follows = "kw-nix";
-    kw-docgen.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docgen.git";
+    kw-docgen.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docgen.git?exportIgnore=1";
     kw-docgen.inputs.kw-nix.follows = "kw-nix";
-    kw-asyncapi.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-asyncapi.git";
+    kw-asyncapi.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-asyncapi.git?exportIgnore=1";
     kw-asyncapi.inputs.kw-nix.follows = "kw-nix";
   };
 
