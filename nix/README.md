@@ -58,7 +58,10 @@ working tree, no pushes needed), `nix/bootstrap.sh`
   (empty dir vs absent, depending on fetch path / cache state), breaking
   evals on any machine whose cache state differed from the locking one.
   Filtering them out of Nix's view fixes that for good; the synthetic
-  workspace never needed the vendored copies.
+  workspace never needed the vendored copies. Generated repos get both
+  from `gen-flakes.sh`; hand-written app repos are converted once with
+  `scripts/migrate-export-ignore.sh` (see its header for the rollout
+  order).
 - Package flakes pin no nixpkgs — this repo's flake.lock owns the only pin;
   stubs declare `inputs.<dep>.inputs.kw-nix.follows = "kw-nix"` per direct
   dep so any single evaluation uses one kw-nix/nixpkgs.

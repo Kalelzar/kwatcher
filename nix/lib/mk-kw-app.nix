@@ -11,8 +11,9 @@
 , vendorGrafts ? { }       # "vendor/<x>" -> kw flake OR non-flake source input
 , depsHash ? null
 , packagesDir ? "../kwatcher/packages"     # where the zon expects the kw packages
-, buildFlags ? [ "-Dall" "-Dmetrics=true" ]                 # -Dui defaults to Debug-only upstream
-, withUiFlags ? [ "-Dall" "-Dmetrics=true" "-Dui=true" ]
+, buildFlags ? [ "-Dall" ]                 # -Dui defaults to Debug-only upstream
+, withUiFlags ? [ "-Dall" "-Dui=true" ]
+, optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped where the app doesn't declare them
 , mainProgram ? name
 , description ? "kwatcher application ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -50,12 +51,12 @@ let
 
       package = zb.mkZigBuild {
         pname = name;
-        inherit version workspace relPath zigDeps buildFlags mainProgram description;
+        inherit version workspace relPath zigDeps buildFlags optionalBuildFlags mainProgram description;
       };
 
       packageWithUi = zb.mkZigBuild {
         pname = "${name}-with-ui";
-        inherit version workspace relPath zigDeps mainProgram;
+        inherit version workspace relPath zigDeps optionalBuildFlags mainProgram;
         buildFlags = withUiFlags;
         description = "${description} (with introspection UI)";
       };
@@ -81,7 +82,7 @@ let
             name = "cross-${arch}";
             value = zb.mkZigBuild {
               pname = "${name}-cross-${arch}";
-              inherit version workspace relPath zigDeps mainProgram;
+              inherit version workspace relPath zigDeps optionalBuildFlags mainProgram;
               buildFlags = buildFlags ++ [ "-Dtarget=${arch}-linux-musl" ];
               description = "${description} (cross-built for ${targetSystem})";
             };

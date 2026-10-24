@@ -7,7 +7,8 @@
 , deps ? [ ]               # direct kw dependency FLAKES, e.g. [ inputs.kw-core ]
 , vendorGrafts ? { }       # "vendor/<x>" -> kw flake OR non-flake source input
 , depsHash ? null          # sha256 of the zig-fetch FOD; null = no externals anywhere in the closure
-, buildFlags ? [ "-Dlib" "-Dmetrics=true" ]
+, buildFlags ? [ "-Dlib" ]
+, optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped where the package doesn't declare them
 , mainProgram ? null
 , description ? "kwatcher package ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -49,7 +50,7 @@ let
 
       package = zb.mkZigBuild {
         pname = name;
-        inherit version workspace relPath zigDeps buildFlags mainProgram;
+        inherit version workspace relPath zigDeps buildFlags optionalBuildFlags mainProgram;
         description =
           if buildFlags == [ "-Dlib" ]
           then "${description} (static lib is a build proof; Zig consumers use the flake's kw.closure sources)"
@@ -69,7 +70,7 @@ let
             name = "cross-${arch}";
             value = zb.mkZigBuild {
               pname = "${name}-cross-${arch}";
-              inherit version workspace relPath zigDeps mainProgram;
+              inherit version workspace relPath zigDeps optionalBuildFlags mainProgram;
               buildFlags = buildFlags ++ [ "-Dtarget=${arch}-linux-musl" ];
               description = "${description} (cross-built for ${targetSystem})";
             };

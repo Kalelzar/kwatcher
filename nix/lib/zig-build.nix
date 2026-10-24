@@ -230,6 +230,10 @@ rec {
     , relPath
     , zigDeps
     , buildFlags ? [ ]
+      # -D flags passed only when the package declares that option. Zig
+      # fails hard on an undeclared -D, and fleet-wide toggles like
+      # -Dmetrics aren't declared by every package.
+    , optionalBuildFlags ? [ ]
     , mainProgram ? null
     , description ? null
     }:
@@ -242,9 +246,23 @@ rec {
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         ${stageZigDeps zigDeps}
+        optionalFlags=()
+        ${lib.optionalString (optionalBuildFlags != [ ]) ''
+          # `zig build -h` lists declared options as "  -D<name>=[<type>]".
+          # The compiled build runner is cached, so the real build reuses it.
+          help="$(zig build --system zig-pkg -h)"
+          for flag in ${lib.escapeShellArgs optionalBuildFlags}; do
+            if grep -q -- "^  ''${flag%%=*}=\[" <<<"$help"; then
+              optionalFlags+=("$flag")
+            else
+              echo "note: not passing $flag (option not declared by this package)"
+            fi
+          done
+        ''}
         zig build --system zig-pkg \
           -Doptimize=fast \
           ${lib.escapeShellArgs buildFlags} \
+          "''${optionalFlags[@]}" \
           --prefix "$out" -j"$NIX_BUILD_CORES"
         mkdir -p $out
         # buildCommand bypasses the stdenv fixup phase, so nothing strips

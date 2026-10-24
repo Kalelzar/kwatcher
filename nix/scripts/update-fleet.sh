@@ -79,7 +79,7 @@ warn_dirt() { # cwd = repo; flake files and submodule pin drift are expected
   fi
   while IFS= read -r line; do
     path="${line:3}"
-    case "$path" in flake.nix|flake.lock) continue ;; esac
+    case "$path" in flake.nix|flake.lock|.gitattributes) continue ;; esac
     if [ -n "$subs" ] && grep -qxF "$path" <<<"$subs"; then continue; fi
     dirt+="$line"$'\n'
   done < <(git status --porcelain)
@@ -204,6 +204,10 @@ nix_steps() { # cwd = repo
   fi
   local buildflags=(--no-link --print-build-logs)
   git add flake.nix # a plain `.` flake ref only sees staged content
+  # gen-flakes.sh also drops a .gitattributes (vendor/packages export-ignore)
+  # next to every stub; it must land in the same commit as the
+  # ?exportIgnore=1 URLs or consumers keep seeing the gitlink narHashes.
+  [ ! -f .gitattributes ] || git add .gitattributes
   if [ -f flake.lock ]; then
     # `update --refresh`, not `lock`: lock only ADDS missing inputs, and
     # without --refresh nix's ~1h git-ref cache can resolve a dep we pushed
@@ -221,6 +225,7 @@ nix_steps() { # cwd = repo
     nix build .#default "${buildflags[@]}"
   fi
   git add flake.nix
+  [ ! -f .gitattributes ] || git add .gitattributes
   [ ! -f flake.lock ] || git add flake.lock
   commit_if_staged "nix: bump flake locks"
 }

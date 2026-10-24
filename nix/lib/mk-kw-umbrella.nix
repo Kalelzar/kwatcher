@@ -5,8 +5,9 @@
 , name ? "kwatcher-example"
 , deps                     # ALL root-zon package flakes, e.g. [ inputs.kw-core ... ]
 , depsHash ? null          # covers httpz + zmpl + all transitive externals
-, buildFlags ? [ "-Dall" "-Dmetrics=true" "-Dui=false" ]   # lean default: no introspection UI
-, withUiFlags ? [ "-Dall" "-Dmetrics=true" ]               # -Dui defaults to true upstream
+, buildFlags ? [ "-Dall" "-Dui=false" ]   # lean default: no introspection UI
+, withUiFlags ? [ "-Dall" ]               # -Dui defaults to true upstream
+, optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped where the build doesn't declare them
 , mainProgram ? "kwatcher-example"
 , description ? "kwatcher example application"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -38,12 +39,12 @@ let
 
       package = zb.mkZigBuild {
         pname = name;
-        inherit version workspace relPath zigDeps buildFlags mainProgram description;
+        inherit version workspace relPath zigDeps buildFlags optionalBuildFlags mainProgram description;
       };
 
       packageWithUi = zb.mkZigBuild {
         pname = "${name}-with-ui";
-        inherit version workspace relPath zigDeps mainProgram;
+        inherit version workspace relPath zigDeps optionalBuildFlags mainProgram;
         buildFlags = withUiFlags;
         description = "${description} (with introspection UI)";
       };
