@@ -50,6 +50,11 @@ pub const Inspection = struct {
     /// Total uncompressed bytes expanded out of EVNC chunks — output-size
     /// budgeting must count these on top of the input file sizes.
     expanded_bytes: usize = 0,
+    /// Set before `load` for a definitions-only load: files are streamed
+    /// instead of read whole, event payloads are skipped (CRC-checked, not
+    /// kept), and `batches` stays empty. EVNC dictionary references are
+    /// still checked and `expanded_bytes` still counted.
+    defs_only: bool = false,
 
     pub const Batch = struct {
         records: []const kwev.structures.Event.EventData,
@@ -112,7 +117,11 @@ pub fn load(
 ) anyerror!void {
     // A missing or unreadable file is a hard error even for linked
     // definition files: without its definitions the events are opaque.
-    const chunks = archive.readChunks(ctx.arena, ctx.io, ctx.dir, path) catch |e| {
+    const read = if (insp.defs_only)
+        archive.readChunksStreaming(ctx.arena, ctx.io, ctx.dir, path, true)
+    else
+        archive.readChunks(ctx.arena, ctx.io, ctx.dir, path);
+    const chunks = read catch |e| {
         try ctx.diag.err("failed to read {s}: {t}", .{ path, e });
         return e;
     };
@@ -148,16 +157,16 @@ pub fn load(
                         return error.UnknownDictionary;
                     };
                 insp.expanded_bytes += e.uncompressed_size;
-                try insp.pending.append(ctx.arena, .{ .evnc = .{ .chunk = e, .dict = dict } });
+                if (!insp.defs_only) try insp.pending.append(ctx.arena, .{ .evnc = .{ .chunk = e, .dict = dict } });
             },
-            .event => |e| if (primary) {
+            .event => |e| if (primary and !insp.defs_only) {
                 try insp.pending.append(ctx.arena, .{ .direct = .{
                     .records = e.events,
                     .streamed = false,
                     .sealed = true,
                 } });
             },
-            .streamed_event => |s| if (primary) {
+            .streamed_event => |s| if (primary and !insp.defs_only) {
                 try insp.pending.append(ctx.arena, .{ .direct = .{
                     .records = s.records,
                     .streamed = true,
@@ -296,11 +305,27 @@ pub fn inspect(ctx: tools.Ctx, path: []const u8) !Inspection {
 pub fn loadValidated(ctx: tools.Ctx, path: []const u8) !Inspection {
     var insp = Inspection{};
     try load(ctx, &insp, path, true, 4);
+    sortDefs(&insp);
+    try validateRefs(&insp, path, ctx.diag);
+    return insp;
+}
+
+/// `loadValidated` without the events: definitions (links resolved, sorted)
+/// and the HDRA/driver reference checks, read without loading the file
+/// whole or expanding any EVNC. Event records are not checked against the
+/// event types — there are none in `batches`.
+pub fn loadDefs(ctx: tools.Ctx, path: []const u8) !Inspection {
+    var insp = Inspection{ .defs_only = true };
+    try load(ctx, &insp, path, true, 4);
+    sortDefs(&insp);
+    try validateRefs(&insp, path, ctx.diag);
+    return insp;
+}
+
+fn sortDefs(insp: *Inspection) void {
     std.mem.sort(kwev.structures.EventType, insp.etyps.items, {}, etypLessThan);
     std.mem.sort(kwev.structures.RouteOpHash, insp.rophs.items, {}, rophLessThan);
     std.mem.sort(kwev.structures.Dict, insp.dicts.items, {}, dictLessThan);
-    try validateRefs(&insp, path, ctx.diag);
-    return insp;
 }
 
 fn etypLessThan(_: void, a: kwev.structures.EventType, b: kwev.structures.EventType) bool {

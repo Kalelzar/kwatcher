@@ -15,18 +15,15 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const Crc32c = @import("crc.zig").Crc32c;
+/// CRC-32C; std picks the SSE4.2 instruction when the target has it.
+const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 const kwev = @import("structure.zig");
 
-// TODO: Add a streaming writer that does not require the whole output to sit
-// in one fixed buffer. The current design leans on that assumption twice:
-// chunk sizes are patched into the buffer after the payload is written
-// (writableArray + mem.writeInt), and CRCs are computed over
-// `writer.buffer[start..end]`. A streaming variant needs to either buffer
-// per chunk (sizes and CRCs are then known before flushing downstream) or
-// compute sizes up front like writeStreamRecord already does. Consumers that
-// outgrow the in-memory buffer today: `kwev consolidate` (allocates
-// sum-of-inputs) and any future archival/compression pipeline.
+// Needs the whole output in one buffer: chunk sizes are patched in after the
+// payload is written (writableArray + mem.writeInt), and CRCs are computed
+// over `writer.buffer[start..end]`. That suits the recorder's mmap. Output
+// that does not fit in memory goes through `StreamingWriter`, which emits
+// the same bytes.
 pub const Writer = struct {
     writer: *std.Io.Writer,
 

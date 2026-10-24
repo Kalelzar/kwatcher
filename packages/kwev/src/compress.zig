@@ -195,8 +195,19 @@ pub fn compressChunks(
     var w = std.Io.Writer.fixed(buf);
     var writer = Writer{ .writer = &w };
     for (chunks) |c| try writer.writeChunk(c);
-    const raw = w.buffered();
+    return compressRaw(allocator, w.buffered(), compression, dictionary_id, dictionary_version, dict);
+}
 
+/// `compressChunks` over already-serialized event chunks. Only the returned
+/// `compressed_data` stays allocated (free it with `allocator`).
+pub fn compressRaw(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    compression: kwev.CompressionType,
+    dictionary_id: u16,
+    dictionary_version: u16,
+    dict: ?[]const u8,
+) Error!kwev.Evnc {
     const data = switch (compression) {
         .none => try allocator.dupe(u8, raw),
         .zstd => try zstdCompress(allocator, raw, dict, default_level),

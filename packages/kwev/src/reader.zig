@@ -15,7 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const Crc32c = @import("crc.zig").Crc32c;
+/// CRC-32C; std picks the SSE4.2 instruction when the target has it.
+const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 const kwev = @import("structure.zig");
 
 pub const Reader = struct {

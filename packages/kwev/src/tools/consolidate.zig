@@ -36,6 +36,21 @@ pub const Options = struct {
     /// Standalone dictionary file produced by `kwev train`, shared via a
     /// LINK chunk (never embedded). Requires compression.
     dict_path: ?[]const u8 = null,
+    /// How many EVNC groups compress at once. Each one in flight holds up
+    /// to 4 MiB of serialized events plus its compressed copy, so this
+    /// bounds the compression memory. null = the CPU count, at most 8.
+    parallel_groups: ?usize = null,
+    /// When `run` fails because of one input (unreadable, corrupt, its
+    /// definitions differ, an unknown event type, an EVNC that does not
+    /// expand), this receives that input's path and the error. Untouched
+    /// when the failure is not tied to an input (bad options, the output).
+    failed_input: ?*FailedInput = null,
+};
+
+pub const FailedInput = struct {
+    /// Arena-owned (one of `collectInputs`' expanded paths).
+    path: []const u8,
+    err: anyerror,
 };
 
 pub const Result = struct {
@@ -50,6 +65,22 @@ pub const Result = struct {
     dict: ?struct { id: u16, version: u16 },
 };
 
+/// Most uncompressed bytes per EVNC group: a chunk has framing and buffers
+/// cap out, so a single unbounded EVNC is only reasonable while it fits.
+const max_evnc_uncompressed = 4 * 1024 * 1024;
+
+/// Consolidate `inputs` into `output`.
+///
+/// Memory: inputs are streamed, never loaded whole. Pass 1 reads every
+/// input's definitions (event payloads skipped) and checks they match, so a
+/// mismatch fails before anything is written. Pass 2 streams each input's
+/// events into `<output>.part`, expanding one EVNC at a time and compressing
+/// `parallel_groups` groups at once. Peak use is roughly one input chunk
+/// (expanded) plus the groups in flight, whatever the input sizes.
+///
+/// Allocators: everything taken from `ctx.gpa` is freed before returning,
+/// on success and on error. `Result` and `FailedInput` reference only
+/// `ctx.arena` memory.
 pub fn run(
     ctx: tools.Ctx,
     output: []const u8,
@@ -71,51 +102,26 @@ pub fn run(
     const dict: ?kwev.structures.Dict = if (opts.dict_path) |p| try loadDictFile(ctx, p) else null;
     const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
-    var reference: ?Inspection = null;
-    var chunks = std.ArrayList(kwev.structures.ChunkData).empty;
-    var events = std.ArrayList(kwev.structures.ChunkData).empty;
-    var total_size: usize = 0;
-    var total_records: usize = 0;
-    var salvaged: usize = 0;
-
-    for (files) |path| {
-        total_size += (try ctx.dir.statFile(ctx.io, path, .{})).size;
-        const insp = try inspection.loadValidated(ctx, path);
-        total_size += insp.expanded_bytes;
-        if (reference) |*ref| {
-            try expectSameDefs(ref, &insp, path, ctx.diag);
-        } else {
-            reference = insp;
-        }
-
-        for (insp.batches.items) |b| {
-            if (b.records.len == 0) continue;
-            if (!b.sealed) {
-                salvaged += b.records.len;
-                try ctx.diag.warn("{s}: torn chunk, salvaged {d} record(s)", .{ path, b.records.len });
-            }
-            // One EVNT chunk per source chunk, split at the u16 count limit.
-            var rest = b.records;
-            while (rest.len > 0) {
-                const n = @min(rest.len, std.math.maxInt(u16));
-                try events.append(ctx.arena, .{ .event = .{ .events = rest[0..n] } });
-                total_records += n;
-                rest = rest[n..];
-            }
-        }
+    // Pass 1: definitions only. All inputs must describe their events
+    // identically.
+    const defs = try ctx.arena.alloc(Inspection, files.len);
+    for (files, defs, 0..) |path, *insp, i| {
+        insp.* = inspection.loadDefs(ctx, path) catch |e| return failInput(opts, path, e);
+        if (i != 0) expectSameDefs(&defs[0], insp, path, ctx.diag) catch |e| return failInput(opts, path, e);
     }
 
-    const ref = reference.?;
-    try chunks.append(ctx.arena, .{ .header_a = ref.header.? });
-    try chunks.append(ctx.arena, .{ .drivers = .{ .drivers = ref.drivers } });
-    for (ref.etyps.items) |e| try chunks.append(ctx.arena, .{ .event_type = e });
-    for (ref.rophs.items) |r| try chunks.append(ctx.arena, .{ .route_op_hash = r });
+    const ref = &defs[0];
+    var head = std.ArrayList(kwev.structures.ChunkData).empty;
+    try head.append(ctx.arena, .{ .header_a = ref.header.? });
+    try head.append(ctx.arena, .{ .drivers = .{ .drivers = ref.drivers } });
+    for (ref.etyps.items) |e| try head.append(ctx.arena, .{ .event_type = e });
+    for (ref.rophs.items) |r| try head.append(ctx.arena, .{ .route_op_hash = r });
     for (ref.dicts.items) |d| {
         // The LINK emitted below supersedes carried copies of the same
         // dictionary (e.g. re-consolidating an archive that linked it):
         // embedding it too would defeat the shared-dictionary point.
         if (dict != null and d.id == dict.?.id) continue;
-        try chunks.append(ctx.arena, .{ .dict = d });
+        try head.append(ctx.arena, .{ .dict = d });
     }
 
     if (opts.dict_path) |p| {
@@ -123,68 +129,236 @@ pub fn run(
         // resolve relative to the linking file, so store the path relative
         // to where the OUTPUT lives (or absolute if given absolute).
         if (std.fs.path.isAbsolute(p)) {
-            try chunks.append(ctx.arena, .{ .link = .{ .abs = p } });
+            try head.append(ctx.arena, .{ .link = .{ .abs = p } });
         } else {
             const out_dir = std.fs.path.dirname(output) orelse ".";
             const cwd_path = try std.process.currentPathAlloc(ctx.io, ctx.arena);
             const rel = try std.fs.path.relativeAlloc(ctx.arena, cwd_path, null, out_dir, p);
-            try chunks.append(ctx.arena, .{ .link = .{ .rel = rel } });
+            try head.append(ctx.arena, .{ .link = .{ .rel = rel } });
         }
     }
 
-    if (opts.compression) |algo| {
-        // One EVNC per group of event chunks, each group bounded by an
-        // uncompressed-size budget — a chunk has framing and buffers cap out,
-        // so a single unbounded EVNC is only reasonable while it fits.
-        // Boundaries are computed up front so the groups (independent zstd
-        // jobs) can compress on a thread pool; results append in order, so
-        // the output stays byte-identical to the serial path.
-        const max_evnc_uncompressed = 4 * 1024 * 1024;
-        const Group = struct { start: usize, end: usize };
-        var groups = std.ArrayList(Group).empty;
-        var start_idx: usize = 0;
-        var group_size: usize = 0;
-        for (events.items, 0..) |ec, idx| {
-            var chunk_size: usize = 18;
-            for (ec.event.events) |ev| chunk_size += 6 + ev.data.len + ev.properties.len;
-            if (group_size != 0 and group_size + chunk_size > max_evnc_uncompressed) {
-                try groups.append(ctx.arena, .{ .start = start_idx, .end = idx });
-                start_idx = idx;
-                group_size = 0;
-            }
-            group_size += chunk_size;
-        }
-        if (start_idx < events.items.len) {
-            try groups.append(ctx.arena, .{ .start = start_idx, .end = events.items.len });
-        }
+    // Pass 2: stream the events into the output.
+    const out_buf = try ctx.gpa.alloc(u8, 64 * 1024);
+    defer ctx.gpa.free(out_buf);
+    var out: archive.ArchiveWriter = undefined;
+    try out.create(ctx.arena, ctx.io, ctx.dir, output, out_buf);
+    errdefer out.abort();
 
-        const compresses = try ctx.arena.alloc(CompressTask, groups.items.len);
-        for (groups.items, compresses) |g, *t| {
-            t.* = .{
-                .group = events.items[g.start..g.end],
-                .algo = algo,
-                .dict = dict,
-                .gpa = ctx.gpa,
-            };
-        }
-        try parallel.forEach(ctx.io, CompressTask, compresses, compressTask);
-        for (compresses) |t| try chunks.append(ctx.arena, .{ .evnc = try t.out });
-    } else {
-        try chunks.appendSlice(ctx.arena, events.items);
+    try out.writer.writeMagic();
+    for (head.items) |c| try out.writer.writeChunk(c);
+
+    var sink = EventSink{
+        .gpa = ctx.gpa,
+        .io = ctx.io,
+        .out = &out.writer,
+        .compression = opts.compression,
+        .dict = dict,
+        .width = opts.parallel_groups orelse @min(8, std.Thread.getCpuCount() catch 1),
+        .group = .init(ctx.gpa),
+    };
+    defer sink.deinit();
+
+    var stats = Stats{};
+    for (files, defs) |path, *insp| {
+        streamEvents(ctx, path, insp, &sink, &stats) catch |e| {
+            if (sink.output_failed) return e;
+            return failInput(opts, path, e);
+        };
     }
-
-    // The output is strictly smaller than its inputs (SEVT framing and
-    // per-file definitions collapse); the slack covers framing and defs.
-    const size = try archive.writeArchive(ctx.arena, ctx.io, ctx.dir, output, chunks.items, total_size + 64 * 1024);
+    try sink.finish();
+    try out.writer.writeChunk(.{ .eof = {} });
+    const size = try out.finish();
 
     return .{
         .files = files,
-        .records = total_records,
-        .salvaged = salvaged,
-        .bytes_written = size,
+        .records = stats.records,
+        .salvaged = stats.salvaged,
+        .bytes_written = @intCast(size),
         .dict = if (dict) |d| .{ .id = d.id, .version = d.version } else null,
     };
 }
+
+fn failInput(opts: Options, path: []const u8, e: anyerror) anyerror {
+    if (opts.failed_input) |f| f.* = .{ .path = path, .err = e };
+    return e;
+}
+
+const Stats = struct {
+    records: usize = 0,
+    salvaged: usize = 0,
+};
+
+/// One input's events, chunk by chunk, into the sink. Every chunk is read
+/// into (and an EVNC expanded into) a scratch arena reset per chunk.
+fn streamEvents(
+    ctx: tools.Ctx,
+    path: []const u8,
+    insp: *const Inspection,
+    sink: *EventSink,
+    stats: *Stats,
+) !void {
+    const file = ctx.dir.openFile(ctx.io, path, .{}) catch |e| {
+        try ctx.diag.err("failed to read {s}: {t}", .{ path, e });
+        return e;
+    };
+    defer file.close(ctx.io);
+    const buf = try ctx.gpa.alloc(u8, 64 * 1024);
+    defer ctx.gpa.free(buf);
+    var fr = file.reader(ctx.io, buf);
+    var reader = kwev.StreamingReader{ .reader = &fr.interface };
+
+    var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer scratch.deinit();
+
+    while (true) {
+        _ = scratch.reset(.{ .retain_with_limit = 2 * max_evnc_uncompressed });
+        const next = reader.next(scratch.allocator()) catch |e| {
+            const err = if (e == error.ReadFailed) fr.err orelse e else e;
+            try ctx.diag.err("failed to read {s}: {t}", .{ path, err });
+            return err;
+        };
+        const chunk = next orelse break;
+        switch (chunk) {
+            .event => |e| try addBatch(ctx, path, insp, sink, stats, e.events, true),
+            .streamed_event => |s| try addBatch(ctx, path, insp, sink, stats, s.records, s.sealed),
+            .evnc => |e| {
+                const d: ?[]const u8 = if (e.dictionary_id == 0)
+                    null
+                else
+                    insp.findDict(e.dictionary_id, e.dictionary_version) orelse {
+                        try ctx.diag.err("{s}: EVNC references unknown dictionary {d} (version {d})", .{
+                            path, e.dictionary_id, e.dictionary_version,
+                        });
+                        return error.UnknownDictionary;
+                    };
+                const inner = kwev.compress.expandEvnc(scratch.allocator(), e, d) catch |err| {
+                    try ctx.diag.err("{s}: EVNC chunk does not expand: {t}", .{ path, err });
+                    return err;
+                };
+                for (inner) |ic| try addBatch(ctx, path, insp, sink, stats, ic.event.events, true);
+            },
+            else => {},
+        }
+    }
+}
+
+/// One source chunk's records: checked against the event types, then one
+/// EVNT chunk per source chunk, split at the u16 count limit.
+fn addBatch(
+    ctx: tools.Ctx,
+    path: []const u8,
+    insp: *const Inspection,
+    sink: *EventSink,
+    stats: *Stats,
+    records: []const kwev.structures.Event.EventData,
+    sealed: bool,
+) !void {
+    if (records.len == 0) return;
+    for (records) |r| {
+        if (insp.resolveEvent(r.event_id) == null) {
+            try ctx.diag.err("{s}: event references unknown event type {d}", .{ path, r.event_id });
+            return error.UnknownEventType;
+        }
+    }
+    if (!sealed) {
+        stats.salvaged += records.len;
+        try ctx.diag.warn("{s}: torn chunk, salvaged {d} record(s)", .{ path, records.len });
+    }
+    var rest = records;
+    while (rest.len > 0) {
+        const n = @min(rest.len, std.math.maxInt(u16));
+        try sink.add(.{ .event = .{ .events = rest[0..n] } });
+        stats.records += n;
+        rest = rest[n..];
+    }
+}
+
+/// Where event chunks go: straight to the output, or (compressed) into
+/// groups of at most `max_evnc_uncompressed` serialized bytes, `width` of
+/// which compress in parallel before their EVNC chunks are written in
+/// order. The grouping rule is the one the in-memory path used, so the
+/// output bytes are unchanged.
+const EventSink = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out: *kwev.StreamingWriter,
+    compression: ?kwev.structures.CompressionType,
+    dict: ?kwev.structures.Dict,
+    width: usize,
+    /// The group being filled (serialized EVNT chunks).
+    group: std.Io.Writer.Allocating,
+    /// Full groups waiting to be compressed.
+    ready: std.ArrayList([]u8) = .empty,
+    /// The failure came from the output side (writing or compressing), not
+    /// from an input.
+    output_failed: bool = false,
+
+    fn add(self: *EventSink, chunk: kwev.structures.ChunkData) !void {
+        if (self.compression == null) {
+            self.out.writeChunk(chunk) catch |e| return self.outputError(e);
+            return;
+        }
+        const len = self.group.written().len;
+        if (len != 0 and len + kwev.StreamingWriter.encodedLen(chunk) > max_evnc_uncompressed) {
+            try self.sealGroup();
+        }
+        var w = kwev.StreamingWriter{ .writer = &self.group.writer };
+        w.writeChunk(chunk) catch return self.outputError(error.OutOfMemory);
+    }
+
+    fn sealGroup(self: *EventSink) !void {
+        try self.ready.ensureUnusedCapacity(self.gpa, 1);
+        const raw = self.group.toOwnedSlice() catch |e| return self.outputError(e);
+        self.ready.appendAssumeCapacity(raw);
+        if (self.ready.items.len >= @max(1, self.width)) try self.flushReady();
+    }
+
+    fn flushReady(self: *EventSink) !void {
+        const raws = self.ready.items;
+        defer {
+            for (raws) |r| self.gpa.free(r);
+            self.ready.clearRetainingCapacity();
+        }
+        if (raws.len == 0) return;
+        const tasks = try self.gpa.alloc(CompressTask, raws.len);
+        defer self.gpa.free(tasks);
+        for (raws, tasks) |r, *t| t.* = .{
+            .raw = r,
+            .algo = self.compression.?,
+            .dict = self.dict,
+            .gpa = self.gpa,
+        };
+        defer for (tasks) |t| {
+            if (t.out) |evnc| self.gpa.free(evnc.compressed_data) else |_| {}
+        };
+        parallel.forEach(self.io, CompressTask, tasks, compressTask) catch |e| return self.outputError(e);
+        for (tasks) |t| {
+            const evnc = t.out catch |e| return self.outputError(e);
+            self.out.writeChunk(.{ .evnc = evnc }) catch |e| return self.outputError(e);
+        }
+    }
+
+    fn finish(self: *EventSink) !void {
+        if (self.compression == null) return;
+        if (self.group.written().len != 0) {
+            try self.ready.ensureUnusedCapacity(self.gpa, 1);
+            self.ready.appendAssumeCapacity(self.group.toOwnedSlice() catch |e| return self.outputError(e));
+        }
+        try self.flushReady();
+    }
+
+    fn outputError(self: *EventSink, e: anyerror) anyerror {
+        self.output_failed = true;
+        return e;
+    }
+
+    fn deinit(self: *EventSink) void {
+        for (self.ready.items) |r| self.gpa.free(r);
+        self.ready.deinit(self.gpa);
+        self.group.deinit();
+    }
+};
 
 /// All consolidated inputs must describe their events identically: same
 /// HDRA, same driver table, same event type mappings.
@@ -296,7 +470,7 @@ fn loadDictFile(ctx: tools.Ctx, path: []const u8) !kwev.structures.Dict {
 }
 
 const CompressTask = struct {
-    group: []const kwev.structures.ChunkData,
+    raw: []const u8,
     algo: kwev.structures.CompressionType,
     dict: ?kwev.structures.Dict,
     /// Thread-safe allocator for the compressed group — the shared arena is
@@ -306,15 +480,429 @@ const CompressTask = struct {
 };
 
 fn compressTask(t: *CompressTask) void {
-    t.out = kwev.compress.compressChunks(
+    t.out = kwev.compress.compressRaw(
         t.gpa,
-        t.group,
+        t.raw,
         t.algo,
         if (t.dict) |d| d.id else 0,
         if (t.dict) |d| d.version else 0,
         if (t.dict) |d| d.dictionary else null,
     );
 }
+
+// === Tests ===
+
+const testing = std.testing;
+const S = kwev.structures;
+
+/// The pre-streaming algorithm, kept as the reference the streaming `run`
+/// must match byte for byte: whole inputs loaded, every chunk in memory,
+/// one serialization buffer.
+fn referenceRun(ctx: tools.Ctx, output: []const u8, inputs: []const []const u8, opts: Options) !Result {
+    const dict: ?S.Dict = if (opts.dict_path) |p| try loadDictFile(ctx, p) else null;
+    const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
+    var reference: ?Inspection = null;
+    var chunks = std.ArrayList(S.ChunkData).empty;
+    var events = std.ArrayList(S.ChunkData).empty;
+    var total_size: usize = 0;
+    var total_records: usize = 0;
+    var salvaged: usize = 0;
+    for (files) |path| {
+        total_size += (try ctx.dir.statFile(ctx.io, path, .{})).size;
+        const insp = try inspection.loadValidated(ctx, path);
+        total_size += insp.expanded_bytes;
+        if (reference) |*r| try expectSameDefs(r, &insp, path, ctx.diag) else reference = insp;
+        for (insp.batches.items) |b| {
+            if (b.records.len == 0) continue;
+            if (!b.sealed) {
+                salvaged += b.records.len;
+                try ctx.diag.warn("{s}: torn chunk, salvaged {d} record(s)", .{ path, b.records.len });
+            }
+            var rest = b.records;
+            while (rest.len > 0) {
+                const n = @min(rest.len, std.math.maxInt(u16));
+                try events.append(ctx.arena, .{ .event = .{ .events = rest[0..n] } });
+                total_records += n;
+                rest = rest[n..];
+            }
+        }
+    }
+    const ref = reference.?;
+    try chunks.append(ctx.arena, .{ .header_a = ref.header.? });
+    try chunks.append(ctx.arena, .{ .drivers = .{ .drivers = ref.drivers } });
+    for (ref.etyps.items) |e| try chunks.append(ctx.arena, .{ .event_type = e });
+    for (ref.rophs.items) |r| try chunks.append(ctx.arena, .{ .route_op_hash = r });
+    for (ref.dicts.items) |d| {
+        if (dict != null and d.id == dict.?.id) continue;
+        try chunks.append(ctx.arena, .{ .dict = d });
+    }
+    if (opts.dict_path) |p| try chunks.append(ctx.arena, .{ .link = .{ .rel = p } });
+    if (opts.compression) |algo| {
+        var start_idx: usize = 0;
+        var group_size: usize = 0;
+        for (events.items, 0..) |ec, idx| {
+            var chunk_size: usize = 18;
+            for (ec.event.events) |ev| chunk_size += 6 + ev.data.len + ev.properties.len;
+            if (group_size != 0 and group_size + chunk_size > max_evnc_uncompressed) {
+                try chunks.append(ctx.arena, .{ .evnc = try compressGroup(ctx, events.items[start_idx..idx], algo, dict) });
+                start_idx = idx;
+                group_size = 0;
+            }
+            group_size += chunk_size;
+        }
+        if (start_idx < events.items.len) {
+            try chunks.append(ctx.arena, .{ .evnc = try compressGroup(ctx, events.items[start_idx..], algo, dict) });
+        }
+    } else {
+        try chunks.appendSlice(ctx.arena, events.items);
+    }
+    const size = try archive.writeArchive(ctx.arena, ctx.io, ctx.dir, output, chunks.items, total_size + 64 * 1024);
+    return .{
+        .files = files,
+        .records = total_records,
+        .salvaged = salvaged,
+        .bytes_written = size,
+        .dict = if (dict) |d| .{ .id = d.id, .version = d.version } else null,
+    };
+}
+
+fn compressGroup(ctx: tools.Ctx, group: []const S.ChunkData, algo: S.CompressionType, dict: ?S.Dict) !S.Evnc {
+    return kwev.compress.compressChunks(
+        ctx.arena,
+        group,
+        algo,
+        if (dict) |d| d.id else 0,
+        if (dict) |d| d.version else 0,
+        if (dict) |d| d.dictionary else null,
+    );
+}
+
+const test_header: S.ChunkData = .{ .header_a = .{
+    .version = 1,
+    .min_version = 1,
+    .conf_by = "HDRA".*,
+    .client_name = "test-client",
+    .client_version = 3,
+    .min_client_version = 2,
+} };
+const test_drivers: S.ChunkData = .{ .drivers = .{ .drivers = &.{
+    .{ .name = "proc", .type = "ProcDriver" },
+    .{ .name = "net", .type = "NetDriver" },
+} } };
+const test_etyps = [_]S.ChunkData{
+    .{ .event_type = .{ .driver_id = 1, .mappings = &.{.{ .value = 2, .identifier = "net_up" }} } },
+    .{ .event_type = .{ .driver_id = 0, .mappings = &.{
+        .{ .value = 0, .identifier = "started" },
+        .{ .value = 1, .identifier = "stopped" },
+    } } },
+};
+const test_roph: S.ChunkData = .{ .route_op_hash = .{ .driver_id = 0, .mappings = &.{
+    .{ .hash = 0x07CA1195, .identifier = "heartbeat_tick" },
+} } };
+
+/// Records of roughly `size` bytes each, event ids cycling over 0..2.
+fn makeRecords(a: std.mem.Allocator, rand: std.Random, n: usize, size: usize) ![]S.Event.EventData {
+    const out = try a.alloc(S.Event.EventData, n);
+    for (out, 0..) |*r, i| {
+        const data = try a.alloc(u8, rand.uintAtMost(usize, size));
+        // Compressible but not trivially: a few distinct letters.
+        for (data) |*b| b.* = 'a' + rand.uintLessThan(u8, 6);
+        r.* = .{
+            .event_id = @intCast(i % 3),
+            .data = data,
+            .properties = try a.print(".{{.n={d}}}", .{i}),
+        };
+    }
+    return out;
+}
+
+fn salt(seed: u8) [32]u8 {
+    var s_: [32]u8 = undefined;
+    for (&s_, 0..) |*b, i| b.* = seed +% @as(u8, @intCast(i)) | 1;
+    return s_;
+}
+
+fn writeInput(dir: std.Io.Dir, a: std.mem.Allocator, name: []const u8, chunks: []const S.ChunkData) !void {
+    var size: usize = 4 + 16;
+    for (chunks) |c| size += @intCast(kwev.StreamingWriter.encodedLen(c));
+    const buf = try a.alloc(u8, size);
+    var w = std.Io.Writer.fixed(buf);
+    var writer = kwev.Writer{ .writer = &w };
+    const n = try writer.writeAll(chunks);
+    try dir.writeFile(testing.io, .{ .sub_path = name, .data = buf[0..n] });
+}
+
+/// A recorder-shaped input: definitions (in `order` so sorting matters),
+/// then EVNT / EVNC / SEVT event chunks.
+fn writeTypicalInput(dir: std.Io.Dir, a: std.mem.Allocator, name: []const u8, rand: std.Random, records_per_chunk: usize, record_size: usize) !void {
+    var chunks = std.ArrayList(S.ChunkData).empty;
+    try chunks.append(a, test_header);
+    try chunks.append(a, test_drivers);
+    if (rand.boolean()) {
+        try chunks.appendSlice(a, &test_etyps);
+    } else {
+        try chunks.append(a, test_etyps[1]);
+        try chunks.append(a, test_etyps[0]);
+    }
+    try chunks.append(a, test_roph);
+    try chunks.append(a, .{ .event = .{ .events = try makeRecords(a, rand, records_per_chunk, record_size) } });
+    const inner = [_]S.ChunkData{
+        .{ .event = .{ .events = try makeRecords(a, rand, records_per_chunk, record_size) } },
+        .{ .event = .{ .events = try makeRecords(a, rand, records_per_chunk / 2, record_size) } },
+    };
+    try chunks.append(a, .{ .evnc = try kwev.compress.compressChunks(a, &inner, .zstd, 0, 0, null) });
+    try chunks.append(a, .{ .event = .{ .events = &.{} } });
+    try chunks.append(a, .{ .streamed_event = .{
+        .salt = salt(3),
+        .records = try makeRecords(a, rand, records_per_chunk, record_size),
+    } });
+    try writeInput(dir, a, name, chunks.items);
+}
+
+const Run = struct {
+    result: Result,
+    bytes: []const u8,
+    diag: []const tools.Diagnostics.Message,
+};
+
+fn doRun(
+    comptime f: anytype,
+    dir: std.Io.Dir,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    output: []const u8,
+    inputs: []const []const u8,
+    opts: Options,
+) !Run {
+    const diag = try arena.create(tools.Diagnostics);
+    diag.* = .init(arena);
+    const ctx = tools.Ctx{ .arena = arena, .gpa = gpa, .io = testing.io, .dir = dir, .diag = diag };
+    const result = try f(ctx, output, inputs, opts);
+    return .{
+        .result = result,
+        .bytes = try dir.readFileAlloc(testing.io, output, arena, .unlimited),
+        .diag = diag.messages.items,
+    };
+}
+
+fn expectSameRun(e: Run, a: Run) !void {
+    try testing.expectEqualSlices(u8, e.bytes, a.bytes);
+    try testing.expectEqual(e.result.records, a.result.records);
+    try testing.expectEqual(e.result.salvaged, a.result.salvaged);
+    try testing.expectEqual(e.result.bytes_written, a.result.bytes_written);
+    try testing.expectEqual(e.result.files.len, a.result.files.len);
+    for (e.result.files, a.result.files) |x, y| try testing.expectEqualStrings(x, y);
+    try testing.expectEqual(e.diag.len, a.diag.len);
+    for (e.diag, a.diag) |x, y| {
+        try testing.expectEqual(x.severity, y.severity);
+        try testing.expectEqualStrings(x.text, y.text);
+    }
+}
+
+test "streaming run matches the in-memory algorithm byte for byte" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rand = prng.random();
+
+    try tmp.dir.createDirPath(testing.io, "in");
+    try writeTypicalInput(tmp.dir, a, "in/a.kwev", rand, 40, 120);
+    try writeTypicalInput(tmp.dir, a, "in/b.kwev", rand, 25, 300);
+    // A torn SEVT tail (cut mid-record) to exercise salvage.
+    {
+        var chunks = [_]S.ChunkData{
+            test_header,                                                                              test_drivers, test_etyps[0], test_etyps[1], test_roph,
+            .{ .streamed_event = .{ .salt = salt(9), .records = try makeRecords(a, rand, 10, 50) } },
+        };
+        var size: usize = 4;
+        for (chunks) |c| size += @intCast(kwev.StreamingWriter.encodedLen(c));
+        const buf = try a.alloc(u8, size);
+        var w = std.Io.Writer.fixed(buf);
+        var writer = kwev.Writer{ .writer = &w };
+        _ = try writer.writeAll(&chunks);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "in/c.kwev.part", .data = buf[0 .. size - 60] });
+    }
+
+    for ([_]?S.CompressionType{ null, .none, .zstd }) |compression| {
+        for ([_]?usize{ 1, 3, null }) |width| {
+            const opts = Options{ .compression = compression, .parallel_groups = width };
+            const old = try doRun(referenceRun, tmp.dir, a, a, "old.kwev", &.{"in"}, opts);
+            const new = try doRun(run, tmp.dir, a, testing.allocator, "new.kwev", &.{"in"}, opts);
+            try expectSameRun(old, new);
+            try testing.expect(new.result.salvaged > 0);
+        }
+    }
+}
+
+test "streaming run matches across several EVNC groups" {
+    // ~11 MiB of events: three 4 MiB groups, compressed 2 at a time.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rand = prng.random();
+
+    try tmp.dir.createDirPath(testing.io, "in");
+    for ([_][]const u8{ "in/1.kwev", "in/2.kwev", "in/3.kwev" }) |name| {
+        try writeTypicalInput(tmp.dir, a, name, rand, 2000, 1200);
+    }
+    for ([_]?usize{ 1, 2 }) |width| {
+        const opts = Options{ .compression = .zstd, .parallel_groups = width };
+        const old = try doRun(referenceRun, tmp.dir, a, a, "old.kwev", &.{"in"}, opts);
+        const new = try doRun(run, tmp.dir, a, testing.allocator, "new.kwev", &.{"in"}, opts);
+        try expectSameRun(old, new);
+    }
+}
+
+test "streaming run keeps gpa memory bounded" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(13);
+    const rand = prng.random();
+
+    try tmp.dir.createDirPath(testing.io, "in");
+    var total: u64 = 0;
+    for ([_][]const u8{ "in/1.kwev", "in/2.kwev", "in/3.kwev", "in/4.kwev" }) |name| {
+        try writeTypicalInput(tmp.dir, a, name, rand, 3000, 1500);
+        total += (try tmp.dir.statFile(testing.io, name, .{})).size;
+    }
+
+    var peak = PeakAllocator{ .child = testing.allocator };
+    const new = try doRun(run, tmp.dir, a, peak.allocator(), "new.kwev", &.{"in"}, .{
+        .compression = .zstd,
+        .parallel_groups = 2,
+    });
+    try testing.expect(new.result.records > 0);
+    // Two groups in flight (raw + compressed bound each) plus one input
+    // chunk and buffers — well under the input total, independent of it.
+    try testing.expect(total > 16 * 1024 * 1024);
+    try testing.expect(peak.peak.load(.monotonic) < 24 * 1024 * 1024);
+    try testing.expectEqual(@as(usize, 0), peak.current.load(.monotonic));
+}
+
+test "failures name the input, free all gpa memory and leave no output" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(17);
+    const rand = prng.random();
+
+    try tmp.dir.createDirPath(testing.io, "in");
+    try writeTypicalInput(tmp.dir, a, "in/a.kwev", rand, 30, 100);
+    const good = try tmp.dir.readFileAlloc(testing.io, "in/a.kwev", a, .unlimited);
+
+    const Case = struct { name: []const u8, err: anyerror };
+    const cases = [_]Case{
+        .{ .name = "in/b-mismatch.kwev", .err = error.DefinitionMismatch },
+        .{ .name = "in/b-unknown-event.kwev", .err = error.UnknownEventType },
+        .{ .name = "in/b-corrupt.kwev", .err = error.CRCMismatch },
+        .{ .name = "in/b-bad-evnc.kwev", .err = error.DecompressionFailed },
+    };
+    try writeInput(tmp.dir, a, cases[0].name, &.{
+        .{ .header_a = .{ .version = 2, .min_version = 1, .conf_by = "HDRA".*, .client_name = "other", .client_version = 1, .min_client_version = 1 } },
+        test_drivers,
+        test_etyps[0],
+        test_etyps[1],
+        test_roph,
+    });
+    try writeInput(tmp.dir, a, cases[1].name, &.{
+        test_header,                                                                            test_drivers, test_etyps[0], test_etyps[1], test_roph,
+        .{ .event = .{ .events = &.{.{ .event_id = 99, .data = "x", .properties = ".{}" }} } },
+    });
+    {
+        const bad = try a.dupe(u8, good);
+        bad[30] ^= 0xFF; // inside the HDRA payload
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = cases[2].name, .data = bad });
+    }
+    try writeInput(tmp.dir, a, cases[3].name, &.{
+        test_header,                                                                                                                                 test_drivers, test_etyps[0], test_etyps[1], test_roph,
+        .{ .evnc = .{ .compression = .zstd, .dictionary_id = 0, .dictionary_version = 0, .uncompressed_size = 64, .compressed_data = "not zstd" } },
+    });
+
+    for (cases) |c| {
+        var failed: FailedInput = undefined;
+        var diag = tools.Diagnostics.init(a);
+        const ctx = tools.Ctx{ .arena = a, .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .diag = &diag };
+        try testing.expectError(c.err, run(ctx, "out.kwev", &.{ "in/a.kwev", c.name }, .{
+            .compression = .zstd,
+            .failed_input = &failed,
+        }));
+        try testing.expectEqualStrings(c.name, failed.path);
+        try testing.expectEqual(c.err, failed.err);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out.kwev", .{}));
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out.kwev.part", .{}));
+    }
+
+    // A missing input is named too.
+    var failed: FailedInput = undefined;
+    var diag = tools.Diagnostics.init(a);
+    const ctx = tools.Ctx{ .arena = a, .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .diag = &diag };
+    try testing.expectError(error.FileNotFound, run(ctx, "out.kwev", &.{ "in/a.kwev", "in/missing.kwev" }, .{ .failed_input = &failed }));
+    try testing.expectEqualStrings("in/missing.kwev", failed.path);
+}
+
+/// Tracks the current and peak bytes held through it (thread-safe: the
+/// compression workers allocate concurrently).
+const PeakAllocator = struct {
+    child: std.mem.Allocator,
+    current: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *PeakAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn grow(self: *PeakAllocator, n: usize) void {
+        const now = self.current.fetchAdd(n, .monotonic) + n;
+        _ = self.peak.fetchMax(now, .monotonic);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.grow(len);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(mem, alignment, new_len, ra)) return false;
+        self.adjust(mem.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(mem, alignment, new_len, ra) orelse return null;
+        self.adjust(mem.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(mem, alignment, ra);
+        _ = self.current.fetchSub(mem.len, .monotonic);
+    }
+
+    fn adjust(self: *PeakAllocator, old: usize, new: usize) void {
+        if (new > old) self.grow(new - old) else _ = self.current.fetchSub(old - new, .monotonic);
+    }
+};
 
 comptime {
     metac.refAllDeclsRecursive(@This());

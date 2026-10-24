@@ -31,14 +31,87 @@ pub fn readChunks(
     dir: std.Io.Dir,
     path: []const u8,
 ) ![]const kwev.structures.ChunkData {
-    // No size cap: consolidated archives grow without bound and the whole
-    // tool is built around whole-file buffers (see the streaming TODO in
-    // kwev's writer.zig — a streaming reader is the same future work).
+    // No size cap: consolidated archives grow without bound. Callers that
+    // must not hold a whole file use `readChunksStreaming`.
     const data = try dir.readFileAlloc(io, path, allocator, .unlimited);
     var fixed = std.Io.Reader.fixed(data);
     var reader = kwev.Reader{ .reader = &fixed };
     return reader.readAll(allocator);
 }
+
+/// `readChunks` without loading the file whole: the chunks are read through
+/// a small buffer and copied into `allocator`. With `skip_events`, event
+/// payloads are dropped (CRC-checked, not kept) — a definitions-only read.
+pub fn readChunksStreaming(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    skip_events: bool,
+) ![]const kwev.structures.ChunkData {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var fr = file.reader(io, &buf);
+    var reader = kwev.StreamingReader{ .reader = &fr.interface, .skip_events = skip_events };
+    return reader.readAll(allocator) catch |e| switch (e) {
+        error.ReadFailed => fr.err orelse e,
+        else => e,
+    };
+}
+
+/// Streams an archive into `<output>.part` and renames it into place on
+/// `finish`, so the output name only ever holds a complete file. `abort`
+/// (also safe after `finish`) removes the partial file.
+pub const ArchiveWriter = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+    output: []const u8,
+    part: []const u8,
+    file: ?std.Io.File,
+    file_writer: std.Io.File.Writer,
+    writer: kwev.StreamingWriter,
+
+    /// `buffer` backs the file writer and must outlive this.
+    pub fn create(
+        self: *ArchiveWriter,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        output: []const u8,
+        buffer: []u8,
+    ) !void {
+        const part = try allocator.print("{s}.part", .{output});
+        const file = try dir.createFile(io, part, .{});
+        self.* = .{
+            .io = io,
+            .dir = dir,
+            .output = output,
+            .part = part,
+            .file = file,
+            .file_writer = file.writer(io, buffer),
+            .writer = undefined,
+        };
+        self.writer = .{ .writer = &self.file_writer.interface };
+    }
+
+    /// Flush, close and rename into place. Returns the archive size.
+    pub fn finish(self: *ArchiveWriter) !u64 {
+        self.file_writer.interface.flush() catch |e| return self.file_writer.err orelse e;
+        const file = self.file.?;
+        self.file = null;
+        file.close(self.io);
+        try self.dir.rename(self.part, self.dir, self.output, self.io);
+        return self.writer.pos;
+    }
+
+    pub fn abort(self: *ArchiveWriter) void {
+        const file = self.file orelse return;
+        self.file = null;
+        file.close(self.io);
+        self.dir.deleteFile(self.io, self.part) catch {};
+    }
+};
 
 /// A .rel link target resolves relative to the linking file, per spec.
 pub fn resolveRelative(allocator: std.mem.Allocator, base_file: []const u8, rel: []const u8) ![]const u8 {

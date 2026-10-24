@@ -16,9 +16,12 @@
 
 const std = @import("std");
 const metac = @import("kw-core").meta;
-const Crc32c = @import("crc.zig").Crc32c;
+/// CRC-32C; std picks the SSE4.2 instruction when the target has it.
+const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 pub const Writer = @import("writer.zig").Writer;
 pub const Reader = @import("reader.zig").Reader;
+pub const StreamingWriter = @import("stream_writer.zig").StreamingWriter;
+pub const StreamingReader = @import("stream_reader.zig").StreamingReader;
 pub const MappedFile = @import("mapped_file.zig").MappedFile;
 pub const structures = @import("structure.zig");
 pub const recorder = @import("recorder.zig");
@@ -449,4 +452,8 @@ test "append: a Redacted argument is recorded as {len,blake3}, never as content,
 // (KWEV, Writer, Reader, MappedFile, structures, recorder, and the free fns).
 comptime {
     metac.refAllDeclsRecursive(@This());
+}
+
+test {
+    _ = @import("stream_equivalence.zig");
 }

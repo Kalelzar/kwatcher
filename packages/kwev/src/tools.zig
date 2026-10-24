@@ -38,12 +38,13 @@ pub const render = @import("tools/render.zig");
 ///
 /// Allocator contract (load-bearing for headless callers): `arena` is NOT
 /// thread-safe and must never cross into a pool worker; `gpa` MUST be
-/// thread-safe — workers allocate their results from it. The tools free
+/// thread-safe — workers allocate their results from it. Most tools free
 /// nothing themselves: a long-lived caller runs each job with a fresh arena
 /// and a thread-safe wrapper over it as `gpa` (e.g.
 /// `std.heap.ThreadSafeAllocator`), then deinits the arena to reclaim
 /// everything, worker results included. The CLI simply lets both live for
-/// the process.
+/// the process. Exception: `consolidate.run` frees everything it takes from
+/// `gpa` before returning, so it can be given a real thread-safe allocator.
 pub const Ctx = struct {
     arena: std.mem.Allocator,
     /// Thread-safe allocator for fan-out workers and their results.
