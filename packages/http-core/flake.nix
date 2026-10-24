@@ -4,7 +4,7 @@
   description = "kwatcher package kw-http-core";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
   };
 
   outputs = inputs: inputs.kw-nix.lib.mkKwFlake {
