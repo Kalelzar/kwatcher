@@ -4,12 +4,12 @@
   description = "kwatcher package kw-http-client";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
-    kw-cache.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-cache.git";
+    kw-cache.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-cache.git?exportIgnore=1";
     kw-cache.inputs.kw-nix.follows = "kw-nix";
-    kw-http-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http-core.git";
+    kw-http-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http-core.git?exportIgnore=1";
     kw-http-core.inputs.kw-nix.follows = "kw-nix";
   };
 
