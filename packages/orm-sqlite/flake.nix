@@ -4,7 +4,7 @@
   description = "kwatcher package kw-orm-sqlite";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
     sqlite3 = {
       url = "git+ssh://git@git.kalelzar.xyz/kalelzar/sqlite3.git";
       flake = false;
