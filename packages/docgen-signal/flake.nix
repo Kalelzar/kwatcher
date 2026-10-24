@@ -20,6 +20,6 @@
     name = "kw-docgen-signal";
     dirName = "docgen-signal";
     deps = [ inputs.kw-docindex inputs.kw-core inputs.kw-http inputs.kw-http-template ];
-    depsHash = "sha256-LyvOCJinbqM6qz0jWHl9iFJnMI2cacY+VAE6Fq7lPRw=";
+    depsHash = "sha256-Tb1NLCQ9ei7orAv+JhBj8c3fcydzkNgXqKObx4De+vQ=";
   };
 }
