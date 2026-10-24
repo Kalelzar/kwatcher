@@ -4,10 +4,10 @@
   description = "kwatcher package kw-sqlite";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
-    kw-orm-sqlite.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-orm-sqlite.git";
+    kw-orm-sqlite.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-orm-sqlite.git?exportIgnore=1";
     kw-orm-sqlite.inputs.kw-nix.follows = "kw-nix";
   };
 
