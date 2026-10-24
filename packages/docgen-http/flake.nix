@@ -22,6 +22,6 @@
     name = "kw-docgen-http";
     dirName = "docgen-http";
     deps = [ inputs.kw-docindex inputs.kw-docgen inputs.kw-core inputs.kw-http inputs.kw-http-template ];
-    depsHash = "sha256-8ffoYlP4VDVWzX61fxcPK1ge01iUr8KEVsLIDzvIm1I=";
+    depsHash = "sha256-VXOomHU2bQnoBclXja01PRn5FHKQrHaZqk+UfrlX2yg=";
   };
 }
