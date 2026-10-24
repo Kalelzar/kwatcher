@@ -37,6 +37,11 @@ const Root = @This();
 
 pub const Driver = shared.DriverBuilder(DriverBuilder, false);
 
+/// Whether this target can run the signal driver. The listener is a linux
+/// `rt_sigtimedwait` loop, so this is linux only for now. Registering the
+/// driver anywhere else is a compile error; gate `registerHandler` on this.
+pub const supported = builtin.os.tag == .linux;
+
 // TODO: This file is large and unfocused. It can really use tightening up and factoring out some parts into other files.
 
 // TODO: Support other os-es
@@ -157,6 +162,10 @@ pub fn DriverBuilder(
     );
     const H = struct {
         pub fn SignalHandler(comptime block_start: u12) type {
+            if (comptime !supported) @compileError(
+                "Signal driver '" ++ @tagName(driver_key) ++ "' is not supported on " ++
+                    @tagName(builtin.os.tag) ++ ": gate its registerHandler on `signal.supported`.",
+            );
             return struct {
                 // FIXME: We should apply AMQP's comments to this file too.
                 // FIXME: This file needs a bit of sorting.
@@ -573,18 +582,20 @@ pub fn RouteParser() type {
 }
 
 comptime {
-    const Drv = Driver
-        .new(.signal)
-        .listen(true)
-        .jobs(1)
-        .routes(&.{})
-        .build();
+    if (supported) {
+        const Drv = Driver
+            .new(.signal)
+            .listen(true)
+            .jobs(1)
+            .routes(&.{})
+            .build();
 
-    @import("kw-core").driver.AssertDriver(Drv, .signal);
+        @import("kw-core").driver.AssertDriver(Drv, .signal);
+    }
 }
 
 test "listener leaves unrelated standard and real-time signals pending" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !supported) return error.SkipZigTest;
 
     const Rs = struct {
         pub fn @"USR1 @routed"(info: SignalInfo) void {
@@ -659,6 +670,7 @@ test "listener leaves unrelated standard and real-time signals pending" {
 }
 
 test routedSigset {
+    if (comptime !supported) return error.SkipZigTest;
     const Rs = struct {
         pub fn @"TERM @term"(info: SignalInfo) void {
             _ = info;
@@ -705,24 +717,26 @@ comptime {
     _ = &routedSigset;
     _ = &blockRouted;
 
-    const Drv = Driver
-        .new(.signal)
-        .listen(true)
-        .jobs(1)
-        .routes(Rts)
-        .build();
+    if (supported) {
+        const Drv = Driver
+            .new(.signal)
+            .listen(true)
+            .jobs(1)
+            .routes(Rts)
+            .build();
 
-    if (Drv(0).Routes.len != Rts.len) @compileError("BUG: Routes re-export lost routes");
+        if (Drv(0).Routes.len != Rts.len) @compileError("BUG: Routes re-export lost routes");
 
-    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+        const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
 
-    const ET = Ds.EventList();
-    const EV = Ds.EventValues();
-    const E = Event(ET, EV);
+        const ET = Ds.EventList();
+        const EV = Ds.EventValues();
+        const E = Event(ET, EV);
 
-    _ = Ds.Handlers(ET, EV)[0];
-    const Sch = Ds.SchedulerMap();
-    _ = Sch(.signal);
+        _ = Ds.Handlers(ET, EV)[0];
+        const Sch = Ds.SchedulerMap();
+        _ = Sch(.signal);
 
-    _ = E;
+        _ = E;
+    }
 }
