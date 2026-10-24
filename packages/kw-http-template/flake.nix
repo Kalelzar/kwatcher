@@ -4,10 +4,10 @@
   description = "kwatcher package kw-http-template";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-http.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-http.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git?exportIgnore=1";
     kw-http.inputs.kw-nix.follows = "kw-nix";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
   };
 
