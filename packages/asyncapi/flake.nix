@@ -4,8 +4,8 @@
   description = "kwatcher package kw-asyncapi";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-docgen.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docgen.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-docgen.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docgen.git?exportIgnore=1";
     kw-docgen.inputs.kw-nix.follows = "kw-nix";
   };
 
