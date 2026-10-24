@@ -4,12 +4,12 @@
   description = "kwatcher package kw-auth-oidc";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
-    kw-http.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git";
+    kw-http.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git?exportIgnore=1";
     kw-http.inputs.kw-nix.follows = "kw-nix";
-    kw-http-client.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http-client.git";
+    kw-http-client.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http-client.git?exportIgnore=1";
     kw-http-client.inputs.kw-nix.follows = "kw-nix";
   };
 
