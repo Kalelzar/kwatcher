@@ -4,8 +4,8 @@
   description = "kwatcher package kw-core";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-zettel.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/zettel.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-zettel.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/zettel.git?exportIgnore=1";
     kw-zettel.inputs.kw-nix.follows = "kw-nix";
   };
 
