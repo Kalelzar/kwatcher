@@ -4,14 +4,14 @@
   description = "kwatcher package kw-protocol";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
-    kw-amqp.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-amqp.git";
+    kw-amqp.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-amqp.git?exportIgnore=1";
     kw-amqp.inputs.kw-nix.follows = "kw-nix";
-    kw-cron.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-cron.git";
+    kw-cron.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-cron.git?exportIgnore=1";
     kw-cron.inputs.kw-nix.follows = "kw-nix";
-    kw-zettel.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/zettel.git";
+    kw-zettel.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/zettel.git?exportIgnore=1";
     kw-zettel.inputs.kw-nix.follows = "kw-nix";
   };
 
