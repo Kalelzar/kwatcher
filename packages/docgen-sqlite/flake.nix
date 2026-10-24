@@ -23,6 +23,6 @@
     dirName = "docgen-sqlite";
     deps = [ inputs.kw-docindex inputs.kw-core inputs.kw-http inputs.kw-http-template inputs.kw-sqlite ];
     mainProgram = "kw-sqlite-commit";
-    depsHash = "sha256-5CmHaiaJlPkpH0jgC+OYjeymNU0H/8gmd58//uR3PBw=";
+    depsHash = "sha256-OziQF9q8Y8yB6W0GOVUbDoBK3NZc+oU7EYWD1hSI4eY=";
   };
 }
