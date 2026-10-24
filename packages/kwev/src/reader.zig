@@ -146,7 +146,7 @@ pub const Reader = struct {
             const type_len = try self.reader.takeInt(u16, .big);
             next.name = try self.reader.take(name_len);
             next.type = try self.reader.take(type_len);
-            self.reader.toss(2); //FIXME: Maybe we want to actually read this id, eh?
+            try self.reader.discardAll(2); //FIXME: Maybe we want to actually read this id, eh?
         }
 
         h.drivers = try d.toOwnedSlice(allocator);
@@ -326,7 +326,7 @@ pub const Reader = struct {
 
     pub fn readLink(self: *Reader, chunk: *kwev.ChunkData) (Error || error{OutOfMemory})!void {
         const ltype = try self.reader.takeInt(u16, .big);
-        const l: kwev.LinkType = @fromBackingInt(@intCast(ltype));
+        const l = std.enums.fromInt(kwev.LinkType, ltype) orelse return error.FileCorrupt;
         switch (l) {
             inline .http, .rel, .abs => |e| {
                 const len = try self.reader.takeInt(u16, .big);
@@ -874,4 +874,28 @@ test "reader rejects a corrupted chunk payload" {
     var r = std.Io.Reader.fixed(buf[0..size]);
     var reader = Reader{ .reader = &r };
     try std.testing.expectError(error.CRCMismatch, reader.readAll(arena.allocator()));
+}
+
+test "reader: a file cut inside a DRVS driver id is EndOfStream" {
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var writer = Writer{ .writer = &w };
+    _ = try writer.writeAll(&.{.{ .drivers = .{ .drivers = &.{.{ .name = "p", .type = "T" }} } }});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // magic (4) + name/size (12) + count (2) + lengths (4) + "p" "T" (2),
+    // then one of the two id bytes.
+    try std.testing.expectError(error.EndOfStream, readBack(buf[0 .. 4 + 12 + 2 + 4 + 2 + 1], arena.allocator()));
+}
+
+test "reader: an unknown LINK type is FileCorrupt" {
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("KWEV" ++ "LINK" ++ "\x00\x00\x00\x00\x00\x00\x00\x04" ++ "\x00\x09\x00\x00");
+    try w.writeInt(u32, Crc32c.hash(buf[4..20]), .big);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.FileCorrupt, readBack(w.buffered(), arena.allocator()));
 }

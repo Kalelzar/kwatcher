@@ -20,12 +20,9 @@
 //! that split fields at every boundary, every truncation of the file, and
 //! bit flips.
 //!
-//! Known, deliberate differences (see stream_reader.zig) are scoped out:
-//! - on a corrupted framed chunk both readers must fail, but the error may
-//!   differ (the streaming reader checks the CRC before parsing);
-//! - `Reader` trips a safety check when a file is cut inside a DRVS driver
-//!   id, or a LINK type is out of range, so those inputs are only run
-//!   through the streaming reader.
+//! One known, deliberate difference (see stream_reader.zig): on a corrupted
+//! framed chunk both readers must fail, but the error may differ (the
+//! streaming reader checks the CRC before parsing).
 
 const std = @import("std");
 const kwev = @import("structure.zig");
@@ -291,26 +288,6 @@ fn quiet() std.log.Level {
     return prev;
 }
 
-/// File offsets at which `Reader` trips its DRVS `toss` safety check when
-/// the file is cut there: the two bytes of each driver id.
-fn drvsIdCuts(a: std.mem.Allocator, chunks: []const ChunkData) ![]const usize {
-    var cuts = std.ArrayList(usize).empty;
-    var off: usize = 4;
-    for (chunks) |c| {
-        if (c == .drivers) {
-            var o = off + 12 + 2;
-            for (c.drivers.drivers) |d| {
-                o += 4 + d.name.len + d.type.len;
-                try cuts.append(a, o);
-                try cuts.append(a, o + 1);
-                o += 2;
-            }
-        }
-        off += @intCast(StreamingWriter.encodedLen(c));
-    }
-    return cuts.items;
-}
-
 /// Every prefix of the file reads the same through both readers: the crash
 /// recovery path.
 fn checkTruncations(chunks: []const ChunkData) !void {
@@ -320,7 +297,6 @@ fn checkTruncations(chunks: []const ChunkData) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const bytes = try writeOld(a, chunks);
-    const cuts = try drvsIdCuts(a, chunks);
 
     for (0..bytes.len) |len| {
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
@@ -329,10 +305,6 @@ fn checkTruncations(chunks: []const ChunkData) !void {
         const prefix = bytes[0..len];
         const new = readNew(s, prefix, null, false);
         try expectSameOutcome(new, readNew(s, prefix, feeds[1], false));
-        if (std.mem.indexOfScalar(usize, cuts, len) != null) {
-            try t.expectEqual(Outcome{ .err = error.EndOfStream }, new);
-            continue;
-        }
         expectSameOutcome(readOld(s, prefix), new) catch |e| {
             std.debug.print("truncation at {d}/{d} diverged\n", .{ len, bytes.len });
             return e;
@@ -350,10 +322,6 @@ fn checkBitFlips(chunks: []const ChunkData) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const bytes = try writeOld(a, chunks);
-    // `Reader` cannot survive every flip in DRVS/LINK chunks.
-    const old_safe = for (chunks) |c| {
-        if (c == .drivers or c == .link) break false;
-    } else true;
     // Magic + framed chunks end where the first SEVT chunk begins.
     var framed_end: usize = 4;
     for (chunks) |c| {
@@ -380,8 +348,8 @@ fn checkBitFlips(chunks: []const ChunkData) !void {
                     std.debug.print("flip at byte {d} bit {d} of a framed chunk was accepted\n", .{ i, bit });
                     return e;
                 };
-                if (old_safe) try t.expect(readOld(s, work) == .err);
-            } else if (old_safe) {
+                try t.expect(readOld(s, work) == .err);
+            } else {
                 expectSameOutcome(readOld(s, work), new) catch |e| {
                     std.debug.print("flip at byte {d} bit {d} diverged\n", .{ i, bit });
                     return e;
@@ -812,30 +780,38 @@ test "damage: corrupted framed chunks fail in both readers" {
     }
 }
 
-test "streaming reader: inputs Reader cannot survive fail cleanly" {
+test "damage: a cut DRVS driver id and an unknown LINK type" {
     const level = quiet();
     defer t.log_level = level;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Cut inside a DRVS driver id (`Reader` trips `toss`).
+    // Both used to crash `Reader` (`toss` past the end, `@intCast` of the
+    // link type); now both readers reject them the same way.
     const drvs = try writeOld(a, &.{.{ .drivers = .{ .drivers = &.{.{ .name = "p", .type = "T" }} } }});
-    try t.expectEqual(Outcome{ .err = error.EndOfStream }, readNew(a, drvs[0 .. 4 + 12 + 2 + 4 + 2 + 1], null, false));
+    const cut = drvs[0 .. 4 + 12 + 2 + 4 + 2 + 1];
+    try t.expectEqual(Outcome{ .err = error.EndOfStream }, readOld(a, cut));
+    try expectReadersAgree(cut);
 
-    // A LINK type out of range with a valid CRC (`Reader` panics in
-    // `@intCast`).
     var buf: [64]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try w.writeAll("KWEV" ++ "LINK" ++ "\x00\x00\x00\x00\x00\x00\x00\x04" ++ "\x00\x09\x00\x00");
     try w.writeInt(u32, Crc32c.hash(buf[4..20]), .big);
-    try t.expectEqual(Outcome{ .err = error.FileCorrupt }, readNew(a, w.buffered(), null, false));
+    try t.expectEqual(Outcome{ .err = error.FileCorrupt }, readOld(a, w.buffered()));
+    try expectReadersAgree(w.buffered());
+}
 
-    // A CRC-valid payload with trailing bytes its fields do not account for.
-    w = std.Io.Writer.fixed(&buf);
+test "streaming reader: a CRC-valid payload with unaccounted bytes is corrupt" {
+    const level = quiet();
+    defer t.log_level = level;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
     try w.writeAll("KWEV" ++ "LINK" ++ "\x00\x00\x00\x00\x00\x00\x00\x06" ++ "\x00\x00\x00\x01" ++ "ab");
     try w.writeInt(u32, Crc32c.hash(buf[4..22]), .big);
-    try t.expectEqual(Outcome{ .err = error.FileCorrupt }, readNew(a, w.buffered(), null, false));
+    try t.expectEqual(Outcome{ .err = error.FileCorrupt }, readNew(arena.allocator(), w.buffered(), null, false));
 }
 
 test "streaming reader: a huge claimed size on a short stream stays small" {

@@ -25,7 +25,7 @@
 //!   arena reset between `next` calls).
 //! - A framed chunk's CRC is checked before its payload is parsed. On a
 //!   corrupted payload that can make the error `CRCMismatch` where `Reader`
-//!   reports `FileCorrupt`/`EndOfStream` (or trips a safety check). A payload
+//!   reports `FileCorrupt`/`EndOfStream`. A payload
 //!   whose CRC is valid but whose fields disagree with its size is
 //!   `FileCorrupt`. Valid and truncated files read back identically.
 //! - `skip_events` drops event payloads (EVNT events, EVNC compressed data,
@@ -245,12 +245,6 @@ pub const StreamingReader = struct {
         chunk: *kwev.ChunkData,
         allocator: std.mem.Allocator,
     ) Error!void {
-        // `Reader.readLink` panics on an out-of-range link type.
-        if (ctype == .link) {
-            if (payload.len < 2) return error.FileCorrupt;
-            const lt = std.mem.readInt(u16, payload[0..2], .big);
-            if (std.enums.fromInt(kwev.LinkType, lt) == null) return error.FileCorrupt;
-        }
         var fixed = std.Io.Reader.fixed(payload);
         var r = Reader{ .reader = &fixed };
         const parsed = switch (ctype) {
