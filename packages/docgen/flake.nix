@@ -4,18 +4,18 @@
   description = "kwatcher package kw-docgen";
 
   inputs = {
-    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git";
-    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git";
+    kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
+    kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
-    kw-runtime.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-runtime.git";
+    kw-runtime.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-runtime.git?exportIgnore=1";
     kw-runtime.inputs.kw-nix.follows = "kw-nix";
-    kw-docindex.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git";
+    kw-docindex.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-docindex.git?exportIgnore=1";
     kw-docindex.inputs.kw-nix.follows = "kw-nix";
-    kw-auth-oidc.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-auth-oidc.git";
+    kw-auth-oidc.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-auth-oidc.git?exportIgnore=1";
     kw-auth-oidc.inputs.kw-nix.follows = "kw-nix";
-    kw-http.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git";
+    kw-http.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git?exportIgnore=1";
     kw-http.inputs.kw-nix.follows = "kw-nix";
-    kw-http-template.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http-template.git";
+    kw-http-template.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-http-template.git?exportIgnore=1";
     kw-http-template.inputs.kw-nix.follows = "kw-nix";
   };
 
