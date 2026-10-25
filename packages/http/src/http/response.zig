@@ -281,6 +281,25 @@ pub fn InternalFile(
     };
 }
 
+/// Per-thread compressor storage for `Gzip`, re-initialized for every response.
+/// The compressor (~230KiB) and its window (64KiB) are too large for the
+/// worker stack, and allocating them per response maps and unmaps them every
+/// time. Created on a thread's first gzip response and kept for the process
+/// lifetime.
+const GzipState = struct {
+    window: [std.compress.flate.max_window_len]u8,
+    compress: std.compress.flate.Compress,
+
+    threadlocal var current: ?*GzipState = null;
+
+    fn get() !*GzipState {
+        if (current) |s| return s;
+        const s = try std.heap.page_allocator.create(GzipState);
+        current = s;
+        return s;
+    }
+};
+
 pub fn Gzip(
     comptime Inner: type,
 ) type {
@@ -289,10 +308,9 @@ pub fn Gzip(
         value: @FieldType(Inner, "value"),
 
         pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
-            var buf: [1024]u8 = undefined;
-            var compressor = std.compress.flate.Compress.init(writer, &buf, .{
-                .container = .gzip,
-            });
+            const state = try GzipState.get();
+            const compressor = &state.compress;
+            compressor.* = try std.compress.flate.Compress.init(writer, &state.window, .gzip, .default);
             const wi = &compressor.writer;
 
             const inner = Inner{
@@ -300,7 +318,7 @@ pub fn Gzip(
             };
 
             try inner.write(io, wi, res);
-            try compressor.endUnflushed();
+            try compressor.finish();
 
             if (!res.written) {
                 res.header("Content-Encoding", "gzip");

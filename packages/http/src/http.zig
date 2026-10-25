@@ -60,7 +60,9 @@ pub const middleware = struct {
 pub const Driver = shared.DriverBuilder(DriverBuilder, true);
 
 pub const HttpMessage = *anyopaque;
-pub const State = enum {
+/// Handoff state between the httpz thread waiting on a request and the
+/// consumer handling it. u32-backed so the waiter can futex-wait on it.
+pub const State = enum(u32) {
     waiting,
     accepted,
     done,
@@ -77,6 +79,18 @@ pub const Config = struct {
     unix_path: ?[]const u8 = null,
     // The amount of threads to spawn for the httpz worker pool.
     workers: u16 = 8,
+    /// httpz I/O (event loop) threads that accept, read and write
+    /// connections. Null keeps httpz's default (1).
+    io_workers: ?u16 = null,
+    /// httpz pooled buffers for request bodies larger than the static
+    /// per-connection buffer (and for every chunked body). When the pool is
+    /// empty, httpz falls back to allocating one of this size from the
+    /// connection arena. Null keeps httpz's defaults (16 x 64KiB per worker).
+    large_buffer_count: ?u16 = null,
+    large_buffer_size: ?u32 = null,
+    /// Spin iterations an httpz thread polls for its request to finish
+    /// before sleeping on a futex. 0 sleeps straight away.
+    handoff_spin: u32 = 0,
 };
 
 pub fn DriverBuilder(
@@ -117,8 +131,6 @@ pub fn DriverBuilder(
                     req: *httpz.Request,
                     res: *httpz.Response,
                     captures: []const []const u8,
-                    cond: *std.Io.Condition,
-                    mutex: *std.Io.Mutex,
                     ready: *State,
 
                     pub fn write(self: RequestData, w: *std.Io.Writer) !void {
@@ -146,6 +158,8 @@ pub fn DriverBuilder(
                         // our use case very well and requires some ugly cludges.
                         server: ?*httpz.Server(*Handler) = null,
                         server_allocator: ?std.mem.Allocator = null,
+                        /// `Config.handoff_spin`, copied in when the server starts.
+                        handoff_spin: u32 = 0,
 
                         const Handler = struct {
                             self: *Self,
@@ -248,11 +262,20 @@ pub fn DriverBuilder(
                                 break :blk .{ .ip = addr };
                             };
 
+                            self.handoff_spin = conf.handoff_spin;
                             var handler = Handler{ .self = self };
                             const _server = httpz.Server(*Handler).init(
                                 self.io,
                                 alloc,
-                                .{ .address = address, .thread_pool = .{ .count = conf.workers } },
+                                .{
+                                    .address = address,
+                                    .thread_pool = .{ .count = conf.workers },
+                                    .workers = .{
+                                        .count = conf.io_workers,
+                                        .large_buffer_count = conf.large_buffer_count,
+                                        .large_buffer_size = conf.large_buffer_size,
+                                    },
+                                },
                                 &handler,
                             ) catch |e| {
                                 std.log.err("[{s}] Could not create the http server: {t}; http driver not started.", .{ @tagName(key), e });
@@ -326,11 +349,7 @@ pub fn DriverBuilder(
                             // The waiter is an httpz worker thread (not one of the Io's
                             // own), which `Io.Threaded` supports: the wait blocks the
                             // thread, it just cannot be canceled.
-                            var cond: std.Io.Condition = .init;
-                            var mut: std.Io.Mutex = .init;
-                            var ready = State.waiting;
-                            mut.lockUncancelable(self.io);
-                            defer mut.unlock(self.io);
+                            var ready: State = .waiting;
 
                             const val = @unionInit(
                                 EV,
@@ -342,8 +361,6 @@ pub fn DriverBuilder(
                                         .id = id,
                                         // FIXME: Yikes
                                         .captures = try res.arena.dupe([]const u8, match.?.captures),
-                                        .cond = &cond,
-                                        .mutex = &mut,
                                         .ready = &ready,
                                     },
                                 },
@@ -363,30 +380,24 @@ pub fn DriverBuilder(
                                 std.time.ns_per_s * 5,
                             ) catch return error.QueueFull;
 
-                            //FIXME: This should be able to time out.
-                            while (@atomicLoad(State, &ready, .acquire) != .done) {
-                                try cond.wait(self.io, &mut);
+                            // Spin briefly first: most requests finish in a few
+                            // microseconds, well under the cost of a futex sleep and wake.
+                            var spins: u32 = 0;
+                            while (spins < self.handoff_spin) : (spins += 1) {
+                                if (@atomicLoad(State, &ready, .acquire) == .done) return;
+                                std.atomic.spinLoopHint();
                             }
 
-                            if (@atomicLoad(State, &ready, .acquire) == .waiting) {
-                                @branchHint(.cold); // Right now this will never happen
-                                slot.event_type = .noop;
-                                return error.Timeout;
-                            } else if (@atomicLoad(State, &ready, .acquire) == .accepted) {
-                                @branchHint(.cold); // Right now this will never happen
-                                while (@atomicLoad(State, &ready, .acquire) != .done) {
-                                    // FIXME: This should also have a timeout
-                                    // as is if the request takes forever to finish
-                                    // we will permanently tie up on of the httpz thread pool
-                                    // threads which can be abused for thread exhaustion and thus
-                                    // lead to DoS.
-                                    //
-                                    // When we migrate to zig 0.16+'s async io we will be able to
-                                    // cleanly cancel the in-flight request after the timeout
-                                    // until then, this is fine so long as we don't introduce
-                                    // routes that take a while.
-                                    try cond.wait(self.io, &mut);
-                                }
+                            // FIXME: This should be able to time out. As is, a request
+                            // that never finishes permanently ties up this httpz thread,
+                            // which can be abused for thread exhaustion. Once it can time
+                            // out, a request still `.waiting` should be dropped from the
+                            // queue (`slot.event_type = .noop`).
+                            _ = slot;
+                            while (true) {
+                                const state = @atomicLoad(State, &ready, .acquire);
+                                if (state == .done) break;
+                                self.io.futexWaitUncancelable(State, &ready, state);
                             }
                         }
 
@@ -420,10 +431,13 @@ pub fn DriverBuilder(
                             const route = event.id;
                             // FIXME: We should only signal on the last attempt
                             defer {
-                                event.mutex.lockUncancelable(self.io);
-                                event.ready.* = .done;
-                                event.cond.signal(self.io);
-                                event.mutex.unlock(self.io);
+                                // The waiter may return as soon as it sees `.done`, so
+                                // `event.ready` must not be read after this store. The wake
+                                // only passes the address to the kernel; a stale wake is at
+                                // worst a spurious wakeup, which the waiter's loop absorbs.
+                                const ready = event.ready;
+                                @atomicStore(State, ready, .done, .release);
+                                self.io.futexWake(State, ready, 1);
                             }
 
                             var evp = evprop;
