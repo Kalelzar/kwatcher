@@ -43,6 +43,11 @@ pub fn Semaphore(comptime options: SemaphoreOptions) type {
     return struct {
         permits: std.atomic.Value(u32) align(alignment.toByteUnits()),
         waiters: std.atomic.Value(u32) = .init(0),
+        /// Waiters in `waitNTimeout`. While there are any, posts wake every
+        /// waiter: a batch waiter woken without enough permits goes back to
+        /// sleep, so a single wake handed to it could leave a single-permit
+        /// waiter asleep next to a permit it could take.
+        batch_waiters: std.atomic.Value(u32) = .init(0),
 
         const Self = @This();
         pub const opts = options;
@@ -55,6 +60,15 @@ pub fn Semaphore(comptime options: SemaphoreOptions) type {
             var current = s.permits.load(.monotonic);
             while (current > 0) {
                 current = s.permits.cmpxchgWeak(current, current - 1, .acquire, .monotonic) orelse return true;
+            }
+            return false;
+        }
+
+        /// Take `n` permits at once, or none.
+        pub fn tryWaitN(s: *Self, n: u32) bool {
+            var current = s.permits.load(.monotonic);
+            while (current >= n) {
+                current = s.permits.cmpxchgWeak(current, current - n, .acquire, .monotonic) orelse return true;
             }
             return false;
         }
@@ -120,13 +134,52 @@ pub fn Semaphore(comptime options: SemaphoreOptions) type {
             }
         }
 
+        /// Take `n` permits at once, waiting for them until the timeout.
+        /// Never holds a partial count while waiting (hold-and-wait between
+        /// batch waiters could pin every permit with nothing left to post
+        /// them back); it sleeps until the count changes and retries.
+        pub fn waitNTimeout(s: *Self, io: Io, n: u32, timeout: Io.Timeout) WaitTimeoutError!void {
+            if (n == 1) return s.waitTimeout(io, timeout);
+            if (s.tryWaitN(n)) return;
+            const deadline = timeout.toTimestamp(io);
+            // Announce before re-reading the count: pairs with
+            // `permits += k; load batch_waiters` in post/postN.
+            _ = s.batch_waiters.fetchAdd(1, .seq_cst);
+            defer _ = s.batch_waiters.fetchSub(1, .seq_cst);
+            while (true) {
+                const current = s.permits.load(.seq_cst);
+                if (current >= n) {
+                    if (s.permits.cmpxchgWeak(current, current - n, .acquire, .monotonic) == null) return;
+                    continue;
+                }
+                // Sleep until the count moves off `current` (any post).
+                if (deadline) |d| {
+                    if (Io.Clock.Timestamp.now(io, d.clock).durationTo(d).raw.toNanoseconds() <= 0) return error.Timeout;
+                    try io.futexWaitTimeout(u32, &s.permits.raw, current, .{ .deadline = d });
+                } else {
+                    try io.futexWait(u32, &s.permits.raw, current);
+                }
+            }
+        }
+
         pub fn waitTimeoutNs(s: *Self, io: Io, timeout_ns: u64) WaitTimeoutError!void {
             return s.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(timeout_ns)), .clock = .awake } });
         }
 
         pub fn post(s: *Self, io: Io) void {
-            _ = s.permits.fetchAdd(1, .seq_cst);
-            if (!options.lazy_wake or s.waiters.load(.seq_cst) > 0) io.futexWake(u32, &s.permits.raw, 1);
+            s.postN(io, 1);
+        }
+
+        /// `n` posts with one wake (of up to `n` waiters, or of everyone
+        /// while a batch waiter is parked; see `batch_waiters`).
+        pub fn postN(s: *Self, io: Io, n: u32) void {
+            if (n == 0) return;
+            _ = s.permits.fetchAdd(n, .seq_cst);
+            if (s.batch_waiters.load(.seq_cst) > 0) {
+                io.futexWake(u32, &s.permits.raw, std.math.maxInt(u32));
+            } else if (!options.lazy_wake or s.waiters.load(.seq_cst) > 0) {
+                io.futexWake(u32, &s.permits.raw, n);
+            }
         }
     };
 }

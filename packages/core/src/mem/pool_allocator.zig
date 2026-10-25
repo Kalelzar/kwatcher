@@ -49,83 +49,143 @@ pub const PoolAllocator = struct {
     };
 
     metrics: if (metrics_enabled) Metrics else void = if (metrics_enabled) .{} else {},
+    /// Serializes `metrics` and block ownership. Never taken when metrics
+    /// are compiled out.
+    metrics_mutex: std.Io.Mutex = .init,
     io: std.Io,
     underlying: std.mem.Allocator,
-    free: std.ArrayList(*Block),
-    used: std.ArrayList(*Block),
-    mutex: std.Io.Mutex = .init,
+
+    /// Free blocks as a lock-free stack: `Head.index` is a block index + 1
+    /// (0 = empty) and `Head.tag` changes on every update, so a pop can't
+    /// succeed against a head that was popped and pushed back in between (ABA).
+    free_head: std.atomic.Value(u64) = .init(0),
+    free_count: std.atomic.Value(usize) = .init(0),
+    leased_count: std.atomic.Value(usize) = .init(0),
+
+    /// Every block ever created, in append-only segments (segment `k` holds
+    /// `first_segment_len << k` blocks). Blocks never move, so an index maps
+    /// to its block without a lock.
+    segments: [segment_count]std.atomic.Value(?[*]Block) = @splat(.init(null)),
+    block_count: std.atomic.Value(u32) = .init(0),
+    /// Serializes creating blocks, which calls `underlying` (not necessarily
+    /// thread-safe). Leasing and returning existing blocks never take it.
+    grow_mutex: std.Io.Mutex = .init,
+
+    const first_segment_len = 64;
+    const first_segment_shift = std.math.log2_int(u64, first_segment_len);
+    const segment_count = 32 - first_segment_shift;
+
+    const Head = packed struct(u64) {
+        index: u32,
+        tag: u32,
+    };
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator) PoolAllocator {
         return .{
             .io = io,
             .underlying = allocator,
-            .free = .empty,
-            .used = .empty,
         };
     }
 
     pub fn suballocator(self: *PoolAllocator) !std.mem.Allocator {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        const next = self.free.pop();
-        if (next) |b| {
-            self.used.appendAssumeCapacity(b);
-            return b.allocator();
-        }
-
-        const new_block = try self.underlying.create(Block);
-        errdefer self.underlying.destroy(new_block);
-        new_block.* = .{
-            .len = 0,
-            .page = try self.underlying.alloc(u8, 2 * std.heap.page_size_max),
-        };
-        errdefer self.underlying.free(new_block.page);
-        try self.used.append(self.underlying, new_block);
-        try self.free.ensureTotalCapacity(self.underlying, self.used.capacity);
-        return new_block.allocator();
+        return self.lease(2 * std.heap.page_size_max);
     }
 
     /// FIXME: This doesn't currently work because we create a block of a weird size and then the regular creation will lease that block out instead of the normal one.
     /// This needs whole lot more piping.
     pub fn suballocatorCustom(self: *PoolAllocator, size: usize) !std.mem.Allocator {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        return self.lease(size);
+    }
 
-        const next = self.free.pop();
-        if (next) |b| {
-            self.used.appendAssumeCapacity(b);
-            return b.allocator();
+    fn lease(self: *PoolAllocator, size: usize) !std.mem.Allocator {
+        const block = self.pop() orelse try self.create(size);
+        block.leased.store(true, .release);
+        _ = self.leased_count.fetchAdd(1, .monotonic);
+        return block.allocator();
+    }
+
+    /// Blocks currently leased out.
+    pub fn leasedCount(self: *const PoolAllocator) usize {
+        return self.leased_count.load(.monotonic);
+    }
+
+    /// Blocks waiting in the pool to be leased.
+    pub fn freeCount(self: *const PoolAllocator) usize {
+        return self.free_count.load(.monotonic);
+    }
+
+    /// The block behind `alloc` if it is a live lease of this pool. Foreign
+    /// allocators are rejected by their vtable without dereferencing them.
+    fn leasedBlock(self: *PoolAllocator, alloc: std.mem.Allocator) ?*Block {
+        if (alloc.vtable != &Block.vtable) return null;
+        const block: *Block = @ptrCast(@alignCast(alloc.ptr));
+        if (block.pool != self or !block.leased.load(.acquire)) return null;
+        return block;
+    }
+
+    fn blockAt(self: *PoolAllocator, index: u32) *Block {
+        const slot = @as(u64, index) + first_segment_len;
+        const seg = std.math.log2_int(u64, slot) - first_segment_shift;
+        const offset = slot - (@as(u64, first_segment_len) << seg);
+        return &self.segments[seg].load(.acquire).?[offset];
+    }
+
+    fn pop(self: *PoolAllocator) ?*Block {
+        var head: Head = @bitCast(self.free_head.load(.acquire));
+        while (head.index != 0) {
+            const block = self.blockAt(head.index - 1);
+            const next: Head = .{ .index = block.next.load(.monotonic), .tag = head.tag +% 1 };
+            head = @bitCast(self.free_head.cmpxchgWeak(@bitCast(head), @bitCast(next), .acq_rel, .acquire) orelse {
+                _ = self.free_count.fetchSub(1, .monotonic);
+                return block;
+            });
         }
+        return null;
+    }
 
-        const new_block = try self.underlying.create(Block);
-        errdefer self.underlying.destroy(new_block);
-        new_block.* = .{
-            .len = 0,
-            .page = try self.underlying.alloc(u8, size),
+    fn push(self: *PoolAllocator, block: *Block) void {
+        var head: Head = @bitCast(self.free_head.load(.monotonic));
+        while (true) {
+            block.next.store(head.index, .monotonic);
+            const next: Head = .{ .index = block.index + 1, .tag = head.tag +% 1 };
+            head = @bitCast(self.free_head.cmpxchgWeak(@bitCast(head), @bitCast(next), .release, .monotonic) orelse break);
+        }
+        _ = self.free_count.fetchAdd(1, .monotonic);
+    }
+
+    fn create(self: *PoolAllocator, size: usize) !*Block {
+        self.grow_mutex.lockUncancelable(self.io);
+        defer self.grow_mutex.unlock(self.io);
+
+        const index = self.block_count.load(.monotonic);
+        if (index == std.math.maxInt(u32)) return error.OutOfMemory;
+        const slot = @as(u64, index) + first_segment_len;
+        const seg = std.math.log2_int(u64, slot) - first_segment_shift;
+        const offset = slot - (@as(u64, first_segment_len) << seg);
+
+        const blocks = self.segments[seg].load(.monotonic) orelse blk: {
+            const fresh = try self.underlying.alloc(Block, @as(usize, first_segment_len) << seg);
+            self.segments[seg].store(fresh.ptr, .release);
+            break :blk fresh.ptr;
         };
-        errdefer self.underlying.free(new_block.page);
-        try self.used.append(self.underlying, new_block);
-        try self.free.ensureTotalCapacity(self.underlying, self.used.capacity);
-        return new_block.allocator();
+        const page = try self.underlying.alloc(u8, size);
+        const block = &blocks[offset];
+        block.* = .{ .pool = self, .index = index, .page = page };
+        self.block_count.store(index + 1, .release);
+        return block;
     }
 
     /// First owner wins until reset returns this lease to the pool.
     /// Foreign/non-live allocators are rejected without dereferencing their context.
     pub fn identify(self: *PoolAllocator, alloc: std.mem.Allocator, operation: Operation) !void {
         if (!metrics_enabled) return;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (self.used.items) |block| {
-            if (alloc.ptr == @as(*anyopaque, @ptrCast(block)) and alloc.vtable == block.allocator().vtable) {
-                if (block.owner == null) block.owner = operation;
-                return;
-            }
-        }
-        return error.InvalidAllocator;
+        const block = self.leasedBlock(alloc) orelse return error.InvalidAllocator;
+        self.metrics_mutex.lockUncancelable(self.io);
+        defer self.metrics_mutex.unlock(self.io);
+        if (block.owner == null) block.owner = operation;
     }
 
-    /// Called with the pool mutex held, before a counter is cleared or destroyed.
+    /// Called with `metrics_mutex` held, before a counter is cleared or destroyed.
     fn sample(self: *PoolAllocator, block: *Block) void {
         if (!metrics_enabled) return;
         const key: ?u32 = if (block.owner) |owner| owner.id else null;
@@ -160,81 +220,79 @@ pub const PoolAllocator = struct {
     /// Rewinds a leased suballocator for reuse without returning it to the pool.
     /// The caller keeps the lease; everything allocated from it so far is invalidated.
     pub fn recycle(self: *PoolAllocator, alloc: std.mem.Allocator) !std.mem.Allocator {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        const block: *Block = @ptrCast(@alignCast(alloc.ptr));
-
-        for (self.used.items) |item| {
-            if (item == block) {
-                self.sample(block);
-                block.len = 0;
-                return alloc;
-            }
+        const block = self.leasedBlock(alloc) orelse return error.InvalidAllocator;
+        if (metrics_enabled) {
+            self.metrics_mutex.lockUncancelable(self.io);
+            defer self.metrics_mutex.unlock(self.io);
+            self.sample(block);
         }
-
-        return error.InvalidAllocator;
+        block.len = 0;
+        return alloc;
     }
 
     pub fn reset(self: *PoolAllocator, alloc: std.mem.Allocator) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
+        if (alloc.vtable != &Block.vtable) return error.InvalidAllocator;
         const block: *Block = @ptrCast(@alignCast(alloc.ptr));
+        if (block.pool != self) return error.InvalidAllocator;
+        // Exactly one reset of a lease wins; a repeated or stale one fails.
+        if (block.leased.cmpxchgStrong(true, false, .acq_rel, .monotonic) != null)
+            return error.InvalidAllocator;
 
-        for (self.used.items, 0..) |item, i| {
-            if (item == block) {
-                const b = self.used.swapRemove(i);
-                self.sample(b);
-                if (metrics_enabled) b.owner = null;
-                b.len = 0;
-                self.free.appendAssumeCapacity(b);
-                return;
-            }
+        if (metrics_enabled) {
+            self.metrics_mutex.lockUncancelable(self.io);
+            defer self.metrics_mutex.unlock(self.io);
+            self.sample(block);
+            block.owner = null;
         }
-
-        return error.InvalidAllocator;
+        block.len = 0;
+        _ = self.leased_count.fetchSub(1, .monotonic);
+        self.push(block);
     }
 
     pub fn deinit(self: *PoolAllocator) void {
         // WARNING: This does not wait for users to be done with their allocator before freeing
         // This can and will segfault in multithreaded scenarios at shutdown.
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.grow_mutex.lockUncancelable(self.io);
+        defer self.grow_mutex.unlock(self.io);
 
+        const count = self.block_count.load(.acquire);
         if (metrics_enabled) {
-            for (self.used.items) |b| self.sample(b);
+            for (0..count) |i| {
+                const block = self.blockAt(@intCast(i));
+                if (block.leased.load(.acquire)) self.sample(block);
+            }
             self.report();
             self.metrics.routes.deinit(self.underlying);
         }
 
-        for (self.free.items) |b| {
-            self.underlying.free(b.page);
-            self.underlying.destroy(b);
+        for (0..count) |i| self.underlying.free(self.blockAt(@intCast(i)).page);
+        for (&self.segments, 0..) |*seg, k| {
+            if (seg.load(.acquire)) |blocks| self.underlying.free(blocks[0 .. @as(usize, first_segment_len) << @intCast(k)]);
         }
-        self.free.deinit(self.underlying);
-
-        for (self.used.items) |b| {
-            self.underlying.free(b.page);
-            self.underlying.destroy(b);
-        }
-        self.used.deinit(self.underlying);
     }
 
     const Block = struct {
         owner: if (metrics_enabled) ?Operation else void = if (metrics_enabled) null else {},
+        pool: *PoolAllocator,
+        /// Position in the pool's segments; the free list links by index.
+        index: u32,
+        /// Next free block's index + 1 (0 = none). Only meaningful while free.
+        next: std.atomic.Value(u32) = .init(0),
+        leased: std.atomic.Value(bool) = .init(false),
         page: []u8,
         len: usize = 0,
+
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = Block.alloc,
+            .resize = Block.resize,
+            .remap = Block.remap,
+            .free = Block.free,
+        };
 
         pub fn allocator(self: *Block) std.mem.Allocator {
             return .{
                 .ptr = @ptrCast(@alignCast(self)),
-                .vtable = &.{
-                    .alloc = Block.alloc,
-                    .resize = Block.resize,
-                    .remap = Block.remap,
-                    .free = Block.free,
-                },
+                .vtable = &vtable,
             };
         }
 
@@ -297,16 +355,16 @@ test "recycle rewinds the block but keeps the lease" {
 
     const recycled = try pool.recycle(lease);
     try std.testing.expectEqual(@intFromPtr(lease.ptr), @intFromPtr(recycled.ptr));
-    try std.testing.expectEqual(1, pool.used.items.len);
-    try std.testing.expectEqual(0, pool.free.items.len);
+    try std.testing.expectEqual(1, pool.leasedCount());
+    try std.testing.expectEqual(0, pool.freeCount());
 
     const block: *PoolAllocator.Block = @ptrCast(@alignCast(recycled.ptr));
     try std.testing.expectEqual(0, block.len);
 
     // The lease is still valid and still ours: returning it hands the block back.
     try pool.reset(recycled);
-    try std.testing.expectEqual(0, pool.used.items.len);
-    try std.testing.expectEqual(1, pool.free.items.len);
+    try std.testing.expectEqual(0, pool.leasedCount());
+    try std.testing.expectEqual(1, pool.freeCount());
 }
 
 test "recycle rejects an allocator that is not a live lease" {
@@ -374,8 +432,8 @@ test "metrics allocation failure does not prevent returning a block" {
     failing.fail_index = failing.alloc_index;
     try pool.reset(lease);
     try std.testing.expectEqual(1, pool.metrics.dropped_samples);
-    try std.testing.expectEqual(0, pool.used.items.len);
-    try std.testing.expectEqual(1, pool.free.items.len);
+    try std.testing.expectEqual(0, pool.leasedCount());
+    try std.testing.expectEqual(1, pool.freeCount());
     failing.fail_index = std.math.maxInt(usize);
     const next = try pool.suballocator();
     try pool.reset(next);
@@ -434,4 +492,43 @@ test "teardown reports outstanding leases once and frees all bookkeeping" {
     _ = try outstanding.alloc(u8, 37);
     // Also verifies teardown frees active blocks and the metrics map through testing.allocator.
     pool.deinit();
+}
+
+test "concurrent leases are exclusive and all return to the pool" {
+    var pool = PoolAllocator.init(std.testing.io, std.heap.page_allocator);
+    defer pool.deinit();
+    const Worker = struct {
+        fn run(p: *PoolAllocator, id: u8) void {
+            for (0..20_000) |_| {
+                const lease = p.suballocator() catch @panic("lease failed");
+                const bytes = lease.alloc(u8, 64) catch @panic("alloc failed");
+                // A block leased to two threads at once would see the other's stamp.
+                @memset(bytes, id);
+                std.atomic.spinLoopHint();
+                for (bytes) |b| if (b != id) @panic("block leased twice");
+                p.reset(lease) catch @panic("reset failed");
+            }
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &pool, @as(u8, @intCast(i + 1)) });
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(0, pool.leasedCount());
+    // Blocks are only created when the free list is empty, so at most one per thread.
+    try std.testing.expect(pool.freeCount() <= threads.len);
+    try std.testing.expectEqual(pool.block_count.load(.monotonic), pool.freeCount());
+}
+
+test "blocks beyond the first segment map back to themselves" {
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
+    defer pool.deinit();
+    var leases: [200]std.mem.Allocator = undefined;
+    for (&leases) |*l| l.* = try pool.suballocatorCustom(16);
+    for (leases) |l| {
+        const block: *PoolAllocator.Block = @ptrCast(@alignCast(l.ptr));
+        try std.testing.expectEqual(block, pool.blockAt(block.index));
+    }
+    for (leases) |l| try pool.reset(l);
+    try std.testing.expectEqual(200, pool.freeCount());
+    try std.testing.expectError(error.InvalidAllocator, pool.reset(leases[0]));
 }

@@ -47,7 +47,7 @@ const sync = @import("sync.zig");
 /// better structure (fair, batched under a mutex, about 2x faster at 16:16);
 /// this ring is built for few consumers and many producers.
 pub const StrictOptions = struct {
-    consumer_spin: u32 = 32,
+    consumer_spin: u32 = 4096,
     producer_spin: u32 = 0,
     lazy_wake: bool = true,
 };
@@ -143,8 +143,38 @@ pub fn StaticStrictWith(comptime T: type, comptime options: StrictOptions) type 
             return &self.buffer[self.pushOne(data)];
         }
 
+        /// Push all of `items` or none: waits up to `timeout_ns` for room for
+        /// all of them, then claims consecutive slots and wakes consumers with
+        /// one post. `error.WouldBlock` if there wasn't room in time.
+        pub fn tryPushMany(self: *Self, io: Io, items: []const T, timeout_ns: u64) !void {
+            if (items.len == 0) return;
+            if (items.len > self.buffer.len) return error.WouldBlock;
+            const n: u32 = @intCast(items.len);
+
+            if (!self.free.tryWaitN(n)) {
+                if (timeout_ns == 0) return error.WouldBlock;
+                // All n at once or nothing; see Semaphore.waitNTimeout.
+                self.free.waitNTimeout(io, n, .{ .duration = .{
+                    .raw = .fromNanoseconds(@intCast(timeout_ns)),
+                    .clock = .awake,
+                } }) catch |e| return switch (e) {
+                    error.Timeout => error.WouldBlock,
+                    error.Canceled => |c| c,
+                };
+            }
+
+            const first = self.tail.fetchAdd(n, .acq_rel);
+            for (items, 0..) |item, i| {
+                _ = self.publish(@truncate(first + i), item);
+            }
+            self.used.postN(io, n);
+        }
+
         fn pushOne(self: *Self, data: T) usize {
-            const pos: u32 = @truncate(self.tail.fetchAdd(1, .acq_rel));
+            return self.publish(@truncate(self.tail.fetchAdd(1, .acq_rel)), data);
+        }
+
+        fn publish(self: *Self, pos: u32, data: T) usize {
             const index: usize = pos & self.mask;
             while (@atomicLoad(u32, &self.occupancy[index], .acquire) != pos) std.atomic.spinLoopHint();
             self.buffer[index] = data;
@@ -213,6 +243,46 @@ pub fn StaticStrictHeader(comptime T: type, comptime Header: type) type {
     const info = @typeInfo(Header).int;
     comptime std.debug.assert(info.signedness == .unsigned and info.bits >= 32);
     return StaticStrict(T);
+}
+
+test "tryPushMany is all-or-nothing and keeps order" {
+    const io = std.testing.io;
+    const Q = StaticStrict(u64);
+    var buf: [8]u64 = undefined;
+    var occ: [8]Q.Occupancy = undefined;
+    var q = Q.init(&buf, &occ);
+
+    try q.tryPushMany(io, &.{ 1, 2, 3, 4, 5 }, 0);
+    // 3 free slots: a batch of 4 takes nothing
+    try std.testing.expectError(error.WouldBlock, q.tryPushMany(io, &.{ 6, 7, 8, 9 }, 0));
+    try q.tryPushMany(io, &.{ 6, 7, 8 }, 0);
+    try std.testing.expectError(error.WouldBlock, q.tryPushMany(io, &.{9}, 1000));
+    for (1..9) |i| try std.testing.expectEqual(@as(u64, i), try q.pop(io));
+    try std.testing.expect(q.empty());
+}
+
+test "tryPushMany waits for room within its timeout" {
+    const io = std.testing.io;
+    const Q = StaticStrict(u64);
+    var buf: [4]u64 = undefined;
+    var occ: [4]Q.Occupancy = undefined;
+    var q = Q.init(&buf, &occ);
+    try q.tryPushMany(io, &.{ 1, 2, 3, 4 }, 0);
+
+    const Consumer = struct {
+        fn run(queue: *Q, out: *[4]u64) void {
+            for (out) |*o| {
+                io.sleep(.fromMilliseconds(2), .awake) catch {};
+                o.* = queue.pop(io) catch unreachable;
+            }
+        }
+    };
+    var got: [4]u64 = undefined;
+    const thrd = try std.Thread.spawn(.{}, Consumer.run, .{ &q, &got });
+    try q.tryPushMany(io, &.{ 5, 6, 7 }, std.time.ns_per_s * 5);
+    thrd.join();
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, &got);
+    for (5..8) |i| try std.testing.expectEqual(@as(u64, i), try q.pop(io));
 }
 
 test "concurrent consumers do not livelock on a shared head slot" {
@@ -296,6 +366,91 @@ test "every knob setting keeps the accounting under many producers and consumers
         }
         try std.testing.expectEqual(expected, total);
         try std.testing.expect(q.empty());
+    }
+}
+
+test "tryPushMany keeps the permit accounting exact under contention" {
+    // Mixed batch and single producers on a tiny ring, so batches constantly
+    // hit a full queue: zero-timeout batches retry, tiny-timeout batches
+    // collect some permits one at a time and must hand them all back. At the
+    // end every permit has to be where it started.
+    const settings = [_]StrictOptions{
+        .{},
+        .{ .consumer_spin = 0, .lazy_wake = false },
+        .{ .consumer_spin = 256, .producer_spin = 64 },
+    };
+    inline for (settings) |o| {
+        const Q = StaticStrictWith(u64, o);
+        const cap = 4;
+        const per = 4_000; // items per producer
+        const n_producers = 4;
+        const n_consumers = 3;
+        var buf: [cap]u64 = undefined;
+        var occ: [cap]Q.Occupancy = undefined;
+        var q = Q.init(&buf, &occ);
+
+        const Ctx = struct {
+            fn produce(queue: *Q, id: u64) void {
+                const io = std.testing.io;
+                var batch: [cap]u64 = undefined;
+                var next: u64 = 1;
+                var round: u64 = 0;
+                while (next <= per) : (round += 1) {
+                    const size: u64 = @min(1 + (id + round) % cap, per - next + 1);
+                    for (0..size) |i| batch[i] = id * per + next + i;
+                    const items = batch[0..size];
+                    switch ((id + round) % 4) {
+                        // fail fast, retry
+                        0 => while (true) {
+                            queue.tryPushMany(io, items, 0) catch {
+                                std.atomic.spinLoopHint();
+                                continue;
+                            };
+                            break;
+                        },
+                        // tiny timeout: partial collection, then give back
+                        1 => while (true) {
+                            queue.tryPushMany(io, items, 1_000) catch continue;
+                            break;
+                        },
+                        2 => queue.tryPushMany(io, items, std.time.ns_per_s * 10) catch unreachable,
+                        else => for (items) |item| {
+                            _ = queue.push(io, item) catch unreachable;
+                        },
+                    }
+                    next += size;
+                }
+            }
+            fn consume(queue: *Q, count: usize, acc: *u64) void {
+                var sum: u64 = 0;
+                for (0..count) |_| sum += queue.pop(std.testing.io) catch unreachable;
+                acc.* = sum;
+            }
+        };
+
+        const total_items = per * n_producers;
+        var sums: [n_consumers]u64 = @splat(0);
+        var threads: [n_consumers + n_producers]std.Thread = undefined;
+        for (0..n_consumers) |i| {
+            const count: usize = total_items / n_consumers + @as(usize, @intFromBool(i < total_items % n_consumers));
+            threads[i] = try std.Thread.spawn(.{}, Ctx.consume, .{ &q, count, &sums[i] });
+        }
+        for (0..n_producers) |i| threads[n_consumers + i] = try std.Thread.spawn(.{}, Ctx.produce, .{ &q, @as(u64, i) });
+        for (&threads) |*t| t.join();
+
+        var total: u64 = 0;
+        for (sums) |x| total += x;
+        var expected: u64 = 0;
+        for (0..n_producers) |id| {
+            for (1..per + 1) |k| expected += id * per + k;
+        }
+        try std.testing.expectEqual(expected, total);
+        try std.testing.expect(q.empty());
+        try std.testing.expectEqual(@as(u32, cap), q.free.permits.load(.seq_cst));
+        try std.testing.expectEqual(@as(u32, 0), q.used.permits.load(.seq_cst));
+        try std.testing.expectEqual(@as(u32, 0), q.free.waiters.load(.seq_cst));
+        try std.testing.expectEqual(@as(u32, 0), q.used.waiters.load(.seq_cst));
+        try std.testing.expectEqual(q.head.load(.seq_cst), q.tail.load(.seq_cst));
     }
 }
 

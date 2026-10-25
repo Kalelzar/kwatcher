@@ -100,6 +100,17 @@ pub fn build(b: *std.Build) !void {
     const run_tsan_tests = b.addRunArtifact(tsan_tests);
     const tsan_step = b.step("test-tsan", "Run concurrency tests under ThreadSanitizer (glibc hosts).");
     tsan_step.dependOn(&run_tsan_tests.step);
+    // PoolAllocator's lock-free free list. Needs `build_config`, so it gets
+    // its own module rooted at src/ (its `../` imports must stay in-module).
+    const tsan_pool_mod = b.createModule(.{
+        .root_source_file = b.path("src/tsan_pool.zig"),
+        .target = tsan_target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    tsan_pool_mod.addOptions("build_config", o);
+    const tsan_pool_tests = b.addTest(.{ .root_module = tsan_pool_mod });
+    tsan_step.dependOn(&b.addRunArtifact(tsan_pool_tests).step);
 
     // - fmt
     const fmt_step = b.step("fmt", "Check formatting");
