@@ -324,7 +324,7 @@ test "failed scoped work returns its lease and records usage" {
         }
     };
     try std.testing.expectError(error.RouteFailed, Work.run(&pool));
-    try std.testing.expectEqual(0, pool.used.items.len);
+    try std.testing.expectEqual(0, pool.leasedCount());
     if (@import("build_config").enable_metrics) {
         const usage = pool.metrics.routes.get(71).?;
         try std.testing.expectEqual(17, usage.total_bytes);
