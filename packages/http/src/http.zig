@@ -28,6 +28,7 @@ const cache = @import("kw-cache");
 const mem = core.mem;
 const InternFmtCache = core.InternFmtCache;
 const HttpTemplate = @import("Http.zig");
+pub const RequestBlocks = @import("http/request_blocks.zig").RequestBlocks;
 
 const meta = core.meta;
 const dep = core.deps;
@@ -60,8 +61,17 @@ pub const middleware = struct {
 pub const Driver = shared.DriverBuilder(DriverBuilder, true);
 
 pub const HttpMessage = *anyopaque;
+/// Whether requests are parked (`httpz.Response.park`) and finished by the
+/// consumer, or block an httpz pool thread until the consumer is done. Parking
+/// needs httpz's nonblocking worker, i.e. not Windows.
+pub const parks_requests = !httpz.blockingMode();
+
+/// Upper bound on the requests httpz hands `handleBatch` at once.
+const httpz_max_pipeline = httpz.MAX_PIPELINE;
+
 /// Handoff state between the httpz thread waiting on a request and the
 /// consumer handling it. u32-backed so the waiter can futex-wait on it.
+/// Only used when `parks_requests` is false.
 pub const State = enum(u32) {
     waiting,
     accepted,
@@ -77,8 +87,21 @@ pub const Config = struct {
     /// instead of host:port. A stale socket file is unlinked first.
     /// POSIX targets only (and Windows >= 10 1803 per std.Io.net.has_unix_sockets).
     unix_path: ?[]const u8 = null,
-    // The amount of threads to spawn for the httpz worker pool.
-    workers: u16 = 8,
+    /// httpz pool threads that route and enqueue requests. Null (or 0) routes
+    /// and enqueues directly on the I/O threads, which is the cheapest option
+    /// because requests are parked and finished by the consumers. Without
+    /// parking (Windows) the pool threads wait for the consumer instead, so
+    /// null means 8 there and 0 is raised to 1.
+    workers: ?u16 = null,
+    /// Most pipelined requests (complete requests arriving in one read)
+    /// routed and enqueued together. Null keeps httpz's default (16); capped
+    /// at `httpz.MAX_PIPELINE`.
+    max_pipeline: ?u16 = null,
+    /// How long the router waits for queue space before answering 503.
+    /// Waiting on an I/O thread stops it reading its connections, which is
+    /// the backpressure that keeps a full queue from turning into 503s; 0
+    /// rejects as soon as the queue is full.
+    enqueue_timeout_ms: u32 = 5000,
     /// httpz I/O (event loop) threads that accept, read and write
     /// connections. Null keeps httpz's default (1).
     io_workers: ?u16 = null,
@@ -89,8 +112,27 @@ pub const Config = struct {
     large_buffer_count: ?u16 = null,
     large_buffer_size: ?u32 = null,
     /// Spin iterations an httpz thread polls for its request to finish
-    /// before sleeping on a futex. 0 sleeps straight away.
+    /// before sleeping on a futex. 0 sleeps straight away. Only used when
+    /// requests can't be parked (Windows).
     handoff_spin: u32 = 0,
+    /// Address space reserved for parked requests' memory, which is then
+    /// served as `request_block_size` blocks: pages are committed on first use
+    /// and reused, never unmapped. Running out is backpressure, like a full
+    /// queue. Null keeps httpz's per-connection arenas. Only used when
+    /// requests are parked (not Windows).
+    request_memory: ?usize = 256 * 1024 * 1024,
+    /// Size of each request-memory block. A request chains more blocks as it
+    /// grows; allocations bigger than a block go to the general allocator.
+    request_block_size: u32 = 8 * 1024,
+
+    pub fn poolThreads(self: Config) u16 {
+        if (comptime parks_requests) return self.workers orelse 0;
+        return @max(self.workers orelse 8, 1);
+    }
+
+    pub fn enqueueTimeoutNs(self: Config) u64 {
+        return @as(u64, self.enqueue_timeout_ms) * std.time.ns_per_ms;
+    }
 };
 
 pub fn DriverBuilder(
@@ -131,7 +173,9 @@ pub fn DriverBuilder(
                     req: *httpz.Request,
                     res: *httpz.Response,
                     captures: []const []const u8,
-                    ready: *State,
+                    /// Null when the response is parked: the consumer finishes
+                    /// it with `res.finish()`. Otherwise an httpz thread waits on it.
+                    ready: ?*State,
 
                     pub fn write(self: RequestData, w: *std.Io.Writer) !void {
                         _ = self;
@@ -160,13 +204,32 @@ pub fn DriverBuilder(
                         server_allocator: ?std.mem.Allocator = null,
                         /// `Config.handoff_spin`, copied in when the server starts.
                         handoff_spin: u32 = 0,
+                        /// `Config.enqueueTimeoutNs()`, copied in when the server starts.
+                        enqueue_timeout_ns: u64 = 0,
+                        /// Parked requests not yet finished. The server is only
+                        /// stopped once this reaches zero, since stopping frees
+                        /// the connections those requests still point at.
+                        in_flight: std.atomic.Value(u32) = .init(0),
+                        /// Set by `stop()`: new requests are refused.
+                        stopping: std.atomic.Value(bool) = .init(false),
+                        /// Guards `server.stop()` so it runs exactly once.
+                        server_stopped: std.atomic.Value(bool) = .init(false),
+                        /// Request memory when `Config.request_memory` is set. Outlives
+                        /// the server, whose connections hand their blocks back on deinit.
+                        request_blocks: ?*RequestBlocks = null,
 
                         const Handler = struct {
                             self: *Self,
+                            /// Requests that can't be parked (Windows).
                             pub fn handle(this: *Handler, req: *httpz.Request, res: *httpz.Response) void {
                                 this.self.handleRequest(req, res) catch |e| {
                                     ErrorHandler.preQueue(this.self.io, e, req, res);
                                 };
+                            }
+                            /// Everything else: the requests found in one read
+                            /// (pipelined requests), enqueued together.
+                            pub fn handleBatch(this: *Handler, reqs: []*httpz.Request, ress: []*httpz.Response) void {
+                                this.self.handleBatch(reqs, ress);
                             }
                         };
 
@@ -186,6 +249,10 @@ pub fn DriverBuilder(
                             if (self.server) |s| {
                                 s.deinit();
                                 self.server_allocator.?.destroy(s);
+                            }
+                            if (self.request_blocks) |rb| {
+                                rb.deinit();
+                                self.server_allocator.?.destroy(rb);
                             }
                         }
 
@@ -263,13 +330,40 @@ pub fn DriverBuilder(
                             };
 
                             self.handoff_spin = conf.handoff_spin;
+                            self.enqueue_timeout_ns = conf.enqueueTimeoutNs();
+                            if (comptime parks_requests) {
+                                if (conf.request_memory) |bytes| {
+                                    const rb = alloc.create(RequestBlocks) catch |e| {
+                                        std.log.err("[{s}] Could not allocate request memory: {t}; http driver not started.", .{ @tagName(key), e });
+                                        return;
+                                    };
+                                    // Waiting for a block is the same backpressure as waiting for queue space.
+                                    rb.init(self.io, bytes, conf.request_block_size, .{ .nanoseconds = self.enqueue_timeout_ns }) catch |e| {
+                                        alloc.destroy(rb);
+                                        std.log.err("[{s}] Could not reserve {d} bytes of request memory: {t}; http driver not started.", .{ @tagName(key), bytes, e });
+                                        return;
+                                    };
+                                    self.request_blocks = rb;
+                                    self.server_allocator = alloc;
+                                }
+                            }
                             var handler = Handler{ .self = self };
                             const _server = httpz.Server(*Handler).init(
                                 self.io,
                                 alloc,
                                 .{
                                     .address = address,
-                                    .thread_pool = .{ .count = conf.workers },
+                                    .request = .{
+                                        .max_pipeline = conf.max_pipeline,
+                                        .block_source = if (self.request_blocks) |rb| rb.source() else null,
+                                    },
+                                    .thread_pool = .{
+                                        .count = conf.poolThreads(),
+                                        // No per-thread buffer: Request/Response
+                                        // then live in the connection arena,
+                                        // which is what lets them be parked.
+                                        .buffer_size = if (parks_requests) 0 else null,
+                                    },
                                     .workers = .{
                                         .count = conf.io_workers,
                                         .large_buffer_count = conf.large_buffer_count,
@@ -294,12 +388,38 @@ pub fn DriverBuilder(
                         }
 
                         pub fn stop(self: *@This()) void {
-                            // FIXME: This invalidates in-flight requests an causes segfaults during drainage if we still had http events queued.
-                            // This will be fixed with the custom backend.
+                            if (comptime !parks_requests) {
+                                // FIXME: This invalidates in-flight requests an causes segfaults during drainage if we still had http events queued.
+                                if (self.server) |s| s.stop();
+                                return;
+                            }
+                            // Queued requests still own their connections; the
+                            // last one to finish stops the server.
+                            self.stopping.store(true, .seq_cst);
+                            if (self.in_flight.load(.seq_cst) == 0) self.stopServer();
+                        }
+
+                        fn stopServer(self: *@This()) void {
+                            if (self.server_stopped.swap(true, .acq_rel)) return;
                             if (self.server) |s| s.stop();
                         }
 
-                        pub fn handleRequest(self: *@This(), req: *httpz.Request, res: *httpz.Response) !void {
+                        /// Finish a parked response and release its in-flight slot.
+                        fn finishParked(self: *@This(), res: *httpz.Response) void {
+                            res.finish();
+                            self.releaseInFlight();
+                        }
+
+                        fn releaseInFlight(self: *@This()) void {
+                            if (self.in_flight.fetchSub(1, .seq_cst) == 1 and self.stopping.load(.seq_cst)) {
+                                self.stopServer();
+                            }
+                        }
+
+                        /// Route a request and build its event. `ready` is null for
+                        /// a parked response, else what the waiting thread waits on.
+                        fn routeEvent(self: *@This(), req: *httpz.Request, res: *httpz.Response, ready: ?*State) !E {
+                            _ = self;
                             const method: HttpTemplate.Parser.HttpVerb = switch (req.method) {
                                 .CONNECT => .connect,
                                 .DELETE => .delete,
@@ -346,38 +466,90 @@ pub fn DriverBuilder(
                             // FIXME: This will be returned as an enum directly after the rest of the refactor
                             const id = std.meta.stringToEnum(RouteKeys, match.?.key).?;
 
+                            const captures = try res.arena.dupe([]const u8, match.?.captures);
+                            const correlation = req.header("x-correlation-id");
+                            return .{
+                                .event_type = @field(ET, @tagName(key) ++ "_recv"),
+                                .event_data = @unionInit(EV, @tagName(key), .{ .recv = .{
+                                    .req = req,
+                                    .res = res,
+                                    .id = id,
+                                    .captures = captures,
+                                    .ready = ready,
+                                } }),
+                                .properties = .{
+                                    .correlation_id = if (correlation) |c| core.event.CorrelationID.parse(c) orelse .unset else .unset,
+                                },
+                            };
+                        }
+
+                        /// Parked path: route every request in the batch, park the
+                        /// routed ones and enqueue them with a single push. Requests
+                        /// that fail routing are answered directly; httpz still
+                        /// writes all responses in request order.
+                        pub fn handleBatch(self: *@This(), reqs: []*httpz.Request, ress: []*httpz.Response) void {
+                            if (comptime !parks_requests) unreachable;
+
+                            // Count before checking `stopping`: pairs with stop()
+                            // setting it before reading the count.
+                            _ = self.in_flight.fetchAdd(@intCast(reqs.len), .seq_cst);
+                            if (self.stopping.load(.seq_cst)) {
+                                for (reqs, ress) |req, res| {
+                                    res.conn.handover = .close;
+                                    ErrorHandler.preQueue(self.io, error.QueueFull, req, res);
+                                    self.releaseInFlight();
+                                }
+                                return;
+                            }
+
+                            var events: [httpz_max_pipeline]E = undefined;
+                            var parked: [httpz_max_pipeline]*httpz.Response = undefined;
+                            var n: usize = 0;
+                            for (reqs, ress) |req, res| {
+                                const ev = self.routeEvent(req, res, null) catch |e| {
+                                    ErrorHandler.preQueue(self.io, e, req, res);
+                                    self.releaseInFlight();
+                                    continue;
+                                };
+                                // Park first: a consumer may pick the event up and
+                                // finish the response before the push returns.
+                                res.park() catch |e| {
+                                    ErrorHandler.preQueue(self.io, e, req, res);
+                                    self.releaseInFlight();
+                                    continue;
+                                };
+                                events[n] = ev;
+                                parked[n] = res;
+                                n += 1;
+                            }
+                            if (n == 0) return;
+
+                            self.queue.?.tryPushMany(self.io, events[0..n], self.enqueue_timeout_ns) catch {
+                                for (events[0..n], parked[0..n]) |ev, res| {
+                                    ErrorHandler.preQueue(self.io, error.QueueFull, @field(ev.event_data, @tagName(key)).recv.req, res);
+                                    self.finishParked(res);
+                                }
+                            };
+                        }
+
+                        /// Requests that can't be parked (Windows): enqueue, then
+                        /// block this httpz thread until a consumer is done.
+                        pub fn handleRequest(self: *@This(), req: *httpz.Request, res: *httpz.Response) !void {
+                            if (comptime parks_requests) {
+                                var reqs = [1]*httpz.Request{req};
+                                var ress = [1]*httpz.Response{res};
+                                return self.handleBatch(&reqs, &ress);
+                            }
+
                             // The waiter is an httpz worker thread (not one of the Io's
                             // own), which `Io.Threaded` supports: the wait blocks the
                             // thread, it just cannot be canceled.
                             var ready: State = .waiting;
 
-                            const val = @unionInit(
-                                EV,
-                                @tagName(key),
-                                .{
-                                    .recv = .{
-                                        .req = req,
-                                        .res = res,
-                                        .id = id,
-                                        // FIXME: Yikes
-                                        .captures = try res.arena.dupe([]const u8, match.?.captures),
-                                        .ready = &ready,
-                                    },
-                                },
-                            );
-
-                            const correlation = req.header("x-correlation-id");
-
                             const slot = self.queue.?.tryPush(
                                 self.io,
-                                .{
-                                    .event_type = @field(ET, @tagName(key) ++ "_recv"),
-                                    .event_data = val,
-                                    .properties = .{
-                                        .correlation_id = if (correlation) |c| core.event.CorrelationID.parse(c) orelse .unset else .unset,
-                                    },
-                                },
-                                std.time.ns_per_s * 5,
+                                try self.routeEvent(req, res, &ready),
+                                self.enqueue_timeout_ns,
                             ) catch return error.QueueFull;
 
                             // Spin briefly first: most requests finish in a few
@@ -427,18 +599,22 @@ pub fn DriverBuilder(
                             evprop: EventPropertiesEx,
                             injector: *dep.DepCtx,
                         ) anyerror!void {
-                            @atomicStore(State, event.ready, .accepted, .release);
+                            if (event.ready) |ready| @atomicStore(State, ready, .accepted, .release);
                             const route = event.id;
                             // FIXME: We should only signal on the last attempt
-                            defer {
+                            defer if (event.ready) |ready| {
                                 // The waiter may return as soon as it sees `.done`, so
                                 // `event.ready` must not be read after this store. The wake
                                 // only passes the address to the kernel; a stale wake is at
                                 // worst a spurious wakeup, which the waiter's loop absorbs.
-                                const ready = event.ready;
                                 @atomicStore(State, ready, .done, .release);
                                 self.io.futexWake(State, ready, 1);
-                            }
+                            } else {
+                                // Parked: writes the response and hands the
+                                // connection back to httpz. `event.req`/`res`
+                                // are invalid afterwards.
+                                self.finishParked(event.res);
+                            };
 
                             var evp = evprop;
                             if (comptime Routes.len != 0) {
