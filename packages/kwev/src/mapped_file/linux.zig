@@ -84,7 +84,11 @@ pub const MappedFile = struct {
     }
 
     pub fn deinit(self: *MappedFile, io: std.Io, should_sync: bool) void {
-        if (should_sync) std.posix.msync(self.mapping, std.posix.MSF.SYNC) catch {};
+        // Start write-back without waiting for it, like FlushViewOfFile on
+        // Windows. A synchronous msync here stalled every recorder rotation on
+        // the disk (milliseconds each) on the thread handling events; the
+        // pages are written back by the kernel regardless.
+        if (should_sync) std.posix.msync(self.mapping, std.posix.MSF.ASYNC) catch {};
         std.posix.munmap(self.mapping);
         self.file.close(io);
     }
