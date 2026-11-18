@@ -14,6 +14,6 @@
     name = "kw-asyncapi";
     dirName = "asyncapi";
     deps = [ inputs.kw-docgen ];
-    depsHash = "sha256-VXOomHU2bQnoBclXja01PRn5FHKQrHaZqk+UfrlX2yg=";
+    depsHash = "sha256-VM7wSpc/vOxauVWXAiGPUod7EKpirB7hrzl3whDbjrg=";
   };
 }
