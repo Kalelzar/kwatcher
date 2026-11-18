@@ -9,11 +9,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1792864715,
-        "narHash": "sha256-g2IctKCi898T1uU9JoDqfJIP/KumWIEX51opwiBPyjs=",
+        "lastModified": 1794994278,
+        "narHash": "sha256-Ark0Wfu2PwA0EcYNcwpmsjt0LI5qLOt01nenhVbQMEw=",
         "ref": "refs/heads/master",
-        "rev": "6199eb383e3a540faeacc9d5a939716fb6c207ae",
-        "revCount": 121,
+        "rev": "7b01017d7ac94ce33fb6a8b004efbef328e5dd54",
+        "revCount": 123,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
