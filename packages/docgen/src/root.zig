@@ -21,7 +21,9 @@ const build_config = @import("build_config");
 pub const generator = @import("docgen.zig");
 
 pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args) !void {
-    var args = process_args.iterate();
+    // `iterate()` is POSIX-only; the allocating form works on Windows too.
+    var args = try process_args.iterateAllocator(allocator);
+    defer args.deinit();
     _ = args.next();
 
     const out_dir = args.next() orelse return error.NoOutput;

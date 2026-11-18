@@ -169,7 +169,7 @@ fn deriveEntrypoint(b: *std.Build, consumer: *std.Build.Module) *std.Build.Modul
         // inside both generator exes, and optimizing it is pure LLVM cost —
         // the generators run for well under a second either way.
         .optimize = .debug,
-        .dwarf_format = consumer.dwarf_format,
+        .dwarf_format = if (b.graph.host.result.ofmt == .elf) .@"64" else null,
         .link_libc = consumer.link_libc,
         .omit_frame_pointer = consumer.omit_frame_pointer,
     });
