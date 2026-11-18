@@ -47,7 +47,7 @@ const sync = @import("sync.zig");
 /// better structure (fair, batched under a mutex, about 2x faster at 16:16);
 /// this ring is built for few consumers and many producers.
 pub const StrictOptions = struct {
-    consumer_spin: u32 = 4096,
+    consumer_spin: u32 = 32,
     producer_spin: u32 = 0,
     lazy_wake: bool = true,
 };
