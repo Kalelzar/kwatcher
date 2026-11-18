@@ -25,6 +25,6 @@
     dirName = "docgen";
     deps = [ inputs.kw-core inputs.kw-runtime inputs.kw-docindex inputs.kw-auth-oidc inputs.kw-http inputs.kw-http-template ];
     buildFlags = [ ];
-    depsHash = "sha256-VXOomHU2bQnoBclXja01PRn5FHKQrHaZqk+UfrlX2yg=";
+    depsHash = "sha256-VM7wSpc/vOxauVWXAiGPUod7EKpirB7hrzl3whDbjrg=";
   };
 }
