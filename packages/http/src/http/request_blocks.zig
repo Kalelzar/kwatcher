@@ -21,6 +21,7 @@
 //! is backpressure: `lease` waits for blocks to come back, like a full queue.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("kw-core");
 const httpz = @import("httpz");
 
@@ -38,14 +39,17 @@ pub const RequestBlocks = struct {
 
     /// In place: the pool keeps a pointer to `fba`.
     pub fn init(self: *RequestBlocks, io: std.Io, bytes: usize, block_size: usize, wait: std.Io.Duration) !void {
-        const region = try std.posix.mmap(
-            null,
-            bytes,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
-            -1,
-            0,
-        );
+        const region = if (builtin.os.tag == .windows)
+            try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes)
+        else
+            try std.posix.mmap(
+                null,
+                bytes,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
+                -1,
+                0,
+            );
         self.* = .{
             .io = io,
             .region = region,
@@ -60,7 +64,11 @@ pub const RequestBlocks = struct {
     /// Only once nothing holds a block (the server is gone).
     pub fn deinit(self: *RequestBlocks) void {
         self.pool.deinit();
-        std.posix.munmap(self.region);
+        if (builtin.os.tag == .windows) {
+            std.heap.page_allocator.free(self.region);
+        } else {
+            std.posix.munmap(self.region);
+        }
     }
 
     pub fn source(self: *RequestBlocks) httpz.BlockSource {

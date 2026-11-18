@@ -18,7 +18,7 @@ pub const std = @import("std");
 pub const klib = @import("klib");
 pub const dep = @import("kw-core").deps;
 pub const response = @import("../http/response.zig");
-pub const http = @import("../Http.zig");
+pub const http = @import("../template.zig");
 pub const driver = @import("../http.zig");
 pub const mem = @import("kw-core").mem;
 

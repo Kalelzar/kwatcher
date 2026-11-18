@@ -27,7 +27,7 @@ const schema = core.schema;
 const cache = @import("kw-cache");
 const mem = core.mem;
 const InternFmtCache = core.InternFmtCache;
-const HttpTemplate = @import("Http.zig");
+const HttpTemplate = @import("template.zig");
 pub const RequestBlocks = @import("http/request_blocks.zig").RequestBlocks;
 
 const meta = core.meta;

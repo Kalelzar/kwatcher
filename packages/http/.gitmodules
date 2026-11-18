@@ -10,3 +10,6 @@
 [submodule "vendor/http-core"]
 	path = vendor/http-core
 	url = https://git.kalelzar.xyz/kalelzar/kw-http-core.git
+[submodule "vendor/httpz"]
+	path = vendor/httpz
+	url = https://git.kalelzar.xyz/forks/http.zig.git
