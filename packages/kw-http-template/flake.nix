@@ -17,6 +17,6 @@
     dirName = "kw-http-template";
     deps = [ inputs.kw-http inputs.kw-core ];
     buildFlags = [ ];
-    depsHash = "sha256-Tb1NLCQ9ei7orAv+JhBj8c3fcydzkNgXqKObx4De+vQ=";
+    depsHash = "sha256-Zw5HnE7oYvHpNg4sq4i1wKDnP7xlqok/tU5XZ+0uBtw=";
   };
 }
