@@ -27,7 +27,7 @@ const conftype = core.config.BaseConfig;
 const cache = @import("kw-cache");
 const mem = core.mem;
 const InternFmtCache = core.InternFmtCache;
-const AmqpTemplate = @import("Amqp.zig");
+const AmqpTemplate = @import("template.zig");
 
 const meta = core.meta;
 const dep = core.deps;
