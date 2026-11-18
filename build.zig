@@ -174,7 +174,10 @@ pub fn build(b: *std.Build) !void {
     // binaries differ subtly at runtime (musl DNS resolver, no dlopen), so
     // this is a dev convenience — release/CI builds stay native glibc + LLVM.
     const dev_musl = b.option(bool, "musl", "Target the app at host-musl for fast self-hosted Debug builds (dev only)") orelse false;
-    const target = if (dev_musl) b.resolveTargetQuery(.{ .abi = .musl }) else target_std;
+    const target = if (dev_musl and b.graph.host.result.os.tag == .linux)
+        b.resolveTargetQuery(.{ .abi = .musl })
+    else
+        target_std;
 
     // The private introspection UI (and with it the zmpl template machinery and
     // the non-sqlite docgen backends). Compiling it out roughly halves the
@@ -246,7 +249,13 @@ pub fn build(b: *std.Build) !void {
     // the generator exes drop LLVM entirely (see the docgen package's
     // build.zig). Static musl exes run on any linux build host, so this also
     // covers `-Dtarget`/`-Dcpu` cross-builds.
-    const gen_target = b.resolveTargetQuery(.{ .abi = .musl });
+    // On Linux hosts, target host-musl rather than native glibc so the
+    // self-hosted linker never meets the system CRT; on non-Linux hosts
+    // (Windows/macOS), use the native host target directly.
+    const gen_target = if (b.graph.host.result.os.tag == .linux)
+        b.resolveTargetQuery(.{ .abi = .musl })
+    else
+        b.graph.host;
 
     const kw_docgen_http = b.dependency("kw_docgen_http", .{
         .metrics = include_metrics,
