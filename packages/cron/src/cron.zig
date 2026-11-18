@@ -30,7 +30,7 @@ const dep = core.deps;
 const server = core;
 const Event = core.event.Event;
 
-const CronTemplate = @import("Cron.zig");
+const CronTemplate = @import("template.zig");
 
 const shared = core.shared;
 const meta = core.meta;
