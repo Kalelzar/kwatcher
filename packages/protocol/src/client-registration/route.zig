@@ -17,7 +17,6 @@
 const std = @import("std");
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const log = std.log.scoped(.client);
-const metrics = @import("kw-core").metrics;
 const dep = @import("kw-core").deps;
 
 const Config = @import("config.zig");
@@ -83,7 +82,6 @@ pub fn @"consume:client-ack amq.direct/client.ack.{client.id}"(
     }
     reg.assigned_id = try allocator.dupe(u8, ack.id);
     reg.state = .registered;
-    metrics.setClientId(reg.assigned_id.?);
     log.info(
         "Client [{s}:{s}] was assigned id '{s}' by [{s}:{s}].",
         .{
