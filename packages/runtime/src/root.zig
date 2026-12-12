@@ -23,8 +23,6 @@ pub const default = @import("default.zig");
 /// Driver-agnostic middleware shipped with the runtime. (HTTP-specific
 /// middleware like CORS lives in the http package.)
 pub const middleware = struct {
-    pub const latency = @import("latency.zig").WithLatency;
-    pub const Latency = @import("latency.zig");
     pub const enable_if = @import("middleware/enable.zig").EnableIf;
 };
 
