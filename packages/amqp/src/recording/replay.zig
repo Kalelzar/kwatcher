@@ -19,7 +19,6 @@ const log = std.log.scoped(.replay);
 
 const core = @import("kw-core");
 const schema = core.schema;
-const metrics = core.metrics;
 const Reader = core.reader.Reader;
 
 const Client = @import("../client/client.zig");
@@ -175,8 +174,6 @@ pub const ReplayManager = struct {
 
             log.info("Replaying {s} from '{s}'", .{ recording, path });
 
-            const start_time = std.Io.Clock.boot.now(self.io);
-
             var player = try Player.init(self.io, self.allocator, self.client, path);
 
             var player_open = true;
@@ -197,7 +194,6 @@ pub const ReplayManager = struct {
 
             if (resumepoint > 0) {
                 log.info("Resuming from position: {}", .{resumepoint});
-                metrics.replayResumption() catch {};
             }
 
             player.resumeFromCheckpoint(resumepoint) catch |e| switch (e) {
@@ -206,7 +202,6 @@ pub const ReplayManager = struct {
                     var file = try self.replay_dir.createFile(self.io, prog, .{});
                     defer file.close(self.io);
                     try file.writeStreamingAll(self.io, std.mem.toBytes(checkpoint)[0..]);
-                    metrics.replayFailure() catch {};
                     return e;
                 },
                 error.TruncatedRecording,
@@ -215,7 +210,6 @@ pub const ReplayManager = struct {
                 error.UnsupportedOp,
                 => {
                     log.warn("Recording '{s}' is corrupt: {t}", .{ recording, e });
-                    metrics.replayFailure() catch {};
                     player.deinit();
                     player_open = false;
                     try self.quarantine(recording, prog);
@@ -223,15 +217,9 @@ pub const ReplayManager = struct {
                 },
                 else => {
                     log.err("Replay failed with: {}", .{e});
-                    metrics.replayFailure() catch {};
                     return e;
                 },
             };
-
-            const end_time = std.Io.Clock.boot.now(self.io);
-            const duration: u64 = @intCast(@divTrunc(start_time.durationTo(end_time).toNanoseconds(), std.time.ns_per_us));
-            metrics.replayDuration(duration) catch {};
-            metrics.recordingReplayed() catch {};
 
             log.info("Replay successful. Deleting file...", .{});
             player.deinit();

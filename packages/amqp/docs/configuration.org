@@ -78,9 +78,9 @@ The vhost is hardcoded to =/= and cannot be configured.
 consume timeout is hardcoded to one second, and the replay lock staleness
 threshold to five minutes.
 
-Other =config.*= keys exist in =BaseConfig= (=heartbeat_interval=,
-=metrics_interval_ns=, =polling_interval=) but belong to the framework's own
-scheduling, not to this driver.
+Other =config.*= keys exist in =BaseConfig= (=heartbeat_interval= and
+=polling_interval=) but belong to the framework's own scheduling, not to
+this driver.
 
 * A note on layering
 

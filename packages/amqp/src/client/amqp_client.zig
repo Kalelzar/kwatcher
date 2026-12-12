@@ -21,7 +21,6 @@ const amqp = @import("zamqp");
 
 const schema = @import("kw-core").schema;
 const config = @import("kw-core").config;
-const metrics = @import("kw-core").metrics;
 
 const Client = @import("client.zig");
 
@@ -202,7 +201,6 @@ const Connection = struct {
         log.debug("Configured prefetch for {s}.", .{channel_name});
 
         try self.channels.put(allocator, channel_name, .init(amqp_channel));
-        try metrics.addChannel();
     }
 
     pub fn closeChannel(self: *Connection, channel_name: []const u8) !void {
