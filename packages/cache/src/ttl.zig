@@ -15,7 +15,6 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const metrics = @import("kw-core").metrics;
 const cache = @import("cache.zig");
 
 fn Node(comptime Data: type) type {

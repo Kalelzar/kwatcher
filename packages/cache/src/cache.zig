@@ -17,8 +17,6 @@
 const std = @import("std");
 const metac = @import("kw-core").meta;
 const dep = @import("kw-core").deps;
-const metrics = @import("kw-core").metrics;
-const build_config = @import("build_config");
 
 pub const SetBuilder = @import("set_builder.zig").SetBuilder;
 pub const EvictionStrategy = @import("set_builder.zig").EvictionStrategy;
@@ -29,24 +27,12 @@ pub const context = @import("context.zig");
 pub const eviction = @import("eviction.zig");
 pub const Tiered = @import("tiered_cache.zig").Cache;
 
-fn microsNow(io: std.Io) i64 {
-    return @intCast(@divTrunc(std.Io.Clock.real.now(io).toNanoseconds(), std.time.ns_per_us));
-}
-
 pub fn Cache(comptime Data: type) type {
     return struct {
         config: HotCold(Data),
         inj: *dep.DepCtx,
 
         pub fn get(self: @This(), invariant: anytype) !Data {
-            const start: i64 = if (comptime build_config.enable_metrics) microsNow(try self.inj.require(std.Io)) else 0;
-            defer {
-                if (comptime build_config.enable_metrics) {
-                    if (self.inj.require(std.Io)) |io| {
-                        metrics.latency(self.config.action_name, microsNow(io) - start) catch {};
-                    } else |_| {}
-                }
-            }
             const ptr: *@TypeOf(invariant) = @constCast(&invariant);
             const arg: *anyopaque = @ptrCast(@alignCast(ptr));
             if (self.config.hot) |h| {
@@ -231,9 +217,6 @@ pub fn autoCacheWithContexts(
                 var ctx = try C.load(i, inj);
 
                 if (try ctx.get(hash)) |r| {
-                    if (comptime build_config.enable_metrics) {
-                        try metrics.cacheHit(config.key, Context[i].id);
-                    }
                     inline for (0..i) |j| {
                         var other_context = try C.load(j, inj);
                         switch (@typeInfo(Data)) {
@@ -246,14 +229,8 @@ pub fn autoCacheWithContexts(
                             },
                             else => try other_context.put(hash, r),
                         }
-                        if (comptime build_config.enable_metrics) {
-                            try metrics.cacheGrow(config.key, Context[j].id);
-                        }
                     }
                     return r;
-                }
-                if (comptime build_config.enable_metrics) {
-                    try metrics.cacheMiss(config.key, Context[i].id);
                 }
             }
 
@@ -262,9 +239,6 @@ pub fn autoCacheWithContexts(
                 inline for (0..Context.len) |i| {
                     var ctx = try C.load(i, inj);
                     try ctx.put(hash, data);
-                    if (comptime build_config.enable_metrics) {
-                        try metrics.cacheGrow(config.key, Context[i].id);
-                    }
                 }
 
                 return data;
@@ -286,7 +260,6 @@ pub fn autoPushWithContexts(
     const H = struct {
         pub fn push(inj: *dep.DepCtx, data: Data, invariant: *anyopaque) anyerror!?Data {
             const C = struct {
-                var config: ?HotCold(Data) = null;
                 var contexts: TupleTToV(Context) = splatNull(Context);
 
                 pub fn load(comptime i: usize, inj2: *dep.DepCtx) !*Context[i] {
@@ -298,12 +271,6 @@ pub fn autoPushWithContexts(
                 }
             };
 
-            const config = C.config orelse blk: {
-                @branchHint(.cold);
-                C.config = try inj.require(HotCold(Data));
-                break :blk C.config.?;
-            };
-
             const hash: u64 = blk: {
                 const in: *@Tuple(InvList) = @ptrCast(@alignCast(invariant));
                 break :blk hashingStrategy(InvList, 0, in.*);
@@ -312,9 +279,6 @@ pub fn autoPushWithContexts(
             inline for (0..Context.len) |i| {
                 var ctx = try C.load(i, inj);
                 try ctx.put(hash, data);
-                if (comptime build_config.enable_metrics) {
-                    try metrics.cacheGrow(config.key, Context[i].id);
-                }
             }
 
             // NOTE: Reserved for future expansion.

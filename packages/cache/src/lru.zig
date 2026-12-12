@@ -16,7 +16,6 @@
 
 const klib = @import("klib");
 const std = @import("std");
-const metrics = @import("kw-core").metrics;
 const cache = @import("cache.zig");
 
 fn Node(comptime Data: type) type {
@@ -240,7 +239,6 @@ pub fn IndexedContext(
                     if (!self.metadata.swapRemove(l.key)) {
                         unreachable;
                     }
-                    try metrics.cacheShrink(self.name, id);
                 }
             }
             return last;
@@ -432,7 +430,6 @@ pub fn DirectContext(
                     if (!self.buf.remove(l.key)) {
                         unreachable;
                     }
-                    try metrics.cacheShrink(self.name, id);
                 }
             }
             return last;
