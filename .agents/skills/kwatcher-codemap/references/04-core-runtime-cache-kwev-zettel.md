@@ -38,7 +38,7 @@ Foundation layer (no dependency on runtime or any driver). Exported from `src/ro
   - `core.Redacted(T)` (`src/utils/redact.zig`): Wraps sensitive route arguments so `kwev` logs `{ .len, .blake3 }` instead of plaintext and sets `.redacted=true`.
   - `core.meta` (`src/utils/meta.zig`, `meta_compat.zig`): `flatten`, `fields`, `params`, `enumFields`, `Bare`, `refAllDeclsRecursive`.
   - `core.shared` (`src/utils/shared.zig`): `DriverBuilder`, `EnumerateRoutes`, `UniteCallContext`, `MergeDeps`, `RouteMap`, `SetUnionEql`.
-  - `core.metrics` (`src/utils/metrics.zig` / `metrics_noop.zig`): `initialize(alloc, io, ...)`, `deinitialize()`, `latency(...)`, etc. (no-op unless `-Dmetrics=true`).
+  - `-Dmetrics=true` enables tagged persistent allocator and scoped pool diagnostics. These are separate from the removed V1 Prometheus registry.
   - `core.json` (`src/utils/json.zig`): `parseLenient(T, alloc, slice)`.
   - `core.InternFmtCache`, `core.arc`, `core.pool`, `core.recorder`, `core.reader`.
 
@@ -54,8 +54,7 @@ Foundation layer (no dependency on runtime or any driver). Exported from `src/ro
   - `withDefault(&config_slot, client_info)` — registers `PoolAllocator` (`ScopedAllocator`), `UserInfo` (`userInfoFac`), and `routeAllocator` (`TaggedAllocator`).
   - `config(SubType, "dot.path")` / `configKeyed(key, SubType, "dot.path")` — exposes `*SubType` from root `Config` via `core.resolver.Resolver`.
   - `clientInfo(client_info)` — fallback static `ClientInfo` (`id = "unknown"`) when `protocol.client_registration` is not wired.
-- **`kwatcher.middleware`** (`src/root.zig`, `src/latency.zig`, `src/middleware/enable.zig`):
-  - `kwatcher.middleware.latency(routes)` (`WithLatency`) — wraps routes to measure handler execution.
+- **`kwatcher.middleware`** (`src/root.zig`, `src/middleware/enable.zig`):
   - `kwatcher.middleware.enable_if(comptime_cond, routes)` (`EnableIf`) — conditionally compiles routes in/out.
 
 ---

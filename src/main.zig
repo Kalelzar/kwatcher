@@ -929,10 +929,6 @@ pub fn juicyMain(backing: std.mem.Allocator, io: std.Io, environ: *const std.pro
     var arena = std.heap.ArenaAllocator.init(try root.allocatorFor("config"));
     defer arena.deinit();
 
-    // Initialize metrics (optional)
-    try core.metrics.initialize(try root.allocatorFor("metrics"), io, "example", "1.0.0", "example-client", .{});
-    defer core.metrics.deinitialize();
-
     // Load configuration from file
     // UI-less builds load their own config file (no `introspect` /
     // `driver.private` sections) — the parser rejects unknown fields.

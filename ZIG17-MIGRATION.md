@@ -8,10 +8,8 @@ this file only covers what this framework now expects from you.
 ## 0. Toolchain and build graph
 
 - `minimum_zig_version = "0.17.0"` in every `build.zig.zon`.
-- Dependencies that moved: httpz `e8272bf`, zqlite `865223b` and metrics.zig `3676413`
-  (all "zig 0.17" commits). `-Dmetrics` works again; without it `core.metrics` is a
-  no-op shim with the same API. `core.metrics.initialize` and `v1` now take an `io`.
-  `uuid` is gone from `kw-amqp`.
+- Dependencies that moved: httpz `e8272bf` and zqlite `865223b` (both "zig 0.17" commits).
+  `uuid` is gone from `kw-amqp`. `-Dmetrics=true` retains allocator diagnostics.
 - klib (`abf93da`, Kalelzar/klib master) and zmpl (`143dab1`, Kalelzar/zmpl main)
   are published for 0.17 and pinned by url+hash; no `--fork` flags are needed.
   zmpl vendors its zmd and zul (0.17 fixes) as path dependencies and builds the
