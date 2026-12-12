@@ -230,31 +230,6 @@ pub const Heartbeat = struct {
     }
 };
 
-/// The Metrics schema namespace
-pub const Metrics = struct {
-    /// The Metrics.V1 schema.
-    /// FIXME: This can already be done in zettel, no parametric schema needed.
-    pub fn V1() type {
-        return Schema(
-            1,
-            "metrics",
-            struct {
-                /// The time at the time of publishing
-                timestamp: i64,
-
-                /// A Client.V1 compatible object.
-                client: Client.V1,
-
-                /// A User.V1 compatible object.
-                user: User.V1,
-
-                /// The metrics data In plain-text Prometheus format.
-                metrics: []const u8,
-            },
-        );
-    }
-};
-
 // Ref all decls
 comptime {
     metac.refAllDeclsRecursive(@This());

@@ -127,13 +127,7 @@ pub fn build(b: *std.Build) !void {
     // 1st Party:
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
-    // 3rd Party:
-    const metrics = b.dependency("metrics", .{ .target = target, .optimize = optimize }).module("metrics");
-
-    // Imports:
-    // 3rd Party:
     kw_core.addImport("klib", klib);
-    kw_core.addImport("metrics", metrics);
 
     // zettel schema codegen: schema/*.ztl -> the kw-core-schema module.
     // Nothing generated is checked in; dependents re-run zettel over the

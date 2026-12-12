@@ -30,12 +30,6 @@ pub const mem = @import("mem/mem.zig");
 
 // utils
 pub const config = @import("utils/config.zig");
-// The deprecated V1 metrics surface is only compiled in with `-Dmetrics`;
-// otherwise it is a no-op shim with the same API.
-pub const metrics = if (@import("build_config").enable_metrics)
-    @import("utils/metrics.zig")
-else
-    @import("utils/metrics_noop.zig");
 pub const InternFmtCache = @import("utils/intern_fmt_cache.zig");
 pub const recorder = @import("utils/recorder.zig");
 pub const reader = @import("utils/reader.zig");

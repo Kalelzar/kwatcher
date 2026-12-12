@@ -51,7 +51,6 @@ pub const BaseConfig = struct {
         /// Rotate durable recordings once they grow past this many bytes.
         recording_max_bytes: u64 = 1024 * 1024,
         heartbeat_interval: u64 = std.time.ns_per_s * 5, //nanoseconds. TODO: Update name.
-        metrics_interval_ns: u64 = std.time.ns_per_s * 5, //nanoseconds
         polling_interval: u64 = std.time.ns_per_s / 2, //nanoseconds. TODO: Update name.
         timeout: struct {
             const Self = @This();
@@ -95,7 +94,6 @@ pub const _BaseNullable = config.validate(BaseConfig, struct {
         recording_dir: ?[]const u8 = null,
         recording_max_bytes: ?u64 = null,
         heartbeat_interval: ?u64 = null, //nanoseconds
-        metrics_interval_ns: ?u64 = null, //nanoseconds
         polling_interval: ?u64 = null, //nanoseconds
         timeout: struct {
             const Self = @This();
