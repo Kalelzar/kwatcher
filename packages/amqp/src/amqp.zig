@@ -1207,12 +1207,7 @@ pub fn DriverBuilder(
                             const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
 
-                            const ep = EventPropertiesEx{
-                                .attempts = event.properties.attempts,
-                                .correlation_id = event.properties.correlation_id,
-                                .type = comptime @tagName(ehint),
-                                .driver = comptime @tagName(key),
-                            };
+                            const ep = event.properties.extend(comptime @tagName(ehint), comptime @tagName(key));
 
                             try switch (et) {
                                 inline .send => inj.call_first(publish, .{

@@ -357,6 +357,19 @@ pub const Player = struct {
         const publisher_key = if (self.version >= 2) try self.reader.str() else "";
         const content_type = if (self.version >= 3) try self.reader.str() else schema.content_type_json;
         if (!resuming) {
+            // A recorded CorrelationID goes out with its replay bit set. An
+            // id that is not one (legacy or foreign) or no id is forwarded
+            // as recorded, and `.replay` flags the publish out of band.
+            // Printed through the allocator: no assumption on the id's width.
+            const marked: ?[]u8 = if (correlation_id) |text|
+                if (CorrelationID.parse(text)) |id|
+                    try std.fmt.allocPrint(self.allocator, "{f}", .{id.asReplay()})
+                else
+                    null
+            else
+                null;
+            defer if (marked) |m| self.allocator.free(m);
+
             const message: schema.SendMessage = .{
                 .body = body,
                 .options = .{
@@ -364,12 +377,10 @@ pub const Player = struct {
                     .exchange = exchange,
                     .norecord = false,
                     .reply_to = reply_to,
-                    .correlation_id = correlation_id,
+                    .correlation_id = marked orelse correlation_id,
                     .expiration = expires_at,
                     .publisher_key = publisher_key,
                     .content_type = content_type,
-                    // The id goes out as recorded (it may be absent or
-                    // foreign); the transport flags the replay out of band.
                     .replay = true,
                 },
             };
@@ -669,15 +680,21 @@ test "replay skips part, checkpoint, and bad files and orders by timestamp" {
     _ = try tmp.dir.statFile(std.testing.io, "50_dcc_b.rcd.bad", .{});
 }
 
-test "replay flags every publish as a replay and keeps the recorded correlation id" {
+test "replay flags every publish and sets is_replay on a recorded CorrelationID" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const real_id = try std.fmt.allocPrint(a, "{f}", .{CorrelationID.newSyntheticRoot(io, 3, 4)});
+    const original = CorrelationID.newSyntheticRoot(io, 3, 4);
+    try std.testing.expect(!original.isReplay());
+    const real_id = try std.fmt.allocPrint(a, "{f}", .{original});
     defer a.free(real_id);
+    const marked_id = try std.fmt.allocPrint(a, "{f}", .{original.asReplay()});
+    defer a.free(marked_id);
 
-    // A CorrelationID, an id from elsewhere, and no id at all.
+    // A CorrelationID, an id from elsewhere, and no id at all. A real id
+    // goes out marked; the others as recorded. All carry the replay flag.
     const recorded = [_]?[]const u8{ real_id, "cafebabe", null };
-    for (recorded) |id| {
+    const published = [_][]const u8{ marked_id, "cafebabe", "default" };
+    for (recorded, published) |id, want_id| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -691,9 +708,21 @@ test "replay flags every publish as a replay and keeps the recorded correlation 
         defer manager.deinit();
         try manager.replay();
 
-        const expected = try std.fmt.allocPrint(a, "correlation_id({s}) replay(true)", .{id orelse "default"});
+        const expected = try std.fmt.allocPrint(a, "correlation_id({s}) replay(true)", .{want_id});
         defer a.free(expected);
         try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
+
+        // Read the published id back out of the log: a recorded
+        // CorrelationID reads as a replay and keeps the rest of itself.
+        if (id != null and CorrelationID.parse(id.?) != null) {
+            const prefix = "correlation_id(";
+            const start = std.mem.find(u8, out.written(), prefix).? + prefix.len;
+            const end = std.mem.find(u8, out.written()[start..], ") replay(true)").? + start;
+            const sent = CorrelationID.parse(out.written()[start..end]).?;
+            try std.testing.expect(sent.isReplay());
+            try std.testing.expect(sent.isSynthetic());
+            try std.testing.expectEqual(original.asReplay(), sent);
+        }
     }
 }
 
