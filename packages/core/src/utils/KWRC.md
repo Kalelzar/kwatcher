@@ -1,0 +1,125 @@
+# KWRC: kwatcher recordings
+
+KWRC is the binary format drivers record their client calls in: AMQP's
+durable cache writes one file per recording (`<recording_dir>/*.rcd`) and
+replays it once the broker is back. KWSPEC's test clients will stream the
+same records over fds (KWSPEC design §8.2, §9.3).
+
+- Writer: `Recorder(Ops)` (`recorder.zig`). Writes only **v4**.
+- Reader: `Reader(Ops)` (`reader.zig`). Reads **v1 to v4**; the header's
+  version byte picks the encoding.
+
+`Ops` is the driver's op enum. An op's number is its value in that enum, so
+ops are only ever appended.
+
+## v4
+
+Every integer is little-endian and fixed-width.
+
+### Header
+
+| Field | Type | Notes |
+|---|---|---|
+| magic | 4 bytes | `"KWRC"` |
+| version | `u8` | 4 |
+| timestamp | `i64` | seconds since the Unix epoch, when the recording started |
+| driver length | `u16` | |
+| driver | driver-length bytes | the driver whose ops follow, e.g. `amqp` |
+
+### Record
+
+| Field | Type | Notes |
+|---|---|---|
+| length | `u32` | bytes of op + correlation length + correlation + fields; 0 is invalid |
+| op | `u16` | the driver's op |
+| correlation length | `u8` | 0 is invalid |
+| correlation | correlation-length bytes | the correlation id of the event that caused the record |
+| fields | | the op's fields, encoded as below |
+| crc | `u32` | CRC-32C (Castagnoli) over length, op, correlation length, correlation and fields |
+
+The correlation id is opaque bytes of any width from 1 to 255: today a
+`CorrelationID` in its 32-byte binary form (`CorrelationID.toBytes`), and a
+wider one later without a new KWRC version. Readers compare it as bytes and
+leave parsing to `CorrelationID`.
+
+### Field encodings
+
+| Type | Encoding |
+|---|---|
+| `str` | `u32` length, then the bytes |
+| `str?` | `u8` present (0 or 1), then a `str` when present: `null` and `""` differ |
+| `uN`/`iN` | the integer, `N/8` bytes |
+| `uN?` | `u8` present (0 or 1), then the integer when present |
+
+A present byte other than 0 or 1 is invalid.
+
+### Reading
+
+- A record whose length runs past the end of the bytes is a **torn tail**
+  (the writer died mid-record): `error.TruncatedRecording`. Every record
+  before it is whole; `Reader.checkpoint()` is where the torn one starts.
+- A CRC mismatch, a zero length, a zero correlation length, or a field read
+  past its record's length: `error.InvalidRecording`.
+- A record whose op the reader's `Ops` doesn't have is **skipped by its
+  length**. Fields an op gains at its end are skipped the same way by a
+  reader that doesn't read them.
+- An unknown version (0, or above 4) is `error.InvalidRecording`.
+
+### Writing
+
+`begin(op, correlation)`, the fields (`str`, `strOpt`, `int`, `intOpt`),
+then `end()`, which frames the record and writes it in one `writeAll`.
+Nothing of a record reaches the writer before `end`, so a failed field
+leaves no partial record. A string over `u32` bytes is `error.FieldTooLong`,
+a record over `u32` bytes `error.RecordTooLong`, an empty or over-255-byte
+correlation id `error.InvalidCorrelation`.
+
+## v1 to v3 (read only)
+
+Unframed op streams in the writer's native byte order:
+
+- header: `"KWRC"`, `u8` version, `i64` timestamp; no driver name;
+- record: the op enum's tag in its native size (1 byte for amqp), then the
+  fields; no length, correlation id or CRC, so an unknown op cannot be
+  skipped (`error.InvalidRecording`);
+- `str`: native `usize` length + bytes; `str?`: the same, with `null`
+  written as `""` (an empty string reads back as `null`);
+- integers: native; `uN?`: one byte that is 1 when present, then the
+  integer.
+
+The versions differ only in amqp's `publish` fields (below).
+
+## Ops per driver
+
+### amqp (driver name `amqp`)
+
+The durable cache client (`kw-amqp` `src/client/durable_cache_client.zig`)
+writes these; `src/recording/replay.zig` plays them back. Each record's
+correlation id is the id of the event the call belongs to (a publish's
+route event), passed in `ChannelOpts.correlation`/`BindOpts.correlation`. A
+call made outside any event (topology the driver sets up itself) gets the
+id of a new trace rooted at the op (`amqp:durable_cache:<op>`). Replay hands
+each record's id back to the client it replays into.
+
+| # | Op | Fields |
+|---|---|---|
+| 0 | `unknown` | never written; replay refuses it |
+| 1 | `open_channel` | name `str` |
+| 2 | `close_channel` | name `str` |
+| 3 | `declare_ephemeral_queue` | anchor `str` (a placeholder for the broker-assigned name) |
+| 4 | `declare_durable_queue` | queue `str` |
+| 5 | `bind` | queue `str?` (an anchor or a name), routing key `str`, exchange `str`, channel `str?`, consumer tag anchor `str` |
+| 6 | `unbind` | consumer tag `str` (an anchor), channel `str?` |
+| 7 | `publish` | channel `str?`, body `str`, routing key `str`, exchange `str`, reply-to `str?`, correlation-id property `str?`, expiration `u64?`, publisher key `str`, content type `str` |
+
+`publish`'s correlation-id field is the message's own AMQP `correlation_id`
+property, kept apart from the record's correlation id: an application may
+set a value there that is not a kwatcher correlation id.
+
+In v1 a `publish` ends at the expiration; v2 adds the publisher key, v3 the
+content type. v4 has both.
+
+### http-client, cron, fd stream
+
+No recordings yet. Their ops (KWSPEC design §9.3) get a table here when a
+driver writes them.
