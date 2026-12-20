@@ -222,7 +222,7 @@ fn zettelCompileRun(
     package_dir: std.Build.LazyPath,
 ) *std.Build.Step.Run {
     const run = b.addRunArtifact(tool);
-    run.addFileArg(b.findProgramLazy(.{ .names = &.{"dfl"} }));
+    run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
     return run;
