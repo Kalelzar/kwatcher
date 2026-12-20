@@ -184,9 +184,9 @@ record to the harness, which answers it with a `response` or `error` record:
 - The `request` carries the headers as they go on the wire, secret ones
   unredacted (the harness plays the upstream), plus the body's
   `content-type`; a streamed body is read whole first.
-- A call takes the first answer naming its span (calls of one event share
-  its span and are answered in order). An answer for no waiting call is
-  logged and dropped.
+- A call takes the first answer with its correlation id and span (spans of
+  different traces can be equal; calls of one event share its id and are
+  answered in order). An answer for no waiting call is logged and dropped.
 - `error` fails the call with `ConnectionRefused` (refused), `Timeout`
   (timeout) or `ConnectionResetByPeer` (other). No answer within the call's
   timeout fails it with `Timeout`, as a real upstream's silence would.
