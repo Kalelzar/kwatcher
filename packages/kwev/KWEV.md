@@ -820,6 +820,16 @@ The intended write pattern, inherited from the EOF! chunk it replaces: after app
 
 Readers cannot rely on this after a crash — the recovery procedure above handles all resulting tail states — but writers SHOULD follow it so that clean shutdown requires no separate sealing step.
 
+#### 4.15.6 Following a Live Chunk (Informative)
+
+A reader may follow a file while its writer is still appending to it (`kwev.Tail` in the reference implementation). It then sees the writer mid-write: a record half written, an end marker partly overwritten. It moves past bytes only once they can no longer change:
+
+- a record once its CRC verifies and the file has room for an end marker after it. The reference writer takes a record back (rewriting the previous end marker over it) only when the marker after it does not fit, so a record whose marker slot lies inside the file is final;
+- a chunk header once a record or end marker after it verifies with its salt, so a half-written salt is never trusted;
+- an end marker only once another SEVT/SEV2 chunk follows it.
+
+Anything else is not complete yet, and the reader looks again later; how often is up to it. Once it knows the writer has stopped, it reads what is left with the recovery procedure (§4.15.3).
+
 ---
 
 ### 4.16 Wide Event Chunks: EVN2, EMT2, EDA2, SEV2

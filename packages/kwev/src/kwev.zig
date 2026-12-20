@@ -22,6 +22,7 @@ pub const Writer = @import("writer.zig").Writer;
 pub const Reader = @import("reader.zig").Reader;
 pub const StreamingWriter = @import("stream_writer.zig").StreamingWriter;
 pub const StreamingReader = @import("stream_reader.zig").StreamingReader;
+pub const Tail = @import("tail.zig").Tail;
 pub const MappedFile = @import("mapped_file.zig").MappedFile;
 pub const structures = @import("structure.zig");
 pub const recorder = @import("recorder.zig");
@@ -463,4 +464,5 @@ comptime {
 test {
     _ = @import("stream_equivalence.zig");
     _ = @import("old_format.zig");
+    _ = @import("tail.zig");
 }
