@@ -57,9 +57,6 @@ fn wireApp(
     // 1st Party:
     const kw_core = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     const kwatcher = b.dependency("kwatcher", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kwatcher");
-    const kw_amqp = b.dependency("kw_amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-amqp");
-    const kw_protocol = b.dependency("kw_protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-protocol");
-    const kw_config = b.dependency("kw_config", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-config");
     const kw_http = b.dependency("kw_http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
     const kw_cron = b.dependency("kw_cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-cron");
     const kw_action = b.dependency("kw_action", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-action");
@@ -68,6 +65,18 @@ fn wireApp(
     // `-Dtest-client` reaches the packages whose drivers have a KWSPEC test
     // client, and those that depend on them; only a test-client build passes
     // it, so a production build asks for the same dependencies as before.
+    const kw_amqp = (if (test_client)
+        b.dependency("kw_amqp", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        b.dependency("kw_amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-amqp");
+    const kw_protocol = (if (test_client)
+        b.dependency("kw_protocol", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        b.dependency("kw_protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-protocol");
+    const kw_config = (if (test_client)
+        b.dependency("kw_config", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        b.dependency("kw_config", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-config");
     const kw_auth_oidc = (if (test_client)
         b.dependency("kw_auth_oidc", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
@@ -170,7 +179,7 @@ fn wireApp(
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
-    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network (kw-http-client's -Dtest-client).") orelse false;
+    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network (kw-http-client's and kw-amqp's -Dtest-client).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_example = b.option(bool, "example", "Build the example application") orelse build_all;
