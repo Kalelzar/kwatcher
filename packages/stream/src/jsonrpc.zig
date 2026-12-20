@@ -129,7 +129,8 @@ pub const Call = struct {
     peer: *Peer,
     /// Where the response, and anything the method sends, goes.
     sink: Sink,
-    /// The request's id; null for a notification.
+    /// The request's id; null for a notification. A number is a
+    /// `number_string`, as it was written.
     id: ?json.Value,
     method: []const u8,
 
@@ -257,7 +258,11 @@ pub const Peer = struct {
     }
 
     fn reply(self: *Peer, comptime Methods: type, arena: Allocator, message: []const u8, sink: Sink, env: anytype) !?[]const u8 {
-        const doc = json.parseFromSliceLeaky(json.Value, arena, message, .{ .duplicate_field_behavior = .use_last }) catch |e| switch (e) {
+        // Numbers stay text (`number_string`), so that an id is answered as
+        // it came (`1.0`, `1e0`, digits beyond f64); `invoke` parses the
+        // params' numbers.
+        const options: json.ParseOptions = .{ .duplicate_field_behavior = .use_last, .parse_numbers = false };
+        const doc = json.parseFromSliceLeaky(json.Value, arena, message, options) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return try errorResponse(arena, .null, codes.parse_error, "Parse error", null),
         };
@@ -287,9 +292,10 @@ pub const Peer = struct {
             else => return try invalidRequest(arena, .null),
         };
         // No `id` member: a notification. `"id": null` is a request (the
-        // spec discourages it, but answers it).
+        // spec discourages it, but answers it). A number is any number, its
+        // text kept (see `reply`).
         const id: ?json.Value = if (obj.get("id")) |v| switch (v) {
-            .integer, .string, .number_string, .null => v,
+            .string, .number_string, .null => v,
             else => return try invalidRequest(arena, .null),
         } else null;
         const reply_id = id orelse .null;
@@ -338,9 +344,10 @@ pub const Peer = struct {
     fn settleResponse(self: *Peer, obj: json.ObjectMap, id: ?json.Value) !void {
         const result = obj.get("result");
         const err = obj.get("error");
-        // Our requests' ids are integers.
+        // Our requests' ids are integers: a number equal to one answers it,
+        // however it is written (`1`, `1.0`, `10e-1`); a string never does.
         const key: i64 = blk: {
-            if (id) |v| if (v == .integer) break :blk v.integer;
+            if (id) |v| if (v == .number_string) if (exactInteger(v.number_string)) |k| break :blk k;
             if (err) |e| {
                 log.warn("the other side reports an error for no request of ours: {f}", .{json.fmt(e, .{})});
             } else {
@@ -477,7 +484,9 @@ fn invoke(comptime Methods: type, comptime name: []const u8, arena: Allocator, c
     inline for (@typeInfo(F).@"fn".param_types, 0..) |p, i| {
         const P = p.?;
         if (comptime isParams(P)) {
-            const value = json.parseFromValueLeaky(P.jsonrpc_params, arena, params orelse .null, .{ .ignore_unknown_fields = true }) catch |e| {
+            var source = params orelse .null;
+            try parseNumbers(arena, &source);
+            const value = json.parseFromValueLeaky(P.jsonrpc_params, arena, source, .{ .ignore_unknown_fields = true }) catch |e| {
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 return failed(arena, call, codes.invalid_params, "Invalid params", @errorName(e));
             };
@@ -566,6 +575,58 @@ fn writeRequest(w: *Io.Writer, id: ?i64, method: []const u8, params: anytype) Io
         try s.write(params);
     }
     try s.endObject();
+}
+
+/// The numbers in `value` as `std.json` parses them by default: `integer`,
+/// `float`, or `number_string` when they fit neither. `receive` parses
+/// messages with their numbers left as text (see `Peer.reply`).
+fn parseNumbers(arena: Allocator, value: *json.Value) Allocator.Error!void {
+    var stack: std.ArrayList(*json.Value) = .empty;
+    try stack.append(arena, value);
+    while (stack.pop()) |v| switch (v.*) {
+        .number_string => |s| v.* = .parseFromNumberSlice(s),
+        .array => |a| for (a.items) |*item| try stack.append(arena, item),
+        .object => |o| for (o.values()) |*item| try stack.append(arena, item),
+        else => {},
+    };
+}
+
+/// The `i64` a JSON number (valid JSON text) is exactly, if it is one:
+/// `1`, `1.0`, `10e-1` and `0.001e3` are all 1; `1.5`,
+/// `1.0000000000000000001` and numbers beyond `i64` are none.
+fn exactInteger(text: []const u8) ?i64 {
+    const negative = std.mem.startsWith(u8, text, "-");
+    const unsigned = text[@intFromBool(negative)..];
+    const e = std.mem.findAny(u8, unsigned, "eE") orelse unsigned.len;
+    const mantissa = unsigned[0..e];
+    const dot = std.mem.findScalar(u8, mantissa, '.');
+    // The digits of the whole part, then of the fraction, as one sequence.
+    const Digits = struct {
+        whole: []const u8,
+        fraction: []const u8,
+
+        fn at(self: @This(), i: usize) u8 {
+            return if (i < self.whole.len) self.whole[i] else self.fraction[i - self.whole.len];
+        }
+    };
+    const digits: Digits = .{
+        .whole = mantissa[0 .. dot orelse mantissa.len],
+        .fraction = if (dot) |d| mantissa[d + 1 ..] else "",
+    };
+    const n = digits.whole.len + digits.fraction.len;
+    var first: usize = 0;
+    while (first < n and digits.at(first) == '0') first += 1;
+    if (first == n) return 0;
+    var end = n;
+    while (digits.at(end - 1) == '0') end -= 1;
+    const exponent: i128 = if (e < unsigned.len) std.fmt.parseInt(i64, unsigned[e + 1 ..], 10) catch return null else 0;
+    // The number is digits[first..end] times 10^scale.
+    const scale = exponent - @as(i128, @intCast(digits.fraction.len)) + @as(i128, @intCast(n - end));
+    if (scale < 0 or @as(i128, @intCast(end - first)) + scale > 19) return null;
+    var value: i128 = 0;
+    for (first..end) |i| value = value * 10 + (digits.at(i) - '0');
+    for (0..@intCast(scale)) |_| value *= 10;
+    return std.math.cast(i64, if (negative) -value else value);
 }
 
 fn stringifyAlloc(allocator: Allocator, value: json.Value) Allocator.Error![]u8 {
@@ -845,12 +906,106 @@ test "requests that break the spec's rules are invalid, with their id when it is
         \\{"jsonrpc":"2.0","method":"sum","params":[1],"id":{"n":9}}
     , &.{invalid_null});
     try expectReplies(
-        \\{"jsonrpc":"2.0","method":"sum","params":[1],"id":1.5}
+        \\{"jsonrpc":"2.0","method":"sum","params":[1],"id":true}
     , &.{invalid_null});
     // Neither a request nor a response.
     try expectReplies(
         \\{"jsonrpc":"2.0","id":9}
     , &.{invalid_9});
+}
+
+test "a number id is any number, and is answered as it was written" {
+    // The spec discourages fractions in ids, but allows them.
+    const ids = [_][]const u8{ "1.0", "1.5", "1e0", "-3", "0", "12345678901234567890123", "0.10000000000000000000001", "2.5E+3" };
+    inline for (ids) |id| {
+        try expectReplies(
+            \\{"jsonrpc":"2.0","method":"sum","params":[1,2],"id":
+        ++ id ++ "}", &.{
+            \\{"jsonrpc":"2.0","id":
+            ++ id ++
+                \\,"result":3}
+        });
+        try expectReplies(
+            \\{"jsonrpc":"2.0","method":"foobar","id":
+        ++ id ++ "}", &.{
+            \\{"jsonrpc":"2.0","id":
+            ++ id ++
+                \\,"error":{"code":-32601,"message":"Method not found"}}
+        });
+        try expectReplies(
+            \\{"method":"sum","id":
+        ++ id ++ "}", &.{
+            \\{"jsonrpc":"2.0","id":
+            ++ id ++
+                \\,"error":{"code":-32600,"message":"Invalid Request"}}
+        });
+    }
+    // In a batch too.
+    try expectReplies(
+        \\[{"jsonrpc":"2.0","method":"sum","params":[1],"id":1.0},{"jsonrpc":"2.0","method":"sum","params":[2],"id":2e0}]
+    , &.{
+        \\[{"jsonrpc":"2.0","id":1.0,"result":1},{"jsonrpc":"2.0","id":2e0,"result":2}]
+    });
+}
+
+test "params' numbers reach the method as std.json parses them" {
+    const Kinds = struct { integer: usize = 0, float: usize = 0, number_string: usize = 0 };
+    const Methods = struct {
+        fn count(tally: *Kinds, v: json.Value) void {
+            switch (v) {
+                .integer => tally.integer += 1,
+                .float => tally.float += 1,
+                .number_string => tally.number_string += 1,
+                .array => |a| for (a.items) |item| count(tally, item),
+                .object => |o| for (o.values()) |item| count(tally, item),
+                else => {},
+            }
+        }
+
+        pub fn kinds(params: Params(json.Value)) Kinds {
+            var k: Kinds = .{};
+            count(&k, params.value);
+            return k;
+        }
+
+        pub fn typed(params: Params(struct { n: i64, x: f64, nested: struct { v: json.Value } })) i64 {
+            return params.value.n + @as(i64, @intFromFloat(params.value.x)) + params.value.nested.v.integer;
+        }
+    };
+    var peer: Peer = .init(testing.io, testing.allocator);
+    defer peer.deinit();
+    var outbox: Outbox = .{};
+    defer outbox.deinit();
+    try peer.receive(Methods,
+        \\{"jsonrpc":"2.0","method":"kinds","id":1,"params":[1,1.5,1.0,1e400,12345678901234567890123,{"a":[2,{"b":2.5}]}]}
+    , outbox.sink(), {});
+    try peer.receive(Methods,
+        \\{"jsonrpc":"2.0","method":"typed","id":2,"params":{"n":1.0,"x":2,"nested":{"v":3}}}
+    , outbox.sink(), {});
+    try testing.expectEqual(@as(usize, 2), outbox.messages.items.len);
+    try testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":1,"result":{"integer":2,"float":3,"number_string":2}}
+    , outbox.messages.items[0]);
+    try testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":2,"result":6}
+    , outbox.messages.items[1]);
+}
+
+test "exactInteger: the integer a number's text is, however it is written" {
+    const cases = [_]struct { []const u8, ?i64 }{
+        .{ "1", 1 },                          .{ "1.0", 1 },                                    .{ "1.000", 1 },                                   .{ "10e-1", 1 },
+        .{ "0.1e1", 1 },                      .{ "0.001e3", 1 },                                .{ "1E0", 1 },                                     .{ "1e+0", 1 },
+        .{ "100e-2", 1 },                     .{ "-3", -3 },                                    .{ "-3.0e0", -3 },                                 .{ "0", 0 },
+        .{ "-0", 0 },                         .{ "0.0e-99999999999999999999", 0 },              .{ "1e2", 100 },                                   .{ "1.5e1", 15 },
+        .{ "120e-1", 12 },                    .{ "9223372036854775807", std.math.maxInt(i64) }, .{ "-9223372036854775808", std.math.minInt(i64) }, .{ "9.223372036854775807e18", std.math.maxInt(i64) },
+        .{ "1.5", null },                     .{ "0.1", null },                                 .{ "1.0000000000000000001", null },                .{ "1e-1", null },
+        .{ "12e-1", null },                   .{ "9223372036854775808", null },                 .{ "1e19", null },                                 .{ "1e99999999999999999999", null },
+        .{ "1e-99999999999999999999", null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("exactInteger(\"{s}\")\n", .{case[0]});
+        try testing.expectEqual(case[1], exactInteger(case[0]));
+    }
 }
 
 /// One direction of two peers wired back to back: a message sent on it is
@@ -960,6 +1115,46 @@ test "a request waits for its answer, paired by id, from another thread" {
     try testing.expectEqual(@as(i64, 2), answer.value.result);
     // Responses are never answered.
     try testing.expectEqual(@as(usize, 1), outbox.messages.items.len);
+}
+
+test "a reply pairs with our request when its id is the same number, however it is written" {
+    const io = testing.io;
+    var peer: Peer = .init(io, testing.allocator);
+    defer peer.deinit();
+    var outbox: Outbox = .{};
+    defer outbox.deinit();
+    // Our ids are 1, 2, 3...: each is answered with another spelling of it,
+    // after replies whose id is a string or another number.
+    const spellings = [_][]const u8{ "1.0", "20e-1", "0.3e1", "4E0", "5.000e+0", "600e-2" };
+    const others = [_][]const u8{ "\"{d}\"", "{d}.5", "{d}.0000000000000000000001", "{d}e1", "-{d}" };
+    for (spellings, 1..) |spelling, id| {
+        outbox.sent.reset();
+        var task = try io.concurrent(requestSubtract, .{ &peer, outbox.sink(), Io.Duration.fromSeconds(30) });
+        try outbox.sent.wait(io);
+        var buf: [128]u8 = undefined;
+        inline for (others) |other| {
+            const reply_message = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":" ++ other ++ ",\"result\":0}}", .{id});
+            try peer.receive(SpecMethods, reply_message, outbox.sink(), no_env);
+            try testing.expectEqual(@as(usize, 1), peer.pending.count());
+        }
+        const reply_message = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{d}}}", .{ spelling, id });
+        try peer.receive(SpecMethods, reply_message, outbox.sink(), no_env);
+        const answer = try task.await(io);
+        defer answer.deinit();
+        try testing.expectEqual(@as(i64, @intCast(id)), answer.value.result);
+        try testing.expectEqual(@as(usize, 0), peer.pending.count());
+    }
+    // An error object pairs the same way; replies are never answered.
+    outbox.sent.reset();
+    var task = try io.concurrent(requestSubtract, .{ &peer, outbox.sink(), Io.Duration.fromSeconds(30) });
+    try outbox.sent.wait(io);
+    try peer.receive(SpecMethods,
+        \\{"jsonrpc":"2.0","id":7.0,"error":{"code":1,"message":"no"}}
+    , outbox.sink(), no_env);
+    const refused = try task.await(io);
+    defer refused.deinit();
+    try testing.expectEqualStrings("no", refused.value.@"error".message);
+    try testing.expectEqual(@as(usize, 7), outbox.messages.items.len);
 }
 
 test "a request without an answer times out and is forgotten; a late answer is dropped" {

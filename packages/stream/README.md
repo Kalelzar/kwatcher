@@ -241,7 +241,8 @@ parameters:
 - `jsonrpc.Params(T)`, first, when it takes the params: `params.value` is
   them parsed into `T` (`std.json`, unknown fields ignored; `std.json.Value`
   takes anything; absent params parse as `null`). Valid for the call only.
-- `jsonrpc.Call`, anywhere: the call's id and method, and `request` and
+- `jsonrpc.Call`, anywhere: the call's id (a number id is a
+  `std.json.Value.number_string`, as written) and method, and `request` and
   `notify` to the other side.
 - anything else is resolved by the `env` given to `receive`
   (`env.require(T)`: the route's `inj`). `{}` when no method needs one.
@@ -256,13 +257,13 @@ an error object of its own. A Zig error is an error object too:
 
 | A message that is | Answer |
 |---|---|
-| a request (an `id`, also `null`) | a response with its id: the result or an error object |
+| a request (an `id`, also `null`) | a response with its id: the result or an error object; a number id is answered as it was written (`1.0` stays `1.0`) |
 | a notification (no `id`) | nothing, also when its method fails (logged) or is unknown |
 | a request for an unknown method | -32601 |
 | not JSON | -32700, id `null` |
-| not a request: no or another `jsonrpc`, a `method` that is not a string, `params` neither object nor array, an `id` neither string, integer nor `null` | -32600, with its id when that is valid, else `null` |
+| not a request: no or another `jsonrpc`, a `method` that is not a string, `params` neither object nor array, an `id` neither string, number nor `null` | -32600, with its id when that is valid, else `null` |
 | a batch (an array) | one array of the answers in order; nothing when it held only notifications; `[]` is one -32600 |
-| a response (`result` or `error`, no `method`) | nothing: it answers our request with its id; one for no waiting request is dropped with a warning |
+| a response (`result` or `error`, no `method`) | nothing: it answers our request whose id is the same number, however it is written (`1`, `1.0`, `10e-1`; never the string `"1"`); one for no waiting request is dropped with a warning |
 
 ### Requests to the other side
 
