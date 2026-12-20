@@ -1,13 +1,13 @@
 # stream (`packages/stream`)
 
-- **Module**: `@import("kw-stream")` (`.zon`: `.kw_stream`, v0.2.0, Zig 0.17.0+)
+- **Module**: `@import("kw-stream")` (`.zon`: `.kw_stream`, v0.2.0, Zig 0.17.0+); also `@import("kw-jsonrpc")` (std-only `src/jsonrpc.zig`, re-exported as `stream.jsonrpc`)
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`; `metrics_package = "stream"`), `.test-client` (`bool`, default `false`; selects the KWRC v4 test-client transport, exposed as `build_config.test_client`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
-- **Build Steps**: `check` (static lib, its unit tests, `fmt`), `test` (unit tests + app tests, each in **both** transports whatever `-Dtest-client` says), `fmt`, `docs`
-- **Internal Dependencies**: `kw-core`, `klib`. Test-only: `kwatcher` (runtime) and `kw-kwev`, imported by `src/app_test.zig` alone (sibling-or-vendored via `kwDependency`)
+- **Build Steps**: `check` (static lib, its unit tests + the `jsonrpc` tests, `fmt`), `test` (unit tests + app tests, each in **both** transports whatever `-Dtest-client` says, + `jsonrpc`), `fmt`, `docs`
+- **Internal Dependencies**: `kw-core`, `klib`, `kw-jsonrpc` (own module). Test-only: `kwatcher` (runtime) and `kw-kwev`, imported by `src/app_test.zig` (and `src/jsonrpc_app_test.zig`, which it imports) alone (sibling-or-vendored via `kwDependency`)
 - **Driver Kind**: `.stream` (`shared.DriverBuilder(..., false)` — no config path)
 
-Generic driver over an fd pair (stdin/stdout by default): a transport moves bytes, a per-mount framing turns them into messages, and inbound/outbound messages are route events recorded in KWEV with correlation ids (KWSPEC design §9.5). JSON-RPC is meant to be middleware over its messages, not part of it. User-facing docs: `packages/stream/README.md`.
+Generic driver over an fd pair (stdin/stdout by default): a transport moves bytes, a per-mount framing turns them into messages, and inbound/outbound messages are route events recorded in KWEV with correlation ids (KWSPEC design §9.5). JSON-RPC 2.0 is middleware over its messages (`stream.jsonrpc`, below), not part of it. User-facing docs: `packages/stream/README.md`.
 
 ---
 
@@ -53,6 +53,15 @@ Remaining params are DI. No `fault` route → faults are logged at warn; no `rec
 - `correlationOf(bytes)`: a `CorrelationID` only when the bytes have this build's id width, else `.unset`.
 - Test helpers (test builds only): `testPipe()` (blocking pipe pair; Windows via `std.testing.io_instance.windowsCreatePipe`), `testReadAll(file)`.
 
+## JSON-RPC 2.0 (`src/jsonrpc.zig`, module `kw-jsonrpc`, std-only)
+
+- Middleware over **messages**, any source: `Peer.receive(Methods, message, sink, env)`. `jsonrpc.Sink` is type-erased (`Sink.of(ptr)` over `ptr.send(message)`); on a stream mount use `stream.rpcSink(scheduler, inj).sink()` (each message a `write` event on `inj`'s trace; keep the `RpcSink` on the route's stack).
+- **Methods**: every `pub fn` of the container, named by the method (`@"textDocument/didOpen"`). Params: `jsonrpc.Params(T)` first (parsed with `std.json`, unknown fields ignored, absent → `null`), `jsonrpc.Call` anywhere, the rest `env.require(T)` (a `*DepCtx`; `{}` = none, else a compile error). Return: anything `Stringify` writes (`void` → `null`, `emit_null_optional_fields = false`) or `jsonrpc.Response(T)` for a custom error object. Zig errors → error objects (`InvalidParams` → -32602, others -32603 + name in `data`).
+- **Spec handling**: parse error -32700 (id null), invalid request -32600 (id echoed when valid: string/number/null), unknown method -32601, batches answered as one array (none for notifications only; `[]` → one -32600). Messages are parsed with `parse_numbers = false`: a number id stays `number_string` and is echoed as written (`1.0`, `1e0`, beyond i64/f64); `invoke` turns params' numbers back into `integer`/`float` (`parseNumbers`) before `Params(T)`. Notifications never answered (failures logged at warn). Responses (`result`/`error`, no `method`) settle our waiting request when their number id equals it exactly however written (`exactInteger`: `1.0`, `10e-1` → 1; `1.5`, `"1"` never); unknown ids are dropped with a warning.
+- **Our requests**: `Peer.request(sink, T, method, params, .{ .timeout })` / `Call.request` → `std.json.Parsed(Response(T))`; ids are integers from 1 per `Peer`; errors `Timeout` (default 30 s, awake clock), `Closed` (after `Peer.close()`), `InvalidReply`, the sink's. `notify`. Pending map under an `Io.Mutex`; a waiter on the caller's stack is woken by `Io.Event`; timeout/cancel races resolved by `forget`/`abandon`.
+- **Consumers**: a route waiting in `request` holds its consumer; the answer (and the `write` of the request) need another one → run ≥ 2 consumers. With 1 the request times out.
+- Peer registration in an app: a static field `rpc: *jsonrpc.Peer`; call `peer.close()` from the `eof` route.
+
 ## Gotchas
 
 - App tests need `packages/core/vendor/zettel` and `packages/kwev/vendor/zstd` initialised in an umbrella worktree.
@@ -63,12 +72,14 @@ Remaining params are DI. No `fault` route → faults are logged at warn; no `rec
 
 ## File Map (`packages/stream/`)
 
-- `build.zig`, `build.zig.zon` — `kw-stream` module + static lib, `-Dtest-client`, unit/app test artifacts per transport, sibling-or-vendored `kw_core`/`kwatcher`/`kw_kwev`
-- `src/stream.zig` — `Driver`, `DriverBuilder`, `Options`, `Message`, `Endpoints(Ctx)`, `RouteKind`, `OfKind`, `From`, `RouteBase`, `RouteParser`, handler/scheduler, unit tests
+- `build.zig`, `build.zig.zon` — `kw-stream` and `kw-jsonrpc` modules + static lib, `-Dtest-client`, unit/app test artifacts per transport, `jsonrpc` test artifact, sibling-or-vendored `kw_core`/`kwatcher`/`kw_kwev`
+- `src/stream.zig` — `Driver`, `DriverBuilder`, `Options`, `Message`, `Endpoints(Ctx)`, `RpcSink`/`rpcSink`, `RouteKind`, `OfKind`, `From`, `RouteBase`, `RouteParser`, handler/scheduler, unit tests
 - `src/framing.zig` — `Framing`, `Fault(Kind)`, `Decoder`, `encode`, tests
 - `src/transport.zig` — `Ops`, `Input`/`Output` swap point, `FdInput`/`FdOutput`, `RecordInput`/`RecordOutput`, test pipe helpers, tests
-- `src/app_test.zig` — whole-server app tests over pipe pairs in both transports (echo with KWEV correlation checks, Content-Length faults, transport fault, reader cancelation)
-- `README.md` — user docs: mounting, framing, routes, events, test-client protocol
+- `src/jsonrpc.zig` — `Peer`, `Call`, `Sink`, `Params`, `Response`, `ErrorObject`, `codes`, `RequestOptions`; tests with an in-memory source (spec examples, two peers back to back, threaded await, timeout, close)
+- `src/app_test.zig` — whole-server app tests over pipe pairs in both transports (echo with KWEV correlation checks, Content-Length faults, transport fault, reader cancelation); `App`/`AppWith` (`run`, `runWith(..., consumers)`), `Peer`, `Wiring`, KWEV helpers are `pub` for `jsonrpc_app_test.zig`
+- `src/jsonrpc_app_test.zig` — JSON-RPC on a mount (responses, errors, batch, KWEV traces) and an LSP-shaped interactive client (initialize, didOpen → `workspace/configuration` request → publishDiagnostics) on 2 consumers
+- `README.md` — user docs: mounting, framing, routes, events, test-client protocol, JSON-RPC
 
 ## Related Packages
 - [core.md](./core.md) — `shared.DriverBuilder`, `event.stampRoute`, `owned.deepDupe`, KWRC `recorder`/`reader`
