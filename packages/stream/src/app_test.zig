@@ -51,7 +51,7 @@ const EchoRoutes = struct {
 };
 
 /// Closes the mount's output, then shuts the server down.
-fn finish(comptime S: type, inj: *dep.DepCtx) !void {
+pub fn finish(comptime S: type, inj: *dep.DepCtx) !void {
     const sch = try inj.require(S);
     try sch.close(.{ .inj = inj });
     const shim = try inj.require(core.scheduler.InternalSchedulerShim);
@@ -93,12 +93,12 @@ const LspApp = App(stream.Driver(.{ .framing = .content_length, .max_message_len
     .build());
 
 /// One stream mount in a server, with what its routes need.
-fn App(comptime mount: anytype) type {
+pub fn App(comptime mount: anytype) type {
     return AppWith(mount, &.{});
 }
 
 /// `App` with lifecycle routes.
-fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
+pub fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
     return struct {
         pub const drivers = core.DriverRegistry.new()
             .client(.{ .name = "stream-test" })
@@ -108,12 +108,14 @@ fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
         const key = drivers.drivers[1].key;
 
         /// What every scope sees: the allocator owner, the server config
-        /// (KWEV goes to a temporary directory) and a fixed user, so no new
-        /// trace root has to look up the host's.
+        /// (KWEV goes to a temporary directory), a fixed user, so no new
+        /// trace root has to look up the host's, and a JSON-RPC peer for the
+        /// apps that speak it.
         const Statics = struct {
             persistent: *core.mem.PersistentAllocator,
             config: kwatcher.server.Config,
             user: core.schema.UserInfo,
+            rpc: *stream.jsonrpc.Peer,
         };
 
         /// What stamping needs per event.
@@ -124,16 +126,24 @@ fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
         /// Runs the app on `ends` until it shuts itself down, with the peer
         /// played by `peer` on the test thread. KWEV files go to `kwev_dir`.
         pub fn run(ends: stream.Endpoints, kwev_dir: []const u8, peer: anytype) !void {
+            return runWith(ends, kwev_dir, peer, 1);
+        }
+
+        /// `run` with `consumers` consumer tasks.
+        pub fn runWith(ends: stream.Endpoints, kwev_dir: []const u8, peer: anytype, consumers: u8) !void {
             const io = testing.io;
             const a = testing.allocator;
             var persistent = core.mem.PersistentAllocator.init(io, a);
             defer persistent.deinit();
+            var rpc: stream.jsonrpc.Peer = .init(io, a);
+            defer rpc.deinit();
             const root = try persistent.suballocator("test");
             const di = try root.suballocator("di");
             var statics: Statics = .{
                 .persistent = &persistent,
                 .config = .{ .kwev = .{ .base_dir = kwev_dir } },
                 .user = .{ .hostname = "host", .username = "user", .id = "user@host", .allocator = a },
+                .rpc = &rpc,
             };
             var endpoints: stream.EndpointsCtx = .{ .endpoints = ends };
             var environ = std.process.Environ.Map.init(a);
@@ -142,7 +152,7 @@ fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
                 .static(.all, &statics)
                 .scoped(.all, Scoped)
                 .static(key, &endpoints);
-            var server = kwatcher.server.Server(@TypeOf(deps), drivers).init(io, &environ, root, deps, 1) catch |err| {
+            var server = kwatcher.server.Server(@TypeOf(deps), drivers).init(io, &environ, root, deps, consumers) catch |err| {
                 deps.deinit(di);
                 return err;
             };
@@ -170,7 +180,7 @@ fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
 /// The other ends of the app's fds. Sends bytes to the app and collects what
 /// it writes back: raw bytes in the production build; `read`/`close`
 /// records out and `write`/`close` records back in the test-client build.
-const Peer = struct {
+pub const Peer = struct {
     to_app: std.Io.File,
     from_app: std.Io.File,
     /// What to send: each chunk with the correlation id the harness gives it.
@@ -189,13 +199,13 @@ const Peer = struct {
     const Chunk = struct { bytes: []const u8, correlation: CorrelationID = .unset };
     const Record = struct { op: transport.Ops, correlation: CorrelationID, data: []const u8 };
 
-    fn deinit(self: *Peer) void {
+    pub fn deinit(self: *Peer) void {
         self.received.deinit(testing.allocator);
         self.records.deinit(testing.allocator);
         self.raw.deinit(testing.allocator);
     }
 
-    fn play(self: *Peer) !void {
+    pub fn play(self: *Peer) !void {
         // Even when sending fails, the app's input is closed (and it stops).
         const sent = self.send();
         const got = try transport.testReadAll(self.from_app);
@@ -257,12 +267,12 @@ const Peer = struct {
 
 /// A pipe pair for an app: what the app reads and writes, and the peer's
 /// ends.
-const Wiring = struct {
+pub const Wiring = struct {
     app: stream.Endpoints,
     to_app: std.Io.File,
     from_app: std.Io.File,
 
-    fn init() !Wiring {
+    pub fn init() !Wiring {
         const input = try transport.testPipe();
         const output = try transport.testPipe();
         return .{
@@ -273,7 +283,7 @@ const Wiring = struct {
     }
 
     /// The app closes its output itself; the peer closes what it writes.
-    fn deinit(self: Wiring) void {
+    pub fn deinit(self: Wiring) void {
         self.app.input.close(testing.io);
         self.from_app.close(testing.io);
     }
@@ -283,7 +293,7 @@ const Wiring = struct {
 // KWEV
 
 /// The records of every per-thread KWEV file in `dir`.
-fn recordedEvents(arena: std.mem.Allocator, dir: std.Io.Dir) ![]const kwev.structures.Event.EventData {
+pub fn recordedEvents(arena: std.mem.Allocator, dir: std.Io.Dir) ![]const kwev.structures.Event.EventData {
     const io = testing.io;
     var out: std.ArrayList(kwev.structures.Event.EventData) = .empty;
     var it = dir.iterate();
@@ -304,7 +314,7 @@ fn recordedEvents(arena: std.mem.Allocator, dir: std.Io.Dir) ![]const kwev.struc
 }
 
 /// The correlation id in a KWEV record's properties.
-fn recordedId(record: kwev.structures.Event.EventData) !CorrelationID {
+pub fn recordedId(record: kwev.structures.Event.EventData) !CorrelationID {
     const marker = ".correlation_id=\"";
     const at = std.mem.find(u8, record.properties, marker) orelse return error.NoCorrelation;
     const start = at + marker.len;
@@ -312,7 +322,7 @@ fn recordedId(record: kwev.structures.Event.EventData) !CorrelationID {
     return CorrelationID.parse(record.properties[start..end]) orelse error.NoCorrelation;
 }
 
-fn eventId(comptime A: type, comptime name: []const u8) u16 {
+pub fn eventId(comptime A: type, comptime name: []const u8) u16 {
     const ET = A.drivers.EventList();
     return @backingInt(@field(ET, name));
 }
@@ -586,4 +596,9 @@ test "a mount that only writes: send routes, a declined send, close" {
         try testing.expectEqual(@as(usize, 2), peer.records.items.len);
         try testing.expectEqual(transport.Ops.close, peer.records.items[1].op);
     }
+}
+
+test {
+    // JSON-RPC over this driver; it shares this file's app and peer helpers.
+    _ = @import("jsonrpc_app_test.zig");
 }

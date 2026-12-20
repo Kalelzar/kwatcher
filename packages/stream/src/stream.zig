@@ -43,6 +43,9 @@ const CorrelationID = core.correlation.CorrelationID;
 
 pub const framing = @import("framing.zig");
 pub const transport = @import("transport.zig");
+/// JSON-RPC 2.0 over messages (its own module, `kw-jsonrpc`): middleware for
+/// a `recv` route, with `rpcSink` as its way out.
+pub const jsonrpc = @import("kw-jsonrpc");
 pub const Framing = framing.Framing;
 pub const Fault = framing.Fault;
 pub const FaultKind = framing.FaultKind;
@@ -91,6 +94,35 @@ pub const EndpointsCtx = struct {
 fn endpointsOf(inj: *dep.DepCtx) Endpoints {
     if (inj.contains(Endpoints)) return inj.require(Endpoints) catch unreachable;
     return .standard();
+}
+
+/// A JSON-RPC sink writing through a mount's scheduler: each message is a
+/// `write` event, on the trace of `inj` (the route that sends it). Keep it
+/// on the stack of the route and pass `sink()`:
+///
+/// ```zig
+/// pub fn @"recv @rpc"(msg: stream.Message, inj: *core.deps.DepCtx, peer: *stream.jsonrpc.Peer) !void {
+///     const out = stream.rpcSink(try inj.require(App.Scheduler(.lsp)), inj);
+///     try peer.receive(Methods, msg.body, out.sink(), inj);
+/// }
+/// ```
+pub fn RpcSink(comptime Scheduler: type) type {
+    return struct {
+        scheduler: Scheduler,
+        inj: ?*dep.DepCtx,
+
+        pub fn send(self: *const @This(), message: []const u8) !void {
+            try self.scheduler.write(message, .{ .inj = self.inj });
+        }
+
+        pub fn sink(self: *const @This()) jsonrpc.Sink {
+            return .of(self);
+        }
+    };
+}
+
+pub fn rpcSink(scheduler: anytype, inj: ?*dep.DepCtx) RpcSink(@TypeOf(scheduler)) {
+    return .{ .scheduler = scheduler, .inj = inj };
 }
 
 pub const RouteKind = enum {

@@ -17,8 +17,8 @@ Three layers, bottom up:
   message in either direction is recorded in KWEV with its correlation id.
 
 JSON-RPC is not part of the driver: it is middleware over messages (KWSPEC
-K11), so a WebSocket driver, whose frames are already messages, can use it
-too.
+K11, [below](#json-rpc-streamjsonrpc)), so a WebSocket driver, whose frames
+are already messages, can use it too.
 
 ## Mounting
 
@@ -194,6 +194,95 @@ The build option only selects the transport (`transport.Input` and
 `transport.Output`); the framing, the events and the routes are the same in
 both builds.
 
+## JSON-RPC (`stream.jsonrpc`)
+
+JSON-RPC 2.0 is middleware over messages (`src/jsonrpc.zig`, std-only, also
+its own module `kw-jsonrpc`). It takes whole messages and writes whole
+messages through a `jsonrpc.Sink`, so any message source can use it: a
+mount's `recv` route, a WebSocket driver's frames, a test's strings.
+
+```zig
+const jsonrpc = stream.jsonrpc;
+
+const Methods = struct {
+    pub fn initialize(params: jsonrpc.Params(InitializeParams)) InitializeResult { ... }
+
+    pub fn @"textDocument/didOpen"(params: jsonrpc.Params(DidOpenParams), call: jsonrpc.Call) !void {
+        // A request to the client, awaited.
+        const config = try call.request([]const Settings, "workspace/configuration", .{ .items = &items }, .{ .timeout = .fromSeconds(10) });
+        defer config.deinit();
+        ...
+        try call.notify("textDocument/publishDiagnostics", .{ .uri = uri, .diagnostics = found });
+    }
+};
+
+const LspRoutes = struct {
+    pub fn @"recv @rpc"(msg: stream.Message, inj: *core.deps.DepCtx, peer: *jsonrpc.Peer) !void {
+        const out = stream.rpcSink(try inj.require(App.Scheduler(.lsp)), inj);
+        try peer.receive(Methods, msg.body, out.sink(), inj);
+    }
+
+    pub fn @"eof @done"(peer: *jsonrpc.Peer) void {
+        peer.close(); // requests still waiting for an answer fail with error.Closed
+    }
+};
+```
+
+The app owns one `jsonrpc.Peer` per connection (`Peer.init(io, allocator)`)
+and registers a pointer to it for DI (a static field of type
+`*jsonrpc.Peer`). `stream.rpcSink(scheduler, inj)` sends each message as a
+`write` event on the trace of `inj`; keep it on the route's stack.
+
+### Methods
+
+Every `pub fn` of the methods container is a method, named like it. Its
+parameters:
+
+- `jsonrpc.Params(T)`, first, when it takes the params: `params.value` is
+  them parsed into `T` (`std.json`, unknown fields ignored; `std.json.Value`
+  takes anything; absent params parse as `null`). Valid for the call only.
+- `jsonrpc.Call`, anywhere: the call's id and method, and `request` and
+  `notify` to the other side.
+- anything else is resolved by the `env` given to `receive`
+  (`env.require(T)`: the route's `inj`). `{}` when no method needs one.
+
+It returns its result: anything `std.json.Stringify` writes (`void` is
+`null`; null optional fields are left out), or `jsonrpc.Response(T)` to send
+an error object of its own. A Zig error is an error object too:
+`error.InvalidParams` is -32602, any other -32603 with the error's name as
+`data`. Params that don't parse into `T` are -32602.
+
+### What `receive` answers
+
+| A message that is | Answer |
+|---|---|
+| a request (an `id`, also `null`) | a response with its id: the result or an error object |
+| a notification (no `id`) | nothing, also when its method fails (logged) or is unknown |
+| a request for an unknown method | -32601 |
+| not JSON | -32700, id `null` |
+| not a request: no or another `jsonrpc`, a `method` that is not a string, `params` neither object nor array, an `id` neither string, integer nor `null` | -32600, with its id when that is valid, else `null` |
+| a batch (an array) | one array of the answers in order; nothing when it held only notifications; `[]` is one -32600 |
+| a response (`result` or `error`, no `method`) | nothing: it answers our request with its id; one for no waiting request is dropped with a warning |
+
+### Requests to the other side
+
+`call.request(T, method, params, .{ .timeout = ... })` (or
+`peer.request(sink, ...)` outside a method) sends a request and waits for
+the response with its id (integers from 1, per peer). It returns
+`std.json.Parsed(jsonrpc.Response(T))`, the `result` parsed into `T` or the
+error object; deinit it. It fails with `error.Timeout` (default 30 s),
+`error.Closed` once `peer.close()` ran, `error.InvalidReply` for a response
+with both members or an `error` that is not an object, or a `result` that
+does not parse into `T`, or the sink's error. `call.notify(method, params)`
+sends a notification. Pass `null` for no params.
+
+A route waiting for an answer holds its consumer until the answer comes, and
+the answer is a `recv` event that another consumer must handle (as must the
+`write` that sends the request). **Run the server with at least two
+consumers** (one more than the routes that may wait at once); with one, the
+request times out. With more than one consumer, messages are handled in no
+fixed order (see [the scheduler](#the-scheduler)).
+
 ## Building and testing
 
 The build needs `dfl` besides Zig: `vendor/core` compiles its schemas with
@@ -219,6 +308,8 @@ zig build -Dtest-client   # a library whose transport is the test client
 ```
 
 The tests run in both transports whatever `-Dtest-client` says. The app
-tests (`src/app_test.zig`) run a whole `kwatcher` server over a pipe pair
-with the test thread as the peer, and read the KWEV files it wrote; they
-are the only code that depends on the runtime package.
+tests (`src/app_test.zig`, and `src/jsonrpc_app_test.zig` for JSON-RPC) run
+a whole `kwatcher` server over a pipe pair with the test thread as the peer,
+and read the KWEV files it wrote; they are the only code that depends on the
+runtime package. The `jsonrpc` tests drive the middleware from strings, as
+an in-memory message source.
