@@ -57,7 +57,8 @@ A present byte other than 0 or 1 is invalid.
 
 - A record whose length runs past the end of the bytes is a **torn tail**
   (the writer died mid-record): `error.TruncatedRecording`. Every record
-  before it is whole; `Reader.checkpoint()` is where the torn one starts.
+  before it is whole; after the error, `Reader.checkpoint()` is where the
+  torn one starts (the end of the last whole record, skipped ones included).
 - A CRC mismatch, a zero length, a zero correlation length, or a field read
   past its record's length: `error.InvalidRecording`.
 - A record whose op the reader's `Ops` doesn't have is **skipped by its
@@ -99,7 +100,8 @@ correlation id is the id of the event the call belongs to (a publish's
 route event), passed in `ChannelOpts.correlation`/`BindOpts.correlation`. A
 call made outside any event (topology the driver sets up itself) gets the
 id of a new trace rooted at the op (`amqp:durable_cache:<op>`). Replay hands
-each record's id back to the client it replays into.
+the recorded id of `bind`, `unbind` and `publish` back to the client it
+replays into (the client's other calls take no id).
 
 | # | Op | Fields |
 |---|---|---|

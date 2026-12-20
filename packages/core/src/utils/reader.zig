@@ -79,7 +79,8 @@ pub fn Reader(comptime Ops: type) type {
         }
 
         /// The position of the next record: after the header or the last
-        /// record read (in v4, all of it, whatever fields were read).
+        /// record read (in v4, all of it, whatever fields were read). After
+        /// `next` fails in v4, the start of the record it failed on.
         pub fn checkpoint(self: *Self) u64 {
             if (self.record_end) |e| return e + 4;
             return self.point;
@@ -156,6 +157,8 @@ pub fn Reader(comptime Ops: type) type {
                 self.restore(self.checkpoint());
                 if (self.point >= self.buffer.len) return null;
                 const start = self.point;
+                // A torn or corrupt record leaves the checkpoint at its start.
+                errdefer self.restore(start);
                 const len = try self.readLittle(u32);
                 // op (2) + correlation length (1) + at least one id byte.
                 if (len < 4) return error.InvalidRecording;
@@ -309,10 +312,14 @@ test "reader skips an unknown op by its length, unread fields included" {
 test "reader reports a torn last record and keeps the records before it" {
     var buf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    var rec = try Recorder(TestOps).init(std.testing.io, std.testing.allocator, &w, "test");
+    var rec = try Recorder(NextOps).init(std.testing.io, std.testing.allocator, &w, "test");
     defer rec.deinit();
     try rec.begin(.ping, "a");
     try rec.str("whole");
+    try rec.end();
+    // A whole record of an op this reader skips, right before the torn one.
+    try rec.begin(.future, "f");
+    try rec.str("skipped");
     try rec.end();
     const torn_at = w.end;
     try rec.begin(.note, "b");
@@ -325,9 +332,11 @@ test "reader reports a torn last record and keeps the records before it" {
         _ = try r.header();
         try std.testing.expectEqual(TestOps.ping, (try r.next()).?.op);
         try std.testing.expectEqualStrings("whole", try r.str());
-        // The last valid record ends where the torn one starts.
+        try std.testing.expectError(error.TruncatedRecording, r.next());
+        // The last whole record ends where the torn one starts.
         try std.testing.expectEqual(@as(u64, torn_at), r.checkpoint());
         try std.testing.expectError(error.TruncatedRecording, r.next());
+        try std.testing.expectEqual(@as(u64, torn_at), r.checkpoint());
     }
 }
 
@@ -349,6 +358,7 @@ test "reader rejects corrupt v4 records" {
     var r = testReader(flipped[0..good.len]);
     _ = try r.header();
     try std.testing.expectError(error.InvalidRecording, r.next());
+    try std.testing.expectEqual(@as(u64, start), r.checkpoint());
 
     // A zero length, a zero correlation length: invalid even with a good CRC.
     for ([_][]const u8{
