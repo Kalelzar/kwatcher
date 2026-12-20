@@ -2,7 +2,7 @@
 name: kwatcher-codemap
 description: >-
   Comprehensive codemap and development guide for the kwatcher Zig 0.17 application framework
-  and its 29 subpackages under packages/. Use this skill whenever developing with kwatcher,
+  and its 30 subpackages under packages/. Use this skill whenever developing with kwatcher,
   adding or modifying routes, drivers, protocols, secrets/configs, SQLite tables/migrations,
   OIDC auth, docgen/introspection UI, kwev recordings, or zettel schemas, so you can locate
   the exact subpackage, module import, and API without crawling the repository.
@@ -68,6 +68,7 @@ Each subpackage under `packages/<name>` has a dedicated reference at `./referenc
 | `runtime` | 3 | `kwatcher` | `Server` event loop, default DI helpers & runtime route middleware | [runtime.md](./references/packages/runtime.md) |
 | `signal` | 1 | `kw-signal` | Linux POSIX signal driver & graceful shutdown routes | [signal.md](./references/packages/signal.md) |
 | `sqlite` | 2 | `kw-sqlite` | SQLite driver, table/migration route stitching & `build_migrations` helper | [sqlite.md](./references/packages/sqlite.md) |
+| `stream` | 1 | `kw-stream` | fd stream driver: messages over an fd pair, per-mount framing, KWRC v4 test client | [stream.md](./references/packages/stream.md) |
 | `template` | 1 | `kw-placeholder` | Copy-and-rename starter scaffold for creating new driver packages | [template.md](./references/packages/template.md) |
 | `zettel` | 5 | `zettel`, exe `zettel` | `.ztl` wire schema compiler, ZPack codec & lockfile/migration verifier | [zettel.md](./references/packages/zettel.md) |
 

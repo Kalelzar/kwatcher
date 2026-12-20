@@ -85,3 +85,6 @@
 [submodule "packages/config"]
 	path = packages/config
 	url = https://git.kalelzar.xyz/kalelzar/kw-config.git
+[submodule "packages/stream"]
+	path = packages/stream
+	url = https://git.kalelzar.xyz/kalelzar/kw-stream.git
