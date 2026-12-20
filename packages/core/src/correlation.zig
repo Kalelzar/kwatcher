@@ -27,7 +27,7 @@ pub const CorrelationID = packed struct(u256) {
     version: u8,
     root_op_id: u32,
     user_id: u32,
-    flags: u8, // Reserved for future use.
+    flags: u8, // See `flag_*`; KWEV.md §5.4.
     entropy: u32,
 
     // === MUTABLE HOP IDENTITY (10 bytes) ===
@@ -36,6 +36,26 @@ pub const CorrelationID = packed struct(u256) {
     span_id: u24,
 
     pub const unset: CorrelationID = @bitCast(@as(u256, 0));
+
+    /// Bits of `flags`. Event is from a test/mock source.
+    pub const flag_synthetic: u8 = 1 << 0;
+    /// Bits of `flags`. Event replayed from tomb/archive.
+    pub const flag_replay: u8 = 1 << 1;
+
+    pub fn isSynthetic(self: CorrelationID) bool {
+        return self.flags & flag_synthetic != 0;
+    }
+
+    pub fn isReplay(self: CorrelationID) bool {
+        return self.flags & flag_replay != 0;
+    }
+
+    /// The same id with the replay bit set. Everything else is untouched.
+    pub fn asReplay(self: CorrelationID) CorrelationID {
+        var next = self;
+        next.flags |= flag_replay;
+        return next;
+    }
 
     pub fn isUnset(self: CorrelationID) bool {
         return @as(u256, @bitCast(self)) == 0;
@@ -64,12 +84,22 @@ pub const CorrelationID = packed struct(u256) {
 
     /// Start a new trace rooted at the given (pre-hashed) operation.
     pub fn newRoot(io: std.Io, user_id: u32, op_id: u32) CorrelationID {
+        return newRootWithFlags(io, user_id, op_id, 0);
+    }
+
+    /// Start a new trace whose events come from a test/mock source
+    /// (KWSPEC harness inputs). `hop` carries the bit down the trace.
+    pub fn newSyntheticRoot(io: std.Io, user_id: u32, op_id: u32) CorrelationID {
+        return newRootWithFlags(io, user_id, op_id, flag_synthetic);
+    }
+
+    fn newRootWithFlags(io: std.Io, user_id: u32, op_id: u32, flags: u8) CorrelationID {
         return .{
             .timestamp = @intCast(std.Io.Clock.real.now(io).toNanoseconds()),
             .version = 0x01,
             .root_op_id = op_id,
             .user_id = user_id,
-            .flags = 0,
+            .flags = flags,
             .entropy = randomInt(io, u32),
             .parent_span_id = 0,
             .current_op_id = op_id,
@@ -243,6 +273,40 @@ test "newRoot and hop preserve the trace identity and chain spans" {
     const grandchild = child.hop(std.testing.io, root_op);
     try std.testing.expect(grandchild.sameTrace(root));
     try std.testing.expectEqual(child.span_id, grandchild.parent_span_id);
+}
+
+test "flags: newRoot is plain, newSyntheticRoot is synthetic, hop keeps both bits" {
+    const op = comptime CorrelationID.hash("harness: input");
+    const plain = CorrelationID.newRoot(std.testing.io, 1, op);
+    try std.testing.expect(!plain.isSynthetic());
+    try std.testing.expect(!plain.isReplay());
+    try std.testing.expectEqual(0, plain.flags);
+
+    const synth = CorrelationID.newSyntheticRoot(std.testing.io, 1, op);
+    try std.testing.expect(synth.isSynthetic());
+    try std.testing.expect(!synth.isReplay());
+    try std.testing.expectEqual(op, synth.root_op_id);
+    try std.testing.expectEqual(0, synth.parent_span_id);
+
+    const hopped = synth.hop(std.testing.io, 5).hop(std.testing.io, 6);
+    try std.testing.expect(hopped.isSynthetic());
+    try std.testing.expect(!hopped.isReplay());
+    try std.testing.expect(hopped.sameTrace(synth));
+
+    const replayed = synth.asReplay();
+    try std.testing.expect(replayed.isSynthetic());
+    try std.testing.expect(replayed.isReplay());
+    try std.testing.expectEqual(replayed, replayed.asReplay());
+    try std.testing.expect(replayed.hop(std.testing.io, 5).isReplay());
+    try std.testing.expect(plain.asReplay().isReplay());
+    try std.testing.expect(!plain.asReplay().isSynthetic());
+
+    // Bit positions are the wire format (KWEV.md §5.4).
+    try std.testing.expectEqual(0x01, synth.flags);
+    try std.testing.expectEqual(0x03, replayed.flags);
+    try std.testing.expect(test_id.isReplay());
+    try std.testing.expect(!test_id.isSynthetic());
+    try std.testing.expect(!CorrelationID.unset.isReplay());
 }
 
 comptime {
