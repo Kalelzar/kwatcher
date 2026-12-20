@@ -25,6 +25,9 @@ pub fn build(b: *std.Build) !void {
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_executable = b.option(bool, "exe", "Build an executable") orelse build_all;
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    // Passed on to kw-auth-oidc (and through it kw-http-client), so the
+    // introspection UI and the app share one instance of each in either build.
+    const test_client = b.option(bool, "test-client", "Build kw-http-client's KWSPEC test client (kw-http-client's -Dtest-client).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -215,7 +218,13 @@ pub fn build(b: *std.Build) !void {
     });
     kw_introspect.addImport("kw-core", kw_core);
     kw_introspect.addImport("kw-http", kw_http);
-    kw_introspect.addImport("kw-auth-oidc", kwDependency(b, "kw_auth_oidc", "kw_auth_oidc_vendored", "auth-oidc", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-auth-oidc"));
+    // Only a test-client build passes the option on: a production build asks
+    // for the same kw-auth-oidc as before it existed (and as the app does).
+    const kw_auth_oidc = if (test_client)
+        kwDependency(b, "kw_auth_oidc", "kw_auth_oidc_vendored", "auth-oidc", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        kwDependency(b, "kw_auth_oidc", "kw_auth_oidc_vendored", "auth-oidc", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    kw_introspect.addImport("kw-auth-oidc", kw_auth_oidc.module("kw-auth-oidc"));
     kw_introspect.addImport("kw-http-template", kw_http_template);
     // The hardcoded private mount (private_mount.zig) wires its config deps via kwatcher.default.
     // The `kwatcher` module dep is already declared (build.zig.zon) and bound above; this is
