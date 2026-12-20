@@ -42,6 +42,10 @@ to a Zettel that pins another dataflow-lisp, rebuild `dfl` from its archive.
 The first build (or `dfl lock`) builds the project compiler, about half a
 minute, and keeps it in dfl's global cache; later builds reuse it.
 
+The nix builds (`flake.nix`) build this same `dfl` from the archive of the
+Zettel they graft into `vendor/zettel` (`nix/dfl.nix`) and put it on the
+build's `PATH`; `nix develop` has it too.
+
 ### Locks
 
 `zettel.lock` holds each schema version's wire layout hash, its semantic
@@ -56,5 +60,7 @@ extension (`dfl lock` writes both; commit them).
 | republish one locked version on purpose | `$(dfl compiler) --check --root kwatcher:core schema --zettel:lockfile zettel.lock --zettel:relock NAME:V` |
 
 Every build verifies `zettel.lock` (a locked version whose layout changed
-fails the build); `ztl-verify` is the strict check, which also fails on an
+fails the build), and runs `dfl compiler` (under a second) to check
+`pkgdfl.lock` against the package files, Zettel's extension sources included,
+as `dfl build` does; `ztl-verify` is the strict check, which also fails on an
 unlocked version. `.dfl-cache/` is `dfl`'s build cache.
