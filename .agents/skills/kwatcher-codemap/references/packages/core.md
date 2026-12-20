@@ -165,7 +165,7 @@ Foundation layer of the framework (DI, driver registry, event/tracing model, all
 - **`core.InternFmtCache`** (`utils/intern_fmt_cache.zig`): Keyed format-string interner (`init`, `deinit`, `intern`, `internFmt`, `internFmtWithLease` -> `Lease`, `willReintern`) hashing args via FNV-1a-64.
 - **`core.arc`** (`utils/arc.zig`): `Arc(Data)`, `ArcCtx(Data, Ctx)`, and `ArcSwap(Data, Ctx)` (grace-ring value swapper over `StaticLenient`, requires `grace > 2`).
 - **`core.pool`** (`utils/pool.zig`): `BicyclicBuffer(T, Ctx)` and `Pool(T, Ctx)` (semaphore-throttled resource pool with `initBuffer`, `initPreheated`, `lease`, `release`, `cancel`, `deinit`).
-- **`core.recorder` & `core.reader`** (`utils/recorder.zig`, `utils/reader.zig`): Binary `"KWRC"` op-stream codec (`RecordingHeader` v3, `Recorder(Ops)`, `Reader(Ops)` with bounds-checked `ReadError = error{ TruncatedRecording, InvalidRecording }`, `checkpoint`/`restore`, `op`/`str`/`strOpt`/`byte`/`byteOpt`).
+- **`core.recorder` & `core.reader`** (`utils/recorder.zig`, `utils/reader.zig`; format in `utils/KWRC.md`): Binary `"KWRC"` recordings. `Recorder(Ops)` writes only v4 (header with driver name; framed little-endian records: `u32` length, `u16` op, length-prefixed correlation id, fields, CRC-32C) via `init(io, alloc, writer, driver)`, `begin(op, correlation)`/`str`/`strOpt`/`int`/`intOpt`/`end`, `deinit`. `Reader(Ops)` reads v1-v4 (`header` picks the encoding; `next()` returns `{ op, correlation }` or null, skips unknown v4 ops by length, checks CRCs), bounds-checked `ReadError = error{ TruncatedRecording, InvalidRecording }`, `checkpoint`/`restore`, `str`/`strOpt`/`int`/`intOpt`.
 
 ---
 
