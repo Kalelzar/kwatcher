@@ -60,7 +60,7 @@ extension (`dfl lock` writes both; commit them).
 | republish one locked version on purpose | `$(dfl compiler) --check --root kwatcher:core schema --zettel:lockfile zettel.lock --zettel:relock NAME:V` |
 
 Every build verifies `zettel.lock` (a locked version whose layout changed
-fails the build), and runs `dfl compiler` (under a second) to check
+fails the build), and runs `dfl compiler` (a second or a few) to check
 `pkgdfl.lock` against the package files, Zettel's extension sources included,
 as `dfl build` does; `ztl-verify` is the strict check, which also fails on an
 unlocked version. `.dfl-cache/` is `dfl`'s build cache.
