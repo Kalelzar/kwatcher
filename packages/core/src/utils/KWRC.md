@@ -108,9 +108,18 @@ of a driver:
 - A record answering another names the span of the record it answers (an
   `answering span` field) and carries the same correlation id.
 - A reader skips records of ops it doesn't know, as anywhere (above).
+- The runtime's **control channel** (KWSPEC design §5.4: RPCs from the
+  harness to the SUT's runtime) is one more fd pair, named the same way by
+  `KW_TEST_CONTROL=<read>,<write>`: `<read>` carries the harness's calls,
+  `<write>` the SUT's replies. A test-client build without it fails to
+  start. Its framing is under "control", below.
+- kw-core's `test_client` module (`src/utils/test_client.zig`) has the
+  shared parts: `envName`, `fromEnviron`/`parseFds`, `FrameStream` (a
+  recording read off an fd a record at a time) and `testPipe`.
 
 http-client's test client uses this convention (below). `kw-stream`'s test
-client (below) uses the fds the app gives the mount.
+client (below) uses the fds the app gives the mount. cron's (below) writes
+only: it never reads `<read>`.
 
 ## Ops per driver
 
@@ -210,7 +219,51 @@ records of ops it does not read. `kw-stream`'s `README.md` has the rest.
 | 2 | `write` | SUT to harness | data `str`: one message the SUT wrote, framed |
 | 3 | `close` | both | none: the sender's side of the stream ended |
 
-### cron
+### cron (driver name `cron`)
 
-No recordings yet. Their ops (KWSPEC design §9.3) get a table here when a
-driver writes them.
+Written by `kw-cron`'s test client only (`-Dtest-client`, `src/harness.zig`;
+KWSPEC design §5.3), to the mount's `KW_TEST_CLIENT_<KEY>` fds, SUT to
+harness. In that build cron never fires a job by itself: the harness fires
+route jobs and dynamic jobs through the control channel's `inject` (below),
+and learns of each dynamic job (`after`, `once`) from these records.
+
+| # | Op | Fields |
+|---|---|---|
+| 0 | `unknown` | never written |
+| 1 | `scheduled` | job id `str` (the name `inject` fires it by), route `str` (the cron route the job triggers when its event is the mount's `trigger_job`, else the event's type), delay `i64?` (seconds: `after`; null for `once`), deadline `i64` (Unix seconds by the wall clock, when it would fire) |
+| 2 | `cancelled` | job id `str`: the job was cancelled or detached before it fired |
+
+A record's correlation id is the one the job's event carries when the app
+set it (so a job scheduled by a route on the harness's trace is announced
+on it), else a new trace rooted at the mount's dynamic jobs; `cancelled`
+carries its job's `scheduled` id. A job fired by `inject` is gone without a
+`cancelled`.
+
+### control (driver name `control`)
+
+The runtime's control channel (`kwatcher` `src/control.zig`, KWSPEC design
+§5.4), test-client builds only, on the `KW_TEST_CONTROL` fds. The harness
+writes `call` records; the SUT answers each with one `reply`, in order.
+
+| # | Op | Direction | Fields |
+|---|---|---|---|
+| 0 | `unknown` | | never written |
+| 1 | `call` | harness to SUT | RPC name `str`, argument count `u32`, the arguments (`str` each) |
+| 2 | `reply` | SUT to harness | answering span `u64`, outcome `str`, value count `u32`, the values (`str` each) |
+
+- A call's correlation id is its RPC's (for `inject`, the id the injected
+  event carries: the harness's synthetic trace). Its reply carries the same
+  id and names its span (0 when the id is not a `CorrelationID` of the
+  SUT's width).
+- Outcomes: `ok`, or an error: `unknown-rpc` (value: the name),
+  `bad-arguments` (a wrong argument count, more than 16 arguments, or a
+  correlation id that is unset or not a `CorrelationID`), and the RPC's own.
+- **More RPCs need no format change**: an RPC is a name and string
+  arguments, a reply an outcome and string values. Clock mocks
+  (`advance-clock SECONDS`), in-flight counts (a count as a value) and the
+  like are new names; a SUT that doesn't know one answers `unknown-rpc`.
+  Records of ops a side doesn't know are skipped by their length.
+
+| RPC | Arguments | Effect | Outcomes |
+|---|---|---|---|
+| `inject` | DRIVER, EVENT | puts the event on the queue as the mount DRIVER would, carrying the call's correlation id (cron: EVENT is a route's name or a dynamic job's id; the job fires now) | `ok`, `unknown-event` (no such mount or event, or the mount takes no injection), `backpressure` (the queue stayed full), `failed` (another error; value: its name) |

@@ -36,6 +36,7 @@ pub const config = @import("utils/config.zig");
 pub const InternFmtCache = @import("utils/intern_fmt_cache.zig");
 pub const recorder = @import("utils/recorder.zig");
 pub const reader = @import("utils/reader.zig");
+pub const test_client = @import("utils/test_client.zig");
 pub const json = @import("utils/json.zig");
 pub const meta = @import("utils/meta.zig");
 pub const shared = @import("utils/shared.zig");
