@@ -18,6 +18,9 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    // Passed on to kw-cron, so the app and the introspection backend share
+    // one instance of it in either build.
+    const test_client = b.option(bool, "test-client", "Build kw-cron's KWSPEC test client (kw-cron's -Dtest-client).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
@@ -41,7 +44,12 @@ pub fn build(b: *std.Build) !void {
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
     const kw_http_template = kwDependency(b, "kw_http_template", "kw_http_template_vendored", "kw-http-template", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http-template");
-    const kw_cron = kwDependency(b, "kw_cron", "kw_cron_vendored", "cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-cron");
+    // Only a test-client build passes the option on: a production build asks
+    // for the same kw-cron as before it existed.
+    const kw_cron = (if (test_client)
+        kwDependency(b, "kw_cron", "kw_cron_vendored", "cron", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        kwDependency(b, "kw_cron", "kw_cron_vendored", "cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-cron");
     const kw_introspect_cron = b.addModule("kw-introspect--cron", .{
         .root_source_file = b.path("src/introspect/root.zig"),
         .target = target,
