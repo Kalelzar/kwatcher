@@ -73,7 +73,6 @@ fn wireApp(
 
     // 1st Party:
     const kw_core = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const kw_amqp = b.dependency("kw_amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-amqp");
     const kw_http = b.dependency("kw_http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
     const kw_action = b.dependency("kw_action", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-action");
     const kw_signal = b.dependency("kw_signal", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-signal");
@@ -82,6 +81,7 @@ fn wireApp(
     // client, and those that depend on them; only a test-client build passes
     // it, so a production build asks for the same dependencies as before.
     const kwatcher = testClientDependency(b, "kwatcher", include_metrics, test_client, target, optimize).module("kwatcher");
+    const kw_amqp = testClientDependency(b, "kw_amqp", include_metrics, test_client, target, optimize).module("kw-amqp");
     const kw_protocol = testClientDependency(b, "kw_protocol", include_metrics, test_client, target, optimize).module("kw-protocol");
     const kw_config = testClientDependency(b, "kw_config", include_metrics, test_client, target, optimize).module("kw-config");
     const kw_cron = testClientDependency(b, "kw_cron", include_metrics, test_client, target, optimize).module("kw-cron");
@@ -183,7 +183,7 @@ fn wireApp(
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
-    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network, cron is fired by the harness, and the runtime serves its control channel (the packages' -Dtest-client).") orelse false;
+    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network, cron is fired by the harness, and the runtime serves its control channel (the packages' -Dtest-client: kw-http-client, kw-amqp, kw-cron, kwatcher).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_example = b.option(bool, "example", "Build the example application") orelse build_all;

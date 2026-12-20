@@ -2,7 +2,7 @@
 
 - **Module**: `@import("kw-protocol")` (`.zon`: `.kw_protocol`, v0.2.0, Zig >= 0.17.0)
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
-- **Build Options**: `.metrics` (`bool`, default `false`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
+- **Build Options**: `.metrics` (`bool`, default `false`), `.test-client` (`bool`, default `false`; passed on to `kw-amqp` only when set; fails the build when the resolved kw-amqp doesn't declare it, e.g. a standalone checkout's `vendor/amqp`: workspace only), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `check` (builds static lib, runs `fmt` and Zettel schema checks), `test`, `fmt`, `docs`, plus Zettel lock steps (`ztl-verify`, etc. via `zettel.addLockSteps` on `schema/all.ztl`)
 - **Internal Dependencies**: `kw-core`, `kw-amqp`, `kw-cron`, `zettel` (sibling-or-vendored via `kwDependency` gated on `../../.kw-workspace`), plus `klib`
 - **Generated Zettel Schema Modules** (imported internally and re-exported as `<proto>.schema`):
