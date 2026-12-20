@@ -18,6 +18,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    const test_client = b.option(bool, "test-client", "Build kw-protocol's kw-amqp with its KWSPEC test client (kw-amqp's -Dtest-client).") orelse false;
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
 
@@ -32,7 +33,12 @@ pub fn build(b: *std.Build) !void {
 
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     kw_config.addImport("kw-core", kw_core);
-    const kw_protocol = kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-protocol");
+    // `-Dtest-client` goes on to kw-protocol only when set, so a production
+    // build asks for the same dependency as before.
+    const kw_protocol = (if (test_client)
+        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-protocol");
     kw_config.addImport("kw-protocol", kw_protocol);
 
     const tests = b.addTest(.{
