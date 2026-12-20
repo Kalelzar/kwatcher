@@ -18,6 +18,9 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    // Passed on to kw-http-client, so an app and this package share one
+    // instance of it in either build.
+    const test_client = b.option(bool, "test-client", "Build kw-http-client's KWSPEC test client (kw-http-client's -Dtest-client).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
@@ -90,7 +93,12 @@ pub fn build(b: *std.Build) !void {
     // 1st Party:
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
-    const kw_http_client = kwDependency(b, "kw_http_client", "kw_http_client_vendored", "http-client", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http-client");
+    // Only a test-client build passes the option on: a production build asks
+    // for the same kw-http-client as before it existed (and as the app does).
+    const kw_http_client = (if (test_client)
+        kwDependency(b, "kw_http_client", "kw_http_client_vendored", "http-client", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        kwDependency(b, "kw_http_client", "kw_http_client_vendored", "http-client", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-http-client");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
     // Imports:
