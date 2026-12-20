@@ -35,6 +35,12 @@ pub fn build(b: *std.Build) !void {
         // 3rd Party:
         .zamqp = b.dependency("zamqp", .{ .target = target, .optimize = optimize }).module("zamqp"),
     };
+    // kw-cache must build against this package's kw-core. With the
+    // workspace marker it already does (its ../core is our vendor/core);
+    // without it, it would bring its own vendored kw-core as a second
+    // module instance (`file exists in modules 'build_config0' and
+    // 'build_config2'`) at an older pin.
+    deps.cache.addImport("kw-core", deps.core);
 
     const kw_amqp = amqpModule(b, b.addModule("kw-amqp", .{
         .root_source_file = b.path("src/amqp.zig"),
