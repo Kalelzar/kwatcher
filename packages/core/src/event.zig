@@ -115,6 +115,18 @@ pub const Properties = struct {
         }
         if (self.replay) self.correlation_id = self.correlation_id.asReplay();
     }
+
+    /// The route-visible form of these properties. Every field is carried
+    /// over, so a new property can't be dropped on the way to the route.
+    pub fn extend(self: Properties, event_type: []const u8, driver: []const u8) ExtendedProperties {
+        var ep: ExtendedProperties = undefined;
+        inline for (comptime std.meta.fieldNames(Properties)) |name| {
+            @field(ep, name) = @field(self, name);
+        }
+        ep.type = event_type;
+        ep.driver = driver;
+        return ep;
+    }
 };
 
 /// Stamp the route's operation identity into the correlation id.
@@ -285,4 +297,17 @@ test "stamp marks an unset id and a continued id is_replay when the transport sa
     var live = Properties{};
     live.stamp(io, 0, 123);
     try std.testing.expect(!live.correlation_id.isReplay());
+}
+
+test "extend carries every property to the route-visible form" {
+    const id = CorrelationID.newSyntheticRoot(std.testing.io, 1, 2);
+    const replayed = (Properties{ .attempts = 3, .correlation_id = id, .replay = true }).extend("recv", "amqp");
+    try std.testing.expect(replayed.replay);
+    try std.testing.expectEqual(@as(u8, 3), replayed.attempts);
+    try std.testing.expectEqual(id, replayed.correlation_id);
+    try std.testing.expectEqualStrings("recv", replayed.type);
+    try std.testing.expectEqualStrings("amqp", replayed.driver);
+
+    const live = (Properties{ .correlation_id = id }).extend("recv", "amqp");
+    try std.testing.expect(!live.replay);
 }
