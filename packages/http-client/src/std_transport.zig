@@ -80,6 +80,14 @@ pub const StdTransport = struct {
         return self;
     }
 
+    /// The transport of one mount, as `default.zig` constructs it: the same
+    /// signature as the test client's (`TestTransport.forMount`). The real
+    /// transport needs only the config.
+    pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config, mount: transport_mod.Mount) !StdTransport {
+        _ = mount;
+        return init(io, allocator, conf);
+    }
+
     pub fn deinit(self: *StdTransport) void {
         self.client.deinit();
     }

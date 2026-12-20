@@ -103,6 +103,16 @@ pub const Exchange = struct {
     }
 };
 
+/// What a mount's transport is built from, besides its config: the mount's
+/// driver key and the process environment. The real transport needs
+/// neither; the KWSPEC test client (`test_transport.zig`) finds its fds in
+/// the environment under the key.
+pub const Mount = struct {
+    /// The driver key (DI category) of the mount, e.g. `github`.
+    key: []const u8,
+    environ: *const std.process.Environ.Map,
+};
+
 pub const Transport = struct {
     ptr: *anyopaque,
     vtable: *const VTable,

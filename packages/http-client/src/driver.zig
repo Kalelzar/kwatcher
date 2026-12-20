@@ -93,6 +93,10 @@ pub const StdTransport = @import("std_transport.zig").StdTransport;
 pub const recording = @import("recording.zig");
 /// A transport recording each call it passes on (`Config.recording_dir`).
 pub const RecordingTransport = @import("recording_transport.zig").RecordingTransport;
+/// The KWSPEC test client: every call goes to a test harness as KWRC v4
+/// records (`-Dtest-client`; the fd convention is in its file).
+pub const test_transport = @import("test_transport.zig");
+pub const TestTransport = test_transport.TestTransport;
 /// URL + query assembly ([param] via the core Resolver).
 pub const url = @import("url.zig");
 /// The one shared request engine (async dispatch + sync invoke).
@@ -1890,23 +1894,27 @@ test "recording is opt-in per mount: the default wiring records only with record
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
     const AppConfig = struct { driver: struct { http_client: Config } };
-    const S = default.Static(struct {}, AppConfig, "driver.http_client", "http_client");
+    // Over the real transport in either build: `default.zig` tests which one
+    // each build constructs.
+    const S = default.StaticOver(StdTransport, struct {}, AppConfig, "driver.http_client", "http_client");
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
 
     var plain_conf = Config{ .base_uri = "http://upstream.test" };
     var plain = S{};
     defer plain.deconstruct();
-    const plain_tp = try plain.transportFac(io, &test_persistent, &plain_conf);
+    const plain_tp = try plain.transportFac(io, &test_persistent, &plain_conf, &environ);
     try std.testing.expect(plain.recording == null);
-    try std.testing.expectEqual(@as(*anyopaque, &plain.std_transport.?), plain_tp.ptr);
+    try std.testing.expectEqual(@as(*anyopaque, &plain.base.?), plain_tp.ptr);
 
     var recorded_conf = Config{ .base_uri = "http://upstream.test", .recording_dir = path };
     var recorded = S{};
     defer recorded.deconstruct();
-    const tp = try recorded.transportFac(io, &test_persistent, &recorded_conf);
+    const tp = try recorded.transportFac(io, &test_persistent, &recorded_conf, &environ);
     const rec = recorded.recording orelse return error.NotRecording;
     try std.testing.expectEqual(@as(*anyopaque, rec), tp.ptr);
     // Every caller gets the same recording transport.
-    try std.testing.expectEqual(tp.ptr, (try recorded.transportFac(io, &test_persistent, &recorded_conf)).ptr);
+    try std.testing.expectEqual(tp.ptr, (try recorded.transportFac(io, &test_persistent, &recorded_conf, &environ)).ptr);
 
     // The mount's file is there, a recording of this driver with no records yet.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1918,6 +1926,102 @@ test "recording is opt-in per mount: the default wiring records only with record
     try std.testing.expectEqual(@as(usize, 0), read.entries.len);
 }
 
+// ---------------------------------------------------------------------------
+// The KWSPEC test client (`TestTransport`) under a route: a harness on pipes.
+// ---------------------------------------------------------------------------
+
+/// The harness's script for the test below: answers the SUT's four calls of
+/// `getThing` with a response, a refusal, nothing, and a 404. On a mismatch
+/// it ends its stream, so the SUT's waiting call fails instead of hanging.
+fn playGetThing(h: *test_transport.TestHarness, cause: CorrelationID) anyerror!void {
+    errdefer h.close();
+    const a = std.testing.allocator;
+
+    const first = try h.request();
+    defer first.deinit(a);
+    const call = first.entry.record.request;
+    try std.testing.expectEqualStrings("getThing", call.route);
+    try std.testing.expectEqual(std.http.Method.GET, call.method);
+    try std.testing.expectEqualStrings("http://upstream.test/repos/kalelzar/7?verbose=false", call.url);
+    const cause_bytes = cause.toBytes();
+    try std.testing.expectEqualSlices(u8, &cause_bytes, first.entry.correlation);
+    try h.answer(first, .{ .response = .{
+        .span = try test_transport.TestHarness.spanOf(first),
+        .status = .ok,
+        .headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        .body = "{\"ok\":true}",
+    } });
+
+    const refused = try h.request();
+    defer refused.deinit(a);
+    try h.answer(refused, .{ .@"error" = .{ .span = try test_transport.TestHarness.spanOf(refused), .kind = .refused } });
+
+    // Unanswered: the SUT's own timeout fires.
+    const ignored = try h.request();
+    defer ignored.deinit(a);
+
+    const missing = try h.request();
+    defer missing.deinit(a);
+    try h.answer(missing, .{ .response = .{
+        .span = try test_transport.TestHarness.spanOf(missing),
+        .status = .not_found,
+        .headers = &.{},
+        .body = "",
+    } });
+}
+
+test "the test client: the harness answers a route's call on a pipe pair, and the route's handler sees it" {
+    resetObservations();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
+
+    var h: test_transport.TestHarness = undefined;
+    try h.init(io, std.testing.allocator);
+    defer h.deinit();
+    var tt = try h.transport();
+    defer tt.deinit();
+    // Every call has a deadline, so none can hang the test.
+    var conf = Config{ .base_uri = "http://upstream.test", .timeout_ms = 500 };
+    var handler = try TestHandler.init(io, &conf, testTagged(), tt.transport());
+    defer handler.deinit(std.testing.allocator);
+
+    const cause = CorrelationID.newRoot(io, 1, 0xcafe);
+    var harness = try io.concurrent(playGetThing, .{ &h, cause });
+    defer _ = harness.cancel(io) catch {};
+
+    // The harness's response reaches the route's `ok` handler.
+    handler.dispatchPooled(.{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "kalelzar", .id = 7 },
+    } }, .properties = .{ .correlation_id = cause } }, &ti.cm);
+    try std.testing.expectEqual(@as(?bool, true), observed_ok);
+    try std.testing.expectEqual(@as(usize, 0), test_eh_hits);
+
+    // A refusal reaches its `failed` handler, as a real one would.
+    handler.dispatchPooled(.{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "x", .id = 1 },
+    } }, .properties = .{} }, &ti.cm);
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionRefused), observed_failed);
+
+    // No answer: the call's own deadline.
+    observed_failed = null;
+    handler.dispatchPooled(.{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "x", .id = 2 },
+    } }, .properties = .{} }, &ti.cm);
+    try std.testing.expectEqual(@as(?anyerror, error.Timeout), observed_failed);
+
+    // A sync invoke: the 404 is the route's `not_found` result.
+    const res = try handler.scheduler().invoke(.getThing, .{
+        .captures = .{ .owner = "x", .id = 3 },
+    }, .{ .inj = &ti.cm });
+    try std.testing.expect(res == .not_found);
+
+    try harness.await(io);
+}
+
 test {
     _ = Route;
     _ = codec;
@@ -1927,4 +2031,6 @@ test {
     _ = url;
     _ = recording;
     _ = @import("recording_transport.zig");
+    _ = test_transport;
+    _ = default;
 }

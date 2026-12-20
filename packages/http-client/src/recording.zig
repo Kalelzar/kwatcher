@@ -87,6 +87,17 @@ pub const ErrorKind = enum(u8) {
             else => .other,
         };
     }
+
+    /// The error a transport returns for this kind: `of` gives the kind
+    /// back. The test client (`test_transport.zig`) returns it for a
+    /// harness's `error` record.
+    pub fn toError(kind: ErrorKind) anyerror {
+        return switch (kind) {
+            .refused => error.ConnectionRefused,
+            .timeout => error.Timeout,
+            .other => error.ConnectionResetByPeer,
+        };
+    }
 };
 
 pub const Failure = struct {
