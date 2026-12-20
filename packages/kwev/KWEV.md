@@ -828,7 +828,7 @@ A reader may follow a file while its writer is still appending to it (`kwev.Tail
 - a chunk header once a record or end marker after it verifies with its salt, so a half-written salt is never trusted;
 - an end marker only once another SEVT/SEV2 chunk follows it.
 
-Anything else is not complete yet, and the reader looks again later; how often is up to it. Once it knows the writer has stopped, it reads what is left with the recovery procedure (§4.15.3).
+Anything else is not complete yet, and the reader looks again later; how often is up to it. Once it knows the writer has stopped, it reads what is left with the recovery procedure (§4.15.3), from the file as it now is: bytes read while the writer ran may hold a record the writer has since taken back.
 
 ---
 

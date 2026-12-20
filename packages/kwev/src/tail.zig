@@ -80,6 +80,10 @@ pub const Tail = struct {
     /// still yield complete items (their bytes never change again), but
     /// "not yet" or "ended" is only decided on fresh bytes.
     win_fresh: bool = false,
+    /// The window was read by a `.final` call. Only such a window holds
+    /// the finished file: one read while live may hold a record the writer
+    /// then took back, which a `.final` parse would accept.
+    win_final: bool = false,
 
     pub const Mode = enum {
         /// The writer may still be appending: what is incomplete is waited for.
@@ -143,6 +147,7 @@ pub const Tail = struct {
     /// it again later to see what the writer has added since.
     pub fn next(self: *Tail, allocator: std.mem.Allocator, mode: Mode) Error!?Item {
         defer self.win_fresh = false;
+        if (mode == .final and !self.win_final and self.phase != .done) try self.load(0, mode);
         while (self.phase != .done) {
             const v = View{
                 .bytes = self.window.items[self.win_start..],
@@ -152,7 +157,7 @@ pub const Tail = struct {
             const step = self.parse(v, allocator) catch |e| {
                 // Decided on bytes that may have changed since: look again.
                 if (!self.win_fresh) {
-                    try self.load(0);
+                    try self.load(0, mode);
                     continue;
                 }
                 return e;
@@ -189,12 +194,12 @@ pub const Tail = struct {
                         return .{ .stream = s.stream };
                     }
                     if (self.win_fresh) return null;
-                    try self.load(0);
+                    try self.load(0, mode);
                 },
-                .short => |n| try self.load(n),
+                .short => |n| try self.load(n, mode),
                 .wait, .ended => {
                     if (!self.win_fresh) {
-                        try self.load(0);
+                        try self.load(0, mode);
                         continue;
                     }
                     if (step == .ended) {
@@ -215,8 +220,15 @@ pub const Tail = struct {
 
     /// Read the window afresh from `pos`: at least `n` bytes when the file
     /// has them. Bounded by the file's length, so a torn size field cannot
-    /// make it allocate what the file does not hold.
-    fn load(self: *Tail, n: usize) Error!void {
+    /// make it allocate what the file does not hold. On an error the window
+    /// is dropped (`pos` stays), so the next call reads it again.
+    fn load(self: *Tail, n: usize, mode: Mode) Error!void {
+        errdefer {
+            self.window.items.len = 0;
+            self.win_start = 0;
+            self.win_eof = false;
+            self.win_final = false;
+        }
         const want = @max(n, window_len);
         const avail = (try self.file.length(self.io)) -| self.pos;
         const len: usize = @intCast(@min(avail, want));
@@ -226,6 +238,7 @@ pub const Tail = struct {
         self.win_start = 0;
         self.win_eof = got < want;
         self.win_fresh = true;
+        self.win_final = mode == .final;
     }
 
     fn readAt(self: *Tail, buf: []u8, offset: u64) Error!usize {
@@ -539,7 +552,11 @@ const Seen = struct {
     records: u32 = 0,
 
     fn drain(self: *Seen, tail: *Tail, allocator: std.mem.Allocator, mode: Tail.Mode) !void {
-        while (try tail.next(allocator, mode)) |item| switch (item) {
+        while (try tail.next(allocator, mode)) |item| try self.add(item);
+    }
+
+    fn add(self: *Seen, item: Tail.Item) !void {
+        switch (item) {
             .chunk => |c| {
                 try testing.expect(!self.link and self.streams == 0);
                 try testing.expectEqualStrings("static.kwev", c.link.rel);
@@ -555,7 +572,7 @@ const Seen = struct {
                 try expectRecord(self.records, r);
                 self.records += 1;
             },
-        };
+        }
     }
 };
 
@@ -689,22 +706,111 @@ test "Tail: a record whose end marker does not fit is held back while live" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(testing.io, "full.kwev", .{ .read = true });
     defer file.close(testing.io);
-    var tail = Tail.init(testing.allocator, testing.io, file);
-    defer tail.deinit();
-    var seen = Seen{};
 
     // The mapping ends one byte short of the marker's slot.
     const full = s.states[k + 1][0 .. record_end + marker_len_for_tests - 1];
-    try put(file, full);
-    try seen.drain(&tail, a, .live);
-    try testing.expectEqual(k, seen.records);
-
     // Rolled back: the old marker over the record's start.
     const rolled = try a.dupe(u8, full);
     @memcpy(rolled[at..][0..marker_len_for_tests], s.states[k][at..][0..marker_len_for_tests]);
-    try put(file, rolled);
+    // Then closed: the recorder trims the file just past that marker.
+    const closed = rolled[0..s.ends[k]];
+
+    const Case = struct {
+        /// The file once the writer is gone.
+        after: []const u8,
+        /// The tail looks once more while live before `.final`.
+        poll: bool,
+        records: u32,
+        end: Tail.End,
+    };
+    for ([_]Case{
+        .{ .after = rolled, .poll = true, .records = k, .end = .sealed },
+        // `.final` straight after the live look that held the record back
+        // reads the file again: the record is gone from it.
+        .{ .after = rolled, .poll = false, .records = k, .end = .sealed },
+        .{ .after = closed, .poll = false, .records = k, .end = .sealed },
+        // Control: the writer died before taking the record back, so the
+        // finished file holds it whole (and no marker after it).
+        .{ .after = full, .poll = false, .records = k + 1, .end = .torn },
+    }) |c| {
+        var tail = Tail.init(testing.allocator, testing.io, file);
+        defer tail.deinit();
+        var seen = Seen{};
+        try put(file, full);
+        try seen.drain(&tail, a, .live);
+        try testing.expectEqual(k, seen.records);
+
+        try put(file, c.after);
+        if (c.poll) {
+            try seen.drain(&tail, a, .live);
+            try testing.expectEqual(k, seen.records);
+        }
+        try seen.drain(&tail, a, .final);
+        try testing.expectEqual(c.records, seen.records);
+        try testing.expectEqual(c.end, tail.end.?);
+
+        // A finished-file reader agrees.
+        var fr = std.Io.Reader.fixed(c.after);
+        var sr = StreamingReader{ .reader = &fr };
+        const chunks = try sr.readAll(a);
+        const sevt = chunks[chunks.len - 1].streamed_event;
+        try testing.expectEqual(c.records, sevt.records.len);
+        try testing.expectEqual(c.end == .sealed, sevt.sealed);
+    }
+}
+
+/// `testing.io` whose next positional file read fails (`fail_next`).
+const FlakyIo = struct {
+    var vtable: std.Io.VTable = undefined;
+    var fail_next: bool = false;
+
+    fn get() std.Io {
+        vtable = testing.io.vtable.*;
+        vtable.fileReadPositional = readPositional;
+        return .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn readPositional(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+        if (fail_next) {
+            fail_next = false;
+            return error.InputOutput;
+        }
+        return testing.io.vtable.fileReadPositional(userdata, file, data, offset);
+    }
+};
+
+test "Tail: a failed read is retried by the next call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = 3;
+    const s = try States.init(a, 8 << 10, k, @splat(0x3C));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(testing.io, "flaky.kwev", .{ .read = true });
+    defer file.close(testing.io);
+    var tail = Tail.init(testing.allocator, FlakyIo.get(), file);
+    defer tail.deinit();
+    var seen = Seen{};
+
+    // All records out, read from far into the window; the marker after
+    // them has not been looked at again.
+    try put(file, s.states[k]);
+    while (seen.records < k) try seen.add((try tail.next(a, .live)).?);
+
+    // The recorder closes the file: trimmed to fewer bytes than the
+    // tail's window had before `pos`. The refill fails.
+    try put(file, s.states[k][0..s.ends[k]]);
+    FlakyIo.fail_next = true;
+    try testing.expectError(error.InputOutput, tail.next(a, .live));
     try seen.drain(&tail, a, .live);
     try testing.expectEqual(k, seen.records);
+    try testing.expectEqual(null, tail.end);
+
+    // The first read as a finished file fails too.
+    FlakyIo.fail_next = true;
+    try testing.expectError(error.InputOutput, tail.next(a, .final));
     try seen.drain(&tail, a, .final);
     try testing.expectEqual(k, seen.records);
     try testing.expectEqual(Tail.End.sealed, tail.end.?);
