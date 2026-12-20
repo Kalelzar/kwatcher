@@ -32,6 +32,15 @@ const Event = core.event.Event;
 
 const CronTemplate = @import("template.zig");
 
+/// cron in a KWSPEC test-client build (`-Dtest-client`): the timers swap
+/// and the records announcing dynamic jobs to the harness.
+pub const harness = @import("harness.zig");
+const CorrelationID = core.correlation.CorrelationID;
+
+/// How long `Scheduler.trigger` and the control channel's `inject` wait for
+/// room on a full queue before giving up with `error.QueueFull`.
+pub const push_timeout_ns = std.time.ns_per_ms;
+
 const shared = core.shared;
 const meta = core.meta;
 
@@ -110,6 +119,7 @@ pub const SchedulerShim = struct {
     /// Fire any job (route or dynamic) ahead of schedule; an extra run, the
     /// scheduled entry is untouched. Null = no such job. Pass the caller's
     /// injector so the triggered job continues the caller's trace.
+    /// `error.QueueFull` when the queue stays full for `push_timeout_ns`.
     pub fn trigger(self: @This(), id: ShimId, inj: ?*dep.DepCtx) !?void {
         return self._triggerFn(self._ctx, id, inj);
     }
@@ -277,7 +287,7 @@ pub fn DriverBuilder(
 
                                 try self.parent.mutex.lock(self.parent.io);
                                 defer self.parent.mutex.unlock(self.parent.io);
-                                const sch = Schedule{
+                                var sch = Schedule{
                                     .id = .{ .anonymous = id },
                                     .alloc = alloc,
                                     .oneshot = true,
@@ -287,7 +297,9 @@ pub fn DriverBuilder(
                                     .run_at = calcNext(std.Io.Clock.real.now(self.parent.io).toSeconds(), .{ .schedule = parsed }),
                                     .source = .{ .schedule = parsed },
                                 };
+                                sch.cause = self.parent.causeOf(event);
                                 try self.parent.schedules.push(self.parent.schedules_allocator, sch);
+                                self.parent.announce(sch, null);
                                 self.parent.cond.broadcast(self.parent.io);
                                 return .{ .anonymous = id };
                             }
@@ -303,16 +315,19 @@ pub fn DriverBuilder(
                                 });
                                 try self.parent.mutex.lock(self.parent.io);
                                 defer self.parent.mutex.unlock(self.parent.io);
-                                const sch = Schedule{
+                                var sch = Schedule{
                                     .oneshot = true,
                                     .id = .{ .anonymous = id },
+                                    .alloc = alloc,
                                     .target = .{
                                         .event = event,
                                     },
                                     .run_at = std.Io.Clock.real.now(self.parent.io).toSeconds() + time_s,
                                     .source = .{ .delay = time_s },
                                 };
+                                sch.cause = self.parent.causeOf(event);
                                 try self.parent.schedules.push(self.parent.schedules_allocator, sch);
+                                self.parent.announce(sch, time_s);
                                 self.parent.cond.broadcast(self.parent.io);
                                 return .{ .anonymous = id };
                             }
@@ -333,11 +348,18 @@ pub fn DriverBuilder(
                                 return {};
                             }
 
+                            /// Takes the job out of the schedule; it won't fire. A
+                            /// dynamic job's removal is announced to a test
+                            /// harness (`harness.zig`, `cancelled`).
                             pub fn detach(self: @This(), target: Id) ?Schedule {
                                 self.parent.mutex.lockUncancelable(self.parent.io);
                                 defer self.parent.mutex.unlock(self.parent.io);
                                 const index = self.findJob(target) orelse return null;
                                 const schedule = self.parent.schedules.popIndex(index);
+                                switch (schedule.id) {
+                                    .anonymous => |a| self.parent.timers.cancelled(schedule.cause, a),
+                                    .route => {},
+                                }
                                 self.parent.cond.broadcast(self.parent.io);
                                 return schedule;
                             }
@@ -430,26 +452,14 @@ pub fn DriverBuilder(
                             /// Fire a job ahead of schedule. This is always an *extra* run:
                             /// the scheduled entry is untouched, so a oneshot triggered early
                             /// still fires at its scheduled time as well. Null = no such job.
+                            /// A queue that stays full for `push_timeout_ns` is
+                            /// `error.QueueFull`: the job doesn't run (no extra run).
                             pub fn trigger(self: @This(), target: Id, extra: struct { inj: ?*dep.DepCtx = null }) !?void {
                                 var ev: E = blk: {
                                     try self.parent.mutex.lock(self.parent.io);
                                     defer self.parent.mutex.unlock(self.parent.io);
                                     const index = self.findJob(target) orelse return null;
-                                    switch (self.parent.schedules.items[index].target) {
-                                        .route => |route| break :blk .{
-                                            .event_data = @unionInit(
-                                                EV,
-                                                @tagName(key),
-                                                .{
-                                                    .trigger_job = .{
-                                                        .route = route,
-                                                    },
-                                                },
-                                            ),
-                                            .event_type = @field(ET, @tagName(key) ++ "_trigger_job"),
-                                        },
-                                        .event => |event| break :blk event,
-                                    }
+                                    break :blk eventOf(self.parent.schedules.items[index]);
                                 };
 
                                 if (extra.inj) |inj| {
@@ -460,21 +470,9 @@ pub fn DriverBuilder(
                                     ev.properties.correlation_id = p.correlation_id;
                                 }
 
-                                _ = self.parent.queue.?.tryPush(self.parent.io, ev, 100) catch |e| switch (e) {
-                                    error.WouldBlock => {
-                                        // FIXME: Words
-                                        // Ideally we would want to be able to do:
-                                        // self.parent.handle(.trigger_job, ev, ???);
-                                        // But we can't get an injector for our handler at the
-                                        // moment.
-                                        // We could accept an injector from outside but there
-                                        // is no gurantee that it was built for our invariant.
-                                        // The dependency system should allow us to request injectors for other uses.
-                                        // That's the fix.
-                                        @panic("Preemptive execution is not implemented!");
-                                    },
-                                    else => return e,
-                                };
+                                // A consumer calling this can't wait for itself to
+                                // make room, so a full queue is an error, not a wait.
+                                try self.parent.enqueue(ev);
                                 return {};
                             }
                         };
@@ -519,6 +517,9 @@ pub fn DriverBuilder(
                                 event: E,
                             },
                             source: TimingSource,
+                            /// A dynamic job's: the correlation id its
+                            /// announcements to a test harness carry.
+                            cause: CorrelationID = .unset,
 
                             pub fn deinit(self: *Schedule) void {
                                 if (self.alloc) |a| self.id.deinit(a);
@@ -533,6 +534,9 @@ pub fn DriverBuilder(
                         schedules_allocator: std.mem.Allocator,
                         once_allocator: std.mem.Allocator,
                         after_allocator: std.mem.Allocator,
+                        /// This build's timers (`harness.zig`): whether the
+                        /// loop fires jobs, and who hears of dynamic ones.
+                        timers: harness.Timers,
                         cond: std.Io.Condition = .init,
                         mutex: std.Io.Mutex = .init,
                         should_run: bool = true,
@@ -547,9 +551,12 @@ pub fn DriverBuilder(
                             return .gt;
                         }
 
-                        pub fn init(io: std.Io, allocator: TaggedAllocator, persistent_owner: *PersistentAllocator) !@This() {
+                        /// `environ` names a test harness's fds in a test-client
+                        /// build (`harness.zig`); a production build ignores it.
+                        pub fn init(io: std.Io, allocator: TaggedAllocator, persistent_owner: *PersistentAllocator, environ: *const std.process.Environ.Map) !@This() {
                             const schedules_allocator = allocator.allocator();
                             var q = std.PriorityQueue(Schedule, SchCtx, compareSchedule).initContext(.{});
+                            errdefer q.deinit(schedules_allocator);
 
                             const now = std.Io.Clock.real.now(io).toSeconds();
                             inline for (Routes, 0..) |R, i| {
@@ -561,12 +568,15 @@ pub fn DriverBuilder(
                                     .source = .{ .schedule = R.schedule },
                                 });
                             }
+                            const once_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":once");
+                            const after_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":after");
                             return .{
                                 .io = io,
                                 .schedules = q,
                                 .schedules_allocator = schedules_allocator,
-                                .once_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":once"),
-                                .after_allocator = try persistent_owner.allocatorFor(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":after"),
+                                .once_allocator = once_allocator,
+                                .after_allocator = after_allocator,
+                                .timers = try harness.Timers.init(io, schedules_allocator, environ, @tagName(key)),
                             };
                         }
 
@@ -580,6 +590,7 @@ pub fn DriverBuilder(
                                 @constCast(n).deinit();
                             }
                             self.schedules.deinit(self.schedules_allocator);
+                            self.timers.deinit();
                         }
 
                         pub fn bind(self: *@This(), queue: *MPMCQueue(E)) void {
@@ -592,6 +603,83 @@ pub fn DriverBuilder(
                             };
                         }
 
+                        /// The event a job puts on the queue when it fires.
+                        fn eventOf(sch: Schedule) E {
+                            return switch (sch.target) {
+                                .route => |route| .{
+                                    .event_data = @unionInit(EV, @tagName(key), .{
+                                        .trigger_job = .{ .route = route },
+                                    }),
+                                    .event_type = @field(ET, @tagName(key) ++ "_trigger_job"),
+                                },
+                                .event => |event| event,
+                            };
+                        }
+
+                        /// Puts `ev` on the queue, waiting at most
+                        /// `push_timeout_ns` for room: a full queue is
+                        /// `error.QueueFull`, never a block or a panic.
+                        fn enqueue(self: *@This(), ev: E) !void {
+                            _ = self.queue.?.tryPush(self.io, ev, push_timeout_ns) catch |e| switch (e) {
+                                error.WouldBlock => return error.QueueFull,
+                                else => |other| return other,
+                            };
+                        }
+
+                        /// The correlation id a dynamic job's announcements
+                        /// carry: its event's, else a new trace rooted at
+                        /// this mount's dynamic jobs.
+                        fn causeOf(self: *@This(), event: E) CorrelationID {
+                            if (!event.properties.correlation_id.isUnset()) return event.properties.correlation_id;
+                            return CorrelationID.newRoot(self.io, 0, comptime CorrelationID.hash(@tagName(Root.kind) ++ ":" ++ @tagName(key) ++ ":dynamic"));
+                        }
+
+                        /// Tells a test harness (`harness.zig`) of a dynamic
+                        /// job just scheduled. `mutex` must be held.
+                        fn announce(self: *@This(), sch: Schedule, delay: ?i64) void {
+                            const event = sch.target.event;
+                            const route: []const u8 = if (event.event_type == @field(ET, @tagName(key) ++ "_trigger_job"))
+                                @tagName(@field(event.event_data, @tagName(key)).trigger_job.route)
+                            else
+                                @tagName(event.event_type);
+                            self.timers.scheduled(sch.cause, .{
+                                .id = sch.id.anonymous,
+                                .route = route,
+                                .delay = delay,
+                                .deadline = sch.run_at,
+                            });
+                        }
+
+                        /// The control channel's `inject` (KWSPEC design §5.3):
+                        /// fires the job `name` now, as its timer would, with
+                        /// its event carrying `correlation`. `name` is a route
+                        /// job's name or a dynamic job's id (`after`/`once`, as
+                        /// announced). A dynamic job is gone once fired; a
+                        /// route job stays scheduled. `error.UnknownEvent`
+                        /// when there is no such job, `error.QueueFull` when
+                        /// the queue stays full for `push_timeout_ns` (the job
+                        /// is not fired and stays scheduled).
+                        pub fn inject(self: *@This(), name: []const u8, correlation: CorrelationID) !void {
+                            const sch = self.scheduler();
+                            try self.mutex.lock(self.io);
+                            defer self.mutex.unlock(self.io);
+                            const index = blk: {
+                                if (std.meta.stringToEnum(RouteKeys, name)) |route| {
+                                    if (sch.findJob(.{ .route = route })) |i| break :blk i;
+                                }
+                                break :blk sch.findJob(.{ .anonymous = name }) orelse return error.UnknownEvent;
+                            };
+                            const job = self.schedules.items[index];
+                            var ev = eventOf(job);
+                            ev.properties.correlation_id = correlation;
+                            try self.enqueue(ev);
+                            if (job.oneshot) {
+                                var fired = self.schedules.popIndex(index);
+                                fired.deinit();
+                                self.cond.broadcast(self.io);
+                            }
+                        }
+
                         pub fn watch(
                             self: *@This(),
                             io: std.Io,
@@ -601,7 +689,9 @@ pub fn DriverBuilder(
                         ) anyerror!void {
                             _ = deps;
                             _ = allocator;
-                            if (!listen) return;
+                            // A test-client build never fires by itself: a
+                            // harness fires jobs through `inject`.
+                            if (!listen or !harness.Timers.fires_itself) return;
                             if (comptime jobs > 1) @compileError("Cron is only allowed 1 watch job.");
 
                             for (0..jobs) |_| {
@@ -1171,6 +1261,53 @@ fn testTagged(backing: std.mem.Allocator) TaggedAllocator {
     return test_persistent.suballocator("test") catch unreachable;
 }
 
+/// A test's cron mount's (key `cron`) environment. In a test-client build it
+/// names a harness's fds (`KW_TEST_CLIENT_CRON`); what the mount writes
+/// there is collected until it closes them (`finish`).
+const TestEnv = struct {
+    environ: std.process.Environ.Map,
+    /// The harness's ends (test client only).
+    from_sut: ?std.Io.File = null,
+    to_sut: ?std.Io.File = null,
+    drain: ?std.Io.Future(anyerror![]u8) = null,
+
+    fn init(self: *TestEnv) !void {
+        self.* = .{ .environ = .init(std.testing.allocator) };
+        if (!harness.test_client) return;
+        const out = try core.test_client.testPipe();
+        const in = try core.test_client.testPipe();
+        self.from_sut = out[0];
+        self.to_sut = in[1];
+        var buf: [64]u8 = undefined;
+        try self.environ.put("KW_TEST_CLIENT_CRON", try core.test_client.fdsValue(&buf, in[0], out[1]));
+        self.drain = try std.testing.io.concurrent(readAll, .{out[0]});
+    }
+
+    fn readAll(file: std.Io.File) anyerror![]u8 {
+        var buf: [1024]u8 = undefined;
+        var r = file.readerStreaming(std.testing.io, &buf);
+        return r.interface.allocRemaining(std.testing.allocator, .unlimited);
+    }
+
+    /// Once the mount is deinitialised: the bytes it wrote to the harness
+    /// (empty in a production build). The caller frees them.
+    fn finish(self: *TestEnv) ![]u8 {
+        var drain = self.drain orelse return std.testing.allocator.alloc(u8, 0);
+        self.drain = null;
+        return drain.await(std.testing.io);
+    }
+
+    fn deinit(self: *TestEnv) void {
+        const io = std.testing.io;
+        if (self.drain) |*d| {
+            if (d.cancel(io)) |bytes| std.testing.allocator.free(bytes) else |_| {}
+        }
+        if (self.from_sut) |f| f.close(io);
+        if (self.to_sut) |f| f.close(io);
+        self.environ.deinit();
+    }
+};
+
 test "once schedules the next matching second" {
     const Rs = struct {
         pub fn @"tick * * * * * *"() void {}
@@ -1180,7 +1317,10 @@ test "once schedules the next matching second" {
     const ET = Ds.EventList();
     const EV = Ds.EventValues();
     const Handler = Ds.Handlers(ET, EV)[1];
-    var h = try Handler.init(std.testing.io, testTagged(std.testing.allocator), &test_persistent);
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    var h = try Handler.init(std.testing.io, testTagged(std.testing.allocator), &test_persistent, &env.environ);
     defer test_persistent.deinit();
     defer h.deinit(std.testing.allocator);
     const scheduler = h.scheduler();
@@ -1225,7 +1365,10 @@ test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
     const Handler = Ds.Handlers(Ds.EventList(), Ds.EventValues())[1];
     const a = std.testing.allocator;
 
-    var h = try Handler.init(std.testing.io, testTagged(a), &test_persistent);
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    var h = try Handler.init(std.testing.io, testTagged(a), &test_persistent, &env.environ);
     defer test_persistent.deinit();
     defer h.deinit(a);
 
@@ -1281,4 +1424,166 @@ test "SchedulerShim: list/query/cancel/resurrect through the erased vtable" {
     // Trigger's not-found paths return before touching the (unbound) queue.
     try std.testing.expect((try shim.trigger(.{ .route = "nonsense" }, null)) == null);
     try std.testing.expect((try shim.trigger(.{ .anonymous = "nope" }, null)) == null);
+}
+
+/// A mount `cron` for the inject/queue tests, with its handler and a queue
+/// of `slots` events bound to it.
+fn TestMount(comptime slots: usize) type {
+    const Rs = struct {
+        pub fn @"tick 0 0 12 * * *"() void {}
+        pub fn @"fired 0 0 12 * * *"() void {}
+    };
+    const Drv = Driver.new(.cron).listen(true).jobs(1).routes(From(Rs)).build();
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    return struct {
+        pub const ET = Ds.EventList();
+        pub const EV = Ds.EventValues();
+        pub const E = Event(ET, EV);
+        pub const Handler = Ds.Handlers(ET, EV)[1];
+        pub const Queue = MPMCQueue(E);
+        pub const RouteKeys = @FieldType(@FieldType(@FieldType(EV, "cron"), "trigger_job"), "route");
+
+        slots: [slots]E = undefined,
+        occupancy: [slots]Queue.Occupancy = undefined,
+        queue: Queue = undefined,
+        handler: Handler = undefined,
+
+        /// Initialises in place: the queue points into `self`.
+        pub fn init(self: *@This(), environ: *const std.process.Environ.Map) !void {
+            self.queue = .init(&self.slots, &self.occupancy);
+            self.handler = try Handler.init(std.testing.io, testTagged(std.testing.allocator), &test_persistent, environ);
+            self.handler.bind(&self.queue);
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.handler.deinit(std.testing.allocator);
+            test_persistent.deinit();
+        }
+
+        pub fn routeEvent(route: RouteKeys) E {
+            return .{ .event_type = .cron_trigger_job, .event_data = .{ .cron = .{ .trigger_job = .{ .route = route } } } };
+        }
+
+        pub fn routeOf(ev: E) RouteKeys {
+            return ev.event_data.cron.trigger_job.route;
+        }
+    };
+}
+
+test "a full queue: trigger and inject fail with error.QueueFull and fire nothing, never a panic" {
+    const M = TestMount(2);
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    var m: M = .{};
+    try m.init(&env.environ);
+    defer m.deinit();
+    const scheduler = m.handler.scheduler();
+    const io = std.testing.io;
+    const id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness"));
+
+    // Room for two; then the queue is full and nobody drains it.
+    try std.testing.expect((try scheduler.trigger(.{ .route = .tick }, .{})) != null);
+    try m.handler.inject("tick", id);
+    try std.testing.expectError(error.QueueFull, scheduler.trigger(.{ .route = .tick }, .{}));
+    try std.testing.expectError(error.QueueFull, m.handler.inject("tick", id));
+
+    // A dynamic job whose firing didn't fit stays scheduled, to be fired later.
+    const job = try scheduler.after(30, M.routeEvent(.fired));
+    const job_name = try std.testing.allocator.dupe(u8, job.anonymous);
+    defer std.testing.allocator.free(job_name);
+    try std.testing.expectError(error.QueueFull, m.handler.inject(job_name, id));
+    _ = m.queue.tryPop(io, 0).?;
+    try m.handler.inject(job_name, id);
+    try std.testing.expectEqual(@as(?JobInfo, null), try scheduler.query(.{ .anonymous = job_name }, std.testing.allocator));
+}
+
+test "inject fires a route job (it stays scheduled) or a dynamic job by id (it is gone), carrying the given correlation id" {
+    const M = TestMount(8);
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    var m: M = .{};
+    try m.init(&env.environ);
+    var live = true;
+    defer if (live) m.deinit();
+    const scheduler = m.handler.scheduler();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+
+    // A route job, by name: its event carries the harness's id as is.
+    const tick_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:tick"));
+    try m.handler.inject("tick", tick_id);
+    const tick = m.queue.tryPop(io, 0).?;
+    try std.testing.expectEqual(M.ET.cron_trigger_job, tick.event_type);
+    try std.testing.expectEqual(.tick, M.routeOf(tick));
+    try std.testing.expectEqual(tick_id, tick.properties.correlation_id);
+    try std.testing.expect(tick.properties.correlation_id.isSynthetic());
+    const ji = (try scheduler.query(.{ .route = .tick }, a)).?;
+    a.free(ji.id);
+    a.free(ji.on_invoke_action);
+
+    // A dynamic job, by the id `after` returned; the app's event names its
+    // trace, so the announcement carries it.
+    const app_id = CorrelationID.newRoot(io, 0, CorrelationID.hash("app"));
+    var planned = M.routeEvent(.fired);
+    planned.properties.correlation_id = app_id;
+    const before = std.Io.Clock.real.now(io).toSeconds();
+    const job = try scheduler.after(30, planned);
+    const after_ = std.Io.Clock.real.now(io).toSeconds();
+    const job_name = try a.dupe(u8, job.anonymous);
+    defer a.free(job_name);
+    const fire_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:fire"));
+    try m.handler.inject(job_name, fire_id);
+    const fired = m.queue.tryPop(io, 0).?;
+    try std.testing.expectEqual(.fired, M.routeOf(fired));
+    try std.testing.expectEqual(fire_id, fired.properties.correlation_id);
+    // Fired once: gone.
+    try std.testing.expectEqual(@as(?JobInfo, null), try scheduler.query(.{ .anonymous = job_name }, a));
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject(job_name, fire_id));
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject("nope", fire_id));
+    try std.testing.expectEqual(@as(?M.E, null), m.queue.tryPop(io, 0));
+
+    // A dynamic job cancelled before it fires; its event names no trace.
+    const once = try scheduler.once("* * * * * *", M.routeEvent(.tick));
+    const once_name = try a.dupe(u8, once.anonymous);
+    defer a.free(once_name);
+    try std.testing.expect(scheduler.cancel(once) != null);
+
+    live = false;
+    m.deinit();
+    const bytes = try env.finish();
+    defer a.free(bytes);
+    if (!harness.test_client) {
+        try std.testing.expectEqual(@as(usize, 0), bytes.len);
+        return;
+    }
+    // Test client: the harness heard of both dynamic jobs, and of the
+    // cancelled one's cancellation; a fired job is not cancelled.
+    var r: core.reader.Reader(harness.Ops) = .{ .buffer = bytes, .allocator = a };
+    const header = try r.header();
+    try std.testing.expectEqualStrings(harness.driver_name, header.driver);
+
+    const scheduled = (try r.next()).?;
+    try std.testing.expectEqual(harness.Ops.scheduled, scheduled.op);
+    try std.testing.expectEqualSlices(u8, &app_id.toBytes(), scheduled.correlation);
+    try std.testing.expectEqualStrings(job_name, try r.str());
+    try std.testing.expectEqualStrings("fired", try r.str());
+    try std.testing.expectEqual(@as(?i64, 30), try r.intOpt(i64));
+    const deadline = try r.int(i64);
+    try std.testing.expect(deadline >= before + 30 and deadline <= after_ + 30);
+
+    const once_scheduled = (try r.next()).?;
+    try std.testing.expectEqual(harness.Ops.scheduled, once_scheduled.op);
+    const once_cause = once_scheduled.correlation;
+    try std.testing.expectEqualStrings(once_name, try r.str());
+    try std.testing.expectEqualStrings("tick", try r.str());
+    try std.testing.expectEqual(@as(?i64, null), try r.intOpt(i64));
+    _ = try r.int(i64);
+
+    const cancelled = (try r.next()).?;
+    try std.testing.expectEqual(harness.Ops.cancelled, cancelled.op);
+    try std.testing.expectEqualSlices(u8, once_cause, cancelled.correlation);
+    try std.testing.expectEqualStrings(once_name, try r.str());
+    try std.testing.expectEqual(null, try r.next());
 }

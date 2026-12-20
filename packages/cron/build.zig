@@ -21,27 +21,21 @@ pub fn build(b: *std.Build) !void {
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    const test_client = b.option(bool, "test-client", "KWSPEC test client: never fire by itself, announce dynamic jobs to a test harness (src/harness.zig).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const o = b.addOptions();
-    o.addOption(bool, "enable_metrics", include_metrics);
-    // Keep generated option modules distinct when packages share the same flag.
-    o.addOption([]const u8, "metrics_package", "cron");
+    // Dependencies:
+    // 1st Party:
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
+    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
-    const kw_cron = b.addModule("kw-cron", .{
+    const kw_cron = cronModule(b, b.addModule("kw-cron", .{
         .root_source_file = b.path("src/cron.zig"),
         .target = target,
         .optimize = optimize,
-    });
-
-    kw_cron.addOptions("build_config", o);
-
-    const tests = b.addTest(.{
-        .root_module = kw_cron,
-        .use_llvm = true,
-    });
+    }), include_metrics, test_client, kw_core, klib);
 
     // Artifacts:
     const lib = b.addLibrary(.{
@@ -54,7 +48,44 @@ pub fn build(b: *std.Build) !void {
         b.installArtifact(lib);
     }
 
-    const run_tests = b.addRunArtifact(tests);
+    // The unit tests run in both builds, whatever `-Dtest-client` says. The
+    // app tests (`src/app_test.zig`) drive a whole `kwatcher` server of the
+    // test-client build against a harness, so only they depend on the
+    // runtime package, and only in that build.
+    const test_step = b.step("test", "Run the unit tests (both builds) and the test-client app tests.");
+    for ([_]bool{ false, true }) |mode| {
+        const unit_module = if (mode == test_client) kw_cron else cronModule(b, b.createModule(.{
+            .root_source_file = b.path("src/cron.zig"),
+            .target = target,
+            .optimize = optimize,
+        }), include_metrics, mode, kw_core, klib);
+        const unit_tests = b.addTest(.{
+            .name = if (mode) "cron-test-client" else "cron",
+            .root_module = unit_module,
+            .use_llvm = true,
+        });
+        const run_unit = b.addRunArtifact(unit_tests);
+        test_step.dependOn(&run_unit.step);
+        lib.step.dependOn(&run_unit.step);
+        if (!mode) continue;
+
+        const kw_runtime = kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize }).module("kwatcher");
+        const app_tests = b.addTest(.{
+            .name = "cron-app-test-client",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/app_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "kw-cron", .module = unit_module },
+                    .{ .name = "kw-core", .module = kw_core },
+                    .{ .name = "kwatcher", .module = kw_runtime },
+                },
+            }),
+            .use_llvm = true,
+        });
+        test_step.dependOn(&b.addRunArtifact(app_tests).step);
+    }
 
     const install_docs = b.addInstallDirectory(
         .{
@@ -77,10 +108,6 @@ pub fn build(b: *std.Build) !void {
     const check = b.step("check", "Build without generating artifacts.");
     check.dependOn(&lib.step);
 
-    const test_step = b.step("test", "Run the unit tests.");
-    test_step.dependOn(&run_tests.step);
-    lib.step.dependOn(&run_tests.step);
-
     // - fmt
     const fmt_step = b.step("fmt", "Check formatting");
     fmt_step.dependOn(&fmt.step);
@@ -91,16 +118,27 @@ pub fn build(b: *std.Build) !void {
     const docs_step = b.step("docs", "Generate docs");
     docs_step.dependOn(&install_docs.step);
     docs_step.dependOn(&lib.step);
+}
 
-    // Dependencies:
-    // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
-
-    // Imports:
-    // 1st Party:
-    kw_cron.addImport("kw-core", kw_core);
-    kw_cron.addImport("klib", klib);
+/// Wires the cron module's options and imports. `test_client` selects the
+/// timers (see `src/harness.zig`); nothing else differs between builds.
+fn cronModule(
+    b: *std.Build,
+    module: *std.Build.Module,
+    include_metrics: bool,
+    test_client: bool,
+    kw_core: *std.Build.Module,
+    klib: *std.Build.Module,
+) *std.Build.Module {
+    const o = b.addOptions();
+    o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "cron");
+    o.addOption(bool, "test_client", test_client);
+    module.addOptions("build_config", o);
+    module.addImport("kw-core", kw_core);
+    module.addImport("klib", klib);
+    return module;
 }
 
 //FIXME: Move elsewhere

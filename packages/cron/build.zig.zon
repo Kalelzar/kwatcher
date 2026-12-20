@@ -8,6 +8,11 @@
             .path = "../core",
         },
         .kw_core_vendored = .{ .path = "vendor/core" },
+        // Test-only: the app tests run a whole server (test-client build).
+        .kwatcher = .{
+            .path = "../runtime",
+        },
+        .kwatcher_vendored = .{ .path = "vendor/runtime" },
         .klib = .{
             .url = "git+https://github.com/Kalelzar/klib.git#abf93dac4f9b0fcb62b6a1bdcda1e26b08b1451d",
             .hash = "klib-0.0.0-vum4ZBKWAADl8pjPnjIVV2FBkRMTepxz5Gw19tY4u5Dx",
