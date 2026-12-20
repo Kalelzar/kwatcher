@@ -22,6 +22,7 @@ const core = @import("kw-core");
 
 pub const Client = @import("client/client.zig");
 pub const codec = @import("codec.zig");
+pub const driver_metrics = @import("driver_metrics.zig");
 const schema = core.schema;
 const conftype = core.config.BaseConfig;
 const cache = @import("kw-cache");
@@ -275,10 +276,18 @@ pub fn DriverBuilder(
 
                     pub fn call(inj: *dep.DepCtx, context: CallContext) anyerror!void {
                         _ = context;
-                        return inj.call_first(run, .{});
+                        return callWithMetrics(inj, if (driver_metrics.enabled and inj.contains(*driver_metrics.State))
+                            try inj.require(*driver_metrics.State)
+                        else
+                            null);
+                    }
+
+                    fn callWithMetrics(inj: *dep.DepCtx, metrics: ?*driver_metrics.State) anyerror!void {
+                        return inj.call_first(run, .{metrics});
                     }
 
                     fn run(
+                        metrics: ?*driver_metrics.State,
                         io: std.Io,
                         client: Client,
                         breakers: *BreakerRegistry,
@@ -304,6 +313,7 @@ pub fn DriverBuilder(
                             replay_client,
                         );
                         defer manager.deinit();
+                        if (driver_metrics.enabled) manager.metrics = metrics;
                         manager.replay() catch |e| {
                             std.log.warn("Replay aborted: {t}", .{e});
                             return;
@@ -533,8 +543,26 @@ pub fn DriverBuilder(
                         /// The shutdown flag is accessed atomically, independently of this mutex.
                         mutex: std.Io.Mutex = .init,
                         should_run: bool = true,
+                        metric_state: driver_metrics.State = .{},
+                        mounted_metrics: if (driver_metrics.enabled) ?*driver_metrics.State else void = if (driver_metrics.enabled) null else {},
 
                         const Self = @This();
+
+                        pub fn snapshotDriverMetrics(self: *const Self) ?driver_metrics.Snapshot {
+                            if (driver_metrics.enabled) if (self.mounted_metrics) |state| return state.snapshot();
+                            return self.metric_state.snapshot();
+                        }
+
+                        pub fn bindDriverMetrics(self: *Self, inj: *dep.DepCtx) !void {
+                            if (driver_metrics.enabled and inj.contains(*driver_metrics.State)) {
+                                self.mounted_metrics = try inj.require(*driver_metrics.State);
+                            }
+                        }
+
+                        inline fn metrics(self: *Self) *driver_metrics.State {
+                            if (driver_metrics.enabled) if (self.mounted_metrics) |state| return state;
+                            return &self.metric_state;
+                        }
 
                         /// A function that lets the server know what events we accept.
                         /// We use their helper to tell them we just handle our own set.
@@ -833,6 +861,7 @@ pub fn DriverBuilder(
                         }
 
                         fn dispatchConsume(
+                            self: *Self,
                             k: ConsRouteKeys,
                             inj: *dep.DepCtx,
                             ctx: []const u8,
@@ -859,7 +888,7 @@ pub fn DriverBuilder(
                                     if (comptime R.method == .reply) {
                                         // A null reply (optional return) is a deliberate
                                         // decline: stay silent instead of erroring out.
-                                        var h = @call(.auto, R.call, .{ inj, rctx.value, evprop }) catch |err| switch (err) {
+                                        var h = self.callConsumerRoute(R, inj, rctx.value, evprop) catch |err| switch (err) {
                                             error.Canceled => {
                                                 std.log.debug("Reply route '{s}' declined; staying silent.", .{@tagName(e)});
                                                 return;
@@ -886,16 +915,21 @@ pub fn DriverBuilder(
                                             ) catch unreachable;
                                         }
 
-                                        try client.publish(h, .{});
+                                        try self.publishToClient(client, h);
                                     } else {
-                                        return @call(
-                                            .auto,
-                                            R.call,
-                                            .{ inj, rctx.value, evprop },
-                                        );
+                                        return self.callConsumerRoute(R, inj, rctx.value, evprop);
                                     }
                                 },
                             }
+                        }
+
+                        fn callConsumerRoute(self: *Self, comptime R: type, inj: *dep.DepCtx, ctx: R.CallContext, evprop: EventPropertiesEx) klib.meta.Return(R.call) {
+                            const result = R.call(inj, ctx, evprop) catch |err| {
+                                self.metrics().increment(if (err == error.Canceled) .consumer_routes_canceled else .consumer_route_errors);
+                                return err;
+                            };
+                            self.metrics().increment(.consumer_routes_completed);
+                            return result;
                         }
 
                         pub fn bind(self: *@This(), queue: *MPMCQueue(E)) void {
@@ -1070,7 +1104,7 @@ pub fn DriverBuilder(
                                             };
                                         }
                                     }
-                                    var msg = client.consume(1 * std.time.ns_per_s) catch |e| {
+                                    const msg = client.consume(1 * std.time.ns_per_s) catch |e| {
                                         std.log.warn(
                                             "Encountered an error '{s}' while consuming from queue.",
                                             .{@errorName(e)},
@@ -1081,6 +1115,7 @@ pub fn DriverBuilder(
 
                                     switch (msg.?) {
                                         .returned => |ret| {
+                                            self.metrics().increment(.returned);
                                             // Owned until handed off to the queue: every path that doesn't push must deinit.
                                             var returned = ret;
                                             const headers = returned.message.basic_properties.headers;
@@ -1123,58 +1158,50 @@ pub fn DriverBuilder(
                                                 continue :inner;
                                             };
                                         },
-                                        .incoming => |*in| {
-                                            const consumer_tag = std.meta.stringToEnum(ConsRouteKeys, in.consumer_tag);
-                                            if (consumer_tag == null) @panic("Unknown message");
-
-                                            const data = ConsumeData{
-                                                .body = in.message.body,
-                                                .consumer_tag = consumer_tag.?,
-                                                .internal = msg.?, // FIXME: Maybe this should just pass the MessageResponse so we avoid having to check again in the handler?
-                                            };
-
-                                            defer client.reset();
-
-                                            const correlation_id = in.message.basic_properties.correlation_id;
-
-                                            const val = @unionInit(
-                                                EV,
-                                                @tagName(key),
-                                                .{ .recv = data },
-                                            );
-
-                                            _ = self.queue.?.tryPush(self.io, .{
-                                                .event_type = @field(ET, @tagName(key) ++ "_recv"),
-                                                .event_data = val,
-                                                .properties = .{
-                                                    .correlation_id = if (correlation_id) |c|
-                                                        core.event.CorrelationID.parse(c) orelse .unset
-                                                    else
-                                                        .unset,
-                                                },
-                                            }, std.time.ns_per_ms * 1) catch {
-                                                client.reject(in.delivery_tag, true, .{}) catch |e| {
-                                                    std.log.warn(
-                                                        "Encountered an error '{s}' while rejecting a message.",
-                                                        .{@errorName(e)},
-                                                    );
-                                                };
-                                                in.deinit();
-                                                continue;
-                                            };
-
-                                            //FIXME: This should happen after a successful publish/consume instead.
-                                            client.ack(in.delivery_tag, .{}) catch |e| {
-                                                std.log.warn(
-                                                    "Encountered an error '{s}' while acking a message {d}.",
-                                                    .{ @errorName(e), in.delivery_tag },
-                                                );
-                                                continue :outer;
-                                            };
-                                        },
+                                        .incoming => |in| self.acceptDelivery(client, in) catch continue :outer,
                                     }
                                 }
                             }
+                        }
+
+                        /// Owns the delivery until admission transfers it to the queue.
+                        fn acceptDelivery(self: *Self, client: Client, delivery: Client.MessageResponse) !void {
+                            self.metrics().increment(.delivered);
+                            if (delivery.redelivered) self.metrics().increment(.redelivered);
+                            const consumer_tag = std.meta.stringToEnum(ConsRouteKeys, delivery.consumer_tag) orelse @panic("Unknown message");
+                            const data: ConsumeData = .{
+                                .body = delivery.message.body,
+                                .consumer_tag = consumer_tag,
+                                .internal = .{ .incoming = delivery },
+                            };
+                            defer client.reset();
+                            const tag = delivery.delivery_tag;
+                            const val = @unionInit(EV, @tagName(key), .{ .recv = data });
+                            _ = self.queue.?.tryPush(self.io, .{
+                                .event_type = @field(ET, @tagName(key) ++ "_recv"),
+                                .event_data = val,
+                                .properties = .{
+                                    .correlation_id = if (delivery.message.basic_properties.correlation_id) |id|
+                                        core.event.CorrelationID.parse(id) orelse .unset
+                                    else
+                                        .unset,
+                                },
+                            }, std.time.ns_per_ms) catch {
+                                self.metrics().increment(.admission_failures);
+                                client.reject(tag, true, .{}) catch |err| {
+                                    std.log.warn("Encountered an error '{s}' while rejecting a message.", .{@errorName(err)});
+                                };
+                                var owned = delivery;
+                                owned.deinit();
+                                return;
+                            };
+                            self.metrics().increment(.admitted);
+
+                            // Queue admission triggers ACK; it does not wait for the handler.
+                            client.ack(tag, .{}) catch |err| {
+                                std.log.warn("Encountered an error '{s}' while acking a message {d}.", .{ @errorName(err), tag });
+                                return err;
+                            };
                         }
 
                         /// Stop the driver.
@@ -1265,7 +1292,7 @@ pub fn DriverBuilder(
                                     ) catch unreachable,
                                 },
                             };
-                            try client.publish(msg, .{});
+                            try self.publishToClient(client, msg);
                             try self.handleReturns(client);
                         }
 
@@ -1277,11 +1304,10 @@ pub fn DriverBuilder(
                             evprop: EventPropertiesEx,
                             inj: *dep.DepCtx,
                         ) anyerror!void {
-                            _ = self;
                             _ = event;
                             _ = evprop;
                             _ = try core.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), ReplayRoute.id);
-                            try ReplayRoute.call(inj, .{});
+                            try ReplayRoute.callWithMetrics(inj, if (driver_metrics.enabled) self.metrics() else null);
                         }
 
                         /// Handles a publish event.
@@ -1317,8 +1343,16 @@ pub fn DriverBuilder(
                                 ) catch unreachable;
                             }
                             // std.log.info("Publish: {t}", .{route});
-                            try client.publish(h, .{});
+                            try self.publishToClient(client, h);
                             try self.handleReturns(client);
+                        }
+
+                        fn publishToClient(self: *Self, client: Client, msg: schema.SendMessage) !void {
+                            client.publish(msg, .{}) catch |err| {
+                                self.metrics().increment(.publish_errors);
+                                return err;
+                            };
+                            self.metrics().publishAccepted();
                         }
 
                         /// Pick up a message the broker returned for the publish
@@ -1330,6 +1364,7 @@ pub fn DriverBuilder(
                             const ret = try client.getReturns(0);
 
                             if (ret == null) return;
+                            self.metrics().increment(.returned);
                             // Owned until handed off to the queue: every path
                             // that doesn't push must deinit.
                             var returned = ret.?;
@@ -1404,7 +1439,6 @@ pub fn DriverBuilder(
                             injector: *dep.DepCtx,
                             client: Client,
                         ) anyerror!void {
-                            _ = self;
                             defer @constCast(&event.internal).deinit();
                             const route = event.consumer_tag;
                             var evp = evprop;
@@ -1417,6 +1451,7 @@ pub fn DriverBuilder(
                                 }
                             }
                             try dispatchConsume(
+                                self,
                                 route,
                                 injector,
                                 event.body,
@@ -2711,6 +2746,10 @@ const owned_fixture = struct {
         pub fn @"publish:owned-pub amq.direct/owned"(ctx: struct { i64, []const u8, ?[]const u8 }) Schema {
             return .{ .value = @intCast(ctx.@"0") };
         }
+
+        pub fn @"consume:delivery amq.direct/owned"(msg: Schema) !void {
+            if (msg.value == 1) return error.HandlerFailed;
+        }
     };
 
     const Rts = From(Rs, Context);
@@ -2734,7 +2773,9 @@ const owned_fixture = struct {
     const Injector = struct {
         props: EventProperties = .{},
         persistent: PersistentAllocator = undefined,
-        binders: [2]dep.StaticBinder = undefined,
+        io_ctx: core.IoCtx = .{ .io = std.testing.io },
+        tagged: mem.TaggedAllocator = undefined,
+        binders: [4]dep.StaticBinder = undefined,
         cache: dep.Cache = .{},
         ctx: dep.DepCtx = undefined,
 
@@ -2744,12 +2785,18 @@ const owned_fixture = struct {
             // the test runner counts logged errors as failures.
             self.props = .{ .correlation_id = core.event.CorrelationID.newRoot(std.testing.io, 1, 2) };
             self.persistent = PersistentAllocator.init(std.testing.io, std.testing.allocator);
+            self.tagged = try self.persistent.suballocator("test:route");
             self.binders = .{
                 .{ .ptr = @ptrCast(&self.props), .tag = "all" },
                 .{ .ptr = @ptrCast(&self.persistent), .tag = "all" },
+                .{ .ptr = @ptrCast(&self.io_ctx), .tag = "all" },
+                .{ .ptr = @ptrCast(&self.tagged), .tag = "all" },
             };
             try self.cache.put(std.testing.allocator, klib.meta.typeId(EventProperties), .{ .static_ctx = 0 });
+            try self.cache.put(std.testing.allocator, klib.meta.typeId(*EventProperties), .{ .static_ctx = 0 });
             try self.cache.put(std.testing.allocator, klib.meta.typeId(*PersistentAllocator), .{ .static_ctx = 1 });
+            try self.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static = .{ .ctx = 2, .offset = @offsetOf(core.IoCtx, "io"), .isPtr = false } });
+            try self.cache.put(std.testing.allocator, klib.meta.typeId(mem.TaggedAllocator), .{ .static = .{ .ctx = 3, .offset = 0, .isPtr = false } });
             self.ctx = .{ .cache = self.cache, .static = &self.binders, .value = &.{} };
         }
 
@@ -2927,6 +2974,241 @@ test "publishOwned deep-copies the call context and release frees it" {
         .{ .@"owned-pub" = .{ 1, "x", null } },
         .{ .inj = &inj.ctx },
     ));
+}
+
+test "receive admission and consumer route outcome are independent" {
+    const F = owned_fixture;
+    const io = std.testing.io;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var buf: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init(io);
+    h.bind(&queue);
+    const SimulatedBroker = struct {
+        acknowledged: ?u64 = null,
+        rejected: ?u64 = null,
+        fn ack(ptr: *anyopaque, tag: u64, _: Client.ChannelOpts) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.acknowledged = tag;
+        }
+        fn reject(ptr: *anyopaque, tag: u64, requeue: bool, _: Client.ChannelOpts) !void {
+            try std.testing.expect(requeue);
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.rejected = tag;
+        }
+        fn reset(_: *anyopaque) void {}
+    };
+    var broker: SimulatedBroker = .{};
+    var log_writer = std.Io.Writer.failing;
+    var logging = Client.Logging.init(io, &log_writer);
+    var v = logging.client().vtable.*;
+    v.ack = SimulatedBroker.ack;
+    v.reject = SimulatedBroker.reject;
+    v.reset = SimulatedBroker.reset;
+    const client: Client = .{ .ptr = &broker, .vtable = &v };
+    const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
+    const make = struct {
+        fn delivery(tag: u64) !Client.MessageResponse {
+            const a = std.testing.allocator;
+            const body = try a.dupe(u8, "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":1}");
+            errdefer a.free(body);
+            const route = try a.dupe(u8, "owned");
+            errdefer a.free(route);
+            const exchange = try a.dupe(u8, "amq.direct");
+            errdefer a.free(exchange);
+            return .{
+                .allocator = a,
+                .consumer_tag = try a.dupe(u8, "delivery"),
+                .delivery_tag = tag,
+                .redelivered = tag == 2,
+                .routing_key = route,
+                .exchange = exchange,
+                .message = .{ .basic_properties = .{}, .body = body },
+            };
+        }
+    };
+
+    try h.acceptDelivery(client, try make.delivery(1));
+    // The full queue forces a reject and does not increase admitted.
+    try h.acceptDelivery(client, try make.delivery(2));
+    if (driver_metrics.enabled) {
+        const before = h.snapshotDriverMetrics().?;
+        try std.testing.expectEqual(2, before.get(.delivered));
+        try std.testing.expectEqual(1, before.get(.redelivered));
+        try std.testing.expectEqual(1, before.get(.admitted));
+        try std.testing.expectEqual(1, before.get(.admission_failures));
+        try std.testing.expectEqual(0, before.get(.consumer_route_errors));
+    }
+    const event = try queue.pop(io);
+    try std.testing.expectError(error.HandlerFailed, h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client));
+    try std.testing.expectEqual(@as(?u64, 1), broker.acknowledged);
+    try std.testing.expectEqual(@as(?u64, 2), broker.rejected);
+    if (driver_metrics.enabled) {
+        const after = h.snapshotDriverMetrics().?;
+        try std.testing.expectEqual(1, after.get(.admitted));
+        try std.testing.expectEqual(1, after.get(.consumer_route_errors));
+        try std.testing.expectEqual(0, after.get(.consumer_routes_completed));
+        // A simulated ACK isn't a broker-transport ACK.
+        try std.testing.expectEqual(0, after.get(.acked));
+    } else try std.testing.expectEqual(null, h.snapshotDriverMetrics());
+}
+
+test "raw publish acceptance can differ from sends and durable writes" {
+    const F = owned_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var storage = try Client.DurableCache.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path },
+    });
+    defer storage.deinit();
+    var h = F.H.init(io);
+    if (driver_metrics.enabled) storage.metrics = h.metrics();
+    const client = storage.client();
+    var buf: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    h.bind(&queue);
+    try h.scheduler().publishRaw(.{ .exchange = "test", .routing_key = "route", .body = "{}", .norecord = true }, "test", .{ .inj = &inj.ctx });
+    const raw = (try queue.pop(io)).event_data.amqp.raw;
+    defer raw.release();
+    const ep: EventPropertiesEx = .{ .type = "amqp_raw", .driver = "amqp" };
+    try std.testing.expectError(error.InvalidState, h.publishRawEvent(raw, ep, &inj.ctx, client));
+    try client.connect();
+    try h.publishRawEvent(raw, ep, &inj.ctx, client);
+    if (driver_metrics.enabled) {
+        const sample = h.snapshotDriverMetrics().?;
+        try std.testing.expectEqual(1, sample.publishes_accepted);
+        try std.testing.expectEqual(1, sample.get(.publish_errors));
+        try std.testing.expectEqual(0, sample.get(.broker_publishes));
+        try std.testing.expectEqual(0, sample.recorded_operations[@backingInt(@import("recording/ops.zig").Ops.publish)]);
+    }
+}
+
+test "scheduled and direct ReplayRoute calls collect into the same mount" {
+    const F = owned_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var conf: conftype = .{ .credentials = .{ .username = "", .password = "" }, .config = .{ .recording_dir = path } };
+    var storage = try Client.DurableCache.init(io, a, conf);
+    defer storage.deinit();
+    var buf: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var broker = Client.Logging.init(io, &writer);
+    var breakers = BreakerRegistry.init(io, a);
+    defer breakers.deinit();
+    const storage_client = storage.client();
+    var client = try breakers.wrap(broker.client(), storage_client);
+    var mount: driver_metrics.State = .{};
+    var bindings = [_]dep.StaticBinder{
+        .{ .ptr = @ptrCast(&client), .tag = "amqp" },
+        .{ .ptr = @ptrCast(&breakers), .tag = "amqp" },
+        .{ .ptr = @ptrCast(&conf), .tag = "amqp" },
+        .{ .ptr = @ptrCast(&mount), .tag = "amqp" },
+    };
+    var ctx: dep.DepCtx = .{ .cache = .{}, .static = &bindings, .value = &.{}, .parent = &inj.ctx };
+    defer ctx.cache.deinit(a);
+    inline for (.{ Client, *BreakerRegistry, *conftype, *driver_metrics.State }, 0..) |T, i| {
+        if (T != *driver_metrics.State or driver_metrics.enabled) {
+            try ctx.cache.put(a, klib.meta.typeId(T), .{ .static_ctx = i });
+        }
+    }
+    var h = F.H.init(io);
+    try h.bindDriverMetrics(&ctx);
+    var events: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&events, &occ);
+    h.bind(&queue);
+    const R = F.Drv(100).ReplayRoute;
+    for ([_]bool{ true, false }) |scheduled| {
+        try storage_client.connect();
+        try storage_client.publish(.{ .body = if (scheduled) "scheduled" else "direct", .options = .{
+            .exchange = "test",
+            .routing_key = "route",
+            .publisher_key = "test",
+            .norecord = false,
+        } }, .{});
+        try storage_client.disconnect();
+        if (scheduled) {
+            try h.scheduler().replay(.{ .inj = &ctx });
+            try h.handle(.amqp_replay, try queue.pop(io), &ctx);
+        } else try R.call(&ctx, .{});
+    }
+    try std.testing.expect(std.mem.find(u8, writer.buffered(), "scheduled") != null);
+    try std.testing.expect(std.mem.find(u8, writer.buffered(), "direct") != null);
+    if (driver_metrics.enabled) {
+        const sample = h.snapshotDriverMetrics().?;
+        try std.testing.expectEqual(2, sample.get(.recordings_replayed));
+        try std.testing.expectEqual(0, sample.publishes_accepted);
+    }
+}
+
+test "default metrics factory binds independent states for named mounts" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const Config = struct { left: conftype, right: conftype };
+    const L = comptime Driver.new(.left).config("left").listen(false).jobs(0).build();
+    const R = comptime Driver.new(.right).config("right").listen(false).jobs(0).build();
+    const ds = comptime core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(L).registerHandler(R);
+    const hs = ds.Handlers(ds.EventList(), ds.EventValues());
+    const LH = hs[1];
+    const RH = hs[2];
+    var persistent = PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const allocator = try persistent.suballocator("test:di");
+    const conf: conftype = .{ .credentials = .{ .username = "", .password = "" }, .config = .{} };
+    var config: Config = .{ .left = conf, .right = conf };
+    var common = struct { config: *Config, persistent: *PersistentAllocator }{ .config = &config, .persistent = &persistent };
+    var io_ctx: core.IoCtx = .{ .io = io };
+    var hub = dep.DependencyContainer(Config).new(io, ds, allocator)
+        .static(.all, &common)
+        .static(.all, &io_ctx)
+        .with(.left, defaultFor(ds, struct {}), allocator)
+        .with(.right, defaultFor(ds, struct {}), allocator);
+    defer hub.deinit(allocator);
+    var left = try hub.compile(.left, .static, a);
+    defer left.cache.deinit(a);
+    var right = try hub.compile(.right, .static, a);
+    defer right.cache.deinit(a);
+    var lh = LH.init(io);
+    var rh = RH.init(io);
+    try lh.bindDriverMetrics(&left);
+    try rh.bindDriverMetrics(&right);
+    if (driver_metrics.enabled) {
+        const ls = try left.require(*driver_metrics.State);
+        const rs = try right.require(*driver_metrics.State);
+        try std.testing.expect(ls != rs);
+        const pool = try left.require(*Pool);
+        for (pool.clients) |c| try std.testing.expect(c.metrics.? == ls);
+        const registry = try right.require(*Client.DurableCache.Registry);
+        const fallback = try registry.get("test-lease", conf);
+        const storage: *Client.DurableCache = @ptrCast(@alignCast(fallback.ptr));
+        try std.testing.expect(storage.metrics.? == rs);
+        ls.increment(.recordings_created);
+        try std.testing.expectEqual(1, lh.snapshotDriverMetrics().?.get(.recordings_created));
+        try std.testing.expectEqual(0, rh.snapshotDriverMetrics().?.get(.recordings_created));
+    } else {
+        try std.testing.expect(!left.contains(*driver_metrics.State));
+        try std.testing.expectEqual(null, lh.snapshotDriverMetrics());
+        try std.testing.expectEqual(null, rh.snapshotDriverMetrics());
+    }
 }
 
 comptime {

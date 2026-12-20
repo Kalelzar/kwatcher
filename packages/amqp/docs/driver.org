@@ -288,3 +288,28 @@ category:
 
 Each gets an independent client pool, breaker registry, durable-cache registry
 and intern cache. They share nothing but the process.
+
+* Native metrics
+
+With =-Dmetrics=true=, the default DI providers share one metrics state per
+mount with its handler, broker client pool, and durable fallback registry.
+The runtime adds =driver= from the mounted key. Counters do not reset on
+capture; =-Dmetrics=false= keeps the definitions but has no live samples.
+
+- *Publish acceptance* is a successful configured client call (typed, raw, or
+  reply), even if fallback deliberately skips a =norecord= message. Transport
+  sends include replay and are not broker confirmations. Observed returns
+  are separate from both counts.
+- *Consume* separates observed deliveries (including redeliveries), admission
+  to the event queue, transport ACK/reject, and the consume/provide/reply
+  route call outcome. Route outcomes exclude input decoding and the reply
+  send. ACKs do not wait for the handler.
+- *Topology* counts successful operations on broker connections, not current
+  broker inventory. Repeat declarations and rebinds can increment counters.
+- *Durable fallback* counts operations flushed to the writer, not fsyncs.
+  Active bytes include headers in open =.part= files, not the finished backlog.
+- *Replay* counts executions, not bytes read. Resume rebuilds topology and
+  skips already checkpointed publishes; rebuilt operations count again.
+  The duration gauge is for the last successful file, not the entire pass.
+  Configure separate =recording_dir= paths for mounts that must not replay
+  one another's files; a replay is attributed to the mount that performs it.

@@ -30,6 +30,7 @@ const InternFmtCache = @import("kw-core").InternFmtCache;
 
 const Pool = @import("pool.zig").ClientPool;
 const ReplayShimCtx = @import("../replay/shim.zig").ReplayShimCtx;
+const metric = @import("../driver_metrics.zig");
 
 /// The default static dependency context
 pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: []const u8, comptime key_name: []const u8) type {
@@ -42,7 +43,17 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         fmt: ?InternFmtCache = null,
         breakers: ?BreakerRegistry = null,
         caches: ?DurableCacheClient.Registry = null,
+        mount_metrics: if (metric.enabled) struct { state: metric.State = .{} } else void = if (metric.enabled) .{} else {},
         context: Context = .{},
+
+        const Self = @This();
+
+        /// The stable metrics owner for this mount, not a per-lease copy.
+        pub const driverMetrics = if (metric.enabled) struct {
+            fn get(self: *Self) *metric.State {
+                return &self.mount_metrics.state;
+            }
+        }.get else {};
 
         /// A factory producing a narrowed view into the config matching just the current AMQP driver's config
         /// @lifetime transient
@@ -53,11 +64,6 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         /// A factory producing a client pool.
         /// @lifetime static
         pub fn clientPool(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator, config: *OurConfig) !*Pool {
-            if (self.client_pool) |*p| {
-                @branchHint(.likely);
-                return p;
-            }
-
             try self.lock.mutex.lock(io);
             defer self.lock.mutex.unlock(io);
 
@@ -68,14 +74,17 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
             const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":clientPool");
             self.pool_allocator = allocator;
-            self.client_pool = try .init(
+            const pool = try Pool.init(
                 io,
                 allocator,
                 config,
                 4, //TODO: Read from config.
                 1 * std.time.ns_per_ms, //TODO: Read from config.
             );
-
+            if (metric.enabled) for (pool.clients) |*c| {
+                c.metrics = self.driverMetrics();
+            };
+            self.client_pool = pool;
             return &self.client_pool.?;
         }
 
@@ -104,11 +113,6 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         /// A factory producing the durable cache client registry
         /// @lifetime static
         pub fn durableCacheRegistry(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator) !*DurableCacheClient.Registry {
-            if (self.caches) |*c| {
-                @branchHint(.likely);
-                return c;
-            }
-
             try self.lock.mutex.lock(io);
             defer self.lock.mutex.unlock(io);
 
@@ -119,6 +123,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
             const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":durableCacheRegistry");
             self.caches = .init(io, allocator);
+            if (metric.enabled) self.caches.?.metrics = self.driverMetrics();
 
             return &self.caches.?;
         }
@@ -169,6 +174,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 f.deinit();
                 self.fmt = null;
             }
+            if (metric.enabled) self.mount_metrics.state = .{};
 
             if (comptime @hasDecl(Context, "deinit")) {
                 const allocator = persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":context") catch return;

@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const log = std.log.scoped(.replay);
+const metric = @import("../driver_metrics.zig");
 
 const core = @import("kw-core");
 const schema = core.schema;
@@ -46,6 +47,7 @@ pub const ReplayManager = struct {
     replay_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     client: Client,
+    metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, replay_dir_path: []const u8, client: Client) !ReplayManager {
         try std.Io.Dir.cwd().createDirPath(io, replay_dir_path);
@@ -75,15 +77,20 @@ pub const ReplayManager = struct {
             if (!std.mem.endsWith(u8, entry.name, ".rcd")) continue;
             if (skip.contains(entry.name)) continue;
 
-            // Names are `<unix_ts>_dcc_<hex>.rcd`; order by the timestamp.
+            // Sort by timestamp, then by name to preserve one writer's
+            // sequence on same-second rotations. Legacy names are accepted.
             const stem = entry.name[0..(entry.name.len - 4)];
             const ts_end = std.mem.findScalar(u8, stem, '_') orelse stem.len;
             const timestamp = std.fmt.parseInt(i64, stem[0..ts_end], 10) catch continue;
 
-            const isOlder = if (oldest_timestamp) |ot| ot > timestamp else true;
-            if (isOlder) {
+            const is_older = if (oldest_timestamp) |ot|
+                timestamp < ot or (timestamp == ot and std.mem.order(u8, entry.name, oldest.?) == .lt)
+            else
+                true;
+            if (is_older) {
+                const next = try self.allocator.dupe(u8, entry.name);
                 if (oldest) |o| self.allocator.free(o);
-                oldest = try self.allocator.dupe(u8, entry.name);
+                oldest = next;
                 oldest_timestamp = timestamp;
             }
         }
@@ -173,9 +180,13 @@ pub const ReplayManager = struct {
             }
 
             log.info("Replaying {s} from '{s}'", .{ recording, path });
+            const m = if (metric.enabled) self.metrics else null;
+            const started = if (m != null) std.Io.Clock.awake.now(self.io) else null;
+            errdefer metric.State.count(m, .replay_failures);
 
             var player = try Player.init(self.io, self.allocator, self.client, path);
 
+            if (metric.enabled) player.metrics = m;
             var player_open = true;
             defer if (player_open) player.deinit();
             const prog = try std.mem.concat(self.allocator, u8, &.{ recording, ".checkpoint" });
@@ -193,6 +204,7 @@ pub const ReplayManager = struct {
             };
 
             if (resumepoint > 0) {
+                metric.State.count(m, .replay_resumptions);
                 log.info("Resuming from position: {}", .{resumepoint});
             }
 
@@ -213,6 +225,7 @@ pub const ReplayManager = struct {
                     player.deinit();
                     player_open = false;
                     try self.quarantine(recording, prog);
+                    metric.State.count(m, .replay_failures);
                     continue;
                 },
                 else => {
@@ -229,6 +242,11 @@ pub const ReplayManager = struct {
                 error.FileNotFound => {},
                 else => return err,
             };
+            if (m) |state| {
+                state.increment(.recordings_replayed);
+                const elapsed = started.?.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds();
+                state.replayCompleted(@intCast(std.math.clamp(elapsed, 0, std.math.maxInt(u64))));
+            }
         }
         log.debug("No more recordings available... Exiting.", .{});
     }
@@ -241,6 +259,7 @@ pub const Player = struct {
     /// Versions 1 and 2 are deprecated.
     /// Version 3 is the only format that is produced.
     version: u8 = 0,
+    metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
     string_cache: std.array_hash_map.String([]const u8),
 
@@ -295,6 +314,7 @@ pub const Player = struct {
                     return error.UnsupportedOp;
                 },
             }
+            if (metric.enabled and !(op == .publish and isResuming)) metric.State.replayOperation(self.metrics, op);
         }
     }
 
@@ -463,6 +483,73 @@ test "replay round-trips a v3 recording and deletes it" {
 
     // Consumed recordings are deleted.
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_aa.rcd", .{}));
+}
+
+test "replay counts executed operations and resumes from a failed publish" {
+    const SimulatedBroker = struct {
+        sends: u32 = 0,
+
+        fn publish(ptr: *anyopaque, message: schema.SendMessage, _: Client.ChannelOpts) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("test-publisher", message.options.publisher_key);
+            self.sends += 1;
+            if (self.sends == 1) return error.Disconnected;
+        }
+    };
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const filename = "1000_dcc_resume.rcd";
+    try writeRecording(tmp.dir, filename, null, true, true, 0);
+
+    var out: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&out);
+    var logging = LoggingClient.init(io, &w);
+    // Topology goes through the existing logging client. Swap only publish;
+    // use a fixture-local send count so the borrowed logging receiver stays valid.
+    var broker: SimulatedBroker = .{};
+    const S = struct {
+        threadlocal var target: *SimulatedBroker = undefined;
+        fn publish(_: *anyopaque, msg: schema.SendMessage, opts: Client.ChannelOpts) !void {
+            return SimulatedBroker.publish(target, msg, opts);
+        }
+    };
+    S.target = &broker;
+    var c = logging.client();
+    var v = c.vtable.*;
+    v.publish = S.publish;
+    c.vtable = &v;
+
+    var state: metric.State = .{};
+    var manager = try ReplayManager.init(io, a, path, c);
+    defer manager.deinit();
+    if (metric.enabled) manager.metrics = &state;
+    try std.testing.expectError(error.Disconnected, manager.replay());
+    _ = try tmp.dir.statFile(io, filename ++ ".checkpoint", .{});
+    if (metric.enabled) {
+        const sample = state.snapshot().?;
+        try std.testing.expectEqual(1, sample.get(.replay_failures));
+        try std.testing.expectEqual(0, sample.get(.recordings_replayed));
+        try std.testing.expectEqual(0, sample.replayed_operations[@backingInt(AmqpOps.publish)]);
+    }
+
+    try manager.replay();
+    try std.testing.expectEqual(2, broker.sends);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, filename, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, filename ++ ".checkpoint", .{}));
+    if (metric.enabled) {
+        const sample = state.snapshot().?;
+        try std.testing.expectEqual(1, sample.get(.recordings_replayed));
+        try std.testing.expectEqual(1, sample.get(.replay_resumptions));
+        try std.testing.expectEqual(1, sample.get(.replay_failures));
+        try std.testing.expectEqual(1, sample.replayed_operations[@backingInt(AmqpOps.publish)]);
+        try std.testing.expectEqual(2, sample.replayed_operations[@backingInt(AmqpOps.bind)]);
+        try std.testing.expectEqual(0, sample.publishes_accepted);
+        try std.testing.expect(sample.last_replay_duration_nanoseconds > 0);
+    } else try std.testing.expectEqual(null, state.snapshot());
 }
 
 test "replay accepts v1 recordings without a publisher key" {

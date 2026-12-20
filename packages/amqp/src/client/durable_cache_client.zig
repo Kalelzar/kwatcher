@@ -17,6 +17,7 @@
 const std = @import("std");
 
 const core = @import("kw-core");
+const metric = @import("../driver_metrics.zig");
 const schema = core.schema;
 const config = core.config;
 const Recorder = core.recorder.Recorder;
@@ -33,7 +34,9 @@ io: std.Io,
 id: []const u8,
 allocator: std.mem.Allocator,
 recording: ?*Recording = null,
+recording_sequence: u64 = 0,
 config_file: config.BaseConfig,
+metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
 /// @owner client
 const Recording = struct {
@@ -43,6 +46,7 @@ const Recording = struct {
     recorder: Recorder(Ops),
     filepath: []const u8,
     temppath: []const u8,
+    accounted_bytes: if (metric.enabled) u64 else void,
 };
 
 pub const Registry = struct {
@@ -50,6 +54,7 @@ pub const Registry = struct {
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
     clients: std.StringHashMapUnmanaged(*DurableCacheClient) = .{},
+    metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator) Registry {
         return .{ .io = io, .allocator = allocator };
@@ -75,6 +80,7 @@ pub const Registry = struct {
             const dcc = try self.allocator.create(DurableCacheClient);
             errdefer self.allocator.destroy(dcc);
             dcc.* = try DurableCacheClient.init(self.io, self.allocator, config_file);
+            if (metric.enabled) dcc.metrics = self.metrics;
             gop.value_ptr.* = dcc;
         }
 
@@ -102,8 +108,8 @@ pub fn deinit(self: *DurableCacheClient) void {
 fn nextFile(self: *DurableCacheClient) ![]const u8 {
     const file_name =
         try self.allocator.print(
-            "{s}/{}_{s}.rcd",
-            .{ self.config_file.config.recording_dir, std.Io.Clock.real.now(self.io).toSeconds(), self.id },
+            "{s}/{}_{s}_{x:0>16}.rcd",
+            .{ self.config_file.config.recording_dir, std.Io.Clock.real.now(self.io).toSeconds(), self.id, self.recording_sequence },
         );
     return file_name;
 }
@@ -112,11 +118,14 @@ fn nextFile(self: *DurableCacheClient) ![]const u8 {
 fn finalize(self: *DurableCacheClient) void {
     const rec = self.recording orelse return;
     self.recording = null;
+    self.accountBytes(rec, 0);
     rec.writer.interface.flush() catch |e| {
+        self.failure();
         std.log.err("Failed to flush recording '{s}' with '{}'", .{ rec.temppath, e });
     };
     rec.file.close(self.io);
     std.Io.Dir.cwd().rename(rec.temppath, .cwd(), rec.filepath, self.io) catch |e| {
+        self.failure();
         std.log.err("Failed to rename part file '{s}' to '{s}' with '{}'", .{ rec.temppath, rec.filepath, e });
     };
     self.allocator.free(rec.filepath);
@@ -135,11 +144,23 @@ fn getId(ptr: *anyopaque) []const u8 {
     return self.id;
 }
 
-/// Flush the record that was just written, then rotate the recording once
-/// it grows past the configured size.
-fn recordFlushed(self: *DurableCacheClient, rec: *Recording) !void {
+fn failure(self: *DurableCacheClient) void {
+    if (metric.enabled) metric.State.count(self.metrics, .recording_failures);
+}
+
+fn accountBytes(self: *DurableCacheClient, rec: *Recording, bytes: u64) void {
+    if (metric.enabled) if (self.metrics) |m| {
+        m.replaceRecordingBytes(rec.accounted_bytes, bytes);
+        rec.accounted_bytes = bytes;
+    };
+}
+
+/// Flush the operation before counting it or rotating the recording.
+fn recordFlushed(self: *DurableCacheClient, rec: *Recording, op: Ops) !void {
     try rec.writer.interface.flush();
     const written = rec.writer.logicalPos();
+    self.accountBytes(rec, written);
+    if (metric.enabled) metric.State.recordOperation(self.metrics, op);
     if (written >= self.config_file.config.recording_max_bytes) {
         self.finalize();
         try self.startRecording();
@@ -154,6 +175,7 @@ pub fn connect(ptr: *anyopaque) anyerror!void {
         return;
     }
 
+    errdefer self.failure();
     try self.startRecording();
 }
 
@@ -178,6 +200,12 @@ fn startRecording(self: *DurableCacheClient) !void {
     rec.recorder = try Recorder(Ops).init(self.io, self.allocator, &rec.writer.interface);
     try rec.writer.interface.flush();
     self.recording = rec;
+    self.recording_sequence += 1;
+    if (metric.enabled) {
+        rec.accounted_bytes = 0;
+        self.accountBytes(rec, rec.writer.logicalPos());
+        metric.State.count(self.metrics, .recordings_created);
+    }
 }
 
 /// Finalize the current recording.
@@ -190,30 +218,33 @@ fn disconnect(ptr: *anyopaque) anyerror!void {
 /// Open a new channel with the given name.
 fn openChannel(ptr: *anyopaque, name: []const u8) anyerror!void {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     try rec.recorder.op(.open_channel);
     try rec.recorder.str(name);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .open_channel);
 }
 
 /// Close an open channel.
 fn closeChannel(ptr: *anyopaque, name: []const u8) anyerror!void {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     try rec.recorder.op(.close_channel);
     try rec.recorder.str(name);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .close_channel);
 }
 
 /// Declare a new ephemeral queue.
 /// Returns the name of the newly generated queue.
 fn declareEphemeralQueue(ptr: *anyopaque) anyerror![]const u8 {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     const anchor = try rec.recorder.anchor();
     try rec.recorder.op(.declare_ephemeral_queue);
     try rec.recorder.str(anchor);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .declare_ephemeral_queue);
     return anchor;
 }
 
@@ -221,10 +252,11 @@ fn declareEphemeralQueue(ptr: *anyopaque) anyerror![]const u8 {
 /// Returns the name of the newly generated queue.
 fn declareDurableQueue(ptr: *anyopaque, queue: []const u8) anyerror![]const u8 {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     try rec.recorder.op(.declare_durable_queue);
     try rec.recorder.str(queue);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .declare_durable_queue);
     return queue;
 }
 
@@ -240,6 +272,7 @@ fn bind(
     opts: Client.BindOpts,
 ) anyerror![]const u8 {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     try rec.recorder.op(.bind);
     try rec.recorder.strOpt(queue);
@@ -248,7 +281,7 @@ fn bind(
     try rec.recorder.strOpt(opts.channel_name);
     const consumer_tag = try rec.recorder.anchor();
     try rec.recorder.str(consumer_tag);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .bind);
     return consumer_tag;
 }
 
@@ -259,11 +292,12 @@ fn unbind(
     opts: ChannelOpts,
 ) anyerror!void {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     try rec.recorder.op(.unbind);
     try rec.recorder.str(consumer_tag);
     try rec.recorder.strOpt(opts.channel_name);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .unbind);
 }
 
 /// This is a NOOP. You can't consume a message while recording.
@@ -289,6 +323,7 @@ fn publish(
     opts: ChannelOpts,
 ) anyerror!void {
     const self = getSelf(ptr);
+    errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     if (message.options.norecord) return;
     try rec.recorder.op(.publish);
@@ -301,7 +336,7 @@ fn publish(
     try rec.recorder.byteOpt(u64, message.options.expiration);
     try rec.recorder.str(message.options.publisher_key);
     try rec.recorder.str(message.options.content_type);
-    try self.recordFlushed(rec);
+    try self.recordFlushed(rec, .publish);
 }
 
 /// This is a NOOP.
@@ -335,8 +370,11 @@ fn reset(ptr: *anyopaque) void {
     const self = getSelf(ptr);
     if (self.recording) |rec| {
         rec.writer.interface.flush() catch |e| {
+            self.failure();
             std.log.err("Failed to flush recording '{s}' with '{}'", .{ rec.temppath, e });
+            return;
         };
+        self.accountBytes(rec, rec.writer.logicalPos());
     }
 }
 
@@ -361,4 +399,83 @@ pub fn client(self: *DurableCacheClient) Client {
         },
         .ptr = self,
     };
+}
+
+test "the durable client accounts for flushed operations and active bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var mount: metric.State = .{};
+    var storage = try DurableCacheClient.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path },
+    });
+    defer storage.deinit();
+    if (metric.enabled) storage.metrics = &mount;
+    const c = storage.client();
+    try c.connect();
+    try c.openChannel("test");
+    try c.publish(.{ .body = "{}", .options = .{
+        .routing_key = "test",
+        .exchange = "test",
+        .publisher_key = "test",
+        .norecord = true,
+    } }, .{});
+    if (metric.enabled) {
+        const sample = mount.snapshot().?;
+        try std.testing.expectEqual(1, sample.get(.recordings_created));
+        try std.testing.expectEqual(1, sample.recorded_operations[@backingInt(Ops.open_channel)]);
+        try std.testing.expectEqual(0, sample.recorded_operations[@backingInt(Ops.publish)]);
+        try std.testing.expect(sample.active_recording_bytes > 0);
+    }
+    try c.disconnect();
+    if (metric.enabled) try std.testing.expectEqual(0, mount.snapshot().?.active_recording_bytes);
+}
+
+test "rotation preserves both flushed publishes for replay" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var mount: metric.State = .{};
+    var storage = try DurableCacheClient.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path, .recording_max_bytes = 16 },
+    });
+    defer storage.deinit();
+    if (metric.enabled) storage.metrics = &mount;
+    const c = storage.client();
+    const options: schema.MessageOptions = .{ .exchange = "test", .routing_key = "route", .publisher_key = "test", .norecord = false };
+    try c.connect();
+    try c.publish(.{ .body = "first", .options = options }, .{});
+    try c.publish(.{ .body = "second", .options = options }, .{});
+    if (metric.enabled) {
+        const sample = mount.snapshot().?;
+        try std.testing.expectEqual(3, sample.get(.recordings_created));
+        try std.testing.expectEqual(2, sample.recorded_operations[@backingInt(Ops.publish)]);
+        try std.testing.expectEqual(13, sample.active_recording_bytes); // Header of the current file only.
+    }
+    try c.disconnect();
+
+    var out: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&out);
+    var broker = Client.Logging.init(io, &writer);
+    var manager = try @import("../recording/replay.zig").ReplayManager.init(io, a, path, broker.client());
+    defer manager.deinit();
+    if (metric.enabled) manager.metrics = &mount;
+    try manager.replay();
+    const first = std.mem.find(u8, writer.buffered(), "first") orelse return error.FirstPublishLost;
+    const second = std.mem.find(u8, writer.buffered(), "second") orelse return error.SecondPublishLost;
+    try std.testing.expect(first < second);
+    if (metric.enabled) {
+        const sample = mount.snapshot().?;
+        try std.testing.expectEqual(3, sample.get(.recordings_replayed));
+        try std.testing.expectEqual(2, sample.replayed_operations[@backingInt(Ops.publish)]);
+        try std.testing.expectEqual(0, sample.active_recording_bytes);
+    }
 }

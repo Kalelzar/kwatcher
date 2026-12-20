@@ -26,6 +26,7 @@ const Client = @import("client.zig");
 
 /// A client for receiving and sending messages over the Advanced Message Queue Protocol (0_9_1)
 const AmqpClient = @This();
+const metric = @import("../driver_metrics.zig");
 
 /// Errors related to state.
 pub const StateError = error{ InvalidState, StateCorrupted };
@@ -80,6 +81,7 @@ const Connection = struct {
     socket: amqp.TcpSocket,
     channels: std.StringHashMapUnmanaged(Channel),
     counter: u16 = 1,
+    metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
     /// While the underlying AMQP library is not thread-safe
     /// this client allows multiple threads to access the same client
@@ -201,6 +203,7 @@ const Connection = struct {
         log.debug("Configured prefetch for {s}.", .{channel_name});
 
         try self.channels.put(allocator, channel_name, .init(amqp_channel));
+        if (metric.enabled) metric.State.count(self.metrics, .channels_opened);
     }
 
     pub fn closeChannel(self: *Connection, channel_name: []const u8) !void {
@@ -210,6 +213,7 @@ const Connection = struct {
         defer self.lock.unlock(self.io);
         if (self.channels.fetchRemove(channel_name)) |entry| {
             try entry.value.this.close(.REPLY_SUCCESS);
+            if (metric.enabled) metric.State.count(self.metrics, .channels_closed);
         }
     }
 
@@ -240,6 +244,7 @@ const Connection = struct {
             .auto_delete = extra.auto_delete,
             .arguments = extra.arguments,
         });
+        if (metric.enabled) metric.State.count(self.metrics, .exchanges_declared);
     }
 
     pub fn declareQueue(
@@ -268,6 +273,7 @@ const Connection = struct {
             .arguments = extra.arguments,
         });
 
+        if (metric.enabled) metric.State.count(self.metrics, .queues_declared);
         return response.queue.slice() orelse unreachable;
     }
 
@@ -342,6 +348,7 @@ const Connection = struct {
 
         const e = rpc_channel.bindings.fetchRemove(consumer_tag).?;
         alloc.free(e.key);
+        if (metric.enabled) metric.State.count(self.metrics, .consumer_unbindings);
     }
 
     pub fn publish(
@@ -590,6 +597,7 @@ name: []const u8,
 
 /// The current connection or null if disconnected.
 connection: ?*Connection = null,
+metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
 /// The internal id of the client
 /// NOTE: This should only be used to obtain a proper client id from
@@ -676,6 +684,7 @@ pub fn connect(ptr: *anyopaque) !void {
         self.name,
     ) catch |e| return recategorizeError(e);
 
+    if (metric.enabled) cptr.metrics = self.metrics;
     self.connection = cptr;
     self.state = .connected;
 
@@ -811,6 +820,7 @@ pub fn bind(
         opts.channel_name orelse "__consume",
     });
 
+    if (metric.enabled) metric.State.count(self.metrics, .consumer_bindings);
     return consumer_tag;
 }
 
@@ -837,6 +847,7 @@ pub fn unbind(
 
 pub fn consume(ptr: *anyopaque, timeout: i64) !?Client.Response {
     var self = getSelf(ptr);
+    errdefer if (metric.enabled) metric.State.count(self.metrics, .consume_errors);
     var conn = try self.ensureConnected();
 
     return conn.consume(timeout) catch |e| {
@@ -862,8 +873,10 @@ pub fn ack(
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    errdefer if (metric.enabled) metric.State.count(self.metrics, .ack_errors);
     var conn = try self.ensureConnected();
     conn.ack(delivery_tag, opts) catch |e| try self.handleDisconnect(e, conn);
+    if (metric.enabled) metric.State.count(self.metrics, .acked);
     log.debug("[{}] Acknowledging message", .{delivery_tag});
 }
 
@@ -874,12 +887,10 @@ pub fn reject(
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    errdefer if (metric.enabled) metric.State.count(self.metrics, .reject_errors);
     var conn = try self.ensureConnected();
-    conn.reject(
-        delivery_tag,
-        requeue,
-        opts,
-    ) catch |e| try self.handleDisconnect(e, conn);
+    conn.reject(delivery_tag, requeue, opts) catch |e| try self.handleDisconnect(e, conn);
+    if (metric.enabled) metric.State.count(self.metrics, .rejected);
     log.debug("[{}] Rejecting message", .{delivery_tag});
 }
 
@@ -889,6 +900,7 @@ pub fn publish(
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    errdefer if (metric.enabled) metric.State.count(self.metrics, .broker_publish_errors);
     var conn = try self.ensureConnected();
 
     // Legacy per-message correlation id: only forwarded when the caller set one.
@@ -942,6 +954,7 @@ pub fn publish(
         props,
         opts,
     ) catch |e| try self.handleDisconnect(e, conn);
+    if (metric.enabled) metric.State.count(self.metrics, .broker_publishes);
 
     if (std.mem.startsWith(u8, message.body, "ZPCK")) {
         log.debug(
