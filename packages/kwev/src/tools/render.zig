@@ -88,10 +88,7 @@ pub fn dump(w: *std.Io.Writer, r: @import("dump.zig").Result) !void {
                 switch (entry.expansion) {
                     .none => {},
                     .failed => |err| try w.print("[????] cannot expand: {t}\n", .{err}),
-                    .ok => |inner| for (inner) |ic| {
-                        try w.print("[EVNT] {d} event(s)\n", .{ic.event.events.len});
-                        try dumpRecords(w, ic.event.events);
-                    },
+                    .ok => |inner| for (inner) |ic| try dumpInner(w, ic),
                 }
             },
             .link => |l| {
@@ -104,17 +101,9 @@ pub fn dump(w: *std.Io.Writer, r: @import("dump.zig").Result) !void {
                 try w.print("{d} event(s)\n", .{e.events.len});
                 try dumpRecords(w, e.events);
             },
-            .event_meta => |e| {
-                try w.print("{d} event(s), properties only\n", .{e.events.len});
-                for (e.events) |m| {
-                    try w.print("[----] ---{d}---\n", .{m.event_id});
-                    try w.print("[META] {s}\n", .{m.properties});
-                }
-            },
-            .event_payloads => |e| {
-                try w.print("{d} payload(s)\n", .{e.payloads.len});
-                for (e.payloads) |p| try w.print("[DATA] {s}\n", .{p.data});
-            },
+            .event_meta => |e| try dumpMeta(w, e),
+            .event_payloads => |e| try dumpPayloads(w, e),
+            .ecpt => |e| try dumpEcpt(w, e),
             .streamed_event => |e| {
                 try w.print("{s}\n", .{if (e.sealed) "SEALED" else "CORRUPT"});
                 try dumpRecords(w, e.records);
@@ -129,6 +118,47 @@ fn dumpRecords(w: *std.Io.Writer, records: []const kwev.structures.Event.EventDa
         try w.print("[----] ---{d}---\n", .{r.event_id});
         try w.print("[DATA] {s}\n", .{r.data});
         try w.print("[META] {s}\n", .{r.properties});
+    }
+}
+
+fn dumpMeta(w: *std.Io.Writer, e: kwev.structures.EventMeta) !void {
+    try w.print("{d} event(s), properties only\n", .{e.events.len});
+    for (e.events) |m| {
+        try w.print("[----] ---{d}---\n", .{m.event_id});
+        try w.print("[META] {s}\n", .{m.properties});
+    }
+}
+
+fn dumpPayloads(w: *std.Io.Writer, e: kwev.structures.EventPayloads) !void {
+    try w.print("{d} payload(s)\n", .{e.payloads.len});
+    for (e.payloads) |p| try w.print("[DATA] {s}\n", .{p.data});
+}
+
+fn dumpEcpt(w: *std.Io.Writer, e: kwev.structures.Ecpt) !void {
+    try w.print("key {x}, {d} encrypted byte(s)\n", .{ &e.key_id, e.encrypted_data.len });
+}
+
+/// One chunk from inside an EVNC, labelled by its kind.
+fn dumpInner(w: *std.Io.Writer, c: kwev.structures.ChunkData) !void {
+    switch (c) {
+        .event => |e| {
+            try w.print("[EVNT] {d} event(s)\n", .{e.events.len});
+            try dumpRecords(w, e.events);
+        },
+        .event_meta => |e| {
+            try w.writeAll("[EMTA] ");
+            try dumpMeta(w, e);
+        },
+        .event_payloads => |e| {
+            try w.writeAll("[EDAT] ");
+            try dumpPayloads(w, e);
+        },
+        .ecpt => |e| {
+            try w.writeAll("[ECPT] ");
+            try dumpEcpt(w, e);
+        },
+        // compress.expandEvnc returns nothing else.
+        else => unreachable,
     }
 }
 
@@ -186,7 +216,13 @@ pub fn inspection(w: *std.Io.Writer, insp: *const Inspection, file: []const u8) 
                 b.records.len,
             });
         } else {
-            try w.print("[EVNT] {d} record(s)\n", .{b.records.len});
+            try w.print("[EVNT] {d} record(s)", .{b.records.len});
+            switch (b.payloads) {
+                .present => {},
+                .absent => try w.writeAll(", properties only"),
+                .encrypted => try w.writeAll(", payloads encrypted"),
+            }
+            try w.writeAll("\n");
         }
         for (b.records) |r| {
             const res = insp.resolveEvent(r.event_id).?;

@@ -543,12 +543,14 @@ Contains encrypted event data, paired with a preceding EMT2 (or, in old files, E
 | Key ID             | 16 bytes  | UUID of encryption key           |
 | Nonce              | 12 bytes  | Unique nonce for this chunk      |
 | Encrypted Data Len | u64       | Length of ciphertext             |
-| Encrypted Data     | len bytes | Encrypted EDAT chunk             |
+| Encrypted Data     | len bytes | Encrypted EDA2 chunk (EDAT in old files) |
 | Auth Tag           | 16 bytes  | AEAD authentication tag          |
+
+The Encrypted Data Len MUST account for the whole payload (chunk size = 52 + len); anything else is corruption.
 
 **Behavior:**
 
-When decrypted, the Encrypted Data field contains a valid EDA2 chunk structure (EDAT in old files): ECPT wraps whichever payload chunk it is given.
+When decrypted, the Encrypted Data field contains a valid EDA2 chunk structure (EDAT in old files): ECPT wraps whichever payload chunk it is given. Pairing with the EMT2 before it is §4.16.6. Readers that do not decrypt carry the envelope as it is.
 
 **Structure (Zig):**
 
@@ -658,7 +660,7 @@ The fixed envelope preceding the compressed data is exactly 13 bytes. The compre
 | 2     | xz        |
 | 3     | lz4       |
 
-The compressed data, when decompressed, contains one or more valid EVN2, EMT2, or EDA2 chunks (EVNT, EMTA, or EDAT in old files): EVNC wraps whichever event chunks it is given. Unknown sized chunks inside are skipped as anywhere else (§11.2).
+The compressed data, when decompressed, contains one or more valid EVN2, EMT2, EDA2 or ECPT chunks (EVNT, EMTA, or EDAT in old files): EVNC wraps whichever event chunks it is given. An EMT2 inside pairs only with the chunk after it inside the same EVNC (§4.16.6). Unknown sized chunks inside are skipped as anywhere else (§11.2); a wide chunk of an unknown format version inside is refused (§4.16.1).
 
 **Structure (Zig):**
 
@@ -831,8 +833,8 @@ The old event chunks limit data and properties to 65535 bytes each (u16 lengths)
 | `EDA2` | `EDAT`   | u16 format version = 1, u32 count, then u32 data length, data; pairs with `EMT2` |
 | `SEV2` | `SEVT`   | name, u16 format version = 1, 32-byte salt, then SEVT's record chain and end marker; a record body is an `EVN2` event, so its size is `10 + data_len + properties_len` |
 
-- Writers write only the wide chunks. Readers read both forms: old files stay readable, and `kwev consolidate` repacks old chunks into wide ones (its output holds EVN2 chunks only, inside EVNC when compressed).
-- EVNC (§4.13) and ECPT (§4.10) are wrappers and hold whichever event chunks they are given.
+- Writers write only the wide chunks. Readers read both forms: old files stay readable, and `kwev consolidate` repacks old chunks into wide ones (its output holds EVN2 chunks, inside EVNC when compressed; EMT2/EMTA + EDA2/EDAT pairs become EVN2, and events recorded without payloads stay EMT2). `kwev consolidate` refuses an input holding ECPT: it does not decrypt the payloads and will not drop them.
+- EVNC (§4.13) holds EVN2, EMT2, EDA2 and ECPT chunks (old files: EVNT, EMTA, EDAT), and ECPT (§4.10) wraps an EDA2 (EDAT in old files): wrappers hold whichever event chunks they are given.
 - The meaning of Data and Properties is EVNT's (§4.7).
 - A writer given a count or length that does not fit its u32 field (or a SEV2 record whose size does not fit its u32 size field) MUST fail with an error; it MUST NOT truncate the value.
 
@@ -894,6 +896,16 @@ SEV2 is SEVT (§4.15) with these differences:
 - Recovery (§4.15.3), skipping (§4.15.4) and writer discipline (§4.15.5) are SEVT's. A reader cannot bound a SEV2 record size below the u32 maximum; a size that exceeds the bytes remaining tears the chunk as in SEVT.
 - A SEV2 chunk whose format version the reader does not know is an error (§4.16.1), not a torn chunk.
 - A file may hold SEVT and SEV2 chunks one after another (e.g. an old recording followed by a new one); either may follow the other.
+
+#### 4.16.6 Pairing EMT2 with EDA2 or ECPT
+
+An EMT2 chunk (EMTA in old files) holds events without their payloads. The chunk right after it decides where the payloads are:
+
+- **EDA2 (or EDAT):** the nth payload is the nth event's data. The payload count MUST equal the EMT2's event count; a mismatch is corruption.
+- **ECPT:** the payloads are encrypted (§4.10). A reader that does not decrypt them reads the events with no data.
+- **Anything else** (another event chunk, a definition chunk, EOF!, the end of an EVNC's contents): the events were recorded without payloads.
+
+An EDA2 (EDAT) or ECPT chunk that does not come right after an EMT2 (EMTA) chunk is corruption. A pair never crosses an EVNC boundary: an EMT2 at the end of an EVNC's contents has no payloads, and an EDA2 at the start of one pairs with nothing. An unknown chunk skipped by its size (§11.2) between an EMT2 and its EDA2 or ECPT does not break the pair.
 
 ---
 
@@ -1373,7 +1385,7 @@ A reader cannot tell an unknown *terminal* chunk (one without the size framing, 
 
 A layout change to one wide event chunk bumps that chunk's own format version (§4.16.1); readers refuse versions they do not know.
 
-**History:** 1.1 added the wide event chunks EVN2, EMT2, EDA2 and SEV2 (§4.16), which writers now write instead of EVNT, EMTA, EDAT and SEVT, and made unknown sized chunks skippable. `HDRA.Version` stayed 1 (§4.1).
+**History:** 1.1 added the wide event chunks EVN2, EMT2, EDA2 and SEV2 (§4.16), which writers now write instead of EVNT, EMTA, EDAT and SEVT, and made unknown sized chunks skippable. It also wrote down how an EMT2 pairs with the EDA2 or ECPT after it (§4.16.6). `HDRA.Version` stayed 1 (§4.1).
 
 Breaking changes require:
 

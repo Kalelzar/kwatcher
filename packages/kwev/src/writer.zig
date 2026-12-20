@@ -78,6 +78,7 @@ pub const Writer = struct {
             .event_meta => |e| try self.writeEventMeta(e),
             .event_payloads => |e| try self.writeEventPayloads(e),
             .evnc => |e| try self.writeEvnc(e),
+            .ecpt => |e| try self.writeEcpt(e),
             .streamed_event => unreachable,
             .eof => {
                 try self.writer.writeInt(u32, 0xAAAAAAAA, .big);
@@ -203,6 +204,15 @@ pub const Writer = struct {
         try self.writer.writeInt(u16, e.dictionary_version, .big);
         try self.writer.writeInt(u64, e.uncompressed_size, .big);
         try self.writer.writeAll(e.compressed_data);
+    }
+
+    /// ECPT: key id, nonce, u64 encrypted data length, the data, auth tag.
+    pub fn writeEcpt(self: *Writer, e: kwev.Ecpt) !void {
+        try self.writer.writeAll(&e.key_id);
+        try self.writer.writeAll(&e.nonce);
+        try self.writer.writeInt(u64, e.encrypted_data.len, .big);
+        try self.writer.writeAll(e.encrypted_data);
+        try self.writer.writeAll(&e.auth_tag);
     }
 
     pub fn writeLink(self: *Writer, d: kwev.Link) !void {
@@ -668,16 +678,20 @@ fn claimedLen(len: usize) []const u8 {
     return @as([*]const u8, @ptrCast(byte))[0..len];
 }
 
-const over_u32 = @as(usize, std.math.maxInt(u32)) + 1;
+/// One past the largest u32, as a usize: only expressible on targets whose
+/// usize is wider than 32 bits (0 elsewhere, where the tests using it skip).
+const over_u32: usize = if (@bitSizeOf(usize) > 32) @as(usize, std.math.maxInt(u32)) + 1 else 0;
 
 test "field: a value over the field width is error.FieldTooLarge" {
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), try Writer.field(u32, std.math.maxInt(u32)));
-    try std.testing.expectError(error.FieldTooLarge, Writer.field(u32, over_u32));
     try std.testing.expectEqual(@as(u16, 0xFFFF), try Writer.field(u16, 0xFFFF));
     try std.testing.expectError(error.FieldTooLarge, Writer.field(u16, 0x10000));
+    if (@bitSizeOf(usize) > 32) try std.testing.expectError(error.FieldTooLarge, Writer.field(u32, over_u32));
 }
 
 test "writeChunk: an event length over u32 is an error, not a truncation" {
+    // A 32-bit usize cannot claim such a length.
+    if (@bitSizeOf(usize) <= 32) return error.SkipZigTest;
     var buf: [256]u8 = undefined;
     const huge = claimedLen(over_u32);
     const cases = [_]kwev.ChunkData{

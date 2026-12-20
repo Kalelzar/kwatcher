@@ -107,6 +107,13 @@ fn expectChunkEql(e: ChunkData, a: ChunkData) !void {
             try t.expectEqual(x.payloads.len, y.payloads.len);
             for (x.payloads, y.payloads) |p, q| try t.expectEqualSlices(u8, p.data, q.data);
         },
+        .ecpt => |x| {
+            const y = a.ecpt;
+            try t.expectEqualSlices(u8, &x.key_id, &y.key_id);
+            try t.expectEqualSlices(u8, &x.nonce, &y.nonce);
+            try t.expectEqualSlices(u8, x.encrypted_data, y.encrypted_data);
+            try t.expectEqualSlices(u8, &x.auth_tag, &y.auth_tag);
+        },
         .evnc => |x| {
             const y = a.evnc;
             try t.expectEqual(x.compression, y.compression);
@@ -145,6 +152,7 @@ fn skipped(chunk: ChunkData) ChunkData {
         .event => .{ .event = .{ .events = &.{} } },
         .event_meta => .{ .event_meta = .{ .events = &.{} } },
         .event_payloads => .{ .event_payloads = .{ .payloads = &.{} } },
+        .ecpt => .{ .ecpt = StreamingReader.skipped_ecpt },
         .evnc => |e| blk: {
             var c = e;
             c.compressed_data = &.{};
@@ -455,6 +463,16 @@ const corpus = [_][]const ChunkData{
         .{ .event_payloads = .{ .payloads = &.{} } },
     },
     &.{
+        .{ .event_meta = .{ .events = &.{.{ .event_id = 3, .properties = ".{}" }} } },
+        .{ .ecpt = .{
+            .key_id = "0123456789abcdef".*,
+            .nonce = "nonce-12byte".*,
+            .encrypted_data = "ciphertext",
+            .auth_tag = "tag-tag-tag-tag!".*,
+        } },
+        .{ .ecpt = .{ .key_id = @splat(1), .nonce = @splat(2), .encrypted_data = "", .auth_tag = @splat(3) } },
+    },
+    &.{
         .{ .link = .{ .rel = "defs.kwev" } },
         .{ .link = .{ .abs = "/var/defs.kwev" } },
         .{ .link = .{ .http = "https://example.com/defs.kwev" } },
@@ -521,7 +539,7 @@ fn randomSalt(rand: std.Random) [32]u8 {
 fn randomCase(a: std.mem.Allocator, rand: std.Random) ![]const ChunkData {
     var chunks = std.ArrayList(ChunkData).empty;
     for (0..rand.uintAtMost(usize, 8)) |_| {
-        const c: ChunkData = switch (rand.uintLessThan(u8, 10)) {
+        const c: ChunkData = switch (rand.uintLessThan(u8, 11)) {
             0 => .{ .header_a = .{
                 .version = rand.int(u16),
                 .min_version = rand.int(u16),
@@ -578,6 +596,12 @@ fn randomCase(a: std.mem.Allocator, rand: std.Random) ![]const ChunkData {
                 for (ps) |*p| p.* = .{ .data = try randomBytes(a, rand, 48) };
                 break :blk .{ .event_payloads = .{ .payloads = ps } };
             },
+            10 => .{ .ecpt = .{
+                .key_id = @bitCast(rand.int(u128)),
+                .nonce = @bitCast(rand.int(u96)),
+                .encrypted_data = try randomBytes(a, rand, 64),
+                .auth_tag = @bitCast(rand.int(u128)),
+            } },
             else => unreachable,
         };
         try chunks.append(a, c);

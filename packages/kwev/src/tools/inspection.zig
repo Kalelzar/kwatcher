@@ -60,6 +60,9 @@ pub const Inspection = struct {
         records: []const kwev.structures.Event.EventData,
         streamed: bool,
         sealed: bool,
+        /// What the records' data holds; not `.present` only for records
+        /// made from an EMT2 chunk (see `kwev.structures.Pairing`).
+        payloads: kwev.structures.Payloads = .present,
     };
 
     pub const ResolvedEvent = struct {
@@ -127,7 +130,14 @@ pub fn load(
     };
     if (!primary) try insp.sources.append(ctx.arena, path);
 
+    // Records come from the primary file only, so only it is paired.
+    const pairs = primary and !insp.defs_only;
+    var pairing = kwev.structures.Pairing{};
     for (chunks) |c| {
+        if (pairs) {
+            const paired = pairing.feed(ctx.arena, c) catch |e| return pairingError(ctx, path, e);
+            if (paired) |b| try insp.pending.append(ctx.arena, .{ .direct = pairedBatch(b) });
+        }
         switch (c) {
             .header_a => |h| {
                 if (insp.header == null) {
@@ -173,15 +183,8 @@ pub fn load(
                     .sealed = s.sealed,
                 } });
             },
-            // Pairing EMT2 properties with EDA2 payloads into records is not
-            // implemented; refuse rather than drop the events silently.
-            .event_meta, .event_payloads => if (primary) {
-                try ctx.diag.err("{s}: {s} chunks are not supported by the kwev tools", .{
-                    path,
-                    kwev.structures.ChunkNames.get(std.meta.activeTag(c)),
-                });
-                return error.UnsupportedChunk;
-            },
+            // Paired into records above.
+            .event_meta, .event_payloads, .ecpt => {},
             .link => |l| switch (l) {
                 .rel => |rel| try followLink(ctx, insp, try archive.resolveRelative(ctx.arena, path, rel), depth),
                 .abs => |abs| try followLink(ctx, insp, abs, depth),
@@ -197,8 +200,27 @@ pub fn load(
             .eof => {},
         }
     }
+    if (pairs) {
+        const paired = pairing.feed(ctx.arena, null) catch |e| return pairingError(ctx, path, e);
+        if (paired) |b| try insp.pending.append(ctx.arena, .{ .direct = pairedBatch(b) });
+    }
 
-    if (primary) try expandPending(ctx, insp);
+    if (primary) try expandPending(ctx, insp, path);
+}
+
+pub fn pairedBatch(b: kwev.structures.PairedBatch) Inspection.Batch {
+    return .{ .records = b.records, .streamed = false, .sealed = true, .payloads = b.payloads };
+}
+
+/// Reports a failed EMT2 pairing (KWEV §4.16.6) and returns its error.
+pub fn pairingError(ctx: tools.Ctx, path: []const u8, e: kwev.structures.Pairing.Error) anyerror {
+    const what: ?[]const u8 = switch (e) {
+        error.UnpairedPayloads => "an EDA2/EDAT or ECPT chunk does not follow an EMT2/EMTA chunk",
+        error.PayloadCountMismatch => "an EDA2/EDAT chunk holds a different number of payloads than its EMT2/EMTA has events",
+        error.OutOfMemory => null,
+    };
+    if (what) |w| ctx.diag.err("{s}: {s}", .{ path, w }) catch |de| return de;
+    return e;
 }
 
 const BatchSource = union(enum) {
@@ -225,9 +247,9 @@ fn expandTask(t: *ExpandTask) void {
 
 /// Decompress every pending EVNC group — decompress + inner-chunk parse +
 /// CRC per group is independent, so groups fan out on a thread pool — then
-/// flatten the ordered sources into `batches`. Expansion yields event chunks
-/// (EVN2, or EVNT in old archives) only (anything else errors).
-fn expandPending(ctx: tools.Ctx, insp: *Inspection) !void {
+/// flatten the ordered sources into `batches`. Each EVNC's chunks are paired
+/// on their own (a pair never crosses an EVNC boundary).
+fn expandPending(ctx: tools.Ctx, insp: *Inspection, path: []const u8) !void {
     var n: usize = 0;
     for (insp.pending.items) |s| {
         if (s == .evnc) n += 1;
@@ -249,13 +271,18 @@ fn expandPending(ctx: tools.Ctx, insp: *Inspection) !void {
         .evnc => {
             const inner = try expands[i].out;
             i += 1;
+            var pairing = kwev.structures.Pairing{};
             for (inner) |ic| {
-                try insp.batches.append(ctx.arena, .{
+                const paired = pairing.feed(ctx.arena, ic) catch |e| return pairingError(ctx, path, e);
+                if (paired) |b| try insp.batches.append(ctx.arena, pairedBatch(b));
+                if (ic == .event) try insp.batches.append(ctx.arena, .{
                     .records = ic.event.events,
                     .streamed = false,
                     .sealed = true,
                 });
             }
+            const paired = pairing.feed(ctx.arena, null) catch |e| return pairingError(ctx, path, e);
+            if (paired) |b| try insp.batches.append(ctx.arena, pairedBatch(b));
         },
     };
     insp.pending.clearRetainingCapacity();

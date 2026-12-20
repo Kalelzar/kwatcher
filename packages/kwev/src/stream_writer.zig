@@ -114,6 +114,7 @@ pub const StreamingWriter = struct {
             .event_meta => |e| try payload.writeEventMeta(e),
             .event_payloads => |e| try payload.writeEventPayloads(e),
             .evnc => |e| try payload.writeEvnc(e),
+            .ecpt => |e| try payload.writeEcpt(e),
             .streamed_event, .eof => unreachable,
         }
         std.debug.assert(h.hasher.len == 12 + size);
@@ -196,6 +197,7 @@ pub const StreamingWriter = struct {
                 for (e.payloads) |p| n += 4 + p.data.len;
             },
             .evnc => |e| n = 13 + e.compressed_data.len,
+            .ecpt => |e| n = kwev.Ecpt.envelope_len + e.encrypted_data.len,
             .streamed_event, .eof => unreachable,
         }
         return n;

@@ -21,6 +21,7 @@ const std = @import("std");
 const metac = @import("kw-core").meta;
 const kwev = @import("structure.zig");
 const Writer = @import("writer.zig").Writer;
+const StreamingWriter = @import("stream_writer.zig").StreamingWriter;
 const Reader = @import("reader.zig").Reader;
 
 // === libzstd one-shot API surface ===
@@ -172,9 +173,18 @@ pub fn zstdDecompress(
     return dst;
 }
 
+/// Whether a chunk of this type may sit inside an EVNC: the event chunks
+/// (both forms when read) and ECPT.
+pub fn evncCarries(tag: kwev.ChunkType) bool {
+    return switch (tag) {
+        .event, .event_meta, .event_payloads, .ecpt => true,
+        else => false,
+    };
+}
+
 /// Serialize the given event chunks (framed, no magic/EOF) and compress them
-/// into an EVNC payload. Only event chunks (written as EVN2) go inside an
-/// EVNC here.
+/// into an EVNC payload: EVN2, EMT2, EDA2 and ECPT chunks, in the order
+/// given (an EMT2's EDA2 or ECPT must follow it in the same EVNC).
 pub fn compressChunks(
     allocator: std.mem.Allocator,
     chunks: []const kwev.ChunkData,
@@ -185,10 +195,8 @@ pub fn compressChunks(
 ) (Error || std.Io.Writer.Error || Writer.FieldError)!kwev.Evnc {
     var size: usize = 0;
     for (chunks) |c| {
-        std.debug.assert(std.meta.activeTag(c) == .event);
-        // Frame overhead (16) + format version (2) + count (4) + events.
-        size += 16 + 2 + 4;
-        for (c.event.events) |e| size += 10 + e.data.len + e.properties.len;
+        std.debug.assert(evncCarries(std.meta.activeTag(c)));
+        size += std.math.cast(usize, StreamingWriter.encodedLen(c)) orelse return error.OutOfMemory;
     }
 
     const buf = try allocator.alloc(u8, size);
@@ -224,9 +232,11 @@ pub fn compressRaw(
     };
 }
 
-/// Decompress an EVNC chunk and parse its contents back into the event
-/// chunks it carries: EVN2 (or EVNT in old files). Chunks of unknown type
-/// are skipped (KWEV §11.2); any other known chunk is corruption.
+/// Decompress an EVNC chunk and parse its contents back into the chunks it
+/// carries: EVN2, EMT2, EDA2 and ECPT (and the old EVNT, EMTA, EDAT), in
+/// order; pair them into records with `kwev.Pairing`. Chunks of unknown
+/// type are skipped (KWEV §11.2); a wide chunk of an unknown format version
+/// is refused; any other known chunk is corruption.
 pub fn expandEvnc(
     allocator: std.mem.Allocator,
     evnc: kwev.Evnc,
@@ -256,10 +266,7 @@ pub fn expandEvnc(
             _ = chunks.pop();
             continue;
         }
-        switch (std.meta.activeTag(next.*)) {
-            .event => {},
-            else => return error.FileCorrupt,
-        }
+        if (!evncCarries(std.meta.activeTag(next.*))) return error.FileCorrupt;
     }
     return chunks.toOwnedSlice(allocator);
 }
@@ -368,6 +375,132 @@ test "expand reads old EVNT chunks (old archives) and skips unknown chunks" {
 }
 
 const old_format = @import("old_format.zig");
+
+const split_records = [_]kwev.Event.EventData{
+    .{ .event_id = 0, .data = "hello", .properties = ".{}" },
+    .{ .event_id = 1, .data = "world!", .properties = ".{.a=1}" },
+};
+
+/// The records of `split_records` as EMT2 + EDA2, then a metadata-only EMT2,
+/// then an EMT2 whose payloads are in an ECPT.
+const split_chunks: []const kwev.ChunkData = &.{
+    .{ .event_meta = .{ .events = &.{
+        .{ .event_id = 0, .properties = ".{}" },
+        .{ .event_id = 1, .properties = ".{.a=1}" },
+    } } },
+    .{ .event_payloads = .{ .payloads = &.{ .{ .data = "hello" }, .{ .data = "world!" } } } },
+    .{ .event_meta = .{ .events = &.{.{ .event_id = 2, .properties = ".{.lone=1}" }} } },
+    .{ .event_meta = .{ .events = &.{.{ .event_id = 3, .properties = ".{.sealed=1}" }} } },
+    .{ .ecpt = .{ .key_id = @splat(1), .nonce = @splat(2), .encrypted_data = "secret", .auth_tag = @splat(3) } },
+};
+
+/// Pairs one sequence of chunks into batches, as the tools do.
+fn pairAll(a: std.mem.Allocator, chunks: []const kwev.ChunkData) ![]const kwev.PairedBatch {
+    var out = std.ArrayList(kwev.PairedBatch).empty;
+    var pairing = kwev.Pairing{};
+    for (chunks) |c| {
+        if (try pairing.feed(a, c)) |b| try out.append(a, b);
+        if (c == .event) try out.append(a, .{ .records = c.event.events, .payloads = .present });
+    }
+    if (try pairing.feed(a, null)) |b| try out.append(a, b);
+    return out.items;
+}
+
+fn expectSplitBatches(batches: []const kwev.PairedBatch) !void {
+    const t = std.testing;
+    try t.expectEqual(3, batches.len);
+    try t.expectEqual(kwev.Payloads.present, batches[0].payloads);
+    try t.expectEqual(split_records.len, batches[0].records.len);
+    for (split_records, batches[0].records) |e, r| {
+        try t.expectEqual(e.event_id, r.event_id);
+        try t.expectEqualStrings(e.data, r.data);
+        try t.expectEqualStrings(e.properties, r.properties);
+    }
+    try t.expectEqual(kwev.Payloads.absent, batches[1].payloads);
+    try t.expectEqual(2, batches[1].records[0].event_id);
+    try t.expectEqualStrings("", batches[1].records[0].data);
+    try t.expectEqualStrings(".{.lone=1}", batches[1].records[0].properties);
+    try t.expectEqual(kwev.Payloads.encrypted, batches[2].payloads);
+    try t.expectEqual(3, batches[2].records[0].event_id);
+    try t.expectEqualStrings("", batches[2].records[0].data);
+}
+
+test "compress/expand roundtrip: EMT2 + EDA2, a lone EMT2 and EMT2 + ECPT pair into records" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]kwev.CompressionType{ .none, .zstd }) |compression| {
+        const evnc = try compressChunks(a, split_chunks, compression, 0, 0, null);
+        const expanded = try expandEvnc(a, evnc, null);
+        try std.testing.expectEqual(split_chunks.len, expanded.len);
+        for (split_chunks, expanded) |e, x| try std.testing.expectEqual(std.meta.activeTag(e), std.meta.activeTag(x));
+        try std.testing.expectEqualStrings("secret", expanded[4].ecpt.encrypted_data);
+        try expectSplitBatches(try pairAll(a, expanded));
+    }
+}
+
+test "expand reads old EMTA + EDAT chunks and pairs them as the wide ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    for (split_chunks) |c| try old_format.writeChunk(&w, c);
+    const raw = w.buffered();
+    try std.testing.expect(std.mem.find(u8, raw, "EMTA") != null);
+    try std.testing.expect(std.mem.find(u8, raw, "EDAT") != null);
+    try std.testing.expect(std.mem.find(u8, raw, "EMT2") == null);
+    const evnc = try compressRaw(a, raw, .zstd, 0, 0, null);
+    try expectSplitBatches(try pairAll(a, try expandEvnc(a, evnc, null)));
+}
+
+test "expand refuses a wide chunk of an unknown format version inside" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (split_chunks[0..2]) |c| {
+        var buf: [256]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        var writer = Writer{ .writer = &w };
+        try writer.writeChunk(c);
+        const bytes = w.buffered();
+        // The format version follows the 12-byte name + size; re-seal the CRC.
+        std.mem.writeInt(u16, bytes[12..14], 2, .big);
+        std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.crc.@"CRC-32/ISCSI".hash(bytes[0 .. bytes.len - 4]), .big);
+        const evnc = try compressRaw(a, bytes, .none, 0, 0, null);
+        try std.testing.expectError(error.UnsupportedFormatVersion, expandEvnc(a, evnc, null));
+    }
+}
+
+test "pairing: an EDA2 or ECPT with no EMT2 right before it, or a count mismatch, is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eda2: kwev.ChunkData = .{ .event_payloads = .{ .payloads = &.{.{ .data = "x" }} } };
+    const ecpt: kwev.ChunkData = split_chunks[4];
+    const emt2: kwev.ChunkData = .{ .event_meta = .{ .events = &.{.{ .event_id = 0, .properties = "" }} } };
+    const evn2: kwev.ChunkData = .{ .event = .{ .events = &split_records } };
+
+    try std.testing.expectError(error.UnpairedPayloads, pairAll(a, &.{eda2}));
+    try std.testing.expectError(error.UnpairedPayloads, pairAll(a, &.{ecpt}));
+    // Something in between breaks the pair.
+    try std.testing.expectError(error.UnpairedPayloads, pairAll(a, &.{ emt2, evn2, eda2 }));
+    // One EDA2 pairs with one EMT2 only.
+    try std.testing.expectError(error.UnpairedPayloads, pairAll(a, &.{ emt2, eda2, eda2 }));
+    try std.testing.expectError(error.PayloadCountMismatch, pairAll(a, &.{
+        emt2,
+        .{ .event_payloads = .{ .payloads = &.{ .{ .data = "x" }, .{ .data = "y" } } } },
+    }));
+    // A lone EMT2 before an EVN2 comes out first, in file order.
+    const batches = try pairAll(a, &.{ emt2, evn2 });
+    try std.testing.expectEqual(2, batches.len);
+    try std.testing.expectEqual(kwev.Payloads.absent, batches[0].payloads);
+    try std.testing.expectEqual(kwev.Payloads.present, batches[1].payloads);
+    try std.testing.expectEqual(split_records.len, batches[1].records.len);
+}
 
 test "expand rejects non-event chunks inside" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

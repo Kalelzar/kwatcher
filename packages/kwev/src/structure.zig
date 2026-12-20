@@ -26,6 +26,7 @@ pub const ChunkType = enum {
     event,
     event_meta,
     event_payloads,
+    ecpt,
     evnc,
     streamed_event,
     eof,
@@ -58,9 +59,9 @@ pub const Dict = struct {
 };
 
 /// Compressed event chunks for archival storage. The compressed data, when
-/// decompressed, is a stream of framed event chunks (EVN2, or EVNT in old
-/// files) — see
-/// compress.expandEvnc; the bytes are kept raw here.
+/// decompressed, is a stream of framed event chunks (EVN2, EMT2, EDA2, ECPT,
+/// or the old EVNT, EMTA, EDAT) — see compress.expandEvnc; the bytes are
+/// kept raw here.
 pub const Evnc = struct {
     compression: CompressionType,
     dictionary_id: u16,
@@ -158,6 +159,104 @@ pub const EventPayloads = struct {
     };
 };
 
+/// Encrypted payloads (ECPT): the payload chunk (EDA2, or EDAT in old files)
+/// paired with the preceding EMT2, encrypted whole. KWEV carries the
+/// envelope as it is; nothing in this package decrypts it.
+pub const Ecpt = struct {
+    key_id: [16]u8,
+    nonce: [12]u8,
+    encrypted_data: []const u8,
+    auth_tag: [16]u8,
+
+    /// Payload bytes around the encrypted data: key id, nonce, u64 data
+    /// length, auth tag.
+    pub const envelope_len = 16 + 12 + 8 + 16;
+};
+
+/// What a batch of records holds as each record's data.
+pub const Payloads = enum {
+    /// The payloads (EVN2, SEV2, or an EMT2 paired with an EDA2).
+    present,
+    /// None: an EMT2 that no EDA2 or ECPT follows (recorded without
+    /// payloads). Every record's data is empty.
+    absent,
+    /// An ECPT envelope holds them; the records' data is empty.
+    encrypted,
+};
+
+/// Records made from an EMT2 chunk and the chunk paired with it.
+pub const PairedBatch = struct {
+    records: []const Event.EventData,
+    payloads: Payloads,
+};
+
+/// Pairs each EMT2 (EMTA) chunk with the EDA2 (EDAT) or ECPT chunk right
+/// after it (KWEV §4.16.6). Feed it every chunk of one sequence, in order —
+/// a file's top level, or the inside of one EVNC (a pair never crosses an
+/// EVNC boundary) — then null at the end of the sequence.
+pub const Pairing = struct {
+    /// An EMT2 waiting to see what follows it.
+    pending: ?EventMeta = null,
+
+    pub const Error = error{ OutOfMemory, UnpairedPayloads, PayloadCountMismatch };
+
+    /// The batch to take before handling `chunk` itself: the pending EMT2
+    /// alone (`.absent`) when `chunk` does not pair with it, or the EMT2
+    /// paired with `chunk` when that is an EDA2 (`.present`) or an ECPT
+    /// (`.encrypted`). EMT2, EDA2 and ECPT chunks are handled here in full;
+    /// the caller handles any other chunk after taking the returned batch.
+    /// An EDA2 or ECPT with no EMT2 right before it is
+    /// error.UnpairedPayloads, an EDA2 holding a different number of
+    /// payloads than its EMT2 has events error.PayloadCountMismatch.
+    ///
+    /// The records array comes from `allocator`; its slices point into the
+    /// chunks, so a pending EMT2's memory must outlive the next `feed`.
+    pub fn feed(self: *Pairing, allocator: std.mem.Allocator, chunk: ?ChunkData) Error!?PairedBatch {
+        const c = chunk orelse return self.flush(allocator);
+        switch (c) {
+            .event_meta => |m| {
+                const out = try self.flush(allocator);
+                self.pending = m;
+                return out;
+            },
+            .event_payloads => |p| {
+                const m = self.pending orelse return error.UnpairedPayloads;
+                if (p.payloads.len != m.events.len) return error.PayloadCountMismatch;
+                self.pending = null;
+                const records = try allocator.alloc(Event.EventData, m.events.len);
+                for (records, m.events, p.payloads) |*r, e, d| r.* = .{
+                    .event_id = e.event_id,
+                    .data = d.data,
+                    .properties = e.properties,
+                };
+                return .{ .records = records, .payloads = .present };
+            },
+            .ecpt => {
+                const m = self.pending orelse return error.UnpairedPayloads;
+                self.pending = null;
+                return try withoutData(allocator, m, .encrypted);
+            },
+            else => return self.flush(allocator),
+        }
+    }
+
+    fn flush(self: *Pairing, allocator: std.mem.Allocator) Error!?PairedBatch {
+        const m = self.pending orelse return null;
+        self.pending = null;
+        return try withoutData(allocator, m, .absent);
+    }
+
+    fn withoutData(allocator: std.mem.Allocator, m: EventMeta, payloads: Payloads) Error!PairedBatch {
+        const records = try allocator.alloc(Event.EventData, m.events.len);
+        for (records, m.events) |*r, e| r.* = .{
+            .event_id = e.event_id,
+            .data = "",
+            .properties = e.properties,
+        };
+        return .{ .records = records, .payloads = payloads };
+    }
+};
+
 /// A terminal chunk written by rolling recorders: SEV2 (SEVT in old files).
 /// It diverges from the regular chunk framing: no size field and no
 /// trailing chunk CRC. Instead it carries a per-chunk random salt,
@@ -212,6 +311,7 @@ pub const ChunkData = union(ChunkType) {
     event: Event,
     event_meta: EventMeta,
     event_payloads: EventPayloads,
+    ecpt: Ecpt,
     evnc: Evnc,
     streamed_event: StreamedEvent,
     eof: void,
@@ -229,6 +329,7 @@ pub const ChunkNames = std.EnumArray(ChunkType, []const u8).init(.{
     .event = "EVN2",
     .event_meta = "EMT2",
     .event_payloads = "EDA2",
+    .ecpt = "ECPT",
     .evnc = "EVNC",
     .streamed_event = "SEV2",
     .eof = "EOF!",
@@ -258,6 +359,7 @@ pub const ChunkTypes = std.StaticStringMap(NamedChunk).initComptime(&.{
     .{ "EMT2", NamedChunk{ .type = .event_meta, .wide = true } },
     .{ "EDAT", NamedChunk{ .type = .event_payloads } },
     .{ "EDA2", NamedChunk{ .type = .event_payloads, .wide = true } },
+    .{ "ECPT", NamedChunk{ .type = .ecpt } },
     .{ "EVNC", NamedChunk{ .type = .evnc } },
     .{ "SEVT", NamedChunk{ .type = .streamed_event } },
     .{ "SEV2", NamedChunk{ .type = .streamed_event, .wide = true } },

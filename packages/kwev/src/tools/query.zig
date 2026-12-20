@@ -44,6 +44,8 @@ pub const Match = struct {
     record: kwev.structures.Event.EventData,
     insp: *const Inspection,
     source: []const u8,
+    /// What the record's data holds (see `Inspection.Batch.payloads`).
+    payloads: kwev.structures.Payloads = .present,
 };
 
 pub const Result = struct {
@@ -89,7 +91,7 @@ pub fn run(
                     continue;
                 };
                 if (!target.sameTrace(cid)) continue;
-                try matches.append(ctx.arena, .{ .record = r, .insp = insp, .source = path });
+                try matches.append(ctx.arena, .{ .record = r, .insp = insp, .source = path, .payloads = b.payloads });
                 matched_here += 1;
             }
         }
@@ -141,17 +143,28 @@ pub fn writeArchive(ctx: tools.Ctx, result: *const Result, output: []const u8) !
     // an EVNC frame would cost more than it saves. That is also why no DICT
     // is carried: dictionaries only exist to expand EVNC chunks, and a
     // 100 KiB dictionary attached to a 6-record trace is pure weight.
-    const records = try ctx.arena.alloc(kwev.structures.Event.EventData, result.matches.len);
+    // Records read without payloads stay EMT2 (as in consolidate); records
+    // whose payloads are encrypted are refused rather than written without
+    // them.
     var payload: usize = 0;
-    for (result.matches, records) |m, *r| {
-        r.* = m.record;
-        payload += 10 + m.record.data.len + m.record.properties.len;
-    }
-    var rest: []const kwev.structures.Event.EventData = records;
-    while (rest.len > 0) {
-        const n = @min(rest.len, std.math.maxInt(u16));
-        try chunks.append(ctx.arena, .{ .event = .{ .events = rest[0..n] } });
-        rest = rest[n..];
+    var start: usize = 0;
+    while (start < result.matches.len) {
+        const kind = result.matches[start].payloads;
+        if (kind == .encrypted) {
+            try ctx.diag.err("query: a matching record's payloads are in an ECPT chunk, which cannot be written out", .{});
+            return error.UnsupportedChunk;
+        }
+        var end = start;
+        while (end < result.matches.len and end - start < std.math.maxInt(u16) and
+            result.matches[end].payloads == kind) : (end += 1)
+        {}
+        const records = try ctx.arena.alloc(kwev.structures.Event.EventData, end - start);
+        for (result.matches[start..end], records) |m, *r| {
+            r.* = m.record;
+            payload += 10 + m.record.data.len + m.record.properties.len;
+        }
+        try chunks.append(ctx.arena, try consolidate.repacked(ctx.arena, records, kind));
+        start = end;
     }
 
     var defs: usize = 0;

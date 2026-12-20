@@ -28,10 +28,10 @@
 //!   reports `FileCorrupt`/`EndOfStream`. A payload
 //!   whose CRC is valid but whose fields disagree with its size is
 //!   `FileCorrupt`. Valid and truncated files read back identically.
-//! - `skip_events` drops event payloads (EVN2/EMT2/EDA2 contents, EVNC
-//!   compressed data, SEV2 records, and their old forms) while still
-//!   checking their CRCs and format versions, for definition-only loads
-//!   that should not pay for the events.
+//! - `skip_events` drops event payloads (EVN2/EMT2/EDA2 contents, ECPT
+//!   envelopes, EVNC compressed data, SEV2 records, and their old forms)
+//!   while still checking their CRCs and format versions, for
+//!   definition-only loads that should not pay for the events.
 //!
 //! The payload parsers are `Reader`'s own, run over the chunk's payload.
 
@@ -60,6 +60,15 @@ pub const StreamingReader = struct {
     };
 
     const State = enum { start, chunks, after_sealed_sevt, done };
+
+    /// What `skip_events` returns for an ECPT chunk: the envelope dropped
+    /// whole (its CRC still checked).
+    pub const skipped_ecpt = kwev.Ecpt{
+        .key_id = @splat(0),
+        .nonce = @splat(0),
+        .encrypted_data = &.{},
+        .auth_tag = @splat(0),
+    };
 
     /// Largest body a valid SEVT record can have (6-byte header + two
     /// u16-sized fields); anything bigger cannot parse and tears the chunk.
@@ -207,11 +216,19 @@ pub const StreamingReader = struct {
         }
 
         const skip = self.skip_events and switch (n.type) {
-            .event, .event_meta, .event_payloads, .evnc => true,
+            .event, .event_meta, .event_payloads, .ecpt, .evnc => true,
             else => false,
         };
         if (skip) {
             switch (n.type) {
+                .ecpt => {
+                    // Nothing of the envelope is kept.
+                    try self.discardHashed(&crc, size);
+                    try self.checkCrc(crc);
+                    if (size < kwev.Ecpt.envelope_len) return error.FileCorrupt;
+                    chunk.* = .{ .ecpt = skipped_ecpt };
+                    return true;
+                },
                 .event, .event_meta, .event_payloads => {
                     // The payload is dropped, but a wide chunk's format
                     // version is still checked, after the CRC, as a full
@@ -293,6 +310,7 @@ pub const StreamingReader = struct {
             .dict => r.readDict(chunk),
             .link => r.readLink(chunk),
             .evnc => r.readEvnc(chunk, payload.len),
+            .ecpt => r.readEcpt(chunk, payload.len),
             .streamed_event, .eof => unreachable,
         };
         parsed catch |e| return switch (e) {

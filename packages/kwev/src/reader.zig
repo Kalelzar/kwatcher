@@ -111,6 +111,7 @@ pub const Reader = struct {
             .dict => try self.readDict(chunk),
             .link => try self.readLink(chunk),
             .evnc => try self.readEvnc(chunk, size),
+            .ecpt => try self.readEcpt(chunk, size),
             .streamed_event => unreachable,
         } else {
             std.log.warn("Skipping unknown chunk {s} ({d} bytes)", .{ name, size });
@@ -347,6 +348,23 @@ pub const Reader = struct {
         } };
     }
 
+    /// ECPT: key id, nonce, u64 encrypted data length, the data, auth tag.
+    /// Carried as it is; the length must account for the whole payload.
+    pub fn readEcpt(self: *Reader, chunk: *kwev.ChunkData, size: u64) Error!void {
+        if (size < kwev.Ecpt.envelope_len) return error.FileCorrupt;
+        const key_id = (try self.reader.takeArray(16)).*;
+        const nonce = (try self.reader.takeArray(12)).*;
+        const len = try self.reader.takeInt(u64, .big);
+        if (len != size - kwev.Ecpt.envelope_len) return error.FileCorrupt;
+        const data = try self.reader.take(std.math.cast(usize, len) orelse return error.EndOfStream);
+        chunk.* = .{ .ecpt = .{
+            .key_id = key_id,
+            .nonce = nonce,
+            .encrypted_data = data,
+            .auth_tag = (try self.reader.takeArray(16)).*,
+        } };
+    }
+
     /// Walks a SEV2 (`wide`) or SEVT chunk record by record per the recovery
     /// procedure: a record with a valid CRC (over salt || size || body) is
     /// accepted, a zero size must be followed by a valid end marker for the
@@ -514,6 +532,13 @@ fn expectChunkEql(expected: kwev.ChunkData, actual: kwev.ChunkData) !void {
             try t.expectEqual(e.payloads.len, a.payloads.len);
             for (e.payloads, a.payloads) |ep, ap| try t.expectEqualStrings(ep.data, ap.data);
         },
+        .ecpt => |e| {
+            const a = actual.ecpt;
+            try t.expectEqualSlices(u8, &e.key_id, &a.key_id);
+            try t.expectEqualSlices(u8, &e.nonce, &a.nonce);
+            try t.expectEqualSlices(u8, e.encrypted_data, a.encrypted_data);
+            try t.expectEqualSlices(u8, &e.auth_tag, &a.auth_tag);
+        },
         .link => |e| {
             const a = actual.link;
             try t.expectEqual(std.meta.activeTag(e), std.meta.activeTag(a));
@@ -678,6 +703,38 @@ test "roundtrip: EMT2 and EDA2" {
         .{ .event_meta = .{ .events = &.{} } },
         .{ .event_payloads = .{ .payloads = &.{} } },
     });
+}
+
+test "roundtrip: ECPT (envelope carried opaquely) after EMT2" {
+    try expectRoundtrip(&.{
+        .{ .event_meta = .{ .events = &.{.{ .event_id = 0, .properties = ".{}" }} } },
+        .{ .ecpt = .{
+            .key_id = "0123456789abcdef".*,
+            .nonce = "nonce-12byte".*,
+            .encrypted_data = "ciphertext of an EDA2 chunk",
+            .auth_tag = "tag-tag-tag-tag!".*,
+        } },
+        .{ .ecpt = .{ .key_id = @splat(0), .nonce = @splat(0xFF), .encrypted_data = "", .auth_tag = @splat(7) } },
+    });
+}
+
+test "reader: an ECPT whose data length disagrees with its size is FileCorrupt" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("KWEV");
+    const start = w.end;
+    // 16 + 12 + 8 + 4 + 16 = 56 payload bytes, but the length says 5.
+    try w.writeAll("ECPT");
+    try w.writeInt(u64, 56, .big);
+    try w.splatByteAll('k', 16);
+    try w.splatByteAll('n', 12);
+    try w.writeInt(u64, 5, .big);
+    try w.writeAll("data");
+    try w.splatByteAll('t', 16);
+    try w.writeInt(u32, Crc32c.hash(buf[start..w.end]), .big);
+    var r = std.Io.Reader.fixed(w.buffered());
+    var reader = Reader{ .reader = &r };
+    try std.testing.expectError(error.FileCorrupt, reader.readAll(std.testing.allocator));
 }
 
 test "roundtrip: EVN2 with an event over the old u16 limits" {
