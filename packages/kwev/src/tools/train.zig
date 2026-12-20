@@ -53,8 +53,8 @@ pub fn run(
 
     const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
-    // Samples are the per-event wire bytes (header + data + properties),
-    // mirroring the byte stream EVNC compresses.
+    // Samples are the per-event wire bytes of an EVN2 event (header + data +
+    // properties), mirroring the byte stream EVNC compresses.
     var samples = std.ArrayList([]const u8).empty;
     var corpus_bytes: usize = 0;
     var header: ?kwev.structures.HeaderA = null;
@@ -63,12 +63,12 @@ pub fn run(
         if (header == null) header = insp.header;
         for (insp.batches.items) |b| {
             for (b.records) |r| {
-                const sample = try ctx.arena.alloc(u8, 6 + r.data.len + r.properties.len);
+                const sample = try ctx.arena.alloc(u8, 10 + r.data.len + r.properties.len);
                 std.mem.writeInt(u16, sample[0..2], r.event_id, .big);
-                std.mem.writeInt(u16, sample[2..4], @intCast(r.data.len), .big);
-                std.mem.writeInt(u16, sample[4..6], @intCast(r.properties.len), .big);
-                @memcpy(sample[6..][0..r.data.len], r.data);
-                @memcpy(sample[6 + r.data.len ..], r.properties);
+                std.mem.writeInt(u32, sample[2..6], try kwev.Writer.field(u32, r.data.len), .big);
+                std.mem.writeInt(u32, sample[6..10], try kwev.Writer.field(u32, r.properties.len), .big);
+                @memcpy(sample[10..][0..r.data.len], r.data);
+                @memcpy(sample[10 + r.data.len ..], r.properties);
                 try samples.append(ctx.arena, sample);
                 corpus_bytes += sample.len;
             }

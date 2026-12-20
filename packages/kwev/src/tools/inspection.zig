@@ -173,6 +173,15 @@ pub fn load(
                     .sealed = s.sealed,
                 } });
             },
+            // Pairing EMT2 properties with EDA2 payloads into records is not
+            // implemented; refuse rather than drop the events silently.
+            .event_meta, .event_payloads => if (primary) {
+                try ctx.diag.err("{s}: {s} chunks are not supported by the kwev tools", .{
+                    path,
+                    kwev.structures.ChunkNames.get(std.meta.activeTag(c)),
+                });
+                return error.UnsupportedChunk;
+            },
             .link => |l| switch (l) {
                 .rel => |rel| try followLink(ctx, insp, try archive.resolveRelative(ctx.arena, path, rel), depth),
                 .abs => |abs| try followLink(ctx, insp, abs, depth),
@@ -216,8 +225,8 @@ fn expandTask(t: *ExpandTask) void {
 
 /// Decompress every pending EVNC group — decompress + inner-chunk parse +
 /// CRC per group is independent, so groups fan out on a thread pool — then
-/// flatten the ordered sources into `batches`. Expansion yields EVNT chunks
-/// only (anything else errors).
+/// flatten the ordered sources into `batches`. Expansion yields event chunks
+/// (EVN2, or EVNT in old archives) only (anything else errors).
 fn expandPending(ctx: tools.Ctx, insp: *Inspection) !void {
     var n: usize = 0;
     for (insp.pending.items) |s| {

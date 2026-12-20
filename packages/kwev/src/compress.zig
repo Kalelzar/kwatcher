@@ -173,7 +173,8 @@ pub fn zstdDecompress(
 }
 
 /// Serialize the given event chunks (framed, no magic/EOF) and compress them
-/// into an EVNC payload. Only EVNT chunks are legal inside an EVNC.
+/// into an EVNC payload. Only event chunks (written as EVN2) go inside an
+/// EVNC here.
 pub fn compressChunks(
     allocator: std.mem.Allocator,
     chunks: []const kwev.ChunkData,
@@ -181,13 +182,13 @@ pub fn compressChunks(
     dictionary_id: u16,
     dictionary_version: u16,
     dict: ?[]const u8,
-) (Error || std.Io.Writer.Error)!kwev.Evnc {
+) (Error || std.Io.Writer.Error || Writer.FieldError)!kwev.Evnc {
     var size: usize = 0;
     for (chunks) |c| {
         std.debug.assert(std.meta.activeTag(c) == .event);
-        // Frame overhead (16) + payload upper bound.
-        size += 16 + 2;
-        for (c.event.events) |e| size += 6 + e.data.len + e.properties.len;
+        // Frame overhead (16) + format version (2) + count (4) + events.
+        size += 16 + 2 + 4;
+        for (c.event.events) |e| size += 10 + e.data.len + e.properties.len;
     }
 
     const buf = try allocator.alloc(u8, size);
@@ -224,8 +225,8 @@ pub fn compressRaw(
 }
 
 /// Decompress an EVNC chunk and parse its contents back into the event
-/// chunks it carries. Per spec only EVNT (later EMTA/EDAT) chunks are legal
-/// inside; anything else is corruption.
+/// chunks it carries: EVN2 (or EVNT in old files). Chunks of unknown type
+/// are skipped (KWEV §11.2); any other known chunk is corruption.
 pub fn expandEvnc(
     allocator: std.mem.Allocator,
     evnc: kwev.Evnc,
@@ -251,7 +252,10 @@ pub fn expandEvnc(
     var reader = Reader{ .reader = &r };
     while (r.bufferedLen() != 0) {
         const next = try chunks.addOne(allocator);
-        try reader.readChunk(next, allocator);
+        if (!try reader.readChunk(next, allocator)) {
+            _ = chunks.pop();
+            continue;
+        }
         switch (std.meta.activeTag(next.*)) {
             .event => {},
             else => return error.FileCorrupt,
@@ -341,6 +345,29 @@ test "expand rejects garbage data" {
     };
     try std.testing.expectError(error.DecompressionFailed, expandEvnc(a, evnc, null));
 }
+
+test "expand reads old EVNT chunks (old archives) and skips unknown chunks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try old_format.writeChunk(&w, test_chunks[0]);
+    // An unknown sized chunk between the event chunks.
+    const start = w.end;
+    try w.writeAll("XTRA" ++ "\x00\x00\x00\x00\x00\x00\x00\x02" ++ "hi");
+    try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(buf[start..w.end]), .big);
+    var writer = Writer{ .writer = &w };
+    try writer.writeChunk(test_chunks[1]);
+
+    const raw = w.buffered();
+    try std.testing.expect(std.mem.find(u8, raw, "EVNT") != null);
+    const evnc = try compressRaw(a, raw, .zstd, 0, 0, null);
+    try expectExpanded(try expandEvnc(a, evnc, null));
+}
+
+const old_format = @import("old_format.zig");
 
 test "expand rejects non-event chunks inside" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

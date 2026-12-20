@@ -36,7 +36,7 @@ pub const StreamingWriter = struct {
     /// end-of-file offset, so set it when appending to existing content.
     pos: u64 = 0,
 
-    pub const Error = std.Io.Writer.Error;
+    pub const Error = std.Io.Writer.Error || Writer.FieldError;
 
     /// CRC plus a byte count, so payload sizes can be checked against what
     /// was actually written.
@@ -55,7 +55,7 @@ pub const StreamingWriter = struct {
         return Hashed.initHasher(self.writer, .{ .crc = Crc32c.init() }, &.{});
     }
 
-    fn put(self: *StreamingWriter, bytes: []const u8) Error!void {
+    fn put(self: *StreamingWriter, bytes: []const u8) std.Io.Writer.Error!void {
         try self.writer.writeAll(bytes);
         self.pos += bytes.len;
     }
@@ -65,7 +65,7 @@ pub const StreamingWriter = struct {
     }
 
     /// Same contract as `Writer.writeAll`: magic, the chunks, and a trailing
-    /// EOF! unless the file ends in SEVT chunks. Returns the end offset.
+    /// EOF! unless the file ends in SEV2 chunks. Returns the end offset.
     /// Does not flush.
     pub fn writeAll(self: *StreamingWriter, chunks: []const kwev.ChunkData) Error!u64 {
         try self.writeMagic();
@@ -111,6 +111,8 @@ pub const StreamingWriter = struct {
             .dict => |d| try payload.writeDict(d),
             .link => |l| try payload.writeLink(l),
             .event => |e| try payload.writeEvent(e),
+            .event_meta => |e| try payload.writeEventMeta(e),
+            .event_payloads => |e| try payload.writeEventPayloads(e),
             .evnc => |e| try payload.writeEvnc(e),
             .streamed_event, .eof => unreachable,
         }
@@ -124,18 +126,17 @@ pub const StreamingWriter = struct {
 
     pub fn writeStreamedEvent(self: *StreamingWriter, s: kwev.StreamedEvent) Error!void {
         std.debug.assert(!std.mem.allEqual(u8, &s.salt, 0));
-        try self.put("SEVT");
-        try self.put(&s.salt);
+        var head: [4 + 2 + 32]u8 = undefined;
+        head[0..4].* = Writer.stream_name[0..4].*;
+        std.mem.writeInt(u16, head[4..6], kwev.wide_format_version, .big);
+        head[6..38].* = s.salt;
+        try self.put(&head);
         for (s.records) |record| try self.writeStreamRecord(s.salt, record);
         try self.writeStreamEndMarker(s.salt);
     }
 
     pub fn writeStreamRecord(self: *StreamingWriter, salt: [32]u8, record: kwev.Event.EventData) Error!void {
-        var header: [10]u8 = undefined;
-        std.mem.writeInt(u32, header[0..4], @intCast(6 + record.data.len + record.properties.len), .big);
-        std.mem.writeInt(u16, header[4..6], record.event_id, .big);
-        std.mem.writeInt(u16, header[6..8], @intCast(record.data.len), .big);
-        std.mem.writeInt(u16, header[8..10], @intCast(record.properties.len), .big);
+        const header = try Writer.streamRecordHeader(record);
         var crc = Crc32c.init();
         crc.update(&salt);
         crc.update(&header);
@@ -153,7 +154,7 @@ pub const StreamingWriter = struct {
         var marker: [44]u8 = undefined;
         @memset(marker[0..4], 0);
         marker[4..36].* = salt;
-        marker[36..40].* = "SEVT".*;
+        marker[36..40].* = Writer.stream_name[0..4].*;
         std.mem.writeInt(u32, marker[40..44], Crc32c.hash(marker[0..40]), .big);
         try self.put(&marker);
     }
@@ -181,9 +182,18 @@ pub const StreamingWriter = struct {
                 .rel, .abs, .http => |s| 4 + s.len,
                 .jump => 14,
             },
+            // Wide event chunks: u16 format version + u32 count.
             .event => |e| {
-                n = 2;
-                for (e.events) |ev| n += 6 + ev.data.len + ev.properties.len;
+                n = 6;
+                for (e.events) |ev| n += 10 + ev.data.len + ev.properties.len;
+            },
+            .event_meta => |e| {
+                n = 6;
+                for (e.events) |ev| n += 6 + ev.properties.len;
+            },
+            .event_payloads => |e| {
+                n = 6;
+                for (e.payloads) |p| n += 4 + p.data.len;
             },
             .evnc => |e| n = 13 + e.compressed_data.len,
             .streamed_event, .eof => unreachable,
@@ -196,8 +206,9 @@ pub const StreamingWriter = struct {
         return switch (chunk) {
             .eof => 16,
             .streamed_event => |s| blk: {
-                var n: u64 = 4 + 32 + 44;
-                for (s.records) |r| n += 4 + 6 + r.data.len + r.properties.len + 4;
+                // Name, format version, salt, end marker.
+                var n: u64 = 4 + 2 + 32 + 44;
+                for (s.records) |r| n += 4 + 10 + r.data.len + r.properties.len + 4;
                 break :blk n;
             },
             else => 16 + payloadSize(chunk),

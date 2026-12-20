@@ -16,7 +16,8 @@
 
 //! `kwev consolidate` — merge files/dirs into one flattened archive: links
 //! inlined, a single definition set (which must match across ALL inputs),
-//! SEVT re-encoded as EVNT chunks, torn chunks salvaged with a warning.
+//! SEV2/SEVT and old EVNT chunks re-encoded as EVN2 chunks (an old file
+//! comes out in the wide format), torn chunks salvaged with a warning.
 
 const std = @import("std");
 const metac = @import("kw-core").meta;
@@ -30,7 +31,7 @@ const parallel = @import("parallel.zig");
 const Inspection = inspection.Inspection;
 
 pub const Options = struct {
-    /// null writes plain EVNT chunks; only zstd (and the degenerate `none`)
+    /// null writes plain EVN2 chunks; only zstd (and the degenerate `none`)
     /// are writable — xz/lz4 are rejected with error.UnsupportedCompression.
     compression: ?kwev.structures.CompressionType = null,
     /// Standalone dictionary file produced by `kwev train`, shared via a
@@ -238,13 +239,17 @@ fn streamEvents(
                 };
                 for (inner) |ic| try addBatch(ctx, path, insp, sink, stats, ic.event.events, true);
             },
+            // Not paired into records yet (see inspection.load, which
+            // refuses them first in pass 1).
+            .event_meta, .event_payloads => return error.UnsupportedChunk,
             else => {},
         }
     }
 }
 
 /// One source chunk's records: checked against the event types, then one
-/// EVNT chunk per source chunk, split at the u16 count limit.
+/// EVN2 chunk per source chunk, split at the u16 count limit (kept from
+/// EVNT, so the output grouping does not change).
 fn addBatch(
     ctx: tools.Ctx,
     path: []const u8,
@@ -286,7 +291,7 @@ const EventSink = struct {
     compression: ?kwev.structures.CompressionType,
     dict: ?kwev.structures.Dict,
     width: usize,
-    /// The group being filled (serialized EVNT chunks).
+    /// The group being filled (serialized EVN2 chunks).
     group: std.Io.Writer.Allocating,
     /// Full groups waiting to be compressed.
     ready: std.ArrayList([]u8) = .empty,
@@ -541,8 +546,8 @@ fn referenceRun(ctx: tools.Ctx, output: []const u8, inputs: []const []const u8, 
         var start_idx: usize = 0;
         var group_size: usize = 0;
         for (events.items, 0..) |ec, idx| {
-            var chunk_size: usize = 18;
-            for (ec.event.events) |ev| chunk_size += 6 + ev.data.len + ev.properties.len;
+            var chunk_size: usize = 22;
+            for (ec.event.events) |ev| chunk_size += 10 + ev.data.len + ev.properties.len;
             if (group_size != 0 and group_size + chunk_size > max_evnc_uncompressed) {
                 try chunks.append(ctx.arena, .{ .evnc = try compressGroup(ctx, events.items[start_idx..idx], algo, dict) });
                 start_idx = idx;
@@ -906,4 +911,167 @@ const PeakAllocator = struct {
 
 comptime {
     metac.refAllDeclsRecursive(@This());
+}
+
+// An old-format recording (EVNT and SEVT chunks) consolidates into wide
+// chunks only; graph, dump and render read both forms the same.
+
+const old_format = @import("../old_format.zig");
+const correlation = @import("kw-core").correlation;
+
+/// The chunk names of a file, walking its framing (SEV2/SEVT chunks are
+/// not expected here).
+fn chunkNames(a: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
+    var names = std.ArrayList([]const u8).empty;
+    try testing.expectEqualStrings("KWEV", bytes[0..4]);
+    var at: usize = 4;
+    while (at < bytes.len) {
+        const name = bytes[at..][0..4];
+        try names.append(a, name);
+        if (std.mem.eql(u8, name, "EOF!")) break;
+        const size = std.mem.readInt(u64, bytes[at + 4 ..][0..8], .big);
+        at += 12 + @as(usize, @intCast(size)) + 4;
+    }
+    return names.items;
+}
+
+fn cidProps(a: std.mem.Allocator, parent: u24, span: u24, op: u32) ![]const u8 {
+    const cid = correlation.CorrelationID{
+        .timestamp = 0x0102030405060708,
+        .version = 1,
+        .root_op_id = 0x07CA1195,
+        .user_id = 7,
+        .flags = 0,
+        .entropy = 0xDEADBEEF,
+        .parent_span_id = parent,
+        .current_op_id = op,
+        .span_id = span,
+    };
+    return a.print(".{{.correlation_id=\"{f}\"}}", .{cid});
+}
+
+test "consolidate repacks an old-format file into wide chunks; graph, dump and render read both" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const evnt_records = [_]S.Event.EventData{
+        .{ .event_id = 0, .data = ".{.n=1}", .properties = try cidProps(a, 0, 1, 0x07CA1195) },
+        .{ .event_id = 1, .data = ".{.n=2}", .properties = try cidProps(a, 1, 2, 0xA79E4417) },
+    };
+    const sevt_records = [_]S.Event.EventData{
+        .{ .event_id = 2, .data = ".{.n=3}", .properties = try cidProps(a, 2, 3, 0x11111111) },
+        .{ .event_id = 0, .data = ".{.n=4}", .properties = ".{}" },
+    };
+    const chunks = [_]S.ChunkData{
+        test_header,
+        test_drivers,
+        test_etyps[0],
+        test_etyps[1],
+        test_roph,
+        .{ .event = .{ .events = &evnt_records } },
+        .{ .streamed_event = .{ .salt = salt(5), .records = &sevt_records } },
+    };
+    const old_bytes = try old_format.file(a, &chunks);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "old.kwev", .data = old_bytes });
+    try testing.expect(std.mem.find(u8, old_bytes, "EVNT") != null);
+    try testing.expect(std.mem.find(u8, old_bytes, "SEVT") != null);
+    // The same recording in the new format.
+    try writeInput(tmp.dir, a, "new.kwev", &chunks);
+
+    for ([_]?S.CompressionType{ null, .zstd }) |compression| {
+        const out = try doRun(run, tmp.dir, a, testing.allocator, "out.kwev", &.{"old.kwev"}, .{ .compression = compression });
+        try testing.expectEqual(@as(usize, 4), out.result.records);
+
+        // Only wide event chunks in the output.
+        const names = try chunkNames(a, out.bytes);
+        for (names) |n| {
+            for ([_][]const u8{ "EVNT", "EMTA", "EDAT", "SEVT" }) |old| {
+                try testing.expect(!std.mem.eql(u8, n, old));
+            }
+        }
+        const event_chunk = if (compression == null) "EVN2" else "EVNC";
+        var found = false;
+        for (names) |n| found = found or std.mem.eql(u8, n, event_chunk);
+        try testing.expect(found);
+        if (compression != null) {
+            // The EVNC holds EVN2 chunks.
+            const read = try archive.readChunks(a, testing.io, tmp.dir, "out.kwev");
+            for (read) |c| if (c == .evnc) {
+                const raw = try kwev.compress.zstdDecompress(a, c.evnc.compressed_data, c.evnc.uncompressed_size, null);
+                try testing.expectEqualStrings("EVN2", raw[0..4]);
+                try testing.expect(std.mem.find(u8, raw, "EVNT") == null);
+            };
+        }
+
+        // The records survive, in order.
+        var load_diag = tools.Diagnostics.init(a);
+        const insp = try inspection.loadValidated(.{ .arena = a, .gpa = a, .io = testing.io, .dir = tmp.dir, .diag = &load_diag }, "out.kwev");
+        var all = std.ArrayList(S.Event.EventData).empty;
+        for (insp.batches.items) |b| try all.appendSlice(a, b.records);
+        const expected = [_]S.Event.EventData{ evnt_records[0], evnt_records[1], sevt_records[0], sevt_records[1] };
+        try testing.expectEqual(expected.len, all.items.len);
+        for (expected, all.items) |e, r| {
+            try testing.expectEqual(e.event_id, r.event_id);
+            try testing.expectEqualStrings(e.data, r.data);
+            try testing.expectEqualStrings(e.properties, r.properties);
+        }
+
+        // graph: the old file and its consolidation give the same graph.
+        // (The arena is thread-safe, so it can serve as the workers' gpa.)
+        var diag = tools.Diagnostics.init(a);
+        const ctx = tools.Ctx{ .arena = a, .gpa = a, .io = testing.io, .dir = tmp.dir, .diag = &diag };
+        const g_old = try tools.graph.run(ctx, &.{"old.kwev"});
+        const g_out = try tools.graph.run(ctx, &.{"out.kwev"});
+        try testing.expectEqual(@as(usize, 4), g_old.records);
+        try testing.expectEqual(@as(usize, 1), g_old.uncorrelated);
+        try testing.expectEqual(@as(usize, 1), g_old.traces);
+        try testing.expectEqual(g_old.records, g_out.records);
+        try testing.expectEqual(g_old.traces, g_out.traces);
+        try testing.expectEqualStrings(g_old.dot, g_out.dot);
+    }
+
+    // dump + render: the old file and the same chunks written new render
+    // the same listing, and so does inspect.
+    var renders: [2][]const u8 = undefined;
+    var inspects: [2][]const u8 = undefined;
+    for ([_][]const u8{ "old.kwev", "new.kwev" }, &renders, &inspects) |name, *r, *i| {
+        var listing = std.Io.Writer.Allocating.init(a);
+        try tools.render.dump(&listing.writer, try tools.dump.run(a, testing.io, tmp.dir, name));
+        r.* = listing.written();
+
+        var diag = tools.Diagnostics.init(a);
+        const ctx = tools.Ctx{ .arena = a, .gpa = a, .io = testing.io, .dir = tmp.dir, .diag = &diag };
+        const insp = try inspection.inspect(ctx, name);
+        var text = std.Io.Writer.Allocating.init(a);
+        try tools.render.inspection(&text.writer, &insp, "f");
+        i.* = text.written();
+    }
+    try testing.expectEqualStrings(renders[0], renders[1]);
+    try testing.expectEqualStrings(inspects[0], inspects[1]);
+    try testing.expect(std.mem.find(u8, renders[0], ".{.n=3}") != null);
+}
+
+test "consolidate refuses EMT2/EDA2 instead of dropping their events" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try writeInput(tmp.dir, a, "meta.kwev", &.{
+        test_header,
+        test_drivers,
+        test_etyps[0],
+        test_etyps[1],
+        .{ .event_meta = .{ .events = &.{.{ .event_id = 0, .properties = ".{}" }} } },
+        .{ .event_payloads = .{ .payloads = &.{.{ .data = "x" }} } },
+    });
+    var failed: FailedInput = undefined;
+    var diag = tools.Diagnostics.init(a);
+    const ctx = tools.Ctx{ .arena = a, .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .diag = &diag };
+    try testing.expectError(error.UnsupportedChunk, run(ctx, "out.kwev", &.{"meta.kwev"}, .{ .failed_input = &failed }));
+    try testing.expectEqualStrings("meta.kwev", failed.path);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out.kwev", .{}));
 }

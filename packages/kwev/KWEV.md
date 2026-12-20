@@ -1,8 +1,8 @@
 # KWatcher Event File Format Specification (KWEV)
 
-**Version:** 1.0  
+**Version:** 1.1  
 **Status:** Draft  
-**Last Updated:** 2026-08-24
+**Last Updated:** 2026-12-20
 
 ---
 
@@ -53,9 +53,9 @@ Unless otherwise specified:
 ├─────────────────────────┤
 │ Definition Chunks       │  DRVS, ETYP, ROPH, LINK, HDRB, CRPT, DICT
 ├─────────────────────────┤
-│ Event Chunks (repeated) │  EVNT, EMTA, EDAT, ECPT, EVNC
+│ Event Chunks (repeated) │  EVN2, EMT2, EDA2, ECPT, EVNC (old files: EVNT, EMTA, EDAT)
 ├─────────────────────────┤
-│ Terminal Chunk          │  EOF! or SEVT (mutually exclusive)
+│ Terminal Chunk          │  EOF! or SEV2 (old files: SEVT) (mutually exclusive)
 └─────────────────────────┘
 ```
 
@@ -64,7 +64,7 @@ Unless otherwise specified:
 A file MUST end with exactly one terminal chunk type:
 
 - **EOF!**: Standard end-of-file marker with file size validation
-- **SEVT**: Streamed event chunk for rolling recorders (self-terminating)
+- **SEV2**: Streamed event chunk for rolling recorders (self-terminating); old files carry its narrow form, SEVT
 
 ### 2.2 Magic Bytes
 
@@ -118,7 +118,7 @@ This variant is chosen for its hardware acceleration support on modern CPUs (SSE
 | `"NONE"`       | Chunk written but CRC not yet calculated (hot-path optimization) |
 | `0xAAAAAAAA`   | Sentinel value for intentionally invalid CRC (EOF chunk)    |
 
-Readers MUST validate the CRC32 for each chunk unless it is `"NONE"`. Invalid checksums indicate corruption and SHOULD halt processing of THAT chunk. If the corrupt chunk is an EVNT chunk, a reader MAY proceed with processing the file.
+Readers MUST validate the CRC32 for each chunk unless it is `"NONE"`. Invalid checksums indicate corruption and SHOULD halt processing of THAT chunk. If the corrupt chunk is an event chunk (EVN2 or EVNT), a reader MAY proceed with processing the file.
 
 ---
 
@@ -150,6 +150,8 @@ Every fully-resolved parsing context MUST contain exactly one HDRA chunk. It con
 | Version | Meaning                                                                          |
 |---------|----------------------------------------------------------------------------------|
 | 1       | Event properties carry the correlation id in its hex-64 textual wire form (§5.7) |
+
+**Version history:** the wide event chunks (EVN2, EMT2, EDA2, SEV2; §4.16) did not change `Version`: each wide chunk carries its own format version instead (§4.16.1). A version 1 file may hold the old event chunks (EVNT, EMTA, EDAT, SEVT), the wide ones, or both.
 
 **Structure (Zig):**
 
@@ -394,9 +396,11 @@ const LINK = union(LinkType) {
 
 ---
 
-### 4.7 EVNT - Events (Data)
+### 4.7 EVNT - Events (Data; old form)
 
 Contains one or more serialized events with both data and properties. Multiple EVNT chunks MAY appear in a file.
+
+EVNT is the old, narrow form of EVN2 (§4.16.2): writers write EVN2 only; readers MUST still read EVNT, which old files carry. The encoding rules for Data and Properties below apply to both.
 
 **On-disk format:**
 
@@ -438,7 +442,7 @@ The reference encoding is:
 
 **Limits:**
 
-All counts and lengths in event chunks are u16: the event count, per-event data and properties lengths, driver and mapping counts, and the client name length. Writers MUST split events across multiple chunks rather than overflow a count, and MUST NOT emit events whose data or properties exceed 65535 bytes.
+All counts and lengths in EVNT are u16: the event count and the per-event data and properties lengths. That limit (65535-byte data and properties) is why EVN2 replaced it. The definition chunks keep their u16 counts and lengths (driver and mapping counts, string lengths, the client name length). Writers MUST split events across multiple chunks rather than overflow a count, and a writer given a value that does not fit its field MUST fail with an error rather than truncate it.
 
 **Structure (Zig):**
 
@@ -456,9 +460,11 @@ const EVNT = struct {
 
 ---
 
-### 4.8 EMTA - Event Metadata (Optional)
+### 4.8 EMTA - Event Metadata (Optional; old form)
 
 Contains event metadata (properties) only, without data payloads. Used for production deployments where payloads contain PII and should not be stored.
+
+EMTA is the old, narrow form of EMT2 (§4.16.3); writers write EMT2 only, readers read both.
 
 **On-disk format:**
 
@@ -492,9 +498,11 @@ const EMTA = struct {
 
 ---
 
-### 4.9 EDAT - Event Data (Optional)
+### 4.9 EDAT - Event Data (Optional; old form)
 
 Contains event data payloads only, paired with a preceding EMTA chunk. The nth payload corresponds to the nth event in the paired EMTA.
+
+EDAT is the old, narrow form of EDA2 (§4.16.4); writers write EDA2 only, readers read both.
 
 **On-disk format:**
 
@@ -526,7 +534,7 @@ const EDAT = struct {
 
 ### 4.10 ECPT - Encrypted Payloads (Optional)
 
-Contains encrypted event data, paired with a preceding EMTA chunk. The entire payload blob is encrypted.
+Contains encrypted event data, paired with a preceding EMT2 (or, in old files, EMTA) chunk. The entire payload blob is encrypted.
 
 **On-disk format:**
 
@@ -540,7 +548,7 @@ Contains encrypted event data, paired with a preceding EMTA chunk. The entire pa
 
 **Behavior:**
 
-When decrypted, the Encrypted Data field contains a valid EDAT chunk structure.
+When decrypted, the Encrypted Data field contains a valid EDA2 chunk structure (EDAT in old files): ECPT wraps whichever payload chunk it is given.
 
 **Structure (Zig):**
 
@@ -650,7 +658,7 @@ The fixed envelope preceding the compressed data is exactly 13 bytes. The compre
 | 2     | xz        |
 | 3     | lz4       |
 
-The compressed data, when decompressed, contains one or more valid EVNT, EMTA, or EDAT chunks.
+The compressed data, when decompressed, contains one or more valid EVN2, EMT2, or EDA2 chunks (EVNT, EMTA, or EDAT in old files): EVNC wraps whichever event chunks it is given. Unknown sized chunks inside are skipped as anywhere else (§11.2).
 
 **Structure (Zig):**
 
@@ -704,9 +712,11 @@ Signals the end of valid data in the file. Contains the expected file size for i
 
 ---
 
-### 4.15 SEVT - Streamed Event (Terminal)
+### 4.15 SEVT - Streamed Event (Terminal; old form)
 
-The streamed event chunk is a special case chunk used by rolling recorders. It is a terminal chunk like EOF!, so they are mutually exclusive. There can be no chunks except more SEVT chunks after a SEVT chunk.
+The streamed event chunk is a special case chunk used by rolling recorders. It is a terminal chunk like EOF!, so they are mutually exclusive. There can be no chunks except more streamed event chunks (SEVT or SEV2) after a SEVT chunk.
+
+SEVT is the old, narrow form of SEV2 (§4.16.5): writers write SEV2 only; readers MUST still read SEVT. Everything in this section applies to SEV2 too, except where §4.16.5 says otherwise.
 
 The SEVT chunk diverges in shape from the existing chunk framing.
 
@@ -807,6 +817,83 @@ SEVT chunks carry no size field. A reader skipping a sealed SEVT chunk MUST walk
 The intended write pattern, inherited from the EOF! chunk it replaces: after appending each record, the writer re-writes the end marker immediately after it, so that a quiescent file always ends in a valid marker. The next append overwrites that marker with the new record's bytes.
 
 Readers cannot rely on this after a crash — the recovery procedure above handles all resulting tail states — but writers SHOULD follow it so that clean shutdown requires no separate sealing step.
+
+---
+
+### 4.16 Wide Event Chunks: EVN2, EMT2, EDA2, SEV2
+
+The old event chunks limit data and properties to 65535 bytes each (u16 lengths). Each chunk that holds events has a **wide** version with u32 counts and lengths and its own format version:
+
+| Chunk  | Replaces | Contents |
+|--------|----------|----------|
+| `EVN2` | `EVNT`   | u16 format version = 1, u32 event count, then events: u16 event id, u32 data length, u32 properties length, data, properties |
+| `EMT2` | `EMTA`   | u16 format version = 1, u32 count, then u16 event id, u32 properties length, properties |
+| `EDA2` | `EDAT`   | u16 format version = 1, u32 count, then u32 data length, data; pairs with `EMT2` |
+| `SEV2` | `SEVT`   | name, u16 format version = 1, 32-byte salt, then SEVT's record chain and end marker; a record body is an `EVN2` event, so its size is `10 + data_len + properties_len` |
+
+- Writers write only the wide chunks. Readers read both forms: old files stay readable, and `kwev consolidate` repacks old chunks into wide ones (its output holds EVN2 chunks only, inside EVNC when compressed).
+- EVNC (§4.13) and ECPT (§4.10) are wrappers and hold whichever event chunks they are given.
+- The meaning of Data and Properties is EVNT's (§4.7).
+- A writer given a count or length that does not fit its u32 field (or a SEV2 record whose size does not fit its u32 size field) MUST fail with an error; it MUST NOT truncate the value.
+
+#### 4.16.1 Format Version
+
+Every wide chunk opens with a u16 format version: first in the payload of EVN2, EMT2 and EDA2, right after the name in SEV2. This specification defines version 1. A reader MUST refuse a wide chunk whose format version it does not know (an error, not a torn or skipped chunk). A later layout change to one wide chunk bumps that chunk's version only.
+
+#### 4.16.2 EVN2 - Events
+
+**On-disk format:**
+
+| Field          | Type    | Description                  |
+|----------------|---------|------------------------------|
+| Format Version | u16     | 1                            |
+| Event Count    | u32     | Number of events             |
+| Events         | Event[] | Array of events              |
+
+**Event entry:**
+
+| Field          | Type      | Description                  |
+|----------------|-----------|------------------------------|
+| Event ID       | u16       | Global event type identifier |
+| Data Len       | u32       | Length of event data         |
+| Properties Len | u32       | Length of properties         |
+| Data           | data_len  | Event-specific payload       |
+| Properties     | prop_len  | Framework metadata           |
+
+#### 4.16.3 EMT2 - Event Metadata
+
+| Field          | Type            | Description              |
+|----------------|-----------------|--------------------------|
+| Format Version | u16             | 1                        |
+| Event Count    | u32             | Number of events         |
+| Events         | MetadataEvent[] | Event ID (u16), Properties Len (u32), Properties |
+
+#### 4.16.4 EDA2 - Event Data
+
+Paired with the preceding EMT2 chunk: the nth payload belongs to the nth event.
+
+| Field          | Type      | Description                       |
+|----------------|-----------|-----------------------------------|
+| Format Version | u16       | 1                                 |
+| Payload Count  | u32       | Number of payloads                |
+| Payloads       | Payload[] | Data Len (u32), Data              |
+
+#### 4.16.5 SEV2 - Streamed Event (Terminal)
+
+SEV2 is SEVT (§4.15) with these differences:
+
+```
+┌──────────────┬────────────────┬─────────────┬───────────────────────────────┬────────────────┐
+│ Name "SEV2"  │ Format Version │ Random Salt │ Contents                      │ End Marker     │
+│ (4 bytes)    │ (u16 = 1)      │ (32 bytes)  │ (Until end marker is reached) │ (44 bytes)     │
+└──────────────┴────────────────┴─────────────┴───────────────────────────────┴────────────────┘
+```
+
+- The end marker's name field is `"SEV2"`; a marker naming SEVT does not seal a SEV2 chunk (and the reverse).
+- A record body is one EVN2 event (`u16 event_id ; u32 data_len ; u32 properties_len ; data ; properties`), so a record's size is `10 + data_len + properties_len`. The record CRC is computed as in SEVT: over salt || size || body.
+- Recovery (§4.15.3), skipping (§4.15.4) and writer discipline (§4.15.5) are SEVT's. A reader cannot bound a SEV2 record size below the u32 maximum; a size that exceeds the bytes remaining tears the chunk as in SEVT.
+- A SEV2 chunk whose format version the reader does not know is an error (§4.16.1), not a torn chunk.
+- A file may hold SEVT and SEV2 chunks one after another (e.g. an old recording followed by a new one); either may follow the other.
 
 ---
 
@@ -997,7 +1084,7 @@ To maximize write throughput, CRC calculation is deferred until file rotation.
 
 **Finalize path (on rotation):**
 
-1. Calculate real CRC over entire EVNT chunk
+1. Calculate real CRC over entire EVN2 chunk
 2. Overwrite `"NONE"` with real CRC
 3. Write final EOF! chunk
 4. Truncate file to actual size
@@ -1015,15 +1102,15 @@ A reader encountering a CRC field whose bytes spell `"NONE"` MUST treat the chun
 | Truncated | EOF! size != actual size | Partial recovery |
 | Incomplete | No EOF! chunk | Discard or repair |
 
-### 7.4 EOF! vs SEVT
+### 7.4 EOF! vs SEV2
 
 Both are terminal chunks but serve different use cases:
 
-| Aspect | EOF! | SEVT |
+| Aspect | EOF! | SEV2 |
 |--------|------|------|
 | Use case | Batch/buffered writes | Rolling/streaming writes |
 | Chunk framing | Standard (size in header) | Custom (record chain) |
-| Crash granularity | Entire EVNT chunk | Per-record |
+| Crash granularity | Entire EVN2 chunk | Per-record |
 | CRC calculation | Deferred ("NONE" marker) | Per-record |
 | Skip without reading | Yes (use size field) | No (must walk records) |
 | File size validation | Yes (stored in chunk) | No |
@@ -1035,7 +1122,7 @@ Both are terminal chunks but serve different use cases:
 - Files that are finalized before close
 - When skip-without-read is important
 
-**When to use SEVT:**
+**When to use SEV2:**
 
 - Continuous streaming with crash safety
 - Per-record durability required
@@ -1085,7 +1172,7 @@ events-2026-01-kwatcher-http-user123.kwev.xz
    └─ {stamp}-thread-0.5.kwev → {stamp}-thread-0.6.kwev
 
 3. Background job (in-process or a separate sidecar service) processes rotated file:
-   ├─ Parse KWEV → extract EMTA events
+   ├─ Parse KWEV → extract EMT2 events
    ├─ Batch insert to QuestDB (index)
    ├─ Re-encrypt payloads if keeping
    ├─ Compress with trained dictionary
@@ -1101,8 +1188,8 @@ events-2026-01-kwatcher-http-user123.kwev.xz
 
 | Data Type | Uncompressed | Compressed | Ratio |
 |-----------|--------------|------------|-------|
-| EMTA (properties only) | 100 bytes/event | ~3 bytes/event | 33:1 |
-| EDAT (payloads) | 200 bytes/event | ~10 bytes/event | 20:1 |
+| EMT2 (properties only) | 100 bytes/event | ~3 bytes/event | 33:1 |
+| EDA2 (payloads) | 200 bytes/event | ~10 bytes/event | 20:1 |
 | Combined | 300 bytes/event | ~13 bytes/event | 23:1 |
 
 **Annual storage (100M events):**
@@ -1177,7 +1264,7 @@ ORDER BY timestamp;
 KWEV magic
 HDRA (client info)
 LINK → static.kwev (DRVS, ETYP)
-EVNT (events, CRC="NONE")
+EVN2 (events, CRC="NONE")
 EOF! (file_size, 0xAAAAAAAA)
 ```
 
@@ -1188,7 +1275,7 @@ KWEV magic
 HDRA (client info)
 DRVS (driver definitions)
 ETYP (event type mappings)
-EVNT (events)
+EVN2 (events)
 EOF! (file_size, 0xAAAAAAAA)
 ```
 
@@ -1198,8 +1285,8 @@ EOF! (file_size, 0xAAAAAAAA)
 KWEV magic
 HDRA
 LINK → definitions.kwev
-EMTA (metadata only, no payloads)
-EMTA (more metadata)
+EMT2 (metadata only, no payloads)
+EMT2 (more metadata)
 EOF!
 ```
 
@@ -1209,7 +1296,7 @@ EOF!
 KWEV magic
 HDRA
 LINK → definitions.kwev (includes CRPT)
-EMTA (1000 events, plaintext)
+EMT2 (1000 events, plaintext)
 ECPT (1000 encrypted payloads)
 EOF!
 ```
@@ -1220,7 +1307,7 @@ EOF!
 KWEV magic
 HDRA
 LINK → definitions.kwev (includes DICT)
-EVNC (compressed EMTA + EDAT from January)
+EVNC (compressed EMT2 + EDA2 from January)
 EOF!
 ```
 
@@ -1245,18 +1332,19 @@ EOF!
 KWEV magic
 HDRA
 LINK → static.kwev
-EVNT/EMTA/ECPT (events)
+EVN2/EMT2/ECPT (events)
 EOF!
 ```
 
-### 10.7 Rolling Recorder (SEVT)
+### 10.7 Rolling Recorder (SEV2)
 
 For continuous streaming with per-record crash safety:
 
 ```
 KWEV magic
 LINK → static.kwev (HDRA, DRVS, ETYP, ROPH)
-SEVT:
+SEV2:
+  ├─ Format version (u16 = 1)
   ├─ Salt (32 random bytes)
   ├─ Record 1: [size][event body][CRC]
   ├─ Record 2: [size][event body][CRC]
@@ -1279,7 +1367,13 @@ The writer continuously appends records and rewrites the end marker after each. 
 
 ### 11.2 Versioning Strategy
 
-New chunk types are backward compatible by design - older readers ignore unknown chunks.
+New sized chunk types are backward compatible by design: a reader MUST skip a chunk whose name it does not know by its size field (name, u64 size, that many bytes, u32 CRC). It still checks the skipped chunk's CRC (a mismatch is corruption, as for any chunk), and a size running past the end of the file is corruption too. This holds inside EVNC as well.
+
+A reader cannot tell an unknown *terminal* chunk (one without the size framing, like SEV2 or SEVT) from a sized one: it reads the bytes after the name as a size, and the chunk then fails its CRC check or runs past the end of the file, so reading the file fails with an error (CRC mismatch or end of stream); the reader never guesses at the chunk's extent and returns none of its contents. After a SEV2/SEVT chunk, where only another streamed chunk may follow, an unknown name instead ends the file as a non-chunk tail (§4.15). A new terminal chunk therefore needs readers that know it before writers emit it.
+
+A layout change to one wide event chunk bumps that chunk's own format version (§4.16.1); readers refuse versions they do not know.
+
+**History:** 1.1 added the wide event chunks EVN2, EMT2, EDA2 and SEV2 (§4.16), which writers now write instead of EVNT, EMTA, EDAT and SEVT, and made unknown sized chunks skippable. `HDRA.Version` stayed 1 (§4.1).
 
 Breaking changes require:
 
@@ -1302,9 +1396,10 @@ Breaking changes require:
 77 65 76
 XX XX XX XX                    # CRC32C
 
-45 56 4E 54                    # Chunk: "EVNT"
+45 56 4E 32                    # Chunk: "EVN2"
 00 00 00 00 00 00 00 38        # Size: 56 bytes
-00 02                          # Event count: 2
+00 01                          # Format version: 1
+00 00 00 02                    # Event count: 2
 ...                            # Event data
 4E 4F 4E 45                    # CRC: "NONE" (unfinalized)
 

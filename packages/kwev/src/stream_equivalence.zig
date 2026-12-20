@@ -94,6 +94,19 @@ fn expectChunkEql(e: ChunkData, a: ChunkData) !void {
             }
         },
         .event => |x| try expectRecordsEql(x.events, a.event.events),
+        .event_meta => |x| {
+            const y = a.event_meta;
+            try t.expectEqual(x.events.len, y.events.len);
+            for (x.events, y.events) |p, q| {
+                try t.expectEqual(p.event_id, q.event_id);
+                try t.expectEqualSlices(u8, p.properties, q.properties);
+            }
+        },
+        .event_payloads => |x| {
+            const y = a.event_payloads;
+            try t.expectEqual(x.payloads.len, y.payloads.len);
+            for (x.payloads, y.payloads) |p, q| try t.expectEqualSlices(u8, p.data, q.data);
+        },
         .evnc => |x| {
             const y = a.evnc;
             try t.expectEqual(x.compression, y.compression);
@@ -130,6 +143,8 @@ fn expectChunksEql(e: []const ChunkData, a: []const ChunkData) !void {
 fn skipped(chunk: ChunkData) ChunkData {
     return switch (chunk) {
         .event => .{ .event = .{ .events = &.{} } },
+        .event_meta => .{ .event_meta = .{ .events = &.{} } },
+        .event_payloads => .{ .event_payloads = .{ .payloads = &.{} } },
         .evnc => |e| blk: {
             var c = e;
             c.compressed_data = &.{};
@@ -291,12 +306,14 @@ fn quiet() std.log.Level {
 /// Every prefix of the file reads the same through both readers: the crash
 /// recovery path.
 fn checkTruncations(chunks: []const ChunkData) !void {
-    const level = quiet();
-    defer t.log_level = level;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    const bytes = try writeOld(a, chunks);
+    try checkTruncationsOf(try writeOld(arena.allocator(), chunks));
+}
+
+fn checkTruncationsOf(bytes: []const u8) !void {
+    const level = quiet();
+    defer t.log_level = level;
 
     for (0..bytes.len) |len| {
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
@@ -427,6 +444,17 @@ const corpus = [_][]const ChunkData{
     &.{.{ .event = .{ .events = &.{} } }},
     &.{.{ .event = .{ .events = &records } }},
     &.{
+        .{ .event_meta = .{ .events = &.{
+            .{ .event_id = 0, .properties = ".{}" },
+            .{ .event_id = 0xFFFF, .properties = "" },
+        } } },
+        .{ .event_payloads = .{ .payloads = &.{ .{ .data = "hello" }, .{ .data = "" } } } },
+    },
+    &.{
+        .{ .event_meta = .{ .events = &.{} } },
+        .{ .event_payloads = .{ .payloads = &.{} } },
+    },
+    &.{
         .{ .link = .{ .rel = "defs.kwev" } },
         .{ .link = .{ .abs = "/var/defs.kwev" } },
         .{ .link = .{ .http = "https://example.com/defs.kwev" } },
@@ -493,7 +521,7 @@ fn randomSalt(rand: std.Random) [32]u8 {
 fn randomCase(a: std.mem.Allocator, rand: std.Random) ![]const ChunkData {
     var chunks = std.ArrayList(ChunkData).empty;
     for (0..rand.uintAtMost(usize, 8)) |_| {
-        const c: ChunkData = switch (rand.uintLessThan(u8, 8)) {
+        const c: ChunkData = switch (rand.uintLessThan(u8, 10)) {
             0 => .{ .header_a = .{
                 .version = rand.int(u16),
                 .min_version = rand.int(u16),
@@ -540,6 +568,16 @@ fn randomCase(a: std.mem.Allocator, rand: std.Random) ![]const ChunkData {
                 .uncompressed_size = rand.int(u64),
                 .compressed_data = try randomBytes(a, rand, 200),
             } },
+            8 => blk: {
+                const es = try a.alloc(kwev.EventMeta.MetadataEvent, rand.uintAtMost(usize, 6));
+                for (es) |*e| e.* = .{ .event_id = rand.int(u16), .properties = try randomBytes(a, rand, 24) };
+                break :blk .{ .event_meta = .{ .events = es } };
+            },
+            9 => blk: {
+                const ps = try a.alloc(kwev.EventPayloads.Payload, rand.uintAtMost(usize, 6));
+                for (ps) |*p| p.* = .{ .data = try randomBytes(a, rand, 48) };
+                break :blk .{ .event_payloads = .{ .payloads = ps } };
+            },
             else => unreachable,
         };
         try chunks.append(a, c);
@@ -608,19 +646,7 @@ test "golden bytes: the streaming writer pins the same format" {
         .{ .drivers = .{ .drivers = &.{.{ .name = "proc", .type = "ProcDriver" }} } },
         .{ .event = .{ .events = records[0..1] } },
     }, 3);
-    const expected = "KWEV" ++
-        "HDRA" ++ "\x00\x00\x00\x00\x00\x00\x00\x19" ++
-        "\x00\x01" ++ "\x00\x01" ++ "HDRA" ++
-        "\x00\x0B" ++ "test-client" ++ "\x00\x03" ++ "\x00\x02" ++
-        "\x3E\x77\xEB\xDE" ++
-        "DRVS" ++ "\x00\x00\x00\x00\x00\x00\x00\x16" ++
-        "\x00\x01" ++ "\x00\x04" ++ "\x00\x0A" ++ "proc" ++ "ProcDriver" ++ "\x00\x00" ++
-        "\xAB\xBA\xAD\x6B" ++
-        "EVNT" ++ "\x00\x00\x00\x00\x00\x00\x00\x10" ++
-        "\x00\x01" ++ "\x00\x00" ++ "\x00\x05" ++ "\x00\x03" ++ "hello" ++ ".{}" ++
-        "\x95\x85\x77\x24" ++
-        "EOF!" ++ "\x00\x00\x00\x00\x00\x00\x00\x83" ++ "\xAA\xAA\xAA\xAA";
-    try t.expectEqualSlices(u8, expected, out);
+    try t.expectEqualSlices(u8, @import("writer.zig").whole_file_golden, out);
 }
 
 test "single chunks: writeChunk and encodedLen agree with Writer" {
@@ -685,6 +711,13 @@ fn sevtFile(a: std.mem.Allocator, recs: []const kwev.Event.EventData) ![]u8 {
     return writeOld(a, &.{.{ .streamed_event = .{ .salt = testSalt(1), .records = recs } }});
 }
 
+/// The same chunk in the old SEVT form.
+fn oldSevtFile(a: std.mem.Allocator, recs: []const kwev.Event.EventData) ![]u8 {
+    return old_format.file(a, &.{.{ .streamed_event = .{ .salt = testSalt(1), .records = recs } }});
+}
+
+const old_format = @import("old_format.zig");
+
 fn expectReadersAgree(bytes: []const u8) !void {
     const level = quiet();
     defer t.log_level = level;
@@ -700,64 +733,100 @@ test "damage: torn end marker, mid-record cut, corrupt record, corrupt marker" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const file = try sevtFile(a, records[0..2]);
+    // SEV2: magic (4) + name (4) + version (2) + salt (32), records of 26
+    // and 31 bytes; SEVT: no version, records of 22 and 27 bytes.
+    const Form = struct { file: []u8, header: usize, record0: usize };
+    const forms = [_]Form{
+        .{ .file = try sevtFile(a, records[0..2]), .header = 4 + 4 + 2 + 32, .record0 = 26 },
+        .{ .file = try oldSevtFile(a, records[0..2]), .header = 4 + 4 + 32, .record0 = 22 },
+    };
+    for (forms) |f| {
+        const file = f.file;
+        try expectReadersAgree(file[0 .. file.len - 10]);
+        try expectReadersAgree(file[0 .. f.header + f.record0 + 5]);
 
-    try expectReadersAgree(file[0 .. file.len - 10]);
-    try expectReadersAgree(file[0 .. 4 + 4 + 32 + 22 + 5]);
+        const bad_record = try a.dupe(u8, file);
+        bad_record[f.header + f.record0 + 4] ^= 0xFF;
+        try expectReadersAgree(bad_record);
 
-    const bad_record = try a.dupe(u8, file);
-    bad_record[66] ^= 0xFF;
-    try expectReadersAgree(bad_record);
-
-    const bad_marker = try a.dupe(u8, file);
-    bad_marker[file.len - 40] ^= 0xFF;
-    try expectReadersAgree(bad_marker);
+        const bad_marker = try a.dupe(u8, file);
+        bad_marker[file.len - 40] ^= 0xFF;
+        try expectReadersAgree(bad_marker);
+    }
 }
 
 test "damage: a record whose CRC is valid but whose body is not an event" {
     const salt = testSalt(1);
-    const body = "\x00\x00" ++ "\x00\xFF" ++ "\x00\x03" ++ "hi" ++ ".{}";
-    var crc = Crc32c.init();
-    crc.update(&salt);
-    crc.update("\x00\x00\x00\x0B");
-    crc.update(body);
-    var buf: [512]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    var writer = Writer{ .writer = &w };
-    try writer.writeMagic();
-    try w.writeAll("SEVT");
-    try w.writeAll(&salt);
-    try w.writeAll("\x00\x00\x00\x0B");
-    try w.writeAll(body);
-    try w.writeInt(u32, crc.final(), .big);
-    try writer.writeStreamEndMarker(salt);
-    try expectReadersAgree(w.buffered());
+    var sev2_marker: [44]u8 = undefined;
+    {
+        var mw = std.Io.Writer.fixed(&sev2_marker);
+        var mwriter = Writer{ .writer = &mw };
+        try mwriter.writeStreamEndMarker(salt);
+    }
+    var sevt_marker: [44]u8 = undefined;
+    {
+        var mw = std.Io.Writer.fixed(&sevt_marker);
+        try old_format.writeSevtEndMarker(&mw, salt);
+    }
+    const Case = struct { head: []const u8, size: []const u8, body: []const u8, marker: []const u8 };
+    const cases = [_]Case{
+        .{
+            .head = "SEV2\x00\x01",
+            .size = "\x00\x00\x00\x0F",
+            .body = "\x00\x00" ++ "\x00\x00\x00\xFF" ++ "\x00\x00\x00\x03" ++ "hi" ++ ".{}",
+            .marker = &sev2_marker,
+        },
+        .{
+            .head = "SEVT",
+            .size = "\x00\x00\x00\x0B",
+            .body = "\x00\x00" ++ "\x00\xFF" ++ "\x00\x03" ++ "hi" ++ ".{}",
+            .marker = &sevt_marker,
+        },
+    };
+    for (cases) |c| {
+        var crc = Crc32c.init();
+        crc.update(&salt);
+        crc.update(c.size);
+        crc.update(c.body);
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try w.writeAll("KWEV");
+        try w.writeAll(c.head);
+        try w.writeAll(&salt);
+        try w.writeAll(c.size);
+        try w.writeAll(c.body);
+        try w.writeInt(u32, crc.final(), .big);
+        try w.writeAll(c.marker);
+        try expectReadersAgree(w.buffered());
+    }
 }
 
 test "damage: all-zero salt, bad magic, empty input, magic only" {
     const zeros: [32]u8 = @splat(0);
+    try expectReadersAgree("KWEV" ++ "SEV2\x00\x01" ++ zeros);
     try expectReadersAgree("KWEV" ++ "SEVT" ++ zeros);
     try expectReadersAgree("NOPE");
     try expectReadersAgree("");
     try expectReadersAgree("KWEV");
 }
 
-test "damage: tails after a sealed SEVT chunk" {
+test "damage: tails after a sealed SEV2/SEVT chunk" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const file = try sevtFile(a, records[0..2]);
+    for ([_][]u8{ try sevtFile(a, records[0..2]), try oldSevtFile(a, records[0..2]) }) |file| {
+        // Zero-filled mapping a crashed writer never truncated.
+        const zeros = try a.alloc(u8, file.len + 300);
+        @memset(zeros, 0);
+        @memcpy(zeros[0..file.len], file);
+        try expectReadersAgree(zeros);
 
-    // Zero-filled mapping a crashed writer never truncated.
-    const zeros = try a.alloc(u8, file.len + 300);
-    @memset(zeros, 0);
-    @memcpy(zeros[0..file.len], file);
-    try expectReadersAgree(zeros);
-
-    // Non-chunk garbage, a 1-3 byte stub, a known non-SEVT chunk (corrupt),
-    // and an EOF! chunk (corrupt: SEVT and EOF! are exclusive).
-    for ([_][]const u8{ "garbage!", "S", "SEV", "HDRA\x00", "EOF!" ++ @as([12]u8, @splat(0)) }) |tail| {
-        try expectReadersAgree(try std.mem.concat(a, u8, &.{ file, tail }));
+        // Non-chunk garbage, a 1-3 byte stub, a known non-SEV2 chunk
+        // (corrupt), and an EOF! chunk (corrupt: SEV2 and EOF! are
+        // exclusive).
+        for ([_][]const u8{ "garbage!", "S", "SEV", "HDRA\x00", "EOF!" ++ @as([12]u8, @splat(0)) }) |tail| {
+            try expectReadersAgree(try std.mem.concat(a, u8, &.{ file, tail }));
+        }
     }
 }
 
@@ -876,4 +945,140 @@ test "next(): chunks can be consumed and freed one at a time" {
     try t.expectEqual(chunks.len + 1, i);
     try t.expectEqual(@as(u64, bytes.len), reader.pos);
     try t.expectEqual(@as(?ChunkData, null), try reader.next(a));
+}
+
+// === Old formats, unknown chunks, format versions ===
+
+/// Both readers, every feed and skip mode return `expected` (the chunks,
+/// EOF! included when the file has one) from `bytes`.
+fn expectBothRead(bytes: []const u8, expected: []const ChunkData) !void {
+    const level = quiet();
+    defer t.log_level = level;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectChunksEql(expected, try expectOk(readOld(a, bytes)));
+    try expectSameOutcome(.{ .ok = expected }, readNew(a, bytes, null, false));
+    for (feeds) |f| try expectSameOutcome(.{ .ok = expected }, readNew(a, bytes, f, false));
+    const skip_expected = try a.alloc(ChunkData, expected.len);
+    for (expected, skip_expected) |c, *s| s.* = skipped(c);
+    try expectSameOutcome(.{ .ok = skip_expected }, readNew(a, bytes, null, true));
+    for (feeds) |f| try expectSameOutcome(.{ .ok = skip_expected }, readNew(a, bytes, f, true));
+}
+
+test "old-format files: both readers read them, whole and truncated" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const framed = [_]ChunkData{
+        header,
+        .{ .event = .{ .events = &records } },
+        .{ .event_meta = .{ .events = &.{.{ .event_id = 3, .properties = ".{}" }} } },
+        .{ .event_payloads = .{ .payloads = &.{.{ .data = "payload" }} } },
+    };
+    const streamed = [_]ChunkData{
+        .{ .streamed_event = .{ .salt = testSalt(1), .records = records[0..2] } },
+        .{ .streamed_event = .{ .salt = testSalt(7), .records = records[2..] } },
+    };
+
+    // EVNT/EMTA/EDAT then EOF!.
+    const with_eof = try a.alloc(ChunkData, framed.len + 1);
+    @memcpy(with_eof[0..framed.len], &framed);
+    with_eof[framed.len] = .{ .eof = {} };
+    const eof_file = try old_format.file(a, &framed);
+    try expectBothRead(eof_file, with_eof);
+    try checkTruncationsOf(eof_file);
+
+    // Framed chunks then SEVT chunks.
+    const all = framed ++ streamed;
+    const sevt_file = try old_format.file(a, &all);
+    try expectBothRead(sevt_file, &all);
+    try checkTruncationsOf(sevt_file);
+    // The fixture really is the old format.
+    for ([_][]const u8{ "EVNT", "EMTA", "EDAT", "SEVT" }) |name| {
+        try t.expect(std.mem.find(u8, sevt_file, name) != null);
+    }
+    try t.expect(std.mem.find(u8, sevt_file, "EVN2") == null);
+}
+
+/// A framed chunk with any name: u64 size, payload, CRC.
+fn writeFramed(w: *std.Io.Writer, name: *const [4]u8, payload: []const u8) !void {
+    const start = w.end;
+    try w.writeAll(name);
+    try w.writeInt(u64, payload.len, .big);
+    try w.writeAll(payload);
+    try w.writeInt(u32, Crc32c.hash(w.buffer[start..w.end]), .big);
+}
+
+test "unknown sized chunks: both readers skip them, in skip mode too" {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var writer = Writer{ .writer = &w };
+    try writer.writeMagic();
+    try writeFramed(&w, "XTRA", "before everything");
+    try writer.writeChunk(header);
+    try writeFramed(&w, "ZERO", "");
+    try writer.writeChunk(.{ .event = .{ .events = &records } });
+    try writeFramed(&w, "BIG!", &@as([300]u8, @splat(0x5A)));
+    try writer.writeChunk(.{ .streamed_event = .{ .salt = testSalt(1), .records = &records } });
+
+    try expectBothRead(w.buffered(), &.{
+        header,
+        .{ .event = .{ .events = &records } },
+        .{ .streamed_event = .{ .salt = testSalt(1), .records = &records } },
+    });
+    try checkTruncationsOf(w.buffered());
+
+    // A corrupted unknown chunk fails in both readers.
+    const bad = try t.allocator.dupe(u8, w.buffered());
+    defer t.allocator.free(bad);
+    bad[4 + 12] ^= 0x01;
+    try expectReadersAgree(bad);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqual(Outcome{ .err = error.CRCMismatch }, readOld(arena.allocator(), bad));
+}
+
+test "a wide chunk with an unknown format version: both readers refuse it, in skip mode too" {
+    const level = quiet();
+    defer t.log_level = level;
+    const wide = [_]ChunkData{
+        .{ .event = .{ .events = &records } },
+        .{ .event_meta = .{ .events = &.{.{ .event_id = 0, .properties = ".{}" }} } },
+        .{ .event_payloads = .{ .payloads = &.{.{ .data = "x" }} } },
+        .{ .streamed_event = .{ .salt = testSalt(1), .records = &records } },
+    };
+    for (wide) |c| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const bytes = try writeOld(a, &.{c});
+        if (c == .streamed_event) {
+            std.mem.writeInt(u16, bytes[8..10], 2, .big);
+        } else {
+            std.mem.writeInt(u16, bytes[16..18], 2, .big);
+            const end = 4 + StreamingWriter.encodedLen(c);
+            std.mem.writeInt(u32, bytes[end - 4 ..][0..4], Crc32c.hash(bytes[4 .. end - 4]), .big);
+        }
+        const refused = Outcome{ .err = error.UnsupportedFormatVersion };
+        try expectSameOutcome(refused, readOld(a, bytes));
+        try expectSameOutcome(refused, readNew(a, bytes, null, false));
+        try expectSameOutcome(refused, readNew(a, bytes, feeds[1], false));
+        try expectSameOutcome(refused, readNew(a, bytes, null, true));
+        try expectSameOutcome(refused, readNew(a, bytes, feeds[1], true));
+    }
+}
+
+test "an SEV2 record over the old u16 limits reads through both readers" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 70_000);
+    @memset(big, 'q');
+    const chunks = [_]ChunkData{
+        .{ .streamed_event = .{ .salt = testSalt(1), .records = &.{.{ .event_id = 9, .data = big, .properties = big[0..66_000] }} } },
+    };
+    const bytes = try writeOld(a, &chunks);
+    try t.expectEqualSlices(u8, bytes, try writeNew(a, &chunks, 4096));
+    try expectBothRead(bytes, &chunks);
 }

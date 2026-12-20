@@ -82,7 +82,7 @@ pub const Recorder = struct {
         self.name_len = file.len;
         self.kwfile = try kwev.KWEV.init(self.io, file, self.max_len);
         self.writer = self.kwfile.file.writer();
-        // The salt must be fresh per SEVT chunk (and never all-zero, which
+        // The salt must be fresh per SEV2 chunk (and never all-zero, which
         // crypto random cannot produce in practice).
         self.io.random(&self.salt);
         try kwev.next(&self.writer, self.header(), self.salt);
@@ -107,7 +107,10 @@ pub const Recorder = struct {
     }
 
     pub fn append(self: *Recorder, event: anytype) !void {
-        kwev.append(&self.writer, self.salt, event) catch {
+        kwev.append(&self.writer, self.salt, event) catch |e| {
+            // Only a full file is cured by a fresh one; a record too large
+            // for its fields would fail there too.
+            if (e != error.Full) return e;
             try self.rotate();
             try kwev.append(&self.writer, self.salt, event);
         };

@@ -145,7 +145,7 @@ pub fn writeArchive(ctx: tools.Ctx, result: *const Result, output: []const u8) !
     var payload: usize = 0;
     for (result.matches, records) |m, *r| {
         r.* = m.record;
-        payload += 6 + m.record.data.len + m.record.properties.len;
+        payload += 10 + m.record.data.len + m.record.properties.len;
     }
     var rest: []const kwev.structures.Event.EventData = records;
     while (rest.len > 0) {

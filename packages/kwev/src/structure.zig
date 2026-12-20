@@ -24,10 +24,17 @@ pub const ChunkType = enum {
     dict,
     link,
     event,
+    event_meta,
+    event_payloads,
     evnc,
     streamed_event,
     eof,
 };
+
+/// The format version a wide event chunk (EVN2, EMT2, EDA2, SEV2) opens
+/// with. Readers refuse any other: a later layout change to one of these
+/// chunks bumps its version.
+pub const wide_format_version: u16 = 1;
 
 pub const CompressionType = enum(u8) {
     none = 0,
@@ -51,7 +58,8 @@ pub const Dict = struct {
 };
 
 /// Compressed event chunks for archival storage. The compressed data, when
-/// decompressed, is a stream of framed EVNT (later EMTA/EDAT) chunks — see
+/// decompressed, is a stream of framed event chunks (EVN2, or EVNT in old
+/// files) — see
 /// compress.expandEvnc; the bytes are kept raw here.
 pub const Evnc = struct {
     compression: CompressionType,
@@ -118,6 +126,7 @@ pub const RouteOpHash = struct {
     };
 };
 
+/// Events with data and properties: an EVN2 chunk (EVNT in old files).
 pub const Event = struct {
     events: []const EventData,
 
@@ -128,11 +137,33 @@ pub const Event = struct {
     };
 };
 
-/// A terminal chunk written by rolling recorders. It diverges from the
-/// regular chunk framing: no size field and no trailing chunk CRC. Instead it
-/// carries a per-chunk random salt, self-delimiting records (each with its own
-/// CRC over salt || size || body), and a 44-byte end marker. Mutually
-/// exclusive with EOF!; only further SEVT chunks may follow it.
+/// Event properties without payloads: an EMT2 chunk (EMTA in old files). A
+/// following EDA2 chunk carries the payloads, the nth for the nth event.
+pub const EventMeta = struct {
+    events: []const MetadataEvent,
+
+    pub const MetadataEvent = struct {
+        event_id: u16,
+        properties: []const u8,
+    };
+};
+
+/// Event payloads paired with the preceding EMT2 chunk: an EDA2 chunk (EDAT
+/// in old files).
+pub const EventPayloads = struct {
+    payloads: []const Payload,
+
+    pub const Payload = struct {
+        data: []const u8,
+    };
+};
+
+/// A terminal chunk written by rolling recorders: SEV2 (SEVT in old files).
+/// It diverges from the regular chunk framing: no size field and no
+/// trailing chunk CRC. Instead it carries a per-chunk random salt,
+/// self-delimiting records (each with its own CRC over salt || size ||
+/// body), and a 44-byte end marker. Mutually exclusive with EOF!; only
+/// further SEV2/SEVT chunks may follow it.
 pub const StreamedEvent = struct {
     salt: [32]u8,
     records: []const Event.EventData,
@@ -140,18 +171,33 @@ pub const StreamedEvent = struct {
     /// and all bytes beyond it are untrusted.
     sealed: bool = true,
 
-    /// A record body is one EVNT event on the wire: u16 event id, u16 data
-    /// length, u16 properties length, data, properties.
-    pub fn parseRecord(body: []const u8) error{Malformed}!Event.EventData {
-        if (body.len < 6) return error.Malformed;
+    /// Bytes before a record body's data: u16 event id and the two lengths
+    /// (u32 each in SEV2, u16 each in SEVT).
+    pub fn recordHeaderLen(wide: bool) usize {
+        return if (wide) 10 else 6;
+    }
+
+    /// A record body is one event on the wire: in SEV2 an EVN2 event (u16
+    /// event id, u32 data length, u32 properties length, data, properties);
+    /// in SEVT an EVNT event, whose lengths are u16.
+    pub fn parseRecord(body: []const u8, wide: bool) error{Malformed}!Event.EventData {
+        const head = recordHeaderLen(wide);
+        if (body.len < head) return error.Malformed;
         const event_id = std.mem.readInt(u16, body[0..2], .big);
-        const data_len = std.mem.readInt(u16, body[2..4], .big);
-        const prop_len = std.mem.readInt(u16, body[4..6], .big);
-        if (body.len != 6 + @as(usize, data_len) + prop_len) return error.Malformed;
+        const data_len: u64 = if (wide)
+            std.mem.readInt(u32, body[2..6], .big)
+        else
+            std.mem.readInt(u16, body[2..4], .big);
+        const prop_len: u64 = if (wide)
+            std.mem.readInt(u32, body[6..10], .big)
+        else
+            std.mem.readInt(u16, body[4..6], .big);
+        if (body.len != head + data_len + prop_len) return error.Malformed;
+        const data_end = head + @as(usize, @intCast(data_len));
         return .{
             .event_id = event_id,
-            .data = body[6 .. 6 + data_len],
-            .properties = body[6 + data_len ..],
+            .data = body[head..data_end],
+            .properties = body[data_end..],
         };
     }
 };
@@ -164,11 +210,15 @@ pub const ChunkData = union(ChunkType) {
     dict: Dict,
     link: Link,
     event: Event,
+    event_meta: EventMeta,
+    event_payloads: EventPayloads,
     evnc: Evnc,
     streamed_event: StreamedEvent,
     eof: void,
 };
 
+/// The name writers give each chunk type. Event chunks are always written
+/// in their wide form.
 pub const ChunkNames = std.EnumArray(ChunkType, []const u8).init(.{
     .header_a = "HDRA",
     .drivers = "DRVS",
@@ -176,21 +226,40 @@ pub const ChunkNames = std.EnumArray(ChunkType, []const u8).init(.{
     .route_op_hash = "ROPH",
     .dict = "DICT",
     .link = "LINK",
-    .event = "EVNT",
+    .event = "EVN2",
+    .event_meta = "EMT2",
+    .event_payloads = "EDA2",
     .evnc = "EVNC",
-    .streamed_event = "SEVT",
+    .streamed_event = "SEV2",
     .eof = "EOF!",
 });
 
-pub const ChunkTypes = std.StaticStringMap(ChunkType).initComptime(&.{
-    .{ "HDRA", .header_a },
-    .{ "DRVS", .drivers },
-    .{ "ETYP", .event_type },
-    .{ "ROPH", .route_op_hash },
-    .{ "DICT", .dict },
-    .{ "LINK", .link },
-    .{ "EVNT", .event },
-    .{ "EVNC", .evnc },
-    .{ "SEVT", .streamed_event },
-    .{ "EOF!", .eof },
+/// What a chunk name read from a file means.
+pub const NamedChunk = struct {
+    type: ChunkType,
+    /// The wide form of an event chunk (EVN2, EMT2, EDA2, SEV2): it opens
+    /// with a u16 format version and its counts and lengths are u32. Old
+    /// files carry the narrow forms (EVNT, EMTA, EDAT, SEVT), whose counts
+    /// and lengths are u16.
+    wide: bool = false,
+};
+
+/// Every chunk name readers know: both forms of each event chunk.
+pub const ChunkTypes = std.StaticStringMap(NamedChunk).initComptime(&.{
+    .{ "HDRA", NamedChunk{ .type = .header_a } },
+    .{ "DRVS", NamedChunk{ .type = .drivers } },
+    .{ "ETYP", NamedChunk{ .type = .event_type } },
+    .{ "ROPH", NamedChunk{ .type = .route_op_hash } },
+    .{ "DICT", NamedChunk{ .type = .dict } },
+    .{ "LINK", NamedChunk{ .type = .link } },
+    .{ "EVNT", NamedChunk{ .type = .event } },
+    .{ "EVN2", NamedChunk{ .type = .event, .wide = true } },
+    .{ "EMTA", NamedChunk{ .type = .event_meta } },
+    .{ "EMT2", NamedChunk{ .type = .event_meta, .wide = true } },
+    .{ "EDAT", NamedChunk{ .type = .event_payloads } },
+    .{ "EDA2", NamedChunk{ .type = .event_payloads, .wide = true } },
+    .{ "EVNC", NamedChunk{ .type = .evnc } },
+    .{ "SEVT", NamedChunk{ .type = .streamed_event } },
+    .{ "SEV2", NamedChunk{ .type = .streamed_event, .wide = true } },
+    .{ "EOF!", NamedChunk{ .type = .eof } },
 });

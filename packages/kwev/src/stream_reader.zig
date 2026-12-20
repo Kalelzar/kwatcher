@@ -16,7 +16,7 @@
 
 //! A `Reader` that works on any `std.Io.Reader` (a file read through a small
 //! buffer) instead of needing the whole file in memory. It yields the same
-//! chunks as `Reader`, one at a time through `next`, with the same SEVT
+//! chunks as `Reader`, one at a time through `next`, with the same SEV2/SEVT
 //! recovery rules.
 //!
 //! Differences from `Reader`:
@@ -28,9 +28,10 @@
 //!   reports `FileCorrupt`/`EndOfStream`. A payload
 //!   whose CRC is valid but whose fields disagree with its size is
 //!   `FileCorrupt`. Valid and truncated files read back identically.
-//! - `skip_events` drops event payloads (EVNT events, EVNC compressed data,
-//!   SEVT records) while still checking their CRCs, for definition-only
-//!   loads that should not pay for the events.
+//! - `skip_events` drops event payloads (EVN2/EMT2/EDA2 contents, EVNC
+//!   compressed data, SEV2 records, and their old forms) while still
+//!   checking their CRCs and format versions, for definition-only loads
+//!   that should not pay for the events.
 //!
 //! The payload parsers are `Reader`'s own, run over the chunk's payload.
 
@@ -52,9 +53,9 @@ pub const StreamingReader = struct {
 
     pub const Error = std.Io.Reader.Error || error{
         NotKWEV,
-        UnknownChunk,
         CRCMismatch,
         FileCorrupt,
+        UnsupportedFormatVersion,
         OutOfMemory,
     };
 
@@ -62,7 +63,8 @@ pub const StreamingReader = struct {
 
     /// Largest body a valid SEVT record can have (6-byte header + two
     /// u16-sized fields); anything bigger cannot parse and tears the chunk.
-    const max_record_body = 6 + 2 * @as(u64, std.math.maxInt(u16));
+    /// SEV2's u32 lengths leave no such bound below the u32 size field.
+    const max_narrow_record_body = 6 + 2 * @as(u64, std.math.maxInt(u16));
 
     fn read(self: *StreamingReader, buf: []u8) Error!void {
         try self.reader.readSliceAll(buf);
@@ -115,8 +117,9 @@ pub const StreamingReader = struct {
     }
 
     /// The next chunk, or null once the file ends: after EOF!, after a torn
-    /// SEVT chunk, or when no further SEVT chunk follows a sealed one. Reads
-    /// the magic on the first call.
+    /// SEV2/SEVT chunk, or when no further SEV2/SEVT chunk follows a sealed
+    /// one. Reads the magic on the first call. Chunks of unknown type are
+    /// skipped (KWEV §11.2), never returned.
     pub fn next(self: *StreamingReader, allocator: std.mem.Allocator) Error!?kwev.ChunkData {
         var chunk: kwev.ChunkData = undefined;
         switch (self.state) {
@@ -124,13 +127,13 @@ pub const StreamingReader = struct {
             .start => {
                 try self.readMagic();
                 self.state = .chunks;
-                try self.readChunk(&chunk, allocator);
+                while (!try self.readChunk(&chunk, allocator)) {}
             },
-            .chunks => try self.readChunk(&chunk, allocator),
+            .chunks => while (!try self.readChunk(&chunk, allocator)) {},
             .after_sealed_sevt => {
-                // Only another SEVT chunk may follow. A different known chunk
-                // is corruption; anything else (a short or non-chunk tail,
-                // e.g. a zero-filled mapping a crashed writer never
+                // Only another SEV2/SEVT chunk may follow. A different known
+                // chunk is corruption; anything else (a short or non-chunk
+                // tail, e.g. a zero-filled mapping a crashed writer never
                 // truncated) ends the file.
                 var name: [4]u8 = undefined;
                 const n = try self.reader.readSliceShort(&name);
@@ -143,8 +146,8 @@ pub const StreamingReader = struct {
                     self.state = .done;
                     return null;
                 };
-                if (t != .streamed_event) return error.FileCorrupt;
-                try self.readStreamedEvent(&chunk, allocator);
+                if (t.type != .streamed_event) return error.FileCorrupt;
+                try self.readStreamedEvent(&chunk, allocator, t.wide);
             },
         }
         switch (std.meta.activeTag(chunk)) {
@@ -164,41 +167,72 @@ pub const StreamingReader = struct {
     }
 
     /// One chunk, name included. Does not enforce chunk ordering; `next`
-    /// does.
-    pub fn readChunk(self: *StreamingReader, chunk: *kwev.ChunkData, allocator: std.mem.Allocator) Error!void {
+    /// does. Returns false, leaving `chunk` alone, when the chunk's type is
+    /// unknown: it is skipped by its size field, its CRC still checked.
+    pub fn readChunk(self: *StreamingReader, chunk: *kwev.ChunkData, allocator: std.mem.Allocator) Error!bool {
         var name: [4]u8 = undefined;
         try self.read(&name);
-        const ctype = kwev.ChunkTypes.get(&name) orelse {
-            std.log.warn("Unrecognised chunk type: {s}", .{name});
-            return error.UnknownChunk;
-        };
-        if (ctype == .streamed_event) return self.readStreamedEvent(chunk, allocator);
+        const named = kwev.ChunkTypes.get(&name);
+        if (named) |n| {
+            if (n.type == .streamed_event) {
+                try self.readStreamedEvent(chunk, allocator, n.wide);
+                return true;
+            }
+        }
 
         var size_be: [8]u8 = undefined;
         try self.read(&size_be);
         const size = std.mem.readInt(u64, &size_be, .big);
 
-        if (ctype == .eof) {
-            const crc = try self.readInt(u32);
-            if (crc != 0xAAAAAAAA) {
-                std.log.warn("EOF! chunk has bad CRC: {d}", .{crc});
-                return error.CRCMismatch;
-            }
-            if (size != self.pos) return error.FileCorrupt;
-            chunk.* = .{ .eof = {} };
-            return;
-        }
-
         var crc = Crc32c.init();
         crc.update(&name);
         crc.update(&size_be);
 
-        const skip = self.skip_events and (ctype == .event or ctype == .evnc);
+        const n = named orelse {
+            std.log.warn("Skipping unknown chunk {s} ({d} bytes)", .{ name, size });
+            try self.discardHashed(&crc, size);
+            try self.checkCrc(crc);
+            return false;
+        };
+
+        if (n.type == .eof) {
+            const eof_crc = try self.readInt(u32);
+            if (eof_crc != 0xAAAAAAAA) {
+                std.log.warn("EOF! chunk has bad CRC: {d}", .{eof_crc});
+                return error.CRCMismatch;
+            }
+            if (size != self.pos) return error.FileCorrupt;
+            chunk.* = .{ .eof = {} };
+            return true;
+        }
+
+        const skip = self.skip_events and switch (n.type) {
+            .event, .event_meta, .event_payloads, .evnc => true,
+            else => false,
+        };
         if (skip) {
-            switch (ctype) {
-                .event => {
-                    try self.discardHashed(&crc, size);
-                    chunk.* = .{ .event = .{ .events = &.{} } };
+            switch (n.type) {
+                .event, .event_meta, .event_payloads => {
+                    // The payload is dropped, but a wide chunk's format
+                    // version is still checked, after the CRC, as a full
+                    // read would.
+                    var version: [2]u8 = undefined;
+                    const head: usize = if (n.wide) @intCast(@min(size, 2)) else 0;
+                    try self.read(version[0..head]);
+                    crc.update(version[0..head]);
+                    try self.discardHashed(&crc, size - head);
+                    try self.checkCrc(crc);
+                    if (n.wide) {
+                        if (head < 2) return error.FileCorrupt;
+                        try Reader.checkFormatVersion(&name, std.mem.readInt(u16, &version, .big));
+                    }
+                    chunk.* = switch (n.type) {
+                        .event => .{ .event = .{ .events = &.{} } },
+                        .event_meta => .{ .event_meta = .{ .events = &.{} } },
+                        .event_payloads => .{ .event_payloads = .{ .payloads = &.{} } },
+                        else => unreachable,
+                    };
+                    return true;
                 },
                 .evnc => {
                     const envelope = 13;
@@ -219,13 +253,14 @@ pub const StreamingReader = struct {
                 else => unreachable,
             }
             try self.checkCrc(crc);
-            return;
+            return true;
         }
 
         const payload = try self.readOwned(allocator, size);
         crc.update(payload);
         try self.checkCrc(crc);
-        try parsePayload(ctype, payload, chunk, allocator);
+        try parsePayload(n, payload, chunk, allocator);
+        return true;
     }
 
     fn checkCrc(self: *StreamingReader, crc: Crc32c) Error!void {
@@ -240,17 +275,19 @@ pub const StreamingReader = struct {
     /// Run `Reader`'s payload parser over a CRC-checked payload. The parsed
     /// fields must account for exactly the payload.
     fn parsePayload(
-        ctype: kwev.ChunkType,
+        named: kwev.NamedChunk,
         payload: []const u8,
         chunk: *kwev.ChunkData,
         allocator: std.mem.Allocator,
     ) Error!void {
         var fixed = std.Io.Reader.fixed(payload);
         var r = Reader{ .reader = &fixed };
-        const parsed = switch (ctype) {
+        const parsed = switch (named.type) {
             .header_a => r.readHeaderA(chunk),
             .drivers => r.readDrivers(chunk, allocator),
-            .event => r.readEvents(chunk, allocator),
+            .event => r.readEvents(chunk, allocator, named.wide),
+            .event_meta => r.readEventMeta(chunk, allocator, named.wide),
+            .event_payloads => r.readEventPayloads(chunk, allocator, named.wide),
             .event_type => r.readEventTypes(chunk, allocator),
             .route_op_hash => r.readRouteOpHashes(chunk, allocator),
             .dict => r.readDict(chunk),
@@ -265,17 +302,20 @@ pub const StreamingReader = struct {
         if (fixed.seek != payload.len) return error.FileCorrupt;
     }
 
-    /// A SEVT chunk whose name was already consumed. Same recovery as
-    /// `Reader.readStreamedEvent`: valid records are kept, and the chunk is
-    /// sealed only if a valid end marker follows them.
-    pub fn readStreamedEvent(self: *StreamingReader, chunk: *kwev.ChunkData, allocator: std.mem.Allocator) Error!void {
+    /// A SEV2 (`wide`) or SEVT chunk whose name was already consumed. Same
+    /// recovery as `Reader.readStreamedEvent`: valid records are kept, and
+    /// the chunk is sealed only if a valid end marker follows them.
+    pub fn readStreamedEvent(self: *StreamingReader, chunk: *kwev.ChunkData, allocator: std.mem.Allocator, wide: bool) Error!void {
+        const name: []const u8 = if (wide) "SEV2" else "SEVT";
+        if (wide) try Reader.checkFormatVersion(name, try self.readInt(u16));
         var salt: [32]u8 = undefined;
         try self.read(&salt);
         if (std.mem.allEqual(u8, &salt, 0)) {
-            std.log.warn("SEVT chunk has an all-zero salt", .{});
+            std.log.warn("{s} chunk has an all-zero salt", .{name});
             return error.FileCorrupt;
         }
 
+        const head_len = kwev.StreamedEvent.recordHeaderLen(wide);
         var records = std.ArrayList(kwev.Event.EventData).empty;
         errdefer records.deinit(allocator);
         var sealed = false;
@@ -296,12 +336,12 @@ pub const StreamingReader = struct {
                 crc.update(&[_]u8{ 0, 0, 0, 0 });
                 crc.update(marker[0..36]);
                 sealed = std.mem.eql(u8, marker[0..32], &salt) and
-                    std.mem.eql(u8, marker[32..36], "SEVT") and
+                    std.mem.eql(u8, marker[32..36], name) and
                     crc.final() == std.mem.readInt(u32, marker[36..40], .big);
                 break :walk;
             }
             // A body that cannot be one event can never parse: torn.
-            if (size < 6 or size > max_record_body) break :walk;
+            if (size < head_len or (!wide and size > max_narrow_record_body)) break :walk;
 
             var crc = Crc32c.init();
             crc.update(&salt);
@@ -310,13 +350,13 @@ pub const StreamingReader = struct {
             crc.update(&size_be);
 
             if (self.skip_events) {
-                var head: [6]u8 = undefined;
-                self.read(&head) catch |e| switch (e) {
+                var head: [10]u8 = undefined;
+                self.read(head[0..head_len]) catch |e| switch (e) {
                     error.EndOfStream => break :walk,
                     else => return e,
                 };
-                crc.update(&head);
-                self.discardHashed(&crc, size - 6) catch |e| switch (e) {
+                crc.update(head[0..head_len]);
+                self.discardHashed(&crc, size - head_len) catch |e| switch (e) {
                     error.EndOfStream => break :walk,
                     else => return e,
                 };
@@ -325,35 +365,36 @@ pub const StreamingReader = struct {
                     else => return e,
                 };
                 if (crc.final() != rcrc) break :walk;
-                const dl = std.mem.readInt(u16, head[2..4], .big);
-                const pl = std.mem.readInt(u16, head[4..6], .big);
-                if (6 + @as(u64, dl) + pl != size) break :walk;
+                const dl: u64 = if (wide) std.mem.readInt(u32, head[2..6], .big) else std.mem.readInt(u16, head[2..4], .big);
+                const pl: u64 = if (wide) std.mem.readInt(u32, head[6..10], .big) else std.mem.readInt(u16, head[4..6], .big);
+                if (head_len + dl + pl != size) break :walk;
                 kept += 1;
                 continue;
             }
 
-            const body = try allocator.alloc(u8, size);
-            var keep = false;
-            defer if (!keep) allocator.free(body);
-            self.read(body) catch |e| switch (e) {
+            // Grows as the bytes arrive: a torn record's size can claim up
+            // to 4 GiB.
+            const body = self.readOwned(allocator, size) catch |e| switch (e) {
                 error.EndOfStream => break :walk,
                 else => return e,
             };
+            var keep = false;
+            defer if (!keep) allocator.free(body);
             const rcrc = self.readInt(u32) catch |e| switch (e) {
                 error.EndOfStream => break :walk,
                 else => return e,
             };
             crc.update(body);
             if (crc.final() != rcrc) break :walk;
-            const record = kwev.StreamedEvent.parseRecord(body) catch break :walk;
+            const record = kwev.StreamedEvent.parseRecord(body, wide) catch break :walk;
             try records.append(allocator, record);
             keep = true;
         }
 
         if (!sealed) {
             std.log.warn(
-                "SEVT chunk is torn; keeping {d} valid records",
-                .{records.items.len + kept},
+                "{s} chunk is torn; keeping {d} valid records",
+                .{ name, records.items.len + kept },
             );
         }
 

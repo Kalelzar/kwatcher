@@ -53,40 +53,43 @@ pub const KWEV = struct {
     }
 };
 
-/// Size of a SEVT end marker: u32 of zeroes + 32-byte salt + 4-byte name +
+/// Size of a SEV2 end marker: u32 of zeroes + 32-byte salt + 4-byte name +
 /// 4-byte CRC.
 pub const stream_marker_len = 44;
 
 /// Starts a rolling recorder file: magic, a LINK to the definitions file,
-/// and an open SEVT chunk that is immediately sealed with an end marker so
+/// and an open SEV2 chunk that is immediately sealed with an end marker so
 /// the file is valid from the first byte. `append` re-opens it by
 /// overwriting the marker.
 pub fn next(w: *std.Io.Writer, header: []const u8, salt: [32]u8) !void {
     var writer = Writer{ .writer = w };
     try writer.writeMagic();
     try writer.writeChunk(.{ .link = .{ .rel = header } });
-    try w.writeAll("SEVT");
-    try w.writeAll(&salt);
+    try writer.writeStreamHeader(salt);
     try writer.writeStreamEndMarker(salt);
 }
 
-/// Appends one record to the open SEVT chunk: the end marker is reclaimed,
+/// Appends one record to the open SEV2 chunk: the end marker is reclaimed,
 /// the record (u32 size, body, CRC over salt || size || body) is written,
 /// and a fresh end marker follows it so a quiescent file always ends in a
 /// valid marker. On overflow the record is rolled back, the marker is
-/// restored, and error.Full is returned so the caller can rotate.
+/// restored, and error.Full is returned so the caller can rotate. A record
+/// whose data, properties or size does not fit its u32 field is rolled
+/// back the same way and returned as error.FieldTooLarge: a fresh file
+/// would not take it either.
 pub fn append(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     var writer = Writer{ .writer = w };
     w.undo(stream_marker_len);
     const start = w.end;
-    blk: {
-        appendRecord(w, salt, evt) catch break :blk;
-        writer.writeStreamEndMarker(salt) catch break :blk;
+    const failure = blk: {
+        appendRecord(w, salt, evt) catch |e| break :blk e;
+        writer.writeStreamEndMarker(salt) catch |e| break :blk e;
         return;
-    }
+    };
     w.undo(w.end - start);
     // The marker's bytes were reclaimed above, so this cannot overflow.
     writer.writeStreamEndMarker(salt) catch unreachable;
+    if (failure == error.FieldTooLarge) return error.FieldTooLarge;
     return error.Full;
 }
 
@@ -116,15 +119,15 @@ fn writeRecordProperties(w: *std.Io.Writer, props: anytype, redacted: bool) !voi
     try w.writeAll("}");
 }
 
-// The record body has the same structure as one EVNT event: u16 event id,
-// u16 data length, u16 properties length, data, properties. See
+// The record body has the same structure as one EVN2 event: u16 event id,
+// u32 data length, u32 properties length, data, properties. See
 // structures.StreamedEvent.parseRecord for the inverse.
 fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
     const size_target = try w.writableArray(4);
     const body_start = w.end;
     try w.writeInt(u16, @backingInt(evt.event_type), .big);
-    const data_len_target = try w.writableArray(2);
-    const prop_len_target = try w.writableArray(2);
+    const data_len_target = try w.writableArray(4);
+    const prop_len_target = try w.writableArray(4);
     const data_start = w.end;
     var redacted = false;
     switch (evt.event_data) {
@@ -145,11 +148,11 @@ fn appendRecord(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
             }
         },
     }
-    std.mem.writeInt(u16, data_len_target, @intCast(w.end - data_start), .big);
+    std.mem.writeInt(u32, data_len_target, try Writer.field(u32, w.end - data_start), .big);
     const prop_start = w.end;
     try writeRecordProperties(w, evt.properties, redacted);
-    std.mem.writeInt(u16, prop_len_target, @intCast(w.end - prop_start), .big);
-    std.mem.writeInt(u32, size_target, @intCast(w.end - body_start), .big);
+    std.mem.writeInt(u32, prop_len_target, try Writer.field(u32, w.end - prop_start), .big);
+    std.mem.writeInt(u32, size_target, try Writer.field(u32, w.end - body_start), .big);
     var crc = Crc32c.init();
     crc.update(&salt);
     crc.update(size_target);
@@ -273,7 +276,7 @@ const test_event = TestEvent{
 };
 
 // What test_event serializes to: the record body shares the structure of one
-// EVNT event, so it reads back as an Event.EventData with zon contents.
+// EVN2 event, so it reads back as an Event.EventData with zon contents.
 fn expectTestEventRecord(record: structures.Event.EventData) !void {
     try std.testing.expectEqual(100, record.event_id);
     try std.testing.expectEqualStrings(".{.a=1}", record.data);
@@ -328,6 +331,9 @@ test "next/append: the file parses sealed after every append" {
     defer arena.deinit();
 
     try next(&w, "static.kwev", salt);
+    // The recorder writes the wide stream chunk only.
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "SEV2\x00\x01") != null);
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "SEVT") == null);
     for (0..3) |i| {
         const sevt = try readStream(w.buffered(), arena.allocator());
         try std.testing.expect(sevt.sealed);
@@ -341,8 +347,8 @@ test "next/append: the file parses sealed after every append" {
 }
 
 test "append: rolls back the record and reseals the file when full" {
-    // next() needs 115 bytes and each append 106 more (7 data + 85
-    // properties + 14 framing), so the second append overflows and must
+    // next() needs 117 bytes and each append 110 more (7 data + 85
+    // properties + 18 framing), so the second append overflows and must
     // leave the first file state intact.
     var buf: [260]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -456,4 +462,5 @@ comptime {
 
 test {
     _ = @import("stream_equivalence.zig");
+    _ = @import("old_format.zig");
 }

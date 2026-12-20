@@ -104,6 +104,17 @@ pub fn dump(w: *std.Io.Writer, r: @import("dump.zig").Result) !void {
                 try w.print("{d} event(s)\n", .{e.events.len});
                 try dumpRecords(w, e.events);
             },
+            .event_meta => |e| {
+                try w.print("{d} event(s), properties only\n", .{e.events.len});
+                for (e.events) |m| {
+                    try w.print("[----] ---{d}---\n", .{m.event_id});
+                    try w.print("[META] {s}\n", .{m.properties});
+                }
+            },
+            .event_payloads => |e| {
+                try w.print("{d} payload(s)\n", .{e.payloads.len});
+                for (e.payloads) |p| try w.print("[DATA] {s}\n", .{p.data});
+            },
             .streamed_event => |e| {
                 try w.print("{s}\n", .{if (e.sealed) "SEALED" else "CORRUPT"});
                 try dumpRecords(w, e.records);
