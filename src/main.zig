@@ -1001,11 +1001,12 @@ pub fn juicyMain(backing: std.mem.Allocator, io: std.Io, environ: *const std.pro
     // The chain of .with() and .static() calls registers dependencies at different lifetimes:
     // - .static(): Lives for the entire application lifetime
     // - .scoped(): Created fresh for each request
-    const base_deps = core.deps.DependencyContainer(Config)
-        .new(io, drivers.drivers, allocator)
-        .static(.all, &allocator_context)
-        // Register default dependencies (allocator pools, user info)
-        .with(.all, kwatcher.default.withDefault(&config_slot, client_info), allocator)
+    var default_context = kwatcher.default.Static(Config, client_info).init(io, config_slot, std.heap.page_allocator);
+    const base_deps = kwatcher.default.bindDefault(
+        core.deps.DependencyContainer(Config).new(io, drivers.drivers, allocator).static(.all, &allocator_context),
+        .all,
+        &default_context,
+    )
         // Register app-specific config resolver
         .with(.all, kwatcher.default.config(AppConfig, "app"), allocator)
         // Register the kw-config snapshot factories: handlers inject
@@ -1072,6 +1073,11 @@ pub fn juicyMain(backing: std.mem.Allocator, io: std.Io, environ: *const std.pro
     var server = try kwatcher.server.Server(@TypeOf(deps), drivers.drivers)
         .init(io, environ, root, deps, config_slot.app.workers); // 4 consumer threads
     defer server.deinit();
+    const metric_sources = [_]kwatcher.allocator_metrics.Source{
+        .{ .name = "root", .owner = .{ .persistent = &persistent } },
+        .{ .name = "requests", .owner = .{ .pooled = &default_context.pool } },
+    };
+    try server.bindAllocatorMetrics(&metric_sources);
 
     log.info("Starting example server...", .{});
     log.info("Press Ctrl+C to stop.", .{});
@@ -1105,6 +1111,225 @@ pub fn main(init: std.process.Init) !void {
             };
         },
     }
+}
+
+test "all server metric sources share the captured client identity" {
+    const Hits = struct {
+        pub const definition: core.route_metrics.Definition = .{
+            .name = "test_hits_total",
+            .help = "Test hits.",
+            .kind = .counter,
+            .unit = "hits",
+        };
+        pub const State = core.route_metrics.Counter;
+    };
+    const routes = comptime core.route_metrics.Attach(action.From(struct {
+        pub fn probe() void {}
+    }), Hits);
+    const http_routes = comptime kwatcher.middleware.latency(http.From(struct {
+        pub fn @"GET /probe @probe"(_: struct { request: *http.Request, response: *http.Response }) []const u8 {
+            return "ok";
+        }
+    }, void));
+    const identity_client = core.schema.Client.V1{ .name = "metrics-client", .version = "test" };
+    const D = comptime core.DriverRegistry.new().client(identity_client)
+        .registerHandler(action.Driver.new(.action).listen(false).jobs(0).routes(routes).build())
+        .registerHandler(http.Driver.new(.public).config("public").error_handler(http.DefaultErrorHandler).routes(http_routes).build());
+    const H = D.Handlers(D.EventList(), D.EventValues());
+
+    const a = std.testing.allocator;
+    var persistent = core.mem.PersistentAllocator.init(std.testing.io, a);
+    defer persistent.deinit();
+    var defaults = kwatcher.default.Static(struct {}, identity_client).init(std.testing.io, .{}, a);
+    const tagged = try persistent.allocatorFor("action:action:probe");
+    const payload = try tagged.alloc(u8, 8);
+    defer tagged.free(payload);
+    const sources = [_]kwatcher.allocator_metrics.Source{
+        .{ .name = "root", .owner = .{ .persistent = &persistent } },
+        .{ .name = "requests", .owner = .{ .pooled = &defaults.pool } },
+    };
+
+    const di = try persistent.suballocator("test-di");
+    var context: protocol.client_registration.ProtocolContext = .{};
+    var provider: protocol.client_registration.deps.ClientInfoCtx(@TypeOf(context)) = .{};
+    var app = struct { persistent: *core.mem.PersistentAllocator, http_config: http.Config = .{} }{ .persistent = &persistent };
+    const bare = core.deps.DependencyContainer(struct {}).newBlank(std.testing.io, D, di);
+    var deps = kwatcher.default.bindDefault(bare, .all, &defaults)
+        .static(.all, &app).static(.all, &context).static(.all, &provider);
+    // Both hub views share the same allocation; only the full one owns it.
+    defer deps.deinit(di);
+
+    // Exercise capture without starting recorders, queues, or network listeners.
+    var server: kwatcher.server.Server(@TypeOf(deps), D) = undefined;
+    server.bound = .init(false);
+    server.io = std.testing.io;
+    try server.bindAllocatorMetrics(&sources);
+    if (!core.route_metrics.enabled) {
+        try std.testing.expect((try server.snapshotMetrics(a)) == null);
+        return;
+    }
+    {
+        server.metrics_identity = @TypeOf(server.metrics_identity).init();
+        var unbound = (try server.snapshotMetrics(a)).?;
+        defer unbound.deinit(a);
+        try std.testing.expectEqual(null, unbound.routes[1]);
+        try std.testing.expectEqualStrings("unknown", unbound.labels.client_id);
+        try std.testing.expect(!std.mem.eql(u8, "unknown", unbound.labels.host));
+    }
+
+    try server.metrics_identity.bindClientId(&deps);
+    server.component_sources = &.{};
+
+    server.handlers[1] = H[1].init(std.testing.io);
+    defer server.handlers[1].deinit(a);
+    server.handlers[2] = H[2].init(std.testing.io);
+    defer server.handlers[2].deinit(a);
+    server.handlers[1].route_metric_state.slot(0, Hits).add(3);
+    server.bound.store(true, .release);
+
+    var pre_ack = (try server.snapshotMetrics(a)).?;
+    defer pre_ack.deinit(a);
+    try std.testing.expectEqualStrings(context.client.placeholder(std.testing.io, "metrics-client"), pre_ack.labels.client_id);
+
+    try context.client.assignId(std.testing.io, a, "first-id");
+    defer a.free(context.client.assigned_id.?);
+    var snapshot = (try server.snapshotMetrics(a)).?;
+    defer snapshot.deinit(a);
+    try context.client.assignId(std.testing.io, a, "next-id");
+    var next = (try server.snapshotMetrics(a)).?;
+    defer next.deinit(a);
+    try std.testing.expectEqualStrings("metrics-client", snapshot.labels.client_name);
+    try std.testing.expectEqualStrings("first-id", snapshot.labels.client_id);
+    try std.testing.expectEqualStrings("next-id", next.labels.client_id);
+    try std.testing.expectEqualStrings(pre_ack.labels.host, next.labels.host);
+    try std.testing.expectEqual(@as(u64, 3), snapshot.routes[1].?[0].get(Hits));
+    const owner = snapshot.allocators.owners[0];
+    try std.testing.expectEqualStrings("root", owner.labels.allocator);
+    try std.testing.expectEqualStrings("action:action:probe", owner.values.persistent[0].tag);
+    try std.testing.expectEqual(@as(i64, 8), owner.values.persistent[0].stats.current_bytes);
+    const http_sample = snapshot.routes[2].?[0];
+    try std.testing.expectEqual(@as(u64, 0), http_sample.get(http.route_metrics.Responses).get(.@"2xx"));
+    try std.testing.expectEqualStrings("kwatcher_route_handler_duration_nanoseconds", http_sample.route.metrics[1].name);
+    const pooled = snapshot.allocators.owners[1];
+    try std.testing.expectEqualStrings("requests", pooled.labels.allocator);
+    try std.testing.expectEqual(null, pooled.labels.tag);
+}
+
+test "AMQP publish results are captured independently for two mounts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "publish-metrics" })
+        .registerHandler(amqp.Driver.new(.orders).config("null").listen(false).jobs(0).routes(&.{}).build())
+        .registerHandler(amqp.Driver.new(.audit).config("null").listen(false).jobs(0).routes(&.{}).build());
+    const ET = D.EventList();
+    const EV = D.EventValues();
+    const E = core.event.Event(ET, EV);
+    const H = D.Handlers(ET, EV);
+    const Def = struct {
+        persistent: *core.mem.PersistentAllocator,
+        tagged: core.mem.TaggedAllocator,
+        props: core.event.Properties,
+        io: std.Io,
+        amqp_client: amqp.Client,
+        breakers: *amqp.Client.BreakerRegistry,
+        config: core.config.BaseConfig = .{ .credentials = .{ .username = "", .password = "" } },
+    };
+    var persistent = core.mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test-di");
+    var breakers = amqp.Client.BreakerRegistry.init(io, a);
+    defer breakers.deinit();
+    var buf: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var logger = amqp.Client.Logging.init(io, &writer);
+    const accepting_client = logger.client();
+    var failing_client_ops = accepting_client.vtable.*;
+    failing_client_ops.publish = struct {
+        fn publish(_: *anyopaque, _: core.schema.SendMessage, _: amqp.Client.ChannelOpts) anyerror!void {
+            return error.TestPublishFailed;
+        }
+    }.publish;
+    var providers = Def{
+        .persistent = &persistent,
+        .tagged = root,
+        .props = .{ .correlation_id = .newRoot(io, 1, 2) },
+        .io = io,
+        .amqp_client = accepting_client,
+        .breakers = &breakers,
+    };
+    var orders_metrics: amqp.driver_metrics.State = .{};
+    var audit_metrics: amqp.driver_metrics.State = .{};
+    const Mount = struct { metrics: *amqp.driver_metrics.State };
+    var orders: Mount = .{ .metrics = &orders_metrics };
+    var audit: Mount = .{ .metrics = &audit_metrics };
+    var deps = core.deps.DependencyContainer(struct {}).newBlank(io, D, root)
+        .static(.all, &providers).static(.orders, &orders).static(.audit, &audit);
+    defer deps.deinit(root);
+    var server: kwatcher.server.Server(@TypeOf(deps), D) = undefined;
+    server.io = io;
+    server.bound = .init(false);
+    try server.bindAllocatorMetrics(&.{});
+    if (core.route_metrics.enabled) {
+        server.metrics_identity = @TypeOf(server.metrics_identity).init();
+        var unbound = (try server.snapshotMetrics(a)).?;
+        defer unbound.deinit(a);
+        try std.testing.expectEqual(null, unbound.drivers[1]);
+        try std.testing.expectEqual(null, unbound.drivers[2]);
+    }
+    server.handlers[1] = H[1].init(io);
+    defer server.handlers[1].deinit(a);
+    server.handlers[2] = H[2].init(io);
+    defer server.handlers[2].deinit(a);
+    if (core.route_metrics.enabled) server.component_sources = &.{};
+    inline for (.{ .orders, .audit }, 1..) |key, index| {
+        var inj = try deps.compile(key, .static, a);
+        defer @TypeOf(deps).reset(&inj, key, .static, a);
+        try server.handlers[index].bindDriverMetrics(&inj);
+        const tag = @field(ET, @tagName(key) ++ "_raw");
+        const event = E{
+            .event_type = tag,
+            .properties = providers.props,
+            .event_data = @unionInit(EV, @tagName(key), .{ .raw = .{
+                .exchange = "amq.direct",
+                .routing_key = "identical.destination",
+                .body = "{}",
+                .encoding = .json,
+                .norecord = true,
+                .publisher_key = "test",
+                .owner = a,
+            } }),
+        };
+        for (0..index) |_| try server.handlers[index].handle(tag, event, &inj);
+        providers.amqp_client.vtable = &failing_client_ops;
+        try std.testing.expectError(error.TestPublishFailed, server.handlers[index].handle(tag, event, &inj));
+        providers.amqp_client = accepting_client;
+    }
+    // Both native handler events and recorder updates are read from the
+    // mounted owner, with no route, connection or file path in its identity.
+    orders_metrics.increment(.recordings_created);
+    server.bound.store(true, .release);
+    if (!core.route_metrics.enabled) {
+        try std.testing.expectEqual(null, try server.snapshotMetrics(a));
+        return;
+    }
+    var first = (try server.snapshotMetrics(a)).?;
+    defer first.deinit(a);
+    var again = (try server.snapshotMetrics(a)).?;
+    defer again.deinit(a);
+    try std.testing.expectEqualStrings("publish-metrics", first.labels.client_name);
+    try std.testing.expectEqualStrings("unknown", first.labels.client_id);
+    try std.testing.expect(first.labels.host.len > 0);
+    try std.testing.expectEqualStrings("orders", first.drivers[1].?.driver);
+    try std.testing.expectEqualStrings("audit", first.drivers[2].?.driver);
+    const Values = @TypeOf(first.drivers[1].?.values);
+    try std.testing.expectEqualStrings("kwatcher_amqp_publish_accepted_total", Values.definitions.publishes_accepted.name);
+    try std.testing.expectEqual(@as(u64, 1), first.drivers[1].?.values.publishes_accepted);
+    try std.testing.expectEqual(@as(u64, 2), first.drivers[2].?.values.publishes_accepted);
+    try std.testing.expectEqual(1, first.drivers[1].?.values.get(.publish_errors));
+    try std.testing.expectEqual(1, first.drivers[2].?.values.get(.publish_errors));
+    try std.testing.expectEqual(1, first.drivers[1].?.values.get(.recordings_created));
+    try std.testing.expectEqual(0, first.drivers[2].?.values.get(.recordings_created));
+    try std.testing.expectEqualDeep(first.drivers, again.drivers);
 }
 
 comptime {

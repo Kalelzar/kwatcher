@@ -41,6 +41,7 @@ Every kwatcher driver follows the same comptime pipeline:
 - **Security metadata**: `http.security` (`SecurityRequirement`, wrapped by `auth_oidc.WithAuth`).
 - **Error handler**: `.error_handler(http.DefaultErrorHandler)`.
 - **DI**: `.with(.public, kwatcher.default.config(http.Config, "driver.public"), allocator)` (remember `Cors.Config` too if using `http.middleware.cors`).
+- **Route metrics (prototype)**: `Driver.metrics_catalog` describes the final routes without needing traffic. `snapshotRouteMetrics()` returns the native HTTP response counts and any downstream route contributions in catalog order, or `null` without `-Dmetrics=true`. Response counts are by status class after response/error mapping, before transport; unmatched and pre-queue responses are not counted. No exporter is wired yet.
 
 ---
 
