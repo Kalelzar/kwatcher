@@ -2,7 +2,8 @@
 
 - **Module**: `@import("kw-http-client")` (`.zon`: `.kw_http_client`, v0.2.0)
 - **Layer**: 3 (Core Consumers & Transport)
-- **Build Options**: `.metrics` (`bool`, default `false`, forwarded to `kw-core` & `kw-cache`), `.lib`, `.all`
+- **Build Options**: `.metrics` (`bool`, default `false`, forwarded to `kw-core` & `kw-cache`), `.test-client` (`bool`, default `false`: every mount's base transport is the KWSPEC `TestTransport`; exposed as `build_config.test_client`, read **only** by `src/default.zig`'s `BaseTransport`), `.lib`, `.all`
+- **Build Steps**: `test` runs the unit tests in **both** builds (real and test-client transports) whatever `-Dtest-client` says; `check` = static lib (gated on both test runs) + `fmt`; `docs`
 - **Internal Dependencies**: `kw-core`, `kw-cache`, `kw-http-core` (plus `klib`)
 - **Driver Kind**: `.http_client` (`shared.DriverBuilder(DriverBuilder, true)` — requires `.config(...)`, `.listen(true)`, `.jobs(n >= 1)`)
 
@@ -14,7 +15,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 
 - **Driver & Routing**: `kind` (`.http_client`), `From(Container, Context)`, `Driver`, `DriverBuilder`, `RouteBase`, `Meta`, `CapabilityType`, `Capability`
 - **Config, Request & Codecs**: `Config`, `Header`, `StreamBody`, `Request`, `Override`, `Json`, `Raw`, `OneOf`, `HeaderView`
-- **Transport, DI & Errors**: `Transport`, `StdTransport`, `RecordingTransport`, `recording` (KWRC ops), `Provided`, `defaultFor`, `ErrorPhase` (`error_handler.Phase`), `DefaultErrorHandler`
+- **Transport, DI & Errors**: `Transport`, `StdTransport`, `RecordingTransport`, `TestTransport` / `test_transport` (KWSPEC test client), `recording` (KWRC ops), `Provided`, `defaultFor`, `ErrorPhase` (`error_handler.Phase`), `DefaultErrorHandler`
 - **Scheduler Shims**: `ClientSchedulerShim`, `SchedulerBridge`, `BridgeShimCtx`
 - **Submodules**: `Route`, `codec`, `routes`, `transport`, `url`, `engine`, `error_handler`, `provide`, `default`
 
@@ -107,8 +108,10 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
     - Request bodies on bodiless methods (`!method.requestHasBody()`, e.g. `GET`/`HEAD`/`DELETE`) fail with `error.BodyNotAllowedForMethod` rather than asserting in `std.http`.
     - Socket `timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`) is POSIX-only (no-op on Windows).
 - **Recording (`src/recording.zig`, `src/recording_transport.zig`)**: KWRC v4, driver name `http-client`, ops `request` (method, URL, headers, body `str?`, route), `response` (answering span, status, headers, body), `error` (answering span, kind `refused | timeout | other`); `recording.write`/`recording.next`/`recording.readHeader` encode/decode them (op table in kw-core `src/utils/KWRC.md`). `RecordingTransport.create(io, allocator, inner, dir, mount)` wraps any `Transport` and writes `<dir>/<mount>_<secs>_<nonce>.kwrc` (flushed per record, best-effort, stops after a failed write). Skips `norecord` routes; `Header.secret = true` values are recorded as KWEV's `redact` fingerprint (`.{.len=N,.blake3="..."}`). Gotchas: recording doesn't change the call — bodies are copied as they pass (`Tee`): a streamed request body still goes out streamed (307/308 still `UnrewindableBody`) and is recorded after the call; the route reads the response body from the transport as unrecorded, and `release` drains the rest and writes the `response` record (or `error` `other` if the body couldn't be read whole, even when a status-only handler ran).
+- **Test client (`src/test_transport.zig`, `-Dtest-client`)**: `TestTransport` sends each call to a KWSPEC harness as a KWRC v4 `request` record and blocks for the `response`/`error` naming its span (another fd). Fds from the environment: `KW_TEST_CLIENT_<KEY>=<read>,<write>` (driver key upper-cased; decimal fds, Windows handle values; missing -> `error.TestClientFdsMissing` at `transportFac`). A reader task (`io.concurrent`, cancelled at `deinit`) pairs answers with waiting calls by span (FIFO within a span); `error` kinds -> `ConnectionRefused`/`Timeout`/`ConnectionResetByPeer` (`recording.ErrorKind.toError`); no answer within `timeout_ms` -> `error.Timeout`; harness EOF -> every call `error.TestHarnessClosed`. Headers go unredacted (the harness is the upstream); redirects are not followed. `TestHarness`/`testPipe` are the harness side for tests (Windows: `SYNCHRONOUS_NONALERT` pipes so the reader's blocking read is cancelable).
 - **DI Wiring (`src/default.zig`, `src/provide.zig`)**:
-  - `.with(.my_client, client.defaultFor(drivers.drivers, RouteContext), allocator)` registers in `.my_client`: `Static` (`ourConfig` -> `*Config`, lazy mutex-guarded `transportFac` -> `Transport` (a `RecordingTransport` over the `StdTransport` when `recording_dir` is set), `context: RouteContext = .{}`) and scoped `engine.RequestArena`.
+  - `.with(.my_client, client.defaultFor(drivers.drivers, RouteContext), allocator)` registers in `.my_client`: `Static` (`ourConfig` -> `*Config`, lazy mutex-guarded `transportFac(io, persistent, config, environ: *const std.process.Environ.Map)` -> `Transport` (a `RecordingTransport` over the base transport when `recording_dir` is set), `context: RouteContext = .{}`) and scoped `engine.RequestArena`. The base transport is `BaseTransport` (`StdTransport`, or `TestTransport` under `-Dtest-client`), built with `Base.forMount(io, allocator, config, .{ .key, .environ })`; `StaticOver(Base, ...)` picks one explicitly (tests).
+  - A top-level `comptime` block asserts the test build differs only in the transport: `wiringDifference(StaticOver(StdTransport..), StaticOver(TestTransport..))` (fields except `base`, pub decls, signatures with the receiver normalised), `baseDifference` (`forMount`/`transport`/`deinit`), and a scan (`@embedFile` of every file in `build_config.sources`, listed by `build.zig`) that no file but `default.zig` names `test_client`. Gotcha: don't write that identifier anywhere else in `src/`, not even in a comment.
   - `PROVIDE` caches and `Provided(T)` facades are registered separately via the driver's `DependencyContext` (`provide.ProvideAll`), auto-applied at `.all` by `DepHub`.
 - **Error Handler (`src/error_handler.zig`)**: Async-path only (sync `invoke` propagates errors). Duck-typed `pub fn onError(route_id: []const u8, phase: ErrorPhase, err: anyerror, inj: *dep.DepCtx) void`. `ErrorPhase` = `queue_full | build | transport | decode | handler | unrouted`. `phaseOf` swallows `RequestCancelled`, `HandledTransportFailure`, and `UnroutedSuccess`, and heuristically maps remaining errors by name (`DefaultErrorHandler` logs with `std.log.scoped(.http_client)`).
 
@@ -128,9 +131,10 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 - `src/std_transport.zig` — `StdTransport` (`std.http.Client` keep-alive pool, TLS pinning, manual redirects, stale-connection retry, POSIX socket timeouts)
 - `src/recording.zig` — KWRC v4 ops (`Ops`, `Record`, `write`, `next`, `readHeader`, `fromWire` secret-header redaction)
 - `src/recording_transport.zig` — `RecordingTransport` (records each call it passes to an inner `Transport` into a `.kwrc` file)
+- `src/test_transport.zig` — `TestTransport` (KWSPEC test client over a KWRC v4 fd pair), the `KW_TEST_CLIENT_<KEY>` fd convention, `RecordStream`, `TestHarness` (tests)
 - `src/provide.zig` — `Provided(T)`, ZON deep-copy `store`, `ProvideAll` (`kw-cache` containers + injection facades)
 - `src/config.zig` — `Config` struct and defaults
-- `src/default.zig` — `defaultFor` and `Static` DI wiring (`ourConfig`, `transportFac`, `RouteContext`, `RequestArena`)
+- `src/default.zig` — `defaultFor`, `Static`/`StaticOver` DI wiring (`ourConfig`, `transportFac`, `RouteContext`, `RequestArena`), `BaseTransport` (the only reader of `-Dtest-client`) and the comptime "only the transport differs" assertion
 - `src/error_handler.zig` — `Phase` (`ErrorPhase`), `phaseOf`, `DefaultErrorHandler`
 
 ## Related Packages

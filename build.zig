@@ -31,6 +31,7 @@ fn wireApp(
     openapi_version: []const u8,
     ui: bool,
     include_metrics: bool,
+    test_client: bool,
     build_opts_mod: *std.Build.Module,
 ) *std.Build.Module {
     const app = b.createModule(.{
@@ -64,8 +65,17 @@ fn wireApp(
     const kw_action = b.dependency("kw_action", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-action");
     const kw_signal = b.dependency("kw_signal", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-signal");
     const kw_sqlite = b.dependency("kw_sqlite", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-sqlite");
-    const kw_auth_oidc = b.dependency("kw_auth_oidc", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-auth-oidc");
-    const kw_http_client = b.dependency("kw_http_client", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http-client");
+    // `-Dtest-client` reaches the packages whose drivers have a KWSPEC test
+    // client, and those that depend on them; only a test-client build passes
+    // it, so a production build asks for the same dependencies as before.
+    const kw_auth_oidc = (if (test_client)
+        b.dependency("kw_auth_oidc", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        b.dependency("kw_auth_oidc", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-auth-oidc");
+    const kw_http_client = (if (test_client)
+        b.dependency("kw_http_client", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        b.dependency("kw_http_client", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-http-client");
 
     // The `build_options` module (currently just the `ui` flag) — main.zig gates
     // all introspection wiring on it.
@@ -76,7 +86,10 @@ fn wireApp(
     // driver. UI builds only — UI-less builds leave these modules (and the whole zmpl
     // template machinery) out of the graph; main.zig's uses are gated on `build_options.ui`.
     if (ui) {
-        const kw_docgen_dep = b.dependency("kw_docgen", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+        const kw_docgen_dep = if (test_client)
+            b.dependency("kw_docgen", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+        else
+            b.dependency("kw_docgen", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
         const kw_docgen_http_dep = b.dependency("kw_docgen_http", .{
             .metrics = include_metrics,
             .target = target,
@@ -157,6 +170,7 @@ fn wireApp(
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network (kw-http-client's -Dtest-client).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_example = b.option(bool, "example", "Build the example application") orelse build_all;
@@ -194,7 +208,7 @@ pub fn build(b: *std.Build) !void {
     const app_opts_mod = app_opts.createModule();
 
     // The installed application, built for the requested target.
-    const kwatcher_example = wireApp(b, target, optimize, openapi_version, build_ui, include_metrics, app_opts_mod);
+    const kwatcher_example = wireApp(b, target, optimize, openapi_version, build_ui, include_metrics, test_client, app_opts_mod);
 
     // Artifacts:
     const example = b.addExecutable(.{
@@ -300,7 +314,7 @@ pub fn build(b: *std.Build) !void {
     // "derive from the consumer" cheap path for native builds no longer
     // applies.
     const entrypoint: ?*std.Build.Module =
-        wireApp(b, gen_target, optimize, openapi_version, build_ui, include_metrics, app_opts_mod);
+        wireApp(b, gen_target, optimize, openapi_version, build_ui, include_metrics, test_client, app_opts_mod);
 
     // Docgen: wired after the example's imports are in place so the helper can mirror
     // them onto the host-target entrypoint it derives internally. This also adds the
