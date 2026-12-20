@@ -117,9 +117,9 @@ of a driver:
   shared parts: `envName`, `fromEnviron`/`parseFds`, `FrameStream` (a
   recording read off an fd a record at a time) and `testPipe`.
 
-http-client's test client uses this convention (below). `kw-stream`'s test
-client (below) uses the fds the app gives the mount. cron's (below) writes
-only: it never reads `<read>`.
+http-client's test client uses this convention (below), and so does
+amqp's (below). `kw-stream`'s test client (below) uses the fds the app
+gives the mount. cron's (below) writes only: it never reads `<read>`.
 
 ## Ops per driver
 
@@ -139,18 +139,68 @@ replays into (the client's other calls take no id).
 | 0 | `unknown` | never written; replay refuses it |
 | 1 | `open_channel` | name `str` |
 | 2 | `close_channel` | name `str` |
-| 3 | `declare_ephemeral_queue` | anchor `str` (a placeholder for the broker-assigned name) |
+| 3 | `declare_ephemeral_queue` | anchor `str` (a placeholder for the broker-assigned name; the test client's: the name it gives the queue) |
 | 4 | `declare_durable_queue` | queue `str` |
-| 5 | `bind` | queue `str?` (an anchor or a name), routing key `str`, exchange `str`, channel `str?`, consumer tag anchor `str` |
+| 5 | `bind` | queue `str?` (an anchor or a name), routing key `str`, exchange `str`, channel `str?`, consumer tag anchor `str` (the test client's: the consumer tag) |
 | 6 | `unbind` | consumer tag `str` (an anchor), channel `str?` |
-| 7 | `publish` | channel `str?`, body `str`, routing key `str`, exchange `str`, reply-to `str?`, correlation-id property `str?`, expiration `u64?`, publisher key `str`, content type `str` |
+| 7 | `publish` | channel `str?`, body `str`, routing key `str`, exchange `str`, reply-to `str?`, correlation-id property `str?`, expiration `u64?`, publisher key `str`, content type `str`; the test client's adds replay `u8` (0/1: the `x-kw-replay` mark) |
+| 8 | `ack` | tag `u64`, channel `str?` (test client only; see below) |
+| 9 | `nack` | delivery tag `u64`, requeue `u8` (0/1), channel `str?` (test client only) |
+| 10 | `deliver` | consumer tag `str`, delivery tag `u64`, redelivered `u8` (0/1), exchange `str`, routing key `str`, body `str`, properties (test client only) |
+| 11 | `return` | answering span `u64`, exchange `str`, routing key `str`, body `str`, properties (test client only) |
+| 12 | `error` | answering span `u64`, kind `u8` (0 refused, 1 timeout, 2 other) (test client only) |
 
 `publish`'s correlation-id field is the message's own AMQP `correlation_id`
 property, kept apart from the record's correlation id: an application may
 set a value there that is not a kwatcher correlation id.
 
+**properties**: reply-to `str?`, correlation-id property `str?`, content
+type `str?`, then the headers: a `u32` count, then each header's name `str`
+and value `str`.
+
 In v1 a `publish` ends at the expiration; v2 adds the publisher key, v3 the
 content type. v4 has both.
+
+**Test client.** With `-Dtest-client`, every mount's pool makes its clients
+with `kw-amqp`'s test client factory (`src/client/test_client.zig`) instead
+of connecting to a broker. They sit below the circuit breaker and the
+durable fallback, which run as in production. A mount's clients share the
+fds named by `KW_TEST_CLIENT_<KEY>` (see Test clients, above):
+
+- The SUT writes `open_channel` to `publish` (as above), `ack` and `nack`.
+  Connecting writes an `open_channel` for each channel the real client
+  opens as it connects (`__rpc`, `__publish`, `__consume`); disconnecting
+  writes nothing.
+- Every SUT record except `ack` and `nack` (a consumer's `basic.ack` and
+  `basic.reject`) waits for the harness's answer, which names the record's
+  span and carries its correlation id: `ack` with the span as its tag (done;
+  for a `publish`, a publisher confirm), `error` (failed), or for a
+  `publish`, `return` (it went out but was unroutable). A call takes the
+  first answer with its correlation id and span; an answer for no waiting
+  call is logged and dropped.
+- `error` fails the call as the real client fails: `refused` and `timeout`
+  with `Disconnected`, leaving the client disconnected (its next call
+  reconnects), which the circuit breaker counts; `other` (the broker closed
+  the channel) with `ChannelClosed`. No answer within the mount's
+  `config.timeout` is `Disconnected` too.
+- A `return` comes back to the SUT as `basic.return`, to the client that
+  made the publish it answers (as a broker returns it on the publisher's
+  connection); one that answers no waiting publish is logged and dropped.
+  The driver's `unrouted` routes find their publish by its
+  `x-publisher-key` header, so the harness returns the publish's
+  properties with its publisher key in that header.
+- The harness's `deliver` records go to a client that has bound their
+  consumer tag; one for a tag nobody bound waits until a client binds it.
+  The SUT's `ack` (tag: the delivery tag) or `nack` settling a delivery
+  carries the `deliver`'s correlation id.
+- The event a `deliver` or `return` becomes enters the SUT under the
+  record's correlation id, whatever the message's own `correlation_id`
+  property holds (none, or an application's value).
+- A record's correlation id is the one of the event behind the call; a call
+  made outside any event gets the id of a new trace rooted at the op
+  (`amqp:test_client:<op>`).
+- When the harness's stream ends, every waiting and later call fails with
+  `TestHarnessClosed`.
 
 ### http-client (driver name `http-client`)
 
