@@ -1136,7 +1136,6 @@ pub fn DriverBuilder(
                                                 .publisher_tag = unroute_key,
                                                 .internal = returned,
                                             };
-                                            const correlation_id = returned.message.basic_properties.correlation_id;
                                             const val = @unionInit(
                                                 EV,
                                                 @tagName(key),
@@ -1146,12 +1145,7 @@ pub fn DriverBuilder(
                                             _ = self.queue.?.tryPush(self.io, .{
                                                 .event_type = @field(ET, @tagName(key) ++ "_unrouted"),
                                                 .event_data = val,
-                                                .properties = .{
-                                                    .correlation_id = if (correlation_id) |c|
-                                                        core.event.CorrelationID.parse(c) orelse .unset
-                                                    else
-                                                        .unset,
-                                                },
+                                                .properties = returned.message.basic_properties.eventProperties(),
                                             }, std.time.ns_per_ms * 1) catch {
                                                 // The handler will never see it; free it here.
                                                 returned.deinit();
@@ -1180,12 +1174,7 @@ pub fn DriverBuilder(
                             _ = self.queue.?.tryPush(self.io, .{
                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
                                 .event_data = val,
-                                .properties = .{
-                                    .correlation_id = if (delivery.message.basic_properties.correlation_id) |id|
-                                        core.event.CorrelationID.parse(id) orelse .unset
-                                    else
-                                        .unset,
-                                },
+                                .properties = delivery.message.basic_properties.eventProperties(),
                             }, std.time.ns_per_ms) catch {
                                 self.metrics().increment(.admission_failures);
                                 client.reject(tag, true, .{}) catch |err| {
@@ -1387,7 +1376,6 @@ pub fn DriverBuilder(
                                 .publisher_tag = unroute_key,
                                 .internal = returned,
                             };
-                            const correlation_id = returned.message.basic_properties.correlation_id;
                             const val = @unionInit(
                                 EV,
                                 @tagName(key),
@@ -1397,12 +1385,7 @@ pub fn DriverBuilder(
                             _ = self.queue.?.tryPush(self.io, .{
                                 .event_type = @field(ET, @tagName(key) ++ "_unrouted"),
                                 .event_data = val,
-                                .properties = .{
-                                    .correlation_id = if (correlation_id) |c|
-                                        core.event.CorrelationID.parse(c) orelse .unset
-                                    else
-                                        .unset,
-                                },
+                                .properties = returned.message.basic_properties.eventProperties(),
                             }, std.time.ns_per_ms * 1) catch unreachable;
                         }
 

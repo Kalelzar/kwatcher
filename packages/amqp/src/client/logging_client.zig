@@ -162,12 +162,13 @@ fn publish(
 ) anyerror!void {
     const self = getSelf(ptr);
     _ = try self.writer.print(
-        "publish({s}): exchange({s}) reply_to({s}) correlation_id({s}) expiration({}) norecord({}) content_type({s}) opts.channel({s})\n\t",
+        "publish({s}): exchange({s}) reply_to({s}) correlation_id({s}) replay({}) expiration({}) norecord({}) content_type({s}) opts.channel({s})\n\t",
         .{
             message.options.routing_key,
             message.options.exchange,
             message.options.reply_to orelse "none",
             message.options.correlation_id orelse "default",
+            message.options.replay,
             message.options.expiration orelse 0,
             message.options.norecord,
             message.options.content_type,

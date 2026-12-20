@@ -357,18 +357,6 @@ pub const Player = struct {
         const publisher_key = if (self.version >= 2) try self.reader.str() else "";
         const content_type = if (self.version >= 3) try self.reader.str() else schema.content_type_json;
         if (!resuming) {
-            // Mark the replayed copy. Ids that are not CorrelationIDs
-            // (legacy or foreign recordings) are forwarded as recorded.
-            // Print through the allocator: no assumption on the id's width.
-            const marked: ?[]u8 = if (correlation_id) |text|
-                if (CorrelationID.parse(text)) |id|
-                    try std.fmt.allocPrint(self.allocator, "{f}", .{id.asReplay()})
-                else
-                    null
-            else
-                null;
-            defer if (marked) |m| self.allocator.free(m);
-
             const message: schema.SendMessage = .{
                 .body = body,
                 .options = .{
@@ -376,10 +364,13 @@ pub const Player = struct {
                     .exchange = exchange,
                     .norecord = false,
                     .reply_to = reply_to,
-                    .correlation_id = marked orelse correlation_id,
+                    .correlation_id = correlation_id,
                     .expiration = expires_at,
                     .publisher_key = publisher_key,
                     .content_type = content_type,
+                    // The id goes out as recorded (it may be absent or
+                    // foreign); the transport flags the replay out of band.
+                    .replay = true,
                 },
             };
 
@@ -428,7 +419,7 @@ fn writeRecording(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, include
     try writeRecordingWithId(dir, name, patch_version, include_publisher_key, include_content_type, truncate_by, "cafebabe");
 }
 
-fn writeRecordingWithId(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize, correlation_id: []const u8) !void {
+fn writeRecordingWithId(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize, correlation_id: ?[]const u8) !void {
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     var rec = try Recorder(AmqpOps).init(std.testing.io, std.testing.allocator, &w);
@@ -452,7 +443,7 @@ fn writeRecordingWithId(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, i
     try rec.str("test.route");
     try rec.str("amq.direct");
     try rec.strOpt(null); // reply_to
-    try rec.strOpt(correlation_id);
+    try rec.strOpt(correlation_id); // correlation_id
     try rec.byteOpt(u64, null); // expiration
     if (include_publisher_key) try rec.str("test-publisher");
     if (include_content_type) try rec.str("application/json");
@@ -678,36 +669,32 @@ test "replay skips part, checkpoint, and bad files and orders by timestamp" {
     _ = try tmp.dir.statFile(std.testing.io, "50_dcc_b.rcd.bad", .{});
 }
 
-test "replay marks a recorded CorrelationID is_replay and keeps the rest of it" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
+test "replay flags every publish as a replay and keeps the recorded correlation id" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const real_id = try std.fmt.allocPrint(a, "{f}", .{CorrelationID.newSyntheticRoot(io, 3, 4)});
+    defer a.free(real_id);
 
-    const original = CorrelationID.newSyntheticRoot(std.testing.io, 3, 4).hop(std.testing.io, 5);
-    try std.testing.expect(!original.isReplay());
-    var id_buf: [256]u8 = undefined;
-    const recorded = try std.fmt.bufPrint(&id_buf, "{f}", .{original});
-    try writeRecordingWithId(tmp.dir, "1000_dcc_id.rcd", null, true, true, 0, recorded);
+    // A CorrelationID, an id from elsewhere, and no id at all.
+    const recorded = [_]?[]const u8{ real_id, "cafebabe", null };
+    for (recorded) |id| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dir_path);
+        try writeRecordingWithId(tmp.dir, "1000_dcc_id.rcd", null, true, true, 0, id);
 
-    var out: [4096]u8 = undefined;
-    const n = try runReplay(dir_path, &out);
-    const logged = out[0..n];
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var logging = LoggingClient.init(io, &out.writer);
+        var manager = try ReplayManager.init(io, a, dir_path, logging.client());
+        defer manager.deinit();
+        try manager.replay();
 
-    // The publish carries the same id with only the replay bit added.
-    var expected_buf: [256]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buf, "correlation_id({f})", .{original.asReplay()});
-    try std.testing.expect(std.mem.find(u8, logged, expected) != null);
-    const unmarked = try std.fmt.bufPrint(&expected_buf, "correlation_id({s})", .{recorded});
-    try std.testing.expect(std.mem.find(u8, logged, unmarked) == null);
-
-    // Parse back what was logged: synthetic survives, replay is added.
-    const start = std.mem.find(u8, logged, "correlation_id(").? + "correlation_id(".len;
-    const end = std.mem.findScalarPos(u8, logged, start, ')').?;
-    const sent = CorrelationID.parse(logged[start..end]).?;
-    try std.testing.expect(sent.isReplay());
-    try std.testing.expect(sent.isSynthetic());
-    try std.testing.expectEqual(original.asReplay(), sent);
+        const expected = try std.fmt.allocPrint(a, "correlation_id({s}) replay(true)", .{id orelse "default"});
+        defer a.free(expected);
+        try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
+    }
 }
 
 comptime {

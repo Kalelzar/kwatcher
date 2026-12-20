@@ -925,25 +925,9 @@ pub fn publish(
         props.set(.expiration, amqp.bytes_t.init(buf[0..size]));
     }
 
-    const table_size_max = 1;
+    const table_size_max = 2;
     var table_buf: [table_size_max]amqp.table_entry_t = undefined;
-    var table_size: usize = 0;
-
-    table_buf[table_size] = .{
-        .key = amqp.bytes_t.init("x-publisher-key"),
-        .value = .{
-            .kind = amqp.AMQP_FIELD_KIND_BYTES,
-            .value = .{
-                .bytes = amqp.bytes_t.init(message.options.publisher_key),
-            },
-        },
-    };
-    table_size += 1;
-
-    const table = amqp.table_t{
-        .entries = table_buf[0..table_size].ptr,
-        .num_entries = @intCast(table_size),
-    };
+    const table = publishHeaders(&table_buf, message.options);
 
     props.set(.headers, table);
 
@@ -981,6 +965,31 @@ pub fn publish(
             },
         );
     }
+}
+
+/// The AMQP headers of an outgoing message: always the publisher key, plus
+/// the replay marker for replayed publishes. `buf` backs the returned table.
+fn publishHeaders(buf: *[2]amqp.table_entry_t, options: schema.MessageOptions) amqp.table_t {
+    var n: usize = 0;
+    buf[n] = .{
+        .key = amqp.bytes_t.init("x-publisher-key"),
+        .value = .{
+            .kind = amqp.AMQP_FIELD_KIND_BYTES,
+            .value = .{ .bytes = amqp.bytes_t.init(options.publisher_key) },
+        },
+    };
+    n += 1;
+    if (options.replay) {
+        buf[n] = .{
+            .key = amqp.bytes_t.init(Client.replay_header),
+            .value = .{
+                .kind = amqp.AMQP_FIELD_KIND_BYTES,
+                .value = .{ .bytes = amqp.bytes_t.init("1") },
+            },
+        };
+        n += 1;
+    }
+    return .{ .entries = buf[0..n].ptr, .num_entries = @intCast(n) };
 }
 
 fn recategorizeError(err: anyerror) anyerror {
@@ -1078,4 +1087,20 @@ pub fn client(self: *AmqpClient) Client {
         },
         .ptr = self,
     };
+}
+
+test "publishHeaders adds the replay marker only to replays" {
+    var buf: [2]amqp.table_entry_t = undefined;
+    const base: schema.MessageOptions = .{ .exchange = "e", .routing_key = "r", .publisher_key = "pk", .norecord = false };
+
+    const live = publishHeaders(&buf, base);
+    try std.testing.expectEqual(@as(usize, 1), @as(usize, @intCast(live.num_entries)));
+    try std.testing.expectEqualStrings("x-publisher-key", live.entries.?[0].key.slice().?);
+
+    var replayed_options = base;
+    replayed_options.replay = true;
+    const replayed = publishHeaders(&buf, replayed_options);
+    try std.testing.expectEqual(@as(usize, 2), @as(usize, @intCast(replayed.num_entries)));
+    try std.testing.expectEqualStrings("pk", replayed.entries.?[0].value.value.bytes.slice().?);
+    try std.testing.expectEqualStrings(Client.replay_header, replayed.entries.?[1].key.slice().?);
 }

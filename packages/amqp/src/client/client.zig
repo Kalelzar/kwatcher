@@ -26,6 +26,10 @@ const std = @import("std");
 const amqp = @import("zamqp");
 
 const schema = @import("kw-core").schema;
+const core = @import("kw-core");
+
+/// Header carried by replayed publishes (see `schema.MessageOptions.replay`).
+pub const replay_header = "x-kw-replay";
 
 /// The client interface
 const Client = @This();
@@ -66,6 +70,20 @@ pub const Properties = struct {
     reply_to: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     headers: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    /// The event properties of a received message. The correlation id is
+    /// only taken when it is a CorrelationID (anything else, or none, is
+    /// unset); the replay mark travels in a header so that it applies to
+    /// any id.
+    pub fn eventProperties(self: *const Properties) core.event.Properties {
+        return .{
+            .correlation_id = if (self.correlation_id) |text|
+                core.event.CorrelationID.parse(text) orelse .unset
+            else
+                .unset,
+            .replay = self.headers.contains(replay_header),
+        };
+    }
 
     pub fn deinit(self: *Properties, alloc: std.mem.Allocator) void {
         if (self.correlation_id) |*i| {
@@ -318,4 +336,32 @@ pub fn reject(
 /// Frees any non-essential internal buffers.
 pub fn reset(self: Client) void {
     self.vtable.reset(self.ptr);
+}
+
+test "eventProperties flags a replay whatever the correlation id is" {
+    const a = std.testing.allocator;
+    var props: Properties = .{};
+    defer props.deinit(a);
+
+    // Live message with an id from elsewhere: unset, not a replay.
+    props.correlation_id = try a.dupe(u8, "cafebabe");
+    try std.testing.expect(props.eventProperties().correlation_id.isUnset());
+    try std.testing.expect(!props.eventProperties().replay);
+
+    try props.headers.put(a, try a.dupe(u8, replay_header), try a.dupe(u8, "1"));
+
+    // Replayed: the foreign id still yields a replay-marked event.
+    try std.testing.expect(props.eventProperties().correlation_id.isUnset());
+    try std.testing.expect(props.eventProperties().replay);
+
+    // Replayed with no id at all.
+    a.free(props.correlation_id.?);
+    props.correlation_id = null;
+    try std.testing.expect(props.eventProperties().replay);
+
+    // Replayed CorrelationID: parsed as recorded, still flagged.
+    const root = core.event.CorrelationID.newSyntheticRoot(std.testing.io, 1, 2);
+    props.correlation_id = try std.fmt.allocPrint(a, "{f}", .{root});
+    try std.testing.expectEqual(root, props.eventProperties().correlation_id);
+    try std.testing.expect(props.eventProperties().replay);
 }
