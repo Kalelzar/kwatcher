@@ -20,6 +20,8 @@
 pub const server = @import("server.zig");
 pub const default = @import("default.zig");
 pub const allocator_metrics = @import("allocator_metrics.zig");
+/// The KWSPEC control channel (test-client builds; `control.zig`).
+pub const control = @import("control.zig");
 
 /// Driver-agnostic middleware shipped with the runtime. (HTTP-specific
 /// middleware like CORS lives in the http package.)

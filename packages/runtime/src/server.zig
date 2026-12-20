@@ -34,6 +34,8 @@ const MCMPQueue = core.queue.StaticStrict;
 
 const kwev = @import("kw-kwev");
 const recorder = kwev.recorder;
+const control = @import("control.zig");
+const CorrelationID = core.correlation.CorrelationID;
 
 pub const Root = @This();
 
@@ -166,6 +168,9 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         /// which outlives the server.
         kwev_base_dir: []const u8,
         consumers: u8,
+        /// The control channel (KWSPEC design §5.4): RPCs from a test
+        /// harness, in a test-client build only (`control.zig`).
+        control: control.Endpoint,
         allocator: core.mem.TaggedAllocator,
         /// The handle the hub statics were registered with (`<root>:di`).
         di_allocator: core.mem.TaggedAllocator,
@@ -235,6 +240,10 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             context: _Deps,
             consumers: u8,
         ) !Self {
+            // A test-client build without the harness's control fds fails
+            // here, before anything is written.
+            var control_endpoint = try control.Endpoint.open(io, try alloc.allocatorFor("control"), environ);
+            errdefer control_endpoint.deinit();
             const run_stamp = std.Io.Clock.real.now(io).toMilliseconds();
             const kwev_base_dir = resolveKwevBaseDir(context);
             try std.Io.Dir.cwd().createDirPath(io, kwev_base_dir);
@@ -266,6 +275,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 .env_ctx = .{ .environ = environ },
                 .run_stamp = run_stamp,
                 .kwev_base_dir = kwev_base_dir,
+                .control = control_endpoint,
                 .allocator = alloc,
                 .di_allocator = try alloc.suballocator("di"),
                 .queue_allocator = queue_allocator,
@@ -316,6 +326,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         }
 
         pub fn deinit(self: *Self) void {
+            self.control.deinit();
             if (core.route_metrics.enabled) self.allocator.allocator().free(self.component_sources);
             self.queue_allocator.free(self.queue.buffer);
             self.queue_allocator.free(self.queue.occupancy);
@@ -388,6 +399,22 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 if (comptime H.accepts(ev)) return .{ H, i };
             }
             return null;
+        }
+
+        /// The control channel's `inject` (`control.zig`): the mount whose
+        /// key is `driver` puts its event `event` on the queue, carrying
+        /// `correlation`, through its handler's
+        /// `inject(event, correlation) !void`. `error.UnknownEvent` when no
+        /// mount has that key or the mount takes no injection; otherwise
+        /// the handler's errors (`error.UnknownEvent`, `error.QueueFull`).
+        pub fn inject(self: *Self, driver: []const u8, event: []const u8, correlation: CorrelationID) !void {
+            inline for (Handlers, 0..) |H, i| {
+                if (std.mem.eql(u8, @tagName(D.drivers[i].key), driver)) {
+                    if (comptime !@hasDecl(H, "inject")) return error.UnknownEvent;
+                    return self.handlers[i].inject(event, correlation);
+                }
+            }
+            return error.UnknownEvent;
         }
 
         /// Runs the consumer loops: one `concurrent` task per configured
@@ -646,6 +673,11 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 .event_data = .{ .internal = .{ .start = .{} } },
             });
 
+            // The harness's calls are served once the handlers are bound,
+            // until the server stops.
+            try self.control.start(self);
+            defer self.control.stop();
+
             // The listeners run as their own concurrent task so the consumer
             // loops can occupy this thread; both sides are awaited before
             // `start` returns.
@@ -708,6 +740,14 @@ test "metric identity provider resolves with the server's startup dependencies" 
     var environ = std.process.Environ.Map.init(a);
     defer environ.deinit();
     try environ.put("TEST_METRICS_CLIENT", "startup-id");
+    // A test-client build needs the harness's control fds.
+    var harness: control.Harness = undefined;
+    if (control.enabled) {
+        try harness.init(io, a);
+        var buf: [64]u8 = undefined;
+        try environ.put(core.test_client.control_env, try harness.fdsValue(&buf));
+    }
+    defer if (control.enabled) harness.deinit();
     var persistent = core.mem.PersistentAllocator.init(io, a);
     defer persistent.deinit();
     const root = try persistent.suballocator("test");
@@ -740,4 +780,70 @@ test "metric identity provider resolves with the server's startup dependencies" 
     } else {
         try std.testing.expectEqual(null, try server.snapshotMetrics(a));
     }
+}
+
+test "test-client build: the server serves the harness's control calls while it runs; a mount without inject is unknown-event" {
+    if (!control.enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var environ = std.process.Environ.Map.init(a);
+    defer environ.deinit();
+    var persistent = core.mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test");
+    const di = try root.suballocator("di");
+    const registry = comptime Drivers.new().client(.{ .name = "control" });
+    // The server config (KWEV to a temporary directory), a fixed user (no
+    // host lookup for the start event's root) and per-event properties.
+    const Statics = struct { config: Config, user: core.schema.UserInfo };
+    const Scoped = struct { properties: Props = .{} };
+    var statics: Statics = .{
+        .config = .{ .kwev = .{ .base_dir = path } },
+        .user = .{ .hostname = "host", .username = "user", .id = "user@host", .allocator = a },
+    };
+    var deps = dep.DependencyContainer(struct {}).newBlank(io, registry, di).static(.all, &statics).scoped(.all, Scoped);
+    const S = Server(@TypeOf(deps), registry);
+
+    // Without the harness's fds a test-client build doesn't start.
+    try std.testing.expectError(error.TestClientFdsMissing, S.init(io, &environ, root, deps, 1));
+
+    var harness: control.Harness = undefined;
+    try harness.init(io, a);
+    defer harness.deinit();
+    var buf: [64]u8 = undefined;
+    try environ.put(core.test_client.control_env, try harness.fdsValue(&buf));
+    var server = S.init(io, &environ, root, deps, 1) catch |err| {
+        deps.deinit(di);
+        return err;
+    };
+    defer server.deinit();
+    const Runner = struct {
+        fn start(s: *S) anyerror!void {
+            try s.start();
+        }
+    };
+    var task = try io.concurrent(Runner.start, .{&server});
+    var running = true;
+    defer if (running) {
+        server.stop();
+        task.await(io) catch {};
+    };
+
+    const id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness"));
+    // The internal driver takes no injection; no mount is called `nope`.
+    try std.testing.expectEqual(control.Outcome.@"unknown-event", try harness.inject("internal", "noop", id));
+    try std.testing.expectEqual(control.Outcome.@"unknown-event", try harness.inject("nope", "tick", id));
+    {
+        const got = try harness.call(id, "in-flight", &.{});
+        defer got.deinit(a);
+        try std.testing.expectEqual(control.Outcome.@"unknown-rpc", got.outcome.?);
+    }
+
+    running = false;
+    server.stop();
+    try task.await(io);
 }

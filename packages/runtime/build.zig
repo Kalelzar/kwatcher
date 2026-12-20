@@ -21,27 +21,22 @@ pub fn build(b: *std.Build) !void {
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    const test_client = b.option(bool, "test-client", "Open the KWSPEC control channel (RPCs from a test harness, KW_TEST_CONTROL).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const o = b.addOptions();
-    o.addOption(bool, "enable_metrics", include_metrics);
-    // Keep generated option modules distinct when packages share the same flag.
-    o.addOption([]const u8, "metrics_package", "runtime");
+    // Dependencies:
+    // 1st Party:
+    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
+    const kw_kwev = kwDependency(b, "kw_kwev", "kw_kwev_vendored", "kwev", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-kwev");
+    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
-    const kwatcher = b.addModule("kwatcher", .{
+    const kwatcher = runtimeModule(b, b.addModule("kwatcher", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-    });
-
-    kwatcher.addOptions("build_config", o);
-
-    const tests = b.addTest(.{
-        .root_module = kwatcher,
-        .use_llvm = true,
-    });
+    }), include_metrics, test_client, kw_core, kw_kwev, klib);
 
     // Artifacts:
     const lib = b.addLibrary(.{
@@ -54,7 +49,24 @@ pub fn build(b: *std.Build) !void {
         b.installArtifact(lib);
     }
 
-    const run_tests = b.addRunArtifact(tests);
+    // The tests run in both builds, whatever `-Dtest-client` says: without
+    // and with the control channel.
+    const test_step = b.step("test", "Run the unit tests (without and with the control channel).");
+    for ([_]bool{ false, true }) |mode| {
+        const module = if (mode == test_client) kwatcher else runtimeModule(b, b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }), include_metrics, mode, kw_core, kw_kwev, klib);
+        const tests = b.addTest(.{
+            .name = if (mode) "kwatcher-test-client" else "kwatcher",
+            .root_module = module,
+            .use_llvm = true,
+        });
+        const run_tests = b.addRunArtifact(tests);
+        test_step.dependOn(&run_tests.step);
+        lib.step.dependOn(&run_tests.step);
+    }
 
     const install_docs = b.addInstallDirectory(
         .{
@@ -77,10 +89,6 @@ pub fn build(b: *std.Build) !void {
     const check = b.step("check", "Build without generating artifacts.");
     check.dependOn(&lib.step);
 
-    const test_step = b.step("test", "Run the unit tests.");
-    test_step.dependOn(&run_tests.step);
-    lib.step.dependOn(&run_tests.step);
-
     // - fmt
     const fmt_step = b.step("fmt", "Check formatting");
     fmt_step.dependOn(&fmt.step);
@@ -91,18 +99,29 @@ pub fn build(b: *std.Build) !void {
     const docs_step = b.step("docs", "Generate docs");
     docs_step.dependOn(&install_docs.step);
     docs_step.dependOn(&lib.step);
+}
 
-    // Dependencies:
-    // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const kw_kwev = kwDependency(b, "kw_kwev", "kw_kwev_vendored", "kwev", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-kwev");
-    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
-
-    // Imports:
-    // 1st Party:
-    kwatcher.addImport("kw-core", kw_core);
-    kwatcher.addImport("kw-kwev", kw_kwev);
-    kwatcher.addImport("klib", klib);
+/// Wires the runtime module's options and imports. `test_client` opens the
+/// control channel (`src/control.zig`); nothing else differs between builds.
+fn runtimeModule(
+    b: *std.Build,
+    module: *std.Build.Module,
+    include_metrics: bool,
+    test_client: bool,
+    kw_core: *std.Build.Module,
+    kw_kwev: *std.Build.Module,
+    klib: *std.Build.Module,
+) *std.Build.Module {
+    const o = b.addOptions();
+    o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "runtime");
+    o.addOption(bool, "test_client", test_client);
+    module.addOptions("build_config", o);
+    module.addImport("kw-core", kw_core);
+    module.addImport("kw-kwev", kw_kwev);
+    module.addImport("klib", klib);
+    return module;
 }
 
 fn kwWorkspace(b: *std.Build) bool {
