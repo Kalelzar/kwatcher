@@ -67,7 +67,9 @@ pub fn build(b: *std.Build) !void {
         const run_unit = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit.step);
         lib.step.dependOn(&run_unit.step);
-        if (!mode) continue;
+        // The app tests are this package's own: a package depending on cron
+        // neither runs them nor needs the runtime for them.
+        if (!mode or !b.isRoot()) continue;
 
         const kw_runtime = kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize }).module("kwatcher");
         const app_tests = b.addTest(.{
