@@ -121,7 +121,23 @@ set a value there that is not a kwatcher correlation id.
 In v1 a `publish` ends at the expiration; v2 adds the publisher key, v3 the
 content type. v4 has both.
 
-### http-client, cron, fd stream
+### fd stream (driver name `stream`)
+
+The test-client transport of `kw-stream` (`-Dtest-client`, KWSPEC design
+§9.5) streams these over the mount's fd pair instead of raw bytes: the
+harness writes one recording to the SUT's input, the SUT writes one to its
+output. A `read` record's id is the harness's; a `write` or `close` record
+from the SUT carries the id of the event that wrote it. The SUT skips
+records of ops it does not read. `kw-stream`'s `README.md` has the rest.
+
+| # | Op | Direction | Fields |
+|---|---|---|---|
+| 0 | `unknown` | | never written |
+| 1 | `read` | harness to SUT | data `str`: bytes for the SUT to read, framed by the mount's framing |
+| 2 | `write` | SUT to harness | data `str`: one message the SUT wrote, framed |
+| 3 | `close` | both | none: the sender's side of the stream ended |
+
+### http-client, cron
 
 No recordings yet. Their ops (KWSPEC design §9.3) get a table here when a
 driver writes them.
