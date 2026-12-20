@@ -121,7 +121,37 @@ set a value there that is not a kwatcher correlation id.
 In v1 a `publish` ends at the expiration; v2 adds the publisher key, v3 the
 content type. v4 has both.
 
-### http-client, cron, fd stream
+### http-client (driver name `http-client`)
+
+A mount whose config sets `recording_dir` records its outbound calls
+(`kw-http-client` `src/recording_transport.zig`, ops in
+`src/recording.zig`) to `<recording_dir>/<driver key>_<unix seconds>_<nonce>.kwrc`.
+Each call is a `request`, then the `response` or `error` answering it; calls
+of different requests may interleave. Every record's correlation id is the
+one of the event behind the call (the request's `x-correlation-id`); a call
+made outside any event gets the id of a new trace rooted at the route.
+Routes declared `norecord` (`!` after the verb) are not recorded. Nothing
+replays these recordings yet.
+
+| # | Op | Fields |
+|---|---|---|
+| 0 | `unknown` | never written; readers refuse it |
+| 1 | `request` | method `str` (`GET`, `POST`, ...), URL `str` (query included), headers, body `str?` (null: no body), route `str` (its `@name`, or its declaration) |
+| 2 | `response` | answering span `u64`, status `u16`, headers, body `str` |
+| 3 | `error` | answering span `u64`, kind `u8` (0 refused, 1 timeout, 2 other) |
+
+- **headers**: `u32` count, then each header: name `str`, redacted `u8`
+  (0/1), value `str`. A request header the route marks secret
+  (`Header.secret`) is redacted: its value is KWEV's fingerprint of the
+  value, `.{.len=N,.blake3="<hex>"}` (kw-core `redact`), never the value.
+  A request with a body also carries its `content-type`.
+- **answering span**: the `span_id` of the request's correlation id; the
+  `response` or `error` record carries the same correlation id as the
+  `request` it answers.
+- Bodies are whole: a streamed request body is read before the call (and
+  sent with a length), a response body as received after decompression.
+
+### cron, fd stream
 
 No recordings yet. Their ops (KWSPEC design §9.3) get a table here when a
 driver writes them.
