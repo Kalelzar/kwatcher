@@ -21,9 +21,17 @@ jobs:
           ./bootstrap.sh
       - name: Get Zig
         uses: https://github.com/mlugg/setup-zig@v2
+      - name: Get dfl
+        # kw-core and kw-protocol compile their schemas with dfl: the one
+        # their Zettel pins (packages/core/README.md, "Getting dfl"), built
+        # from the dataflow-lisp archive in packages/core/vendor/zettel/deps.
+        run: |
+          mkdir -p "$HOME/dfl-src"
+          tar -xzf packages/core/vendor/zettel/deps/dataflow-lisp-*.tar.gz -C "$HOME/dfl-src"
+          cd "$HOME/dfl-src" && zig build install -p "$HOME/.local/dfl"
       - name: Check
-        run: zig build check --summary all
+        run: zig build check --summary all --search-prefix "$HOME/.local/dfl"
       - name: Test
-        run: zig build test --summary all
+        run: zig build test --summary all --search-prefix "$HOME/.local/dfl"
 
 

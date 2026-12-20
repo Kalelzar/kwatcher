@@ -13,7 +13,10 @@
 set -e
 git submodule update --init --jobs 8 --depth 1
 git -C packages/core       submodule update --init --depth 1 vendor/zettel
-git -C packages/protocol   submodule update --init --depth 1 vendor/zettel
+# kw-protocol's package.dfl depends on its vendor/core and that copy's Zettel
+# (dfl reads only path dependencies inside a package's tree).
+git -C packages/protocol   submodule update --init --depth 1 vendor/core
+git -C packages/protocol/vendor/core submodule update --init --depth 1 vendor/zettel
 git -C packages/kwev       submodule update --init --depth 1 vendor/zstd
 git -C packages/http       submodule update --init --depth 1 vendor/httpz
 git -C packages/orm-sqlite submodule update --init --depth 1 vendor/sqlite3
