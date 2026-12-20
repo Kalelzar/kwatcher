@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const request = @import("request.zig");
+const CorrelationID = @import("kw-core").correlation.CorrelationID;
 
 pub const Header = request.Header;
 pub const StreamBody = request.StreamBody;
@@ -68,6 +69,13 @@ pub const Wire = struct {
     body: BodyPlan,
     timeout_ms: u64,
     redirects: RedirectPolicy,
+    /// For transports that record or relay the call (the real one ignores
+    /// these): the route's name, the correlation id of the event behind the
+    /// call (the one `x-correlation-id` carries), and whether the route
+    /// opted out of recording (`norecord`, `!` after the verb).
+    route: []const u8 = "",
+    correlation: CorrelationID = .unset,
+    norecord: bool = false,
 };
 
 /// One response, live until `release()`. `headers` are copied into the

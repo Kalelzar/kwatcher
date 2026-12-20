@@ -30,10 +30,9 @@
 //!   well-known path). Because nothing is escaped, a spread value must never
 //!   carry user input: it is URL injection by construction. Context values
 //!   are app-owned, same trust model as AMQP's `{client.id}` params.
-//! - `!` after the verb is the norecord modifier: the flag only lands in
-//!   route metadata, reserved for the future KWRC durable-recording
-//!   mechanism (kwev records every handled event unconditionally, by
-//!   design).
+//! - `!` after the verb is the norecord modifier: a recording mount
+//!   (`Config.recording_dir`) leaves the route's calls out of its KWRC
+//!   recording. kwev still records every handled event, by design.
 
 const std = @import("std");
 const metac = @import("kw-core").meta;

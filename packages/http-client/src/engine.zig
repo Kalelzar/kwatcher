@@ -106,15 +106,16 @@ const HeaderList = struct {
     items: std.ArrayList(Header) = .empty,
     allocator: std.mem.Allocator,
 
-    /// Last-wins on name collision.
-    fn put(self: *HeaderList, name: []const u8, value: []const u8) !void {
+    /// Last-wins on name collision (the secret mark goes with the value).
+    fn put(self: *HeaderList, header: Header) !void {
         for (self.items.items) |*h| {
-            if (std.ascii.eqlIgnoreCase(h.name, name)) {
-                h.value = value;
+            if (std.ascii.eqlIgnoreCase(h.name, header.name)) {
+                h.value = header.value;
+                h.secret = header.secret;
                 return;
             }
         }
-        try self.items.append(self.allocator, .{ .name = name, .value = value });
+        try self.items.append(self.allocator, header);
     }
 
     fn has(self: *const HeaderList, name: []const u8) bool {
@@ -133,10 +134,10 @@ fn assembleHeaders(
     allocator: std.mem.Allocator,
 ) ![]const Header {
     var list = HeaderList{ .allocator = allocator };
-    for (conf.default_headers) |h| try list.put(h.name, h.value);
+    for (conf.default_headers) |h| try list.put(h);
 
     if (conf.propagate_correlation and !correlation.isUnset()) {
-        try list.put("x-correlation-id", try allocator.print("{f}", .{correlation}));
+        try list.put(.{ .name = "x-correlation-id", .value = try allocator.print("{f}", .{correlation}) });
     }
 
     // Derived Accept; an explicit one (defaults or per-request headers) wins.
@@ -144,9 +145,9 @@ fn assembleHeaders(
     for (extra) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "accept")) explicit_accept = true;
     }
-    if (!explicit_accept) try list.put("accept", accept);
+    if (!explicit_accept) try list.put(.{ .name = "accept", .value = accept });
 
-    for (extra) |h| try list.put(h.name, h.value);
+    for (extra) |h| try list.put(h);
 
     return list.items.items;
 }
@@ -202,6 +203,9 @@ fn performSimple(
         .body = .none,
         .timeout_ms = bound.conf.timeout_ms,
         .redirects = redirectPolicy(Model, bound.conf),
+        .route = Base.id,
+        .correlation = bound.correlation,
+        .norecord = Base.inner.norecord,
     }, allocator);
     defer ex.release();
 
@@ -303,6 +307,9 @@ fn performOperation(
         .body = plan,
         .timeout_ms = timeout_ms,
         .redirects = redirectPolicy(Model, bound.conf),
+        .route = Base.id,
+        .correlation = bound.correlation,
+        .norecord = Base.inner.norecord,
     }, allocator) catch |e| {
         return runFailed(Model, inj, e, bound.mode);
     };

@@ -23,6 +23,10 @@ const std = @import("std");
 pub const Header = struct {
     name: []const u8,
     value: []const u8,
+    /// A secret value (a credential): a recording carries KWEV's fingerprint
+    /// of it (kw-core `redact`: its length and BLAKE3 hash), never the
+    /// value. It goes on the wire as is.
+    secret: bool = false,
 };
 
 /// A streamed request body: the driver drains the reader onto the wire.
@@ -66,7 +70,7 @@ pub fn Request(comptime Ctx: type, comptime B: type) type {
         captures: Override(CapturesOf(Ctx)) = .passthrough,
         query: Override(QueryOf(Ctx)) = .passthrough,
         /// Extra request headers, appended after driver defaults
-        /// (last-wins on name collision).
+        /// (last-wins on name collision). Mark credentials `.secret`.
         headers: []const Header = &.{},
         /// Per-request deadline; `null` uses the driver config.
         timeout_ms: ?u64 = null,

@@ -89,6 +89,10 @@ pub const routes = @import("routes.zig");
 pub const transport = @import("transport.zig");
 /// The real transport: one shared std.http.Client per driver.
 pub const StdTransport = @import("std_transport.zig").StdTransport;
+/// KWRC v4 ops of outbound calls (`request`, `response`, `error`).
+pub const recording = @import("recording.zig");
+/// A transport recording each call it passes on (`Config.recording_dir`).
+pub const RecordingTransport = @import("recording_transport.zig").RecordingTransport;
 /// URL + query assembly ([param] via the core Resolver).
 pub const url = @import("url.zig");
 /// The one shared request engine (async dispatch + sync invoke).
@@ -776,13 +780,34 @@ const TestRoutes = struct {
             _ = ctx;
         }
     };
+
+    /// Sends a credential, marked secret (recording-redaction fixture).
+    pub const @"GET /api/me @me" = struct {
+        pub const Ctx = struct {};
+
+        pub fn request(ctx: Ctx) Request(Ctx, void) {
+            _ = ctx;
+            return .{ .headers = &.{
+                .{ .name = "Authorization", .value = "Bearer " ++ test_secret_token, .secret = true },
+                .{ .name = "x-trace", .value = "visible" },
+            } };
+        }
+
+        // `success`, not `ok`: a status-named handler costs `From` more
+        // comptime branches than this fixture container's quota leaves.
+        pub fn success(ctx: struct { body: TestSchema }) bool {
+            return ctx.body.ok;
+        }
+    };
 };
+
+const test_secret_token = "MARKER-SECRET-TOKEN-7f3a";
 
 comptime {
     const core = @import("kw-core");
 
     const Rts = From(TestRoutes, TestContext);
-    if (Rts.len != 7) @compileError("BUG: expected 7 parsed routes (helpers must be skipped)");
+    if (Rts.len != 8) @compileError("BUG: expected 8 parsed routes (helpers must be skipped)");
 
     const R1 = Rts[0];
     R1.requires(.name);
@@ -811,7 +836,8 @@ comptime {
     if (@FieldType(Op.Result, "ok") != u64) @compileError("BUG: ok payload must be u64");
     if (@FieldType(Op.Result, "not_found") != void) @compileError("BUG: not_found payload must be void");
 
-    // norecord flag reaches meta (KWRC-reserved; kwev is never skippable).
+    // norecord flag reaches meta (it keeps the route out of KWRC
+    // recordings; kwev is never skippable).
     if (!Rts[4].meta.norecord) @compileError("BUG: norecord flag lost");
     if (Rts[4].meta.PayloadOut != TestSchema) @compileError("BUG: PayloadOut must be the request body type");
 
@@ -884,9 +910,12 @@ const CannedTransport = struct {
     content_type: []const u8 = "application/json",
     /// When set, open() fails with this error (transport-failure paths).
     fail_with: ?anyerror = null,
+    /// When set, reading the response body fails.
+    fail_body: bool = false,
     /// Observability for assertions.
     last_url: [256]u8 = undefined,
     last_url_len: usize = 0,
+    last_body: ?std.meta.Tag(transport.BodyPlan) = null,
 
     fn noopRelease(ctx: *anyopaque) void {
         _ = ctx;
@@ -898,9 +927,10 @@ const CannedTransport = struct {
         const n = @min(wire.url.len, self.last_url.len);
         @memcpy(self.last_url[0..n], wire.url[0..n]);
         self.last_url_len = n;
+        self.last_body = std.meta.activeTag(wire.body);
 
         const reader = try allocator.create(std.Io.Reader);
-        reader.* = std.Io.Reader.fixed(self.body);
+        reader.* = if (self.fail_body) std.Io.Reader.failing else std.Io.Reader.fixed(self.body);
         const headers = try allocator.alloc(Header, 1);
         headers[0] = .{ .name = "content-type", .value = self.content_type };
         return .{
@@ -1522,6 +1552,213 @@ test "[param] segments resolve from the injected route context" {
     );
 }
 
+// ---------------------------------------------------------------------------
+// KWRC recording: Config.recording_dir / RecordingTransport.
+// ---------------------------------------------------------------------------
+
+const RecordingRead = struct {
+    bytes: []const u8,
+    entries: []const recording.Entry,
+};
+
+/// Reads back the one `.kwrc` recording in `dir`, all of it.
+fn readRecording(dir: std.Io.Dir, path: []const u8, arena: std.mem.Allocator) !RecordingRead {
+    const io = std.testing.io;
+    var it = dir.iterate();
+    var found: ?[]const u8 = null;
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".kwrc")) continue;
+        if (found != null) return error.MoreThanOneRecording;
+        found = try std.fs.path.join(arena, &.{ path, entry.name });
+    }
+    var reader = try recording.Reader.init(io, arena, found orelse return error.NoRecording);
+    _ = try recording.readHeader(&reader);
+    var entries: std.ArrayList(recording.Entry) = .empty;
+    while (try recording.next(&reader, arena)) |e| try entries.append(arena, e);
+    return .{ .bytes = reader.buffer, .entries = entries.items };
+}
+
+fn findHeader(headers: []const recording.Header, name: []const u8) ?recording.Header {
+    for (headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h;
+    return null;
+}
+
+const CorrelationBytes = @typeInfo(@TypeOf(CorrelationID.toBytes)).@"fn".return_type.?;
+
+fn recordedId(entry: recording.Entry) !CorrelationID {
+    if (entry.correlation.len != @sizeOf(CorrelationBytes)) return error.UnexpectedCorrelationWidth;
+    return CorrelationID.fromBytes(entry.correlation[0..@sizeOf(CorrelationBytes)].*);
+}
+
+test "a recording mount writes its calls as KWRC v4, redacts secret headers and leaves norecord routes out" {
+    resetObservations();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+
+    var canned = CannedTransport{ .status = .ok, .body = "{\"ok\":true}" };
+    const rec = try RecordingTransport.create(io, std.testing.allocator, canned.asTransport(), path, "http_client");
+    var open = true;
+    defer if (open) rec.destroy();
+    var h = try TestHandler.init(io, &test_conf, testTagged(), rec.transport());
+    defer h.deinit(std.testing.allocator);
+
+    // An async dispatch under a stamped id: `request`, then `response`.
+    const cause = CorrelationID.newRoot(io, 1, 0xcafe);
+    h.dispatchPooled(.{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "kalelzar", .id = 7 },
+    } }, .properties = .{ .correlation_id = cause } }, &ti.cm);
+    // The handler still decoded the body, read through the recording.
+    try std.testing.expectEqual(@as(?bool, true), observed_ok);
+
+    // A norecord route (`POST!`) goes on the wire unrecorded.
+    const audit = try h.scheduler().invoke(.audit, .{ .body = .{ .ok = true } }, .{ .inj = &ti.cm });
+    try std.testing.expect(audit == .success);
+    try std.testing.expectEqual(@as(?std.meta.Tag(transport.BodyPlan), .buffered), canned.last_body);
+
+    // A secret header, sent outside any event: a new root id.
+    ti.ctx.props = .{};
+    const me = try h.scheduler().invoke(.me, .{}, .{ .inj = &ti.cm });
+    try std.testing.expect(me == .success and me.success);
+
+    // A streamed body is recorded whole and sent buffered.
+    var stream = std.Io.Reader.fixed("streamed bytes");
+    _ = try h.scheduler().invoke(.upload, .{ .body = &stream }, .{ .inj = &ti.cm });
+    try std.testing.expectEqual(@as(?std.meta.Tag(transport.BodyPlan), .buffered), canned.last_body);
+
+    // A transport failure: an `error` record answers the request.
+    canned.fail_with = error.ConnectionRefused;
+    const failing = CorrelationID.newRoot(io, 1, 0xbeef);
+    h.dispatchPooled(.{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "x", .id = 1 },
+    } }, .properties = .{ .correlation_id = failing } }, &ti.cm);
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionRefused), observed_failed);
+
+    // A response body that can't be read fails the exchange: `error` (other).
+    canned.fail_with = null;
+    canned.fail_body = true;
+    observed_failed = null;
+    const torn = CorrelationID.newRoot(io, 1, 0xf00d);
+    h.dispatchPooled(.{ .data = .{ .getThing = .{
+        .captures = .{ .owner = "x", .id = 2 },
+    } }, .properties = .{ .correlation_id = torn } }, &ti.cm);
+    try std.testing.expectEqual(@as(?anyerror, error.ReadFailed), observed_failed);
+
+    rec.destroy();
+    open = false;
+
+    const read = try readRecording(tmp.dir, path, arena.allocator());
+    const e = read.entries;
+    try std.testing.expectEqual(@as(usize, 10), e.len);
+    const cause_bytes = cause.toBytes();
+
+    // getThing: request + response under the event's id.
+    try std.testing.expectEqualSlices(u8, &cause_bytes, e[0].correlation);
+    const req = e[0].record.request;
+    try std.testing.expectEqualStrings("getThing", req.route);
+    try std.testing.expectEqual(std.http.Method.GET, req.method);
+    try std.testing.expectEqualStrings("http://upstream.test/repos/kalelzar/7?verbose=false", req.url);
+    try std.testing.expectEqual(@as(?[]const u8, null), req.body);
+    var id_text: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&id_text, "{f}", .{cause}),
+        (findHeader(req.headers, "x-correlation-id") orelse return error.HeaderMissing).value,
+    );
+    try std.testing.expectEqualSlices(u8, &cause_bytes, e[1].correlation);
+    const resp = e[1].record.response;
+    try std.testing.expectEqual(@as(u64, cause.span_id), resp.span);
+    try std.testing.expectEqual(std.http.Status.ok, resp.status);
+    try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
+    try std.testing.expectEqualStrings("application/json", (findHeader(resp.headers, "content-type") orelse return error.HeaderMissing).value);
+
+    // me: the Authorization value is KWEV's fingerprint, never the token.
+    const me_req = e[2].record.request;
+    try std.testing.expectEqualStrings("me", me_req.route);
+    const auth = findHeader(me_req.headers, "authorization") orelse return error.HeaderMissing;
+    try std.testing.expect(auth.redacted);
+    var fp: [256]u8 = undefined;
+    var fpw = std.Io.Writer.fixed(&fp);
+    try server.redact.serialize(server.redact.Redacted([]const u8).init("Bearer " ++ test_secret_token), .{ .whitespace = false }, &fpw);
+    try std.testing.expectEqualStrings(fpw.buffered(), auth.value);
+    const trace = findHeader(me_req.headers, "x-trace") orelse return error.HeaderMissing;
+    try std.testing.expect(!trace.redacted);
+    try std.testing.expectEqualStrings("visible", trace.value);
+    try std.testing.expect(std.mem.find(u8, read.bytes, test_secret_token) == null);
+    // A new trace root, which the response answers.
+    const me_id = try recordedId(e[2]);
+    try std.testing.expect(!me_id.isUnset());
+    try std.testing.expectEqual(@as(u24, 0), me_id.parent_span_id);
+    try std.testing.expectEqualSlices(u8, e[2].correlation, e[3].correlation);
+    try std.testing.expectEqual(@as(u64, me_id.span_id), e[3].record.response.span);
+
+    // upload: the streamed body, with its content type.
+    const up = e[4].record.request;
+    try std.testing.expectEqualStrings("upload", up.route);
+    try std.testing.expectEqualStrings("streamed bytes", up.body orelse return error.BodyMissing);
+    try std.testing.expectEqualStrings("application/octet-stream", (findHeader(up.headers, "content-type") orelse return error.HeaderMissing).value);
+    try std.testing.expect(e[5].record == .response);
+
+    // The refused call: request, then the error answering its span.
+    const failing_bytes = failing.toBytes();
+    try std.testing.expectEqualSlices(u8, &failing_bytes, e[6].correlation);
+    try std.testing.expectEqualStrings("getThing", e[6].record.request.route);
+    try std.testing.expectEqualSlices(u8, &failing_bytes, e[7].correlation);
+    try std.testing.expectEqualDeep(recording.Record{ .@"error" = .{ .span = failing.span_id, .kind = .refused } }, e[7].record);
+
+    // The unreadable body: request, then an `error` of kind other.
+    const torn_bytes = torn.toBytes();
+    try std.testing.expectEqualSlices(u8, &torn_bytes, e[8].correlation);
+    try std.testing.expect(e[8].record == .request);
+    try std.testing.expectEqualDeep(recording.Record{ .@"error" = .{ .span = torn.span_id, .kind = .other } }, e[9].record);
+
+    // No record is the audit route's.
+    for (e) |entry| switch (entry.record) {
+        .request => |r| try std.testing.expect(!std.mem.eql(u8, r.route, "audit")),
+        else => {},
+    };
+}
+
+test "recording is opt-in per mount: the default wiring records only with recording_dir" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const AppConfig = struct { driver: struct { http_client: Config } };
+    const S = default.Static(struct {}, AppConfig, "driver.http_client", "http_client");
+
+    var plain_conf = Config{ .base_uri = "http://upstream.test" };
+    var plain = S{};
+    defer plain.deconstruct();
+    const plain_tp = try plain.transportFac(io, &test_persistent, &plain_conf);
+    try std.testing.expect(plain.recording == null);
+    try std.testing.expectEqual(@as(*anyopaque, &plain.std_transport.?), plain_tp.ptr);
+
+    var recorded_conf = Config{ .base_uri = "http://upstream.test", .recording_dir = path };
+    var recorded = S{};
+    defer recorded.deconstruct();
+    const tp = try recorded.transportFac(io, &test_persistent, &recorded_conf);
+    const rec = recorded.recording orelse return error.NotRecording;
+    try std.testing.expectEqual(@as(*anyopaque, rec), tp.ptr);
+    // Every caller gets the same recording transport.
+    try std.testing.expectEqual(tp.ptr, (try recorded.transportFac(io, &test_persistent, &recorded_conf)).ptr);
+
+    // The mount's file is there, a recording of this driver with no records yet.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = tmp.dir.iterate();
+    const entry = (try it.next(io)) orelse return error.NoRecording;
+    try std.testing.expect(std.mem.startsWith(u8, entry.name, "http_client_"));
+    const read = try readRecording(tmp.dir, path, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 0), read.entries.len);
+}
+
 test {
     _ = Route;
     _ = codec;
@@ -1529,4 +1766,6 @@ test {
     _ = transport;
     _ = StdTransport;
     _ = url;
+    _ = recording;
+    _ = @import("recording_transport.zig");
 }

@@ -35,7 +35,8 @@ pub const Config = struct {
         cross_origin: bool = false,
     } = .{},
     /// Headers attached to every request (auth belongs in middleware or
-    /// `request` overrides, not here, unless it truly is static).
+    /// `request` overrides, not here, unless it truly is static; mark it
+    /// `secret` so recordings carry its fingerprint, not the value).
     default_headers: []const Header = &.{},
     /// Stamp outgoing requests with the current correlation id
     /// (`x-correlation-id`, hex-64 wire form).
@@ -51,4 +52,10 @@ pub const Config = struct {
     } = .{},
     /// Capacity of the driver-owned request queue feeding the request pool.
     queue_size: u32 = 256,
+    /// Record this mount's outbound calls as KWRC v4 (kw-core
+    /// `src/utils/KWRC.md`, driver `http-client`): each start writes
+    /// `<recording_dir>/<driver key>_<unix seconds>_<nonce>.kwrc`. Routes
+    /// declared `norecord` (`!` after the verb) are never recorded; secret
+    /// headers (`Header.secret`) are recorded as fingerprints. Off when null.
+    recording_dir: ?[]const u8 = null,
 };

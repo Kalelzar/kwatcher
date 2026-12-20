@@ -83,8 +83,8 @@ pub const Meta = struct {
     /// The path template, with {captures} and [params].
     path: []const u8,
     provide: bool,
-    /// Reserved for the future KWRC durable-recording mechanism; kwev
-    /// records every handled event unconditionally.
+    /// Left out of the mount's KWRC recording (`Config.recording_dir`);
+    /// kwev records every handled event unconditionally.
     norecord: bool,
     /// The wire request body type (B), if any.
     PayloadOut: ?type,
