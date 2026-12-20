@@ -158,13 +158,21 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
 //
 // KWSPEC (design §8.1) requires the test build to differ from production
 // only in which client or transport is constructed: nothing above that point
-// may depend on the build. `base_transport.zig` picks the constructor
-// (`forMount`). Both constructors have the type `transport.ForMount` and
-// return a `transport.Owned`, so the wiring holds the same types in both
-// builds, and reflecting on what it holds (`@TypeOf`, `@hasDecl`, `@sizeOf`)
-// can't tell the builds apart. Four comptime checks hold the package to the
-// rest, in both builds:
+// may depend on the build. `base_transport.zig` picks the transport inside
+// the body of its `forMount`, as it constructs. Everything the wiring above
+// can reach is the same in both builds: the constructor it gets is
+// `base_transport.forMount` itself, not either transport's, so comparing it
+// with one (`if (&forMount == &<a transport>.forMount)`) gives the same
+// answer in both; both transports' constructors have the type
+// `transport.ForMount` and return a `transport.Owned`, so reflecting on what
+// the wiring holds (`@TypeOf`, `@hasDecl`, `@sizeOf`) gives the same answer
+// too. The only build-dependent things left are the option's module and that
+// function body, and code above the transport can reach neither: the first
+// only by naming it, the second only by calling it, which is constructing.
+// Five comptime checks hold the package to this, in both builds:
 //
+// 0. The constructor the wiring gets is neither transport's own
+//    `forMount`: the swap is made in a function body, not by picking one.
 // 1. `wiringDifference`: the wiring over either constructor has the same
 //    fields (names and types), public declarations and signatures. A
 //    factory, a field or a parameter that one build has and the other lacks,
@@ -178,10 +186,11 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
 // 3. `swapDifference`: `base_transport.zig` holds the swap and nothing else
 //    (comments aside), so nothing can branch on the option there either.
 // 4. `namesTransport`: no code above the transport names one of the two
-//    transports, by type (`StdTransport`, `TestTransport`) or by file, so
-//    none can branch on which one this build constructs by comparing with
-//    it (`if (forMount == ...)`, or a type comparison like
-//    `if (BaseTransport == TestTransport)`). Every source file is checked but
+//    transports, by type (`StdTransport`, `TestTransport`) or by file. With
+//    (0) a comparison with one can't depend on the build anyway; this keeps
+//    the code above the transport from being written against one of them
+//    (`if (forMount == ...)`, `if (BaseTransport == TestTransport)`). Every
+//    source file is checked but
 //    the transports' own and the swap. Comments, tests and top-level
 //    `comptime` blocks (checks like these) run nothing above the transport,
 //    and a re-export of a transport under its own name,
@@ -194,7 +203,8 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
 // (2) and (4) read every source file, seconds of comptime per compile, so
 // they run in this package's own tests, both builds (`zig build test`, which
 // `check` runs too: `build_config.check_sources`); the module that consumers
-// compile, from the same sources, skips them. (1) and (3) run everywhere.
+// compile, from the same sources, skips them. (0), (1) and (3) run
+// everywhere.
 
 /// The build option's identifier, spelled so that finding it in a file means
 /// the file reads it (the option's module is named after it too).
@@ -209,8 +219,12 @@ fn readsTestOption(source: []const u8) bool {
 const swap_file = "base_transport.zig";
 
 /// `swap_file`'s code: the swap, and nothing else.
-const swap_code = "pub const forMount = if (@import(\"" ++ option_identifier ++ "_option\")." ++ option_identifier ++ ")" ++
-    " @import(\"" ++ transport_names[3] ++ ".zig\").forMount else @import(\"" ++ transport_names[2] ++ ".zig\").forMount;";
+const swap_code = "const std = @import(\"std\"); const transport = @import(\"transport.zig\");" ++
+    " pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const @import(\"config.zig\").Config," ++
+    " mount: transport.Mount) anyerror!transport.Owned {" ++
+    " const chosen = if (@import(\"" ++ option_identifier ++ "_option\")." ++ option_identifier ++ ")" ++
+    " @import(\"" ++ transport_names[3] ++ ".zig\") else @import(\"" ++ transport_names[2] ++ ".zig\");" ++
+    " return chosen.forMount(io, allocator, conf, mount); }";
 
 /// How `source`, the swap file, holds more than the swap; null when it
 /// doesn't. Comment lines and blank lines are skipped, and whitespace runs
@@ -390,6 +404,10 @@ comptime {
     const Context = struct {};
     const Prod = StaticOver(@import("std_transport.zig").forMount, Context, AppConfig, "driver.http_client", "http_client");
     const Test = StaticOver(@import("test_transport.zig").forMount, Context, AppConfig, "driver.http_client", "http_client");
+    if (&base_transport.forMount == &@import("std_transport.zig").forMount or
+        &base_transport.forMount == &@import("test_transport.zig").forMount)
+        @compileError("src/" ++ swap_file ++ " hands the wiring a transport's own constructor, which tells the builds apart;" ++
+            " it must choose inside its own forMount");
     if (wiringDifference(Prod, Test)) |d| @compileError("the test-client wiring differs from production: " ++ d);
     if (swapDifference(@embedFile(swap_file))) |d| @compileError(d);
 
@@ -485,8 +503,10 @@ test "the source check finds the build option wherever it is named" {
 }
 
 test "the swap check takes the swap, however it is laid out, and nothing more" {
-    const swap = "pub const forMount = if (@import(\"" ++ option_identifier ++ "_option\")." ++ option_identifier ++ ")\n" ++
-        "    @import(\"test_transport.zig\").forMount\nelse\n    @import(\"std_transport.zig\").forMount;\n";
+    const swap = "const std = @import(\"std\");\nconst transport = @import(\"transport.zig\");\n\n" ++
+        "pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const @import(\"config.zig\").Config, mount: transport.Mount) anyerror!transport.Owned {\n" ++
+        "    const chosen = if (@import(\"" ++ option_identifier ++ "_option\")." ++ option_identifier ++ ") @import(\"test_transport.zig\") else @import(\"std_transport.zig\");\n" ++
+        "    return chosen.forMount(io, allocator, conf, mount);\n}\n";
     try testing.expectEqual(@as(?[]const u8, null), comptime swapDifference("//! The swap.\r\n\r\n" ++ swap));
     try testing.expectEqual(@as(?[]const u8, null), comptime swapDifference(swap_code));
     // A branch on the option beside the swap is a difference.
@@ -494,6 +514,20 @@ test "the swap check takes the swap, however it is laid out, and nothing more" {
         option_identifier ++ ") 0 else 3;\n") != null);
     // So is a swap that picks something else.
     try testing.expect(comptime swapDifference("pub const forMount = @import(\"std_transport.zig\").forMount;") != null);
+    // And a swap that hands the wiring one transport's own constructor,
+    // which the wiring could compare with the transports'.
+    try testing.expect(comptime swapDifference("pub const forMount = if (@import(\"" ++ option_identifier ++ "_option\")." ++
+        option_identifier ++ ") @import(\"test_transport.zig\").forMount else @import(\"std_transport.zig\").forMount;") != null);
+}
+
+test "the wiring's constructor is the same function in both builds: comparing it with a transport's tells nothing" {
+    // The last review's probe compared it with the test client's, reached
+    // through the package root by an assembled name; with the swap inside
+    // `base_transport.forMount`, that is false in both builds, as is the
+    // comparison with the real transport's.
+    try testing.expect(&base_transport.forMount != &@field(@import("driver.zig"), "test" ++ "_transport").forMount);
+    try testing.expect(&base_transport.forMount != &@import("std_transport.zig").forMount);
+    try testing.expect(&base_transport.forMount != &@import("test_transport.zig").forMount);
 }
 
 test "the transport check finds a transport named in code above it, and only there" {
@@ -548,22 +582,22 @@ test "the default wiring constructs this build's base transport" {
     defer environ.deinit();
 
     // Which one this build has is the option's choice: `swapDifference`
-    // pins `base_transport.zig`'s code, and the test step builds both.
+    // pins `base_transport.zig`'s code, and the test step builds both. The
+    // wiring can't tell which from here, so the test tells by what a mount
+    // without the harness's fds gets: the real transport needs none.
     const test_transport = @import("test_transport.zig");
-    if (&base_transport.forMount != &test_transport.forMount) {
-        try testing.expect(&base_transport.forMount == &@import("std_transport.zig").forMount);
-        // The real transport needs no fds.
+    {
         var s = S{};
         defer s.deconstruct();
-        const tp = try s.transportFac(io, &persistent, &conf, &environ);
-        try testing.expectEqual(s.base.?.transport.ptr, tp.ptr);
-        return;
+        if (s.transportFac(io, &persistent, &conf, &environ)) |tp| {
+            try testing.expectEqual(s.base.?.transport.ptr, tp.ptr);
+            return;
+        } else |err| {
+            // The test client: no fds, no mount.
+            try testing.expectEqual(error.TestClientFdsMissing, err);
+            try testing.expect(s.ready == null and s.base == null);
+        }
     }
-
-    // The test client: no fds, no mount.
-    var bare = S{};
-    try testing.expectError(error.TestClientFdsMissing, bare.transportFac(io, &persistent, &conf, &environ));
-    try testing.expect(bare.ready == null and bare.base == null);
 
     // With the harness's fds named, the mount's transport is the test client
     // on them.
