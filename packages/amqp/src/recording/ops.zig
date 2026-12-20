@@ -14,6 +14,12 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+/// The driver name in the header of the KWRC recordings these ops fill.
+pub const driver_name = "amqp";
+
+/// The amqp ops of a KWRC recording; the record layouts are in
+/// kw-core's `src/utils/KWRC.md`. Append only: an op's number is its
+/// position.
 pub const Ops = enum {
     unknown,
     open_channel,

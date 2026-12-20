@@ -24,7 +24,8 @@ const Reader = core.reader.Reader;
 const CorrelationID = core.event.CorrelationID;
 
 const Client = @import("../client/client.zig");
-const AmqpOps = @import("ops.zig").Ops;
+const ops = @import("ops.zig");
+const AmqpOps = ops.Ops;
 
 const OpsReader = Reader(AmqpOps);
 
@@ -257,8 +258,8 @@ pub const Player = struct {
     client: *Client,
     reader: *OpsReader,
     allocator: std.mem.Allocator,
-    /// Versions 1 and 2 are deprecated.
-    /// Version 3 is the only format that is produced.
+    /// Versions 1 to 3 are read for old recordings.
+    /// Version 4 is the only format that is produced.
     version: u8 = 0,
     metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
@@ -295,17 +296,24 @@ pub const Player = struct {
         var isResuming = self.reader.checkpoint() != checkpoint;
         const header = try self.reader.header();
         self.version = header.version;
+        // A v4 recording names its driver: another driver's ops would
+        // read as amqp ones.
+        if (header.version >= 4 and !std.mem.eql(u8, header.driver, ops.driver_name)) return error.InvalidRecording;
         while (!self.reader.atEnd()) {
             const mark = self.reader.checkpoint();
             errdefer self.reader.restore(mark);
             if (mark > checkpoint and isResuming) return error.InvalidCheckpoint;
             isResuming = isResuming and mark != checkpoint;
 
-            const op = try self.reader.op();
+            // v4 skips records of ops this build doesn't know.
+            const record = (try self.reader.next()) orelse break;
+            const op = record.op;
+            // Empty for v1-v3 recordings, which have no correlation ids.
+            const cause = record.correlation;
             switch (op) {
-                .bind => try self.readBind(),
-                .unbind => try self.readUnbind(),
-                .publish => try self.readPublish(isResuming),
+                .bind => try self.readBind(cause),
+                .unbind => try self.readUnbind(cause),
+                .publish => try self.readPublish(isResuming, cause),
                 .open_channel => try self.readOpenChannel(),
                 .close_channel => try self.readCloseChannel(),
                 .declare_ephemeral_queue => try self.readDeclareEphemeralQueue(),
@@ -327,7 +335,7 @@ pub const Player = struct {
         return self.string_cache.get(key) orelse key;
     }
 
-    fn readBind(self: *Player) !void {
+    fn readBind(self: *Player, cause: []const u8) !void {
         const queue_name = try self.reader.strOpt();
         const binding_key = try self.reader.str();
         const exchange = try self.reader.str();
@@ -340,20 +348,21 @@ pub const Player = struct {
             exchange,
             .{
                 .channel_name = channel,
+                .correlation = cause,
             },
         );
 
         try self.link(consumer_tag, actual_tag);
     }
 
-    fn readPublish(self: *Player, resuming: bool) !void {
+    fn readPublish(self: *Player, resuming: bool, cause: []const u8) !void {
         const channel = try self.reader.strOpt();
         const body = try self.reader.str();
         const routing_key = try self.reader.str();
         const exchange = try self.reader.str();
         const reply_to = try self.reader.strOpt();
         const correlation_id = try self.reader.strOpt();
-        const expires_at = try self.reader.byteOpt(u64);
+        const expires_at = try self.reader.intOpt(u64);
         const publisher_key = if (self.version >= 2) try self.reader.str() else "";
         const content_type = if (self.version >= 3) try self.reader.str() else schema.content_type_json;
         if (!resuming) {
@@ -387,7 +396,7 @@ pub const Player = struct {
 
             try self.client.publish(
                 message,
-                .{ .channel_name = channel },
+                .{ .channel_name = channel, .correlation = cause },
             );
         }
     }
@@ -413,27 +422,111 @@ pub const Player = struct {
         _ = try self.client.declareDurableQueue(queue_name);
     }
 
-    fn readUnbind(self: *Player) !void {
+    fn readUnbind(self: *Player, cause: []const u8) !void {
         const consumer_tag = try self.reader.str();
         const channel = try self.reader.strOpt();
 
         const actual_tag = self.follow(consumer_tag);
 
-        try self.client.unbind(actual_tag, .{ .channel_name = channel });
+        try self.client.unbind(actual_tag, .{ .channel_name = channel, .correlation = cause });
     }
 };
 
 const LoggingClient = @import("../client/logging_client.zig");
 const Recorder = core.recorder.Recorder;
 
-fn writeRecording(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize) !void {
-    try writeRecordingWithId(dir, name, patch_version, include_publisher_key, include_content_type, truncate_by, "cafebabe");
-}
+/// The cause every record of the fixture carries unless a test says otherwise.
+const fixture_cause: [32]u8 = @splat(0xC0);
 
-fn writeRecordingWithId(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, include_publisher_key: bool, include_content_type: bool, truncate_by: usize, correlation_id: ?[]const u8) !void {
+/// The fixture recording: a channel, an ephemeral queue bound to a route, a
+/// publish, and the unbind.
+const Fixture = struct {
+    /// 4 through the `Recorder`; 1-3 as the old recorder wrote them.
+    version: u8 = 4,
+    /// Bytes cut off the end.
+    truncate_by: usize = 0,
+    /// The publish's own `correlation_id` property.
+    correlation_id: ?[]const u8 = "cafebabe",
+    /// v4: every record's correlation id.
+    cause: []const u8 = &fixture_cause,
+    /// v4: the header's driver name.
+    driver: []const u8 = ops.driver_name,
+};
+
+fn writeRecording(dir: std.Io.Dir, name: []const u8, fixture: Fixture) !void {
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    var rec = try Recorder(AmqpOps).init(std.testing.io, std.testing.allocator, &w);
+    if (fixture.version >= 4) try writeV4Fixture(&w, fixture) else try writeLegacyFixture(&w, fixture);
+
+    const file = try dir.createFile(std.testing.io, name, .{});
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, buf[0 .. w.end - fixture.truncate_by]);
+}
+
+fn writeV4Fixture(w: *std.Io.Writer, fixture: Fixture) !void {
+    var rec = try Recorder(AmqpOps).init(std.testing.io, std.testing.allocator, w, fixture.driver);
+    defer rec.deinit();
+
+    try rec.begin(.open_channel, fixture.cause);
+    try rec.str("__publish");
+    try rec.end();
+
+    try rec.begin(.declare_ephemeral_queue, fixture.cause);
+    try rec.str("anchor #0");
+    try rec.end();
+
+    try rec.begin(.bind, fixture.cause);
+    try rec.strOpt("anchor #0");
+    try rec.str("test.route");
+    try rec.str("amq.direct");
+    try rec.strOpt(null);
+    try rec.str("anchor #1");
+    try rec.end();
+
+    try rec.begin(.publish, fixture.cause);
+    try rec.strOpt(null); // channel
+    try rec.str("{\"hello\":true}");
+    try rec.str("test.route");
+    try rec.str("amq.direct");
+    try rec.strOpt(null); // reply_to
+    try rec.strOpt(fixture.correlation_id);
+    try rec.intOpt(u64, null); // expiration
+    try rec.str("test-publisher");
+    try rec.str("application/json");
+    try rec.end();
+
+    try rec.begin(.unbind, fixture.cause);
+    try rec.str("anchor #1");
+    try rec.strOpt(null);
+    try rec.end();
+}
+
+/// v1-v3 as the old recorder wrote them: native-endian `usize` lengths,
+/// unframed op tags, `null` written as `""`, `u1` presence bytes. A v1
+/// publish ends at the expiration, v2 adds the publisher key, v3 the
+/// content type.
+fn writeLegacyFixture(w: *std.Io.Writer, fixture: Fixture) !void {
+    const L = struct {
+        w: *std.Io.Writer,
+        fn op(self: @This(), o: AmqpOps) !void {
+            try self.w.writeAll(&std.mem.toBytes(@backingInt(o)));
+        }
+        fn str(self: @This(), s: []const u8) !void {
+            try self.w.writeAll(&std.mem.toBytes(s.len));
+            try self.w.writeAll(s);
+        }
+        fn strOpt(self: @This(), s: ?[]const u8) !void {
+            try self.str(s orelse "");
+        }
+        fn byteOpt(self: @This(), comptime T: type, v: ?T) !void {
+            try self.w.writeAll(&std.mem.toBytes(@as(u1, @intFromBool(v != null))));
+            if (v) |value| try self.w.writeAll(&std.mem.toBytes(value));
+        }
+    };
+    const rec: L = .{ .w = w };
+    try w.writeAll("KWRC");
+    try w.writeAll(&.{fixture.version});
+    try w.writeAll(&std.mem.toBytes(@as(i64, 1000)));
 
     try rec.op(.open_channel);
     try rec.str("__publish");
@@ -454,20 +547,14 @@ fn writeRecordingWithId(dir: std.Io.Dir, name: []const u8, patch_version: ?u8, i
     try rec.str("test.route");
     try rec.str("amq.direct");
     try rec.strOpt(null); // reply_to
-    try rec.strOpt(correlation_id); // correlation_id
+    try rec.strOpt(fixture.correlation_id);
     try rec.byteOpt(u64, null); // expiration
-    if (include_publisher_key) try rec.str("test-publisher");
-    if (include_content_type) try rec.str("application/json");
+    if (fixture.version >= 2) try rec.str("test-publisher");
+    if (fixture.version >= 3) try rec.str("application/json");
 
     try rec.op(.unbind);
     try rec.str("anchor #1");
     try rec.strOpt(null);
-
-    if (patch_version) |v| buf[4] = v;
-
-    const file = try dir.createFile(std.testing.io, name, .{});
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, buf[0 .. w.end - truncate_by]);
 }
 
 fn runReplay(dir_path: []const u8, out: []u8) !usize {
@@ -486,7 +573,7 @@ test "replay round-trips a v3 recording and deletes it" {
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_aa.rcd", null, true, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_aa.rcd", .{ .version = 3 });
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
@@ -504,7 +591,74 @@ test "replay round-trips a v3 recording and deletes it" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_aa.rcd", .{}));
 }
 
+test "replay plays a v4 recording and hands each record's cause to the client" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    // Wider than today's CorrelationID: the cause is opaque bytes.
+    var cause: [48]u8 = undefined;
+    for (&cause, 0..) |*b, i| b.* = @intCast(i);
+    try writeRecording(tmp.dir, "1000_dcc_v4.rcd", .{ .cause = &cause });
+
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var logging = LoggingClient.init(io, &out.writer);
+    // Topology and publishes go through the logging client; the swapped
+    // entries first check the cause they were handed.
+    const S = struct {
+        threadlocal var real: Client = undefined;
+        threadlocal var want: []const u8 = undefined;
+        threadlocal var seen: u32 = 0;
+        fn check(got: []const u8) !void {
+            try std.testing.expectEqualSlices(u8, want, got);
+            seen += 1;
+        }
+        fn bind(_: *anyopaque, q: ?[]const u8, route: []const u8, exchange: []const u8, opts: Client.BindOpts) anyerror![]const u8 {
+            try check(opts.correlation);
+            return real.bind(q, route, exchange, opts);
+        }
+        fn unbind(_: *anyopaque, tag: []const u8, opts: Client.ChannelOpts) anyerror!void {
+            try check(opts.correlation);
+            return real.unbind(tag, opts);
+        }
+        fn publish(_: *anyopaque, msg: schema.SendMessage, opts: Client.ChannelOpts) anyerror!void {
+            try check(opts.correlation);
+            return real.publish(msg, opts);
+        }
+    };
+    S.real = logging.client();
+    S.want = &cause;
+    var c = logging.client();
+    var v = c.vtable.*;
+    v.bind = S.bind;
+    v.unbind = S.unbind;
+    v.publish = S.publish;
+    c.vtable = &v;
+
+    var manager = try ReplayManager.init(io, a, dir_path, c);
+    defer manager.deinit();
+    try manager.replay();
+
+    try std.testing.expectEqual(3, S.seen);
+    const logged = out.written();
+    try std.testing.expect(std.mem.find(u8, logged, "publish(test.route)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "correlation_id(cafebabe)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "content_type(application/json)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "queue(ephemeral)") != null);
+    try std.testing.expect(std.mem.find(u8, logged, "unbind(consumer_tag)") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "1000_dcc_v4.rcd", .{}));
+}
+
 test "replay counts executed operations and resumes from a failed publish" {
+    // The checkpoint is a byte offset: v4 records are framed, v3 are not.
+    try expectResumesFromFailedPublish(3);
+    try expectResumesFromFailedPublish(4);
+}
+
+fn expectResumesFromFailedPublish(version: u8) !void {
     const SimulatedBroker = struct {
         sends: u32 = 0,
 
@@ -522,7 +676,7 @@ test "replay counts executed operations and resumes from a failed publish" {
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
     const filename = "1000_dcc_resume.rcd";
-    try writeRecording(tmp.dir, filename, null, true, true, 0);
+    try writeRecording(tmp.dir, filename, .{ .version = version });
 
     var out: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&out);
@@ -577,7 +731,7 @@ test "replay accepts v1 recordings without a publisher key" {
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_v1.rcd", 1, false, false, 0);
+    try writeRecording(tmp.dir, "1000_dcc_v1.rcd", .{ .version = 1 });
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
@@ -591,7 +745,7 @@ test "replay accepts v2 recordings without a content type" {
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_v2.rcd", 2, true, false, 0);
+    try writeRecording(tmp.dir, "1000_dcc_v2.rcd", .{ .version = 2 });
 
     var out: [4096]u8 = undefined;
     const n = try runReplay(dir_path, &out);
@@ -601,22 +755,29 @@ test "replay accepts v2 recordings without a content type" {
 }
 
 test "corrupt recordings are quarantined and later files still replay" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
+    // A torn tail in either format, and a v4 recording of another driver.
+    for ([_]Fixture{
+        .{ .version = 3, .truncate_by = 7 },
+        .{ .version = 4, .truncate_by = 7 },
+        .{ .version = 4, .driver = "http-client" },
+    }) |bad| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir_path);
 
-    // Oldest file is truncated mid-record; the newer one is fine.
-    try writeRecording(tmp.dir, "1000_dcc_bad.rcd", null, true, true, 7);
-    try writeRecording(tmp.dir, "2000_dcc_ok.rcd", null, true, true, 0);
+        // Oldest file is corrupt; the newer one is fine.
+        try writeRecording(tmp.dir, "1000_dcc_bad.rcd", bad);
+        try writeRecording(tmp.dir, "2000_dcc_ok.rcd", .{ .version = bad.version });
 
-    var out: [4096]u8 = undefined;
-    const n = try runReplay(dir_path, &out);
+        var out: [4096]u8 = undefined;
+        const n = try runReplay(dir_path, &out);
 
-    _ = try tmp.dir.statFile(std.testing.io, "1000_dcc_bad.rcd.bad", .{});
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_bad.rcd", .{}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "2000_dcc_ok.rcd", .{}));
-    try std.testing.expect(std.mem.find(u8, out[0..n], "publish(test.route)") != null);
+        _ = try tmp.dir.statFile(std.testing.io, "1000_dcc_bad.rcd.bad", .{});
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1000_dcc_bad.rcd", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "2000_dcc_ok.rcd", .{}));
+        try std.testing.expect(std.mem.find(u8, out[0..n], "publish(test.route)") != null);
+    }
 }
 
 test "a live claim skips the file; other files still replay" {
@@ -625,8 +786,8 @@ test "a live claim skips the file; other files still replay" {
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_claimed.rcd", null, true, true, 0);
-    try writeRecording(tmp.dir, "2000_dcc_free.rcd", null, true, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_claimed.rcd", .{ .version = 3 });
+    try writeRecording(tmp.dir, "2000_dcc_free.rcd", .{ .version = 3 });
     // Another replayer holds a fresh claim on the oldest file.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "1000_dcc_claimed.rcd.lock", .data = "" });
 
@@ -645,7 +806,7 @@ test "a stale claim is broken and the file replays" {
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "1000_dcc_stale.rcd", null, true, true, 0);
+    try writeRecording(tmp.dir, "1000_dcc_stale.rcd", .{ .version = 3 });
     const stale_lock = try tmp.dir.createFile(std.testing.io, "1000_dcc_stale.rcd.lock", .{});
     const past: std.Io.Timestamp = .fromNanoseconds(std.Io.Clock.real.now(std.testing.io).toNanoseconds() - 10 * std.time.ns_per_min);
     try stale_lock.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = past }, .modify_timestamp = .{ .new = past } });
@@ -664,8 +825,8 @@ test "replay skips part, checkpoint, and bad files and orders by timestamp" {
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
-    try writeRecording(tmp.dir, "50_dcc_b.rcd", null, true, true, 0);
-    try writeRecording(tmp.dir, "9_dcc_a.rcd", null, true, true, 0);
+    try writeRecording(tmp.dir, "50_dcc_b.rcd", .{ .version = 3 });
+    try writeRecording(tmp.dir, "9_dcc_a.rcd", .{ .version = 3 });
     // Distractors that must never be touched.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "77_dcc_c.rcd.part", .data = "garbage" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "50_dcc_b.rcd.bad", .data = "garbage" });
@@ -690,16 +851,20 @@ test "replay flags every publish and sets is_replay on a recorded CorrelationID"
     const marked_id = try std.fmt.allocPrint(a, "{f}", .{original.asReplay()});
     defer a.free(marked_id);
 
-    // A CorrelationID, an id from elsewhere, and no id at all. A real id
-    // goes out marked; the others as recorded. All carry the replay flag.
-    const recorded = [_]?[]const u8{ real_id, "cafebabe", null };
-    const published = [_][]const u8{ marked_id, "cafebabe", "default" };
-    for (recorded, published) |id, want_id| {
+    // A CorrelationID, an id from elsewhere, an empty id and no id at all. A
+    // real id goes out marked; the others as recorded. All carry the replay
+    // flag. v1-v3 wrote an empty id the same as none; v4 keeps them apart.
+    const recorded = [_]?[]const u8{ real_id, "cafebabe", "", null };
+    const published = [_][]const u8{ marked_id, "cafebabe", "", "default" };
+    for (0..2 * recorded.len) |i| {
+        const version: u8 = if (i < recorded.len) 3 else 4;
+        const id = recorded[i % recorded.len];
+        const want_id = if (version < 4 and id != null and id.?.len == 0) "default" else published[i % recorded.len];
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
         defer a.free(dir_path);
-        try writeRecordingWithId(tmp.dir, "1000_dcc_id.rcd", null, true, true, 0, id);
+        try writeRecording(tmp.dir, "1000_dcc_id.rcd", .{ .version = version, .correlation_id = id });
 
         var out = std.Io.Writer.Allocating.init(a);
         defer out.deinit();

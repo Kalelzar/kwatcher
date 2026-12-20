@@ -21,8 +21,10 @@ const metric = @import("../driver_metrics.zig");
 const schema = core.schema;
 const config = core.config;
 const Recorder = core.recorder.Recorder;
+const CorrelationID = core.event.CorrelationID;
 
-const Ops = @import("../recording/ops.zig").Ops;
+const ops = @import("../recording/ops.zig");
+const Ops = ops.Ops;
 
 const Client = @import("client.zig");
 const ChannelOpts = Client.ChannelOpts;
@@ -130,6 +132,7 @@ fn finalize(self: *DurableCacheClient) void {
     };
     self.allocator.free(rec.filepath);
     self.allocator.free(rec.temppath);
+    rec.recorder.deinit();
     self.allocator.destroy(rec);
 }
 
@@ -153,6 +156,16 @@ fn accountBytes(self: *DurableCacheClient, rec: *Recording, bytes: u64) void {
         m.replaceRecordingBytes(rec.accounted_bytes, bytes);
         rec.accounted_bytes = bytes;
     };
+}
+
+/// The correlation id a record carries: the caller's (the event that caused
+/// the call), or, for a call made outside any event (topology the driver
+/// sets up itself), the id of a new trace rooted at the op.
+fn recordCause(self: *DurableCacheClient, given: []const u8, comptime op: Ops, buf: *[32]u8) []const u8 {
+    if (given.len > 0) return given;
+    const op_id = comptime CorrelationID.hash("amqp:durable_cache:" ++ @tagName(op));
+    buf.* = CorrelationID.newRoot(self.io, 0, op_id).toBytes();
+    return buf;
 }
 
 /// Flush the operation before counting it or rotating the recording.
@@ -197,7 +210,8 @@ fn startRecording(self: *DurableCacheClient) !void {
     rec.file = try std.Io.Dir.cwd().createFile(self.io, temppath, .{ .exclusive = true });
     errdefer rec.file.close(self.io);
     rec.writer = rec.file.writerStreaming(self.io, &rec.buffer);
-    rec.recorder = try Recorder(Ops).init(self.io, self.allocator, &rec.writer.interface);
+    rec.recorder = try Recorder(Ops).init(self.io, self.allocator, &rec.writer.interface, ops.driver_name);
+    errdefer rec.recorder.deinit();
     try rec.writer.interface.flush();
     self.recording = rec;
     self.recording_sequence += 1;
@@ -220,8 +234,10 @@ fn openChannel(ptr: *anyopaque, name: []const u8) anyerror!void {
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    try rec.recorder.op(.open_channel);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.open_channel, self.recordCause("", .open_channel, &id));
     try rec.recorder.str(name);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .open_channel);
 }
 
@@ -230,8 +246,10 @@ fn closeChannel(ptr: *anyopaque, name: []const u8) anyerror!void {
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    try rec.recorder.op(.close_channel);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.close_channel, self.recordCause("", .close_channel, &id));
     try rec.recorder.str(name);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .close_channel);
 }
 
@@ -242,8 +260,11 @@ fn declareEphemeralQueue(ptr: *anyopaque) anyerror![]const u8 {
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     const anchor = try rec.recorder.anchor();
-    try rec.recorder.op(.declare_ephemeral_queue);
+    errdefer self.allocator.free(anchor);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.declare_ephemeral_queue, self.recordCause("", .declare_ephemeral_queue, &id));
     try rec.recorder.str(anchor);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .declare_ephemeral_queue);
     return anchor;
 }
@@ -254,8 +275,10 @@ fn declareDurableQueue(ptr: *anyopaque, queue: []const u8) anyerror![]const u8 {
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    try rec.recorder.op(.declare_durable_queue);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.declare_durable_queue, self.recordCause("", .declare_durable_queue, &id));
     try rec.recorder.str(queue);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .declare_durable_queue);
     return queue;
 }
@@ -274,13 +297,16 @@ fn bind(
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    try rec.recorder.op(.bind);
+    const consumer_tag = try rec.recorder.anchor();
+    errdefer self.allocator.free(consumer_tag);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.bind, self.recordCause(opts.correlation, .bind, &id));
     try rec.recorder.strOpt(queue);
     try rec.recorder.str(route);
     try rec.recorder.str(exchange);
     try rec.recorder.strOpt(opts.channel_name);
-    const consumer_tag = try rec.recorder.anchor();
     try rec.recorder.str(consumer_tag);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .bind);
     return consumer_tag;
 }
@@ -294,9 +320,11 @@ fn unbind(
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    try rec.recorder.op(.unbind);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.unbind, self.recordCause(opts.correlation, .unbind, &id));
     try rec.recorder.str(consumer_tag);
     try rec.recorder.strOpt(opts.channel_name);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .unbind);
 }
 
@@ -326,16 +354,20 @@ fn publish(
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     if (message.options.norecord) return;
-    try rec.recorder.op(.publish);
+    var id: [32]u8 = undefined;
+    try rec.recorder.begin(.publish, self.recordCause(opts.correlation, .publish, &id));
     try rec.recorder.strOpt(opts.channel_name);
     try rec.recorder.str(message.body);
     try rec.recorder.str(message.options.routing_key);
     try rec.recorder.str(message.options.exchange);
     try rec.recorder.strOpt(message.options.reply_to);
+    // The message's own property: an application may set a value that is
+    // not a kwatcher correlation id. The record's id is the cause above.
     try rec.recorder.strOpt(message.options.correlation_id);
-    try rec.recorder.byteOpt(u64, message.options.expiration);
+    try rec.recorder.intOpt(u64, message.options.expiration);
     try rec.recorder.str(message.options.publisher_key);
     try rec.recorder.str(message.options.content_type);
+    try rec.recorder.end();
     try self.recordFlushed(rec, .publish);
 }
 
@@ -458,7 +490,7 @@ test "rotation preserves both flushed publishes for replay" {
         const sample = mount.snapshot().?;
         try std.testing.expectEqual(3, sample.get(.recordings_created));
         try std.testing.expectEqual(2, sample.recorded_operations[@backingInt(Ops.publish)]);
-        try std.testing.expectEqual(13, sample.active_recording_bytes); // Header of the current file only.
+        try std.testing.expectEqual(19, sample.active_recording_bytes); // Header of the current file only.
     }
     try c.disconnect();
 
@@ -478,4 +510,107 @@ test "rotation preserves both flushed publishes for replay" {
         try std.testing.expectEqual(2, sample.replayed_operations[@backingInt(Ops.publish)]);
         try std.testing.expectEqual(0, sample.active_recording_bytes);
     }
+}
+
+/// Reads the one finished recording in `dir`.
+fn readOnlyRecording(dir: std.Io.Dir, path: []const u8) !core.reader.Reader(Ops) {
+    const io = std.testing.io;
+    var it = dir.iterate();
+    var found: ?core.reader.Reader(Ops) = null;
+    errdefer if (found) |*f| f.deinit();
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".rcd")) continue;
+        if (found != null) return error.MoreThanOneRecording;
+        const full = try std.fs.path.join(std.testing.allocator, &.{ path, entry.name });
+        defer std.testing.allocator.free(full);
+        found = try core.reader.Reader(Ops).init(io, std.testing.allocator, full);
+    }
+    return found orelse error.NoRecording;
+}
+
+test "the durable client writes KWRC v4 with each record's causing correlation id" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var storage = try DurableCacheClient.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path },
+    });
+    defer storage.deinit();
+    const c = storage.client();
+    const cause = CorrelationID.newRoot(io, 7, 9).toBytes();
+
+    try c.connect();
+    try c.openChannel("chan");
+    const tag = try c.bind("queue", "route", "exchange", .{ .channel_name = "chan", .correlation = &cause });
+    defer a.free(tag);
+    const options: schema.MessageOptions = .{
+        .exchange = "exchange",
+        .routing_key = "route",
+        .publisher_key = "key",
+        .norecord = false,
+        .correlation_id = "an application's own id",
+        .expiration = 60,
+    };
+    try c.publish(.{ .body = "first", .options = options }, .{ .channel_name = "chan", .correlation = &cause });
+    var bare = options;
+    bare.correlation_id = null;
+    bare.expiration = null;
+    try c.publish(.{ .body = "second", .options = bare }, .{ .correlation = &cause });
+    try c.unbind(tag, .{ .correlation = &cause });
+    try c.disconnect();
+
+    var r = try readOnlyRecording(tmp.dir, path);
+    defer r.deinit();
+    const h = try r.header();
+    try std.testing.expectEqual(4, h.version);
+    try std.testing.expectEqualStrings(ops.driver_name, h.driver);
+
+    // Called outside any event: a new root trace stands in for the cause.
+    const open = (try r.next()).?;
+    try std.testing.expectEqual(Ops.open_channel, open.op);
+    try std.testing.expectEqual(32, open.correlation.len);
+    const root = CorrelationID.fromBytes(open.correlation[0..32].*);
+    try std.testing.expect(!root.isUnset());
+    try std.testing.expectEqual(0, root.parent_span_id);
+    try std.testing.expectEqual(CorrelationID.hash("amqp:durable_cache:open_channel"), root.root_op_id);
+    try std.testing.expectEqualStrings("chan", try r.str());
+
+    const bind_record = (try r.next()).?;
+    try std.testing.expectEqual(Ops.bind, bind_record.op);
+    try std.testing.expectEqualSlices(u8, &cause, bind_record.correlation);
+    try std.testing.expectEqualStrings("queue", (try r.strOpt()).?);
+    try std.testing.expectEqualStrings("route", try r.str());
+    try std.testing.expectEqualStrings("exchange", try r.str());
+    try std.testing.expectEqualStrings("chan", (try r.strOpt()).?);
+    try std.testing.expectEqualStrings(tag, try r.str());
+
+    // The record's id is the cause; the message's own property is a field.
+    for ([_][]const u8{ "first", "second" }) |body| {
+        const publish_record = (try r.next()).?;
+        try std.testing.expectEqual(Ops.publish, publish_record.op);
+        try std.testing.expectEqualSlices(u8, &cause, publish_record.correlation);
+        const full = std.mem.eql(u8, body, "first");
+        const channel = try r.strOpt();
+        if (full) try std.testing.expectEqualStrings("chan", channel.?) else try std.testing.expectEqual(null, channel);
+        try std.testing.expectEqualStrings(body, try r.str());
+        try std.testing.expectEqualStrings("route", try r.str());
+        try std.testing.expectEqualStrings("exchange", try r.str());
+        try std.testing.expectEqual(null, try r.strOpt()); // reply_to
+        const property = try r.strOpt();
+        if (full) try std.testing.expectEqualStrings("an application's own id", property.?) else try std.testing.expectEqual(null, property);
+        try std.testing.expectEqual(if (full) @as(?u64, 60) else null, try r.intOpt(u64));
+        try std.testing.expectEqualStrings("key", try r.str());
+        try std.testing.expectEqualStrings(schema.content_type_json, try r.str());
+    }
+
+    const unbind_record = (try r.next()).?;
+    try std.testing.expectEqual(Ops.unbind, unbind_record.op);
+    try std.testing.expectEqualSlices(u8, &cause, unbind_record.correlation);
+    try std.testing.expectEqualStrings(tag, try r.str());
+    try std.testing.expectEqual(null, try r.strOpt());
+    try std.testing.expect((try r.next()) == null);
 }

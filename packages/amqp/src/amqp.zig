@@ -915,7 +915,7 @@ pub fn DriverBuilder(
                                             ) catch unreachable;
                                         }
 
-                                        try self.publishToClient(client, h);
+                                        try self.publishToClient(client, h, evprop.correlation_id);
                                     } else {
                                         return self.callConsumerRoute(R, inj, rctx.value, evprop);
                                     }
@@ -1276,7 +1276,7 @@ pub fn DriverBuilder(
                                     ) catch unreachable,
                                 },
                             };
-                            try self.publishToClient(client, msg);
+                            try self.publishToClient(client, msg, evp.correlation_id);
                             try self.handleReturns(client);
                         }
 
@@ -1327,12 +1327,17 @@ pub fn DriverBuilder(
                                 ) catch unreachable;
                             }
                             // std.log.info("Publish: {t}", .{route});
-                            try self.publishToClient(client, h);
+                            try self.publishToClient(client, h, evp.correlation_id);
                             try self.handleReturns(client);
                         }
 
-                        fn publishToClient(self: *Self, client: Client, msg: schema.SendMessage) !void {
-                            client.publish(msg, .{}) catch |err| {
+                        /// `cause` is the correlation id of the event the
+                        /// publish belongs to; a recording client records it,
+                        /// apart from the message's own `correlation_id`.
+                        fn publishToClient(self: *Self, client: Client, msg: schema.SendMessage, cause: core.event.CorrelationID) !void {
+                            const cause_bytes = cause.toBytes();
+                            const opts: Client.ChannelOpts = .{ .correlation = if (cause.isUnset()) "" else &cause_bytes };
+                            client.publish(msg, opts) catch |err| {
                                 self.metrics().increment(.publish_errors);
                                 return err;
                             };
@@ -3071,6 +3076,63 @@ test "raw publish acceptance can differ from sends and durable writes" {
         try std.testing.expectEqual(0, sample.get(.broker_publishes));
         try std.testing.expectEqual(0, sample.recorded_operations[@backingInt(@import("recording/ops.zig").Ops.publish)]);
     }
+}
+
+test "a raw publish records its event's correlation id as the KWRC record's cause" {
+    const F = owned_fixture;
+    const Ops = @import("recording/ops.zig").Ops;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var storage = try Client.DurableCache.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path },
+    });
+    defer storage.deinit();
+    var h = F.H.init(io);
+    const client = storage.client();
+    var buf: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    h.bind(&queue);
+    try h.scheduler().publishRaw(.{ .exchange = "test", .routing_key = "route", .body = "{}" }, "test", .{ .inj = &inj.ctx });
+    const raw = (try queue.pop(io)).event_data.amqp.raw;
+    defer raw.release();
+    const ep: EventPropertiesEx = .{ .type = "amqp_raw", .driver = "amqp" };
+    try client.connect();
+    try h.publishRawEvent(raw, ep, &inj.ctx, client);
+    try client.disconnect();
+
+    var it = tmp.dir.iterate();
+    const name = while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".rcd")) break try a.dupe(u8, entry.name);
+    } else return error.NoRecording;
+    defer a.free(name);
+    const full = try std.fs.path.join(a, &.{ path, name });
+    defer a.free(full);
+    var r = try core.reader.Reader(Ops).init(io, a, full);
+    defer r.deinit();
+    _ = try r.header();
+    const record = (try r.next()).?;
+    try std.testing.expectEqual(Ops.publish, record.op);
+    try std.testing.expectEqual(32, record.correlation.len);
+    const cause = core.event.CorrelationID.fromBytes(record.correlation[0..32].*);
+    try std.testing.expect(!cause.isUnset());
+    _ = try r.strOpt(); // channel
+    try std.testing.expectEqualStrings("{}", try r.str());
+    _ = try r.str(); // routing key
+    _ = try r.str(); // exchange
+    _ = try r.strOpt(); // reply_to
+    // A raw publish's own correlation_id property is its event's id.
+    const text = try std.fmt.allocPrint(a, "{f}", .{cause});
+    defer a.free(text);
+    try std.testing.expectEqualStrings(text, (try r.strOpt()).?);
 }
 
 test "scheduled and direct ReplayRoute calls collect into the same mount" {

@@ -43,6 +43,11 @@ vtable: *const VTable,
 /// Optional parameters for operations that can target a specific communication channel.
 pub const ChannelOpts = struct {
     channel_name: ?[]const u8 = null,
+    /// The binary `CorrelationID` of the event that caused the call, as
+    /// opaque bytes of any width; borrowed for the call. Empty when the
+    /// caller has none. Recording clients write it as the KWRC record's
+    /// correlation id; it never goes to the broker.
+    correlation: []const u8 = "",
 };
 
 /// Optional parameters for bind operations.
@@ -50,6 +55,8 @@ pub const BindOpts = struct {
     channel_name: ?[]const u8 = null,
     /// Borrowed for the call; the client owns any retained copy.
     consumer_tag: ?[]const u8 = null,
+    /// As `ChannelOpts.correlation`.
+    correlation: []const u8 = "",
 };
 
 /// Represents a consumed message.
