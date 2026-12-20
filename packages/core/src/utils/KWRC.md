@@ -148,8 +148,11 @@ replays these recordings yet.
 - **answering span**: the `span_id` of the request's correlation id; the
   `response` or `error` record carries the same correlation id as the
   `request` it answers.
-- Bodies are whole: a streamed request body is read before the call (and
-  sent with a length), a response body as received after decompression.
+- Bodies are whole: a streamed request body as the transport read it (its
+  `request` record follows the call; the body still goes out streamed), a
+  response body as received after decompression, read to its end when the
+  exchange is released. A response whose body could not be read whole is
+  answered by `error` (`other`), whatever the route made of its status.
 
 ### cron, fd stream
 
