@@ -16,6 +16,10 @@ git submodule update --init vendor/core
 git -C vendor/core submodule update --init vendor/zettel
 ```
 
+`-Dtest-client` (kw-amqp's KWSPEC test client) builds only in the kwatcher
+workspace: `vendor/amqp` predates the option, and the build fails when the
+kw-amqp it resolves doesn't declare it.
+
 ### Getting `dfl`
 
 Zettel is a DFL package used through `dfl` only (`docs/package.md` and

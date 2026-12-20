@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) !void {
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
-    const test_client = b.option(bool, "test-client", "Build kw-amqp with its KWSPEC test client (kw-amqp's -Dtest-client).") orelse false;
+    const test_client = b.option(bool, "test-client", "Build kw-amqp with its KWSPEC test client (kw-amqp's -Dtest-client; kwatcher workspace only: the vendored kw-amqp predates it).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -98,11 +98,16 @@ pub fn build(b: *std.Build) !void {
     const kw_core_dep = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
     const kw_core = kw_core_dep.module("kw-core");
     // `-Dtest-client` goes on to kw-amqp only when set, so a production
-    // build asks for the same dependency as before.
-    const kw_amqp = (if (test_client)
+    // build asks for the same dependency as before. Only a kw-amqp that
+    // declares the option builds its test client (the kwatcher workspace's
+    // packages/amqp); zig would ignore it on another (this checkout's
+    // vendor/amqp pin predates it), so that fails here instead.
+    const kw_amqp_dep = if (test_client)
         kwDependency(b, "kw_amqp", "kw_amqp_vendored", "amqp", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
-        kwDependency(b, "kw_amqp", "kw_amqp_vendored", "amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-amqp");
+        kwDependency(b, "kw_amqp", "kw_amqp_vendored", "amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    if (test_client) requireOption(kw_amqp_dep, "kw-amqp", "test-client");
+    const kw_amqp = kw_amqp_dep.module("kw-amqp");
     const kw_cron = kwDependency(b, "kw_cron", "kw_cron_vendored", "cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-cron");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
@@ -263,5 +268,16 @@ fn kwDependency(
         "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
             " run `git submodule update --init --recursive`",
         .{ sibling_dep, dir_name, dir_name },
+    );
+}
+
+/// Fails the build when `dep` (the dependency `what`) doesn't declare the
+/// option `name` it was given: zig would build it without the option.
+fn requireOption(dep: *std.Build.Dependency, comptime what: []const u8, comptime name: []const u8) void {
+    if (dep.builder.available_options_map.contains(name)) return;
+    std.process.fatal(
+        "-D" ++ name ++ ": the " ++ what ++ " this build resolves ({s}) has no such option;" ++
+            " build in the kwatcher workspace, whose packages/ checkouts have it",
+        .{dep.builder.build_root.path orelse "."},
     );
 }
