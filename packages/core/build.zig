@@ -15,7 +15,6 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const zettel = @import("zettel");
 
 pub fn build(b: *std.Build) !void {
     // Options
@@ -129,65 +128,112 @@ pub fn build(b: *std.Build) !void {
 
     kw_core.addImport("klib", klib);
 
-    // zettel schema codegen: schema/*.ztl -> the kw-core-schema module.
-    // Nothing generated is checked in; dependents re-run zettel over the
-    // same sources through the exported "schema-dir" named path.
-    // Debug, deliberately: the schema compiler runs in ~50ms on these inputs,
-    // while a ReleaseSafe build of it costs ~50s of LLVM at the head of the
-    // build graph. Debug also skips LLVM entirely (self-hosted backend).
-    const zettel_dep = kwDependency(b, "zettel_sibling", "zettel", "zettel", .{ .optimize = .debug });
-    const kw_core_schema = zettel.schemaModule(b, zettel_dep, .{
-        .source_dir = b.path("schema"),
-        .root_module = "kwatcher:core",
-        .check_step = check,
-        .expose_as = "kw-core-schema",
+    // Zettel schema codegen: schema/*.dfl -> the kw-core-schema module.
+    // Zettel has no Zig build API any more (zettel docs/migration-notes.md):
+    // package.dfl makes this a DFL package depending on vendor/zettel, and
+    // its project compiler (`dfl compiler`: dfl with Zettel's extension)
+    // writes the module, verifying zettel.lock as it does. The whole std
+    // tree of dfl's lib directory is the program's std, as schemaModule
+    // gave it: kw-protocol's schemas reach std modules through this module.
+    // Nothing generated is checked in; dependents compile their schemas
+    // against these through the exported "schema-dir" named path, with
+    // the "zettel-compile" tool and the "dfl_host" module below.
+    // README.md says how to get dfl.
+    const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
+    const zettel_compile = zettelCompileTool(b, b.path("tools/zettel_compile.zig"));
+    const lock_check = packageLockCheck(b, zettel_compile, b.path("."), "kw-core");
+    const gen = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core-schema");
+    gen.addArgs(&.{ "--cache=off", "--root", "kwatcher:core" });
+    gen.addDirectoryArg(schema_dir);
+    gen.addArg("--zettel:lockfile");
+    gen.addFileArg(b.path("zettel.lock"));
+    gen.addArg("-o");
+    const dfl_host = b.addModule("dfl_host", .{
+        .root_source_file = b.path("vendor/zettel/src/dfl_host.zig"),
         .target = target,
         .optimize = optimize,
     });
+    const kw_core_schema = b.addModule("kw-core-schema", .{
+        .root_source_file = gen.addOutputFileArg("kw-core-schema.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kw_core_schema.addImport("dfl_host", dfl_host);
     kw_core.addImport("kw-core-schema", kw_core_schema);
-    b.addNamedLazyPath("schema-dir", b.path("schema"));
+    b.addNamedLazyPath("schema-dir", schema_dir);
+    b.addNamedLazyPath("zettel-compile", b.path("tools/zettel_compile.zig"));
 
-    // ZPack layout locking (zettel's ZPACK.md §9): ztl-lock-all / ztl-lock
-    // -Dschema=name:version / ztl-verify. The last is the pre-push gate —
-    // it fails when a locked schema's wire layout drifts from zettel.lock
-    // or a schema version is unlocked.
-    zettel.addLockSteps(b, zettel_dep, .{
-        .source_dir = b.path("schema"),
-        .root_module = "kwatcher:core",
+    // ZPack layout locking (zettel docs/zpack.md §9). `dfl lock` locks new
+    // schema versions in zettel.lock; ztl-verify is the pre-push gate: the
+    // strict check, which fails when a locked version's wire layout or
+    // closure drifts from zettel.lock or a version is unlocked.
+    const verify = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core ztl-verify");
+    verify.addArgs(&.{ "--check", "--cache=off", "--root", "kwatcher:core" });
+    verify.addDirectoryArg(schema_dir);
+    verify.addArg("--zettel:lockfile");
+    verify.addFileArg(b.path("zettel.lock"));
+    verify.addArg("--zettel:check-locks");
+    verify.expectExitCode(0);
+    b.step("ztl-verify", "Check every schema version is locked in zettel.lock, with its layout and closure").dependOn(&verify.step);
+}
+
+/// The tool that runs a DFL package's project compiler (tools/zettel_compile.zig).
+fn zettelCompileTool(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "zettel-compile",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
     });
 }
 
-// FIXME: This should be reused from somewhere
-fn kwWorkspace(b: *std.Build) bool {
-    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
-    return true;
-}
-
-// FIXME: This should be reused from somewhere
-fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.root.access(b.graph.io, path, .{}) catch return false;
-    return true;
-}
-
-/// Resolve a kw dependency: prefer the sibling checkout (umbrella packages/
-/// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
-/// marker) so every consumer shares one module instance; fall back to this
-/// package's own vendored submodule for standalone checkouts.
-// FIXME: This should be reused from somewhere
-fn kwDependency(
+/// A run of the project compiler of the DFL package in `package_dir`, the
+/// arguments to be added by the caller. dfl is found when the build runs,
+/// in `zig build --search-prefix DIR`'s DIR/bin, else on PATH (README.md);
+/// its file, the package file and pkgdfl.lock (which pins Zettel's
+/// extension) are inputs of the run. It runs after `lock_check`.
+fn zettelCompile(
     b: *std.Build,
-    comptime sibling_dep: []const u8,
-    comptime vendored_dep: []const u8,
-    comptime dir_name: []const u8,
-    args: anytype,
-) *std.Build.Dependency {
-    if (kwWorkspace(b) and kwAccessible(b, "../" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(sibling_dep, args);
-    if (kwAccessible(b, "vendor/" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(vendored_dep, args);
-    std.process.fatal(
-        "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
-            " run `git submodule update --init --recursive`",
-        .{ sibling_dep, dir_name, dir_name },
-    );
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+    lock_check: *std.Build.Step.Run,
+    name: []const u8,
+) *std.Build.Step.Run {
+    const run = zettelCompileRun(b, tool, package_dir);
+    run.setName(b.fmt("zettel-compile {s}", .{name}));
+    run.addFileInput(package_dir.path(b, "package.dfl"));
+    run.addFileInput(package_dir.path(b, "pkgdfl.lock"));
+    run.step.dependOn(&lock_check.step);
+    return run;
+}
+
+/// `dfl compiler` in `package_dir`, which fails when pkgdfl.lock disagrees
+/// with any package file it resolves: Zettel's extension sources and the
+/// other files of the package's dependencies, which no zettelCompile run
+/// has as inputs, so a cached one would not see them change. The run has
+/// side effects: it runs on every build, as `dfl compiler` by hand would.
+fn packageLockCheck(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+    name: []const u8,
+) *std.Build.Step.Run {
+    const run = zettelCompileRun(b, tool, package_dir);
+    run.setName(b.fmt("dfl compiler {s} (pkgdfl.lock)", .{name}));
+    run.has_side_effects = true;
+    return run;
+}
+
+fn zettelCompileRun(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tool);
+    run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
+    run.addArg(b.graph.zig_exe);
+    run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
+    return run;
 }

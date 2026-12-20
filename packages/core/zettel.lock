@@ -1,6 +1,30 @@
-(zettel-lock 1
+(zettel-lock 2
   (schema "client"
-    (v 1 "a9f8e1ad713fb068b83469433f268f65f80a5fffeaa78112f4a297c6a34d6426")
-    (v 2 "e3468de5910795e75b628602a6cbf72021107c3f135eaf8fa23230da42a4281e"))
+    (v 1 "a9f8e1ad713fb068b83469433f268f65f80a5fffeaa78112f4a297c6a34d6426"
+      (closure "6e8f331a994e52bcbf3508d13bd0dd97ce66e9859550feb4f39869eaa0559d73")
+      (accept ((version "") (name "zpack-malformed")) "5a50434b0106636c69656e7401000000000f7a7061636b2d6d616c666f726d6564")
+      (accept ((version "a") (name "zpack-malformed")) "5a50434b0106636c69656e740100000001610f7a7061636b2d6d616c666f726d6564")
+      (accept ((version " ") (name "zpack-malformed")) "5a50434b0106636c69656e740100000001200f7a7061636b2d6d616c666f726d6564")
+      (accept ((version "unknown") (name "zpack-malformed")) "5a50434b0106636c69656e740100000007756e6b6e6f776e0f7a7061636b2d6d616c666f726d6564")
+      (accept ((version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e74010000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564"))
+    (v 2 "e3468de5910795e75b628602a6cbf72021107c3f135eaf8fa23230da42a4281e"
+      (closure "eb67fe5806c8b8314b04cb1f8f092e9e88e52d62af37b6779e759a100bd950df")
+      (accept ((id "") (version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e7402000000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((id "a") (version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e740200000001610f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((id " ") (version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e740200000001200f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((id "") (version "zpack-malformed") (name "user")) "5a50434b0106636c69656e7402000000000f7a7061636b2d6d616c666f726d65640475736572")
+      (accept ((id "a") (version "zpack-malformed") (name "schema_version")) "5a50434b0106636c69656e740200000001610f7a7061636b2d6d616c666f726d65640e736368656d615f76657273696f6e")
+      (accept ((id " ") (version "zpack-malformed") (name "schema_name")) "5a50434b0106636c69656e740200000001200f7a7061636b2d6d616c666f726d65640b736368656d615f6e616d65")
+      (accept ((id "unknown") (version "zpack-malformed") (name "hostname")) "5a50434b0106636c69656e740200000007756e6b6e6f776e0f7a7061636b2d6d616c666f726d656408686f73746e616d65")
+      (accept ((id "zpack-malformed") (version "zpack-malformed") (name "username")) "5a50434b0106636c69656e74020000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d656408757365726e616d65")))
   (schema "user"
-    (v 1 "2dafa7038e54e62af6aa1347cfb169b246673d0eb1943347cf9d205aa1636343")))
+    (v 1 "2dafa7038e54e62af6aa1347cfb169b246673d0eb1943347cf9d205aa1636343"
+      (closure "f9cabc968f6e5aa93c8ccc04c4fc434ca0b60cec664f2bebcf87f71c6c9f0a7d")
+      (accept ((hostname "") (username "zpack-malformed") (id "zpack-malformed")) "5a50434b01047573657201000000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((hostname "a") (username "zpack-malformed") (id "zpack-malformed")) "5a50434b0104757365720100000001610f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((hostname " ") (username "zpack-malformed") (id "zpack-malformed")) "5a50434b0104757365720100000001200f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((hostname "") (username "zpack-malformed") (id "user")) "5a50434b01047573657201000000000f7a7061636b2d6d616c666f726d65640475736572")
+      (accept ((hostname "a") (username "zpack-malformed") (id "schema_version")) "5a50434b0104757365720100000001610f7a7061636b2d6d616c666f726d65640e736368656d615f76657273696f6e")
+      (accept ((hostname " ") (username "zpack-malformed") (id "schema_name")) "5a50434b0104757365720100000001200f7a7061636b2d6d616c666f726d65640b736368656d615f6e616d65")
+      (accept ((hostname "unknown") (username "zpack-malformed") (id "hostname")) "5a50434b0104757365720100000007756e6b6e6f776e0f7a7061636b2d6d616c666f726d656408686f73746e616d65")
+      (accept ((hostname "zpack-malformed") (username "zpack-malformed") (id "username")) "5a50434b010475736572010000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d656408757365726e616d65"))))
