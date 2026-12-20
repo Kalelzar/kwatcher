@@ -2733,6 +2733,10 @@ const owned_fixture = struct {
         pub fn @"consume:delivery amq.direct/owned"(msg: Schema) !void {
             if (msg.value == 1) return error.HandlerFailed;
         }
+
+        pub fn @"unrouted:owned-pub"(msg: Schema) !void {
+            if (msg.value == 3) return error.ReturnHandled;
+        }
     };
 
     const Rts = From(Rs, Context);
@@ -3201,6 +3205,103 @@ test "scheduled and direct ReplayRoute calls collect into the same mount" {
     }
 }
 
+test "the test client under the driver: a publish comes out as a record, its return reaches the unrouted route, a deliver reaches the consume route" {
+    const F = owned_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const TestHarness = Client.Test.TestHarness;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var harness: TestHarness = undefined;
+    try harness.init(io, a);
+    defer harness.deinit();
+    const factory = try harness.factory(0);
+    defer factory.deinit();
+    const member = try factory.make("amqp-0");
+    defer member.deinit();
+    const client = member.client;
+
+    var buf: [2]F.E = undefined;
+    var occ: [2]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init(io);
+    h.bind(&queue);
+
+    // A publish goes to the harness as a publish record carrying its
+    // event's trace; the harness returns it unroutable.
+    try h.scheduler().publishRaw(.{
+        .exchange = "amq.direct",
+        .routing_key = "owned",
+        .body = "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":3}",
+    }, "owned-pub", .{ .inj = &inj.ctx });
+    const raw = (try queue.pop(io)).event_data.amqp.raw;
+    defer raw.release();
+    const Publisher = struct {
+        fn run(hd: *F.H, data: @TypeOf(raw), ep: EventPropertiesEx, ctx: *dep.DepCtx, c: Client) anyerror!void {
+            return hd.publishRawEvent(data, ep, ctx, c);
+        }
+    };
+    var publishing = try io.concurrent(Publisher.run, .{ &h, raw, EventPropertiesEx{ .type = "amqp_raw", .driver = "amqp" }, &inj.ctx, client });
+    try harness.acceptConnect();
+    {
+        const req = try harness.expect(.publish);
+        defer req.deinit(a);
+        const p = req.entry.record.publish;
+        try std.testing.expectEqualStrings(raw.body, p.body);
+        try std.testing.expectEqualStrings("amq.direct", p.exchange);
+        try std.testing.expectEqualStrings("owned", p.routing_key);
+        try std.testing.expectEqualStrings("owned-pub", p.publisher_key);
+        const IdBytes = @typeInfo(@TypeOf(core.event.CorrelationID.toBytes)).@"fn".return_type.?;
+        try std.testing.expectEqual(@sizeOf(IdBytes), req.entry.correlation.len);
+        const cause = core.event.CorrelationID.fromBytes(req.entry.correlation[0..@sizeOf(IdBytes)].*);
+        try std.testing.expect(cause.sameTrace(inj.props.correlation_id));
+        try harness.returnPublish(req);
+    }
+    try publishing.await(io);
+    // basic.return handling: the publish's unrouted route gets the message.
+    const returned = try queue.pop(io);
+    try std.testing.expectEqual(F.ET.amqp_unrouted, returned.event_type);
+    try std.testing.expectError(error.ReturnHandled, h.handle(.amqp_unrouted, returned, &inj.ctx));
+
+    // The consume route's consumer binds; the harness delivers to it.
+    const Binder = struct {
+        fn run(c: Client) anyerror![]const u8 {
+            return c.bind(null, "owned", "amq.direct", .{ .consumer_tag = "delivery" });
+        }
+    };
+    var binding = try io.concurrent(Binder.run, .{client});
+    {
+        const req = try harness.expect(.bind);
+        defer req.deinit(a);
+        try std.testing.expectEqualStrings("delivery", req.entry.record.bind.consumer_tag);
+        try harness.ack(req);
+    }
+    _ = try binding.await(io);
+    const origin = core.event.CorrelationID.newRoot(io, 5, 6).toBytes();
+    try harness.send(&origin, .{ .deliver = .{
+        .consumer_tag = "delivery",
+        .delivery_tag = 41,
+        .redelivered = false,
+        .exchange = "amq.direct",
+        .routing_key = "owned",
+        .body = "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":1}",
+        .properties = .{ .content_type = schema.content_type_json },
+    } });
+    const delivered = (try client.consume(5 * std.time.ns_per_s)).?;
+    // Admission acks the delivery: the ack carries the deliver's trace.
+    try h.acceptDelivery(client, delivered.incoming);
+    {
+        const settled = try harness.expect(.ack);
+        defer settled.deinit(a);
+        try std.testing.expectEqual(41, settled.entry.record.ack.tag);
+        try std.testing.expectEqualSlices(u8, &origin, settled.entry.correlation);
+    }
+    const event = try queue.pop(io);
+    const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
+    try std.testing.expectError(error.HandlerFailed, h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client));
+}
+
 test "default metrics factory binds independent states for named mounts" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -3218,9 +3319,14 @@ test "default metrics factory binds independent states for named mounts" {
     var config: Config = .{ .left = conf, .right = conf };
     var common = struct { config: *Config, persistent: *PersistentAllocator }{ .config = &config, .persistent = &persistent };
     var io_ctx: core.IoCtx = .{ .io = io };
+    // No harness fds: only a production build can make the pools.
+    var environ: std.process.Environ.Map = .init(a);
+    defer environ.deinit();
+    var env_ctx: core.EnvCtx = .{ .environ = &environ };
     var hub = dep.DependencyContainer(Config).new(io, ds, allocator)
         .static(.all, &common)
         .static(.all, &io_ctx)
+        .static(.all, &env_ctx)
         .with(.left, defaultFor(ds, struct {}), allocator)
         .with(.right, defaultFor(ds, struct {}), allocator);
     defer hub.deinit(allocator);
@@ -3236,8 +3342,12 @@ test "default metrics factory binds independent states for named mounts" {
         const ls = try left.require(*driver_metrics.State);
         const rs = try right.require(*driver_metrics.State);
         try std.testing.expect(ls != rs);
-        const pool = try left.require(*Pool);
-        for (pool.clients) |c| try std.testing.expect(c.metrics.? == ls);
+        // The pool resolves through DI (its factory gets the mount's
+        // metrics; the real factory's test checks that its clients count
+        // into them). A test-client build's pool needs the harness's fds.
+        if (left.require(*Pool)) |pool| {
+            try std.testing.expectEqual(4, pool.members.len);
+        } else |e| try std.testing.expectEqual(error.TestClientFdsMissing, e);
         const registry = try right.require(*Client.DurableCache.Registry);
         const fallback = try registry.get("test-lease", conf);
         const storage: *Client.DurableCache = @ptrCast(@alignCast(fallback.ptr));

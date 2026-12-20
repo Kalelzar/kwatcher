@@ -21,7 +21,7 @@ const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 const dep = @import("kw-core").deps;
 const DriverRegistry = @import("kw-core").driver.Drivers;
 const Client = @import("../client/client.zig");
-const AmqpClient = @import("../client/amqp_client.zig");
+const base_client = @import("../client/base_client.zig");
 const DurableCacheClient = @import("../client/durable_cache_client.zig");
 const BreakerRegistry = @import("../client/breaker_registry.zig");
 const BaseConfig = @import("kw-core").config.BaseConfig;
@@ -61,9 +61,13 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
             return Resolver(Config).resolveRef(inj, subpath, config);
         }
 
-        /// A factory producing a client pool.
+        /// A factory producing a client pool. Its clients come from this
+        /// build's client factory (`base_client.zig`): the real client, or
+        /// with `-Dtest-client` KWSPEC's test client, which finds its fds in
+        /// `environ`. Either way they sit below the breaker and the durable
+        /// fallback (`Scoped`).
         /// @lifetime static
-        pub fn clientPool(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator, config: *OurConfig) !*Pool {
+        pub fn clientPool(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator, config: *OurConfig, environ: *const std.process.Environ.Map) !*Pool {
             try self.lock.mutex.lock(io);
             defer self.lock.mutex.unlock(io);
 
@@ -74,16 +78,19 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
 
             const allocator = try persistent_owner.allocatorFor("amqp:" ++ key_name ++ ":clientPool");
             self.pool_allocator = allocator;
+            const factory = try base_client.forMount(io, allocator, .{
+                .key = key_name,
+                .configuration = config,
+                .environ = environ,
+                .metrics = if (metric.enabled) self.driverMetrics() else {},
+            });
             const pool = try Pool.init(
                 io,
                 allocator,
-                config,
+                factory,
                 4, //TODO: Read from config.
                 1 * std.time.ns_per_ms, //TODO: Read from config.
             );
-            if (metric.enabled) for (pool.clients) |*c| {
-                c.metrics = self.driverMetrics();
-            };
             self.client_pool = pool;
             return &self.client_pool.?;
         }
@@ -205,8 +212,7 @@ const Scoped = struct {
         self.lease = lease;
         const fallback = try caches.get(lease.id(), conf.*);
         self.client = try breakers.wrap(lease, fallback);
-        const main: *AmqpClient = @ptrCast(@alignCast(lease.ptr));
-        if (main.state != .connected) {
+        if (!pool.isConnected(lease)) {
             try self.client.connect();
         }
     }
@@ -272,4 +278,108 @@ pub fn defaultFor(comptime drv: DriverRegistry, comptime Context: type) type {
             return DH.Static(category, *Static(Context, Config, path, @tagName(category))).Scoped(category, Scoped).Static(.all, *Shim);
         }
     };
+}
+
+// ---------------------------------------------------------------------------
+// The test client below the breaker (KWSPEC design §8.1, §8.5).
+
+const testing = std.testing;
+const TestHarness = Client.Test.TestHarness;
+const Ops = @import("../recording/ops.zig").Ops;
+
+fn constructScope(s: *Scoped, pool: *Pool, breakers: *BreakerRegistry, caches: *DurableCacheClient.Registry, conf: *BaseConfig) anyerror!void {
+    return s.construct(pool, breakers, caches, conf);
+}
+
+fn publishBody(c: Client, body: []const u8) anyerror!void {
+    return c.publish(.{ .body = body, .options = .{
+        .exchange = "amq.topic",
+        .routing_key = "client.heartbeat",
+        .publisher_key = "heartbeat",
+        .norecord = false,
+    } }, .{});
+}
+
+test "the harness failing publishes opens the breaker, and the publishes go to the durable fallback" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var conf: BaseConfig = .{ .credentials = .{ .username = "", .password = "" }, .config = .{ .recording_dir = path } };
+
+    var h: TestHarness = undefined;
+    try h.init(io, a);
+    defer h.deinit();
+    // The mount's one client is the test client: the pool takes it from
+    // the test client's factory, as `clientPool` does in a test build.
+    var pool = try Pool.init(io, a, try h.factory(0), 1, std.time.ns_per_ms);
+    var pool_live = true;
+    defer if (pool_live) pool.deinit(a);
+    var breakers = BreakerRegistry.init(io, a);
+    defer breakers.deinit();
+    var caches = DurableCacheClient.Registry.init(io, a);
+    var caches_live = true;
+    defer if (caches_live) caches.deinit();
+
+    // The scope connects the lease through the breaker; the harness refuses
+    // the connection, so the breaker connects the durable fallback.
+    var scope: Scoped = .{};
+    var constructing = try io.concurrent(constructScope, .{ &scope, &pool, &breakers, &caches, &conf });
+    {
+        const req = try h.expect(.open_channel);
+        defer req.deinit(a);
+        try h.fail(req, .refused);
+    }
+    try constructing.await(io);
+    defer scope.deconstruct(&pool);
+    const breaker = breakers.breakerOf(scope.client).?;
+    try testing.expectEqual(.closed, breaker.currentState());
+
+    // Each publish reconnects and reaches the harness, which fails it: the
+    // breaker retries it on the durable fallback. The second failure in a
+    // row after the refused connection opens the breaker.
+    for ([_][]const u8{ "first", "second" }, [_]@TypeOf(breaker.state){ .closed, .open }) |body, after| {
+        var publishing = try io.concurrent(publishBody, .{ scope.client, body });
+        try h.acceptConnect();
+        const req = try h.expect(.publish);
+        defer req.deinit(a);
+        try testing.expectEqualStrings(body, req.entry.record.publish.body);
+        try h.fail(req, .refused);
+        try publishing.await(io);
+        try testing.expectEqual(after, breaker.currentState());
+    }
+
+    // Open: the publish goes straight to the durable fallback.
+    try publishBody(scope.client, "third");
+
+    // The harness saw no more of the client: its stream ends when the
+    // pool closes the mount.
+    scope.deconstruct(&pool);
+    scope.lease = null;
+    pool.deinit(a);
+    pool_live = false;
+    try testing.expectError(error.EndOfStream, h.next());
+
+    // All three publishes are in the durable fallback's recording.
+    caches.deinit();
+    caches_live = false;
+    var it = tmp.dir.iterate();
+    const name = while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".rcd")) break try a.dupe(u8, entry.name);
+    } else return error.NoRecording;
+    defer a.free(name);
+    const full = try std.fs.path.join(a, &.{ path, name });
+    defer a.free(full);
+    var r = try @import("kw-core").reader.Reader(Ops).init(io, a, full);
+    defer r.deinit();
+    _ = try r.header();
+    for ([_][]const u8{ "first", "second", "third" }) |body| {
+        const record = (try r.next()).?;
+        try testing.expectEqual(Ops.publish, record.op);
+        _ = try r.strOpt(); // channel
+        try testing.expectEqualStrings(body, try r.str());
+    }
+    try testing.expectEqual(null, try r.next());
 }

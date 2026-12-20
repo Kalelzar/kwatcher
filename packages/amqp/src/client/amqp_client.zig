@@ -23,6 +23,7 @@ const schema = @import("kw-core").schema;
 const config = @import("kw-core").config;
 
 const Client = @import("client.zig");
+const factory = @import("factory.zig");
 
 /// A client for receiving and sending messages over the Advanced Message Queue Protocol (0_9_1)
 const AmqpClient = @This();
@@ -1066,6 +1067,48 @@ fn getSelf(ptr: *anyopaque) *AmqpClient {
     return @ptrCast(@alignCast(ptr));
 }
 
+/// The factory of a mount's real clients (`base_client.zig`; the test
+/// client's `forMount` has the same type). The mount's environment is not
+/// used.
+pub fn forMount(io: std.Io, allocator: std.mem.Allocator, mount: factory.Mount) anyerror!factory.Factory {
+    const f = try allocator.create(Factory);
+    f.* = .{ .io = io, .allocator = allocator, .configuration = mount.configuration, .metrics = mount.metrics };
+    return .{ .ptr = f, .vtable = &.{ .make = Factory.make, .deinit = Factory.deinit } };
+}
+
+/// Makes `AmqpClient`s on the heap, each counting into the mount's metrics.
+const Factory = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    configuration: *config.BaseConfig,
+    metrics: if (metric.enabled) ?*metric.State else void,
+
+    fn make(ptr: *anyopaque, name: []const u8) anyerror!factory.Member {
+        const self: *Factory = @ptrCast(@alignCast(ptr));
+        const c = try self.allocator.create(AmqpClient);
+        errdefer self.allocator.destroy(c);
+        c.* = try init(self.io, self.allocator, self.configuration, name);
+        if (metric.enabled) c.metrics = self.metrics;
+        return .{ .client = c.client(), .connected = isConnected, .destroy = destroy };
+    }
+
+    fn deinit(ptr: *anyopaque) void {
+        const self: *Factory = @ptrCast(@alignCast(ptr));
+        self.allocator.destroy(self);
+    }
+
+    fn isConnected(ptr: *anyopaque) bool {
+        return getSelf(ptr).state == .connected;
+    }
+
+    fn destroy(ptr: *anyopaque) void {
+        const self = getSelf(ptr);
+        const allocator = self.allocator;
+        self.deinit();
+        allocator.destroy(self);
+    }
+};
+
 pub fn client(self: *AmqpClient) Client {
     return .{
         .vtable = &.{
@@ -1103,4 +1146,25 @@ test "publishHeaders adds the replay marker only to replays" {
     try std.testing.expectEqual(@as(usize, 2), @as(usize, @intCast(replayed.num_entries)));
     try std.testing.expectEqualStrings("pk", replayed.entries.?[0].value.value.bytes.slice().?);
     try std.testing.expectEqualStrings(Client.replay_header, replayed.entries.?[1].key.slice().?);
+}
+
+test "the real factory makes disconnected clients that count into the mount's metrics" {
+    const a = std.testing.allocator;
+    var conf: config.BaseConfig = .{ .credentials = .{ .username = "", .password = "" } };
+    var environ: std.process.Environ.Map = .init(a);
+    defer environ.deinit();
+    var state: metric.State = .{};
+    var mount: factory.Mount = .{ .key = "amqp", .configuration = &conf, .environ = &environ };
+    _ = .{ &state, &mount };
+    if (metric.enabled) mount.metrics = &state;
+
+    const f = try forMount(std.testing.io, a, mount);
+    defer f.deinit();
+    const member = try f.make("amqp-7");
+    defer member.deinit();
+    try std.testing.expect(!member.isConnected());
+    try std.testing.expect(std.mem.startsWith(u8, member.client.id(), "ti_amqp-7_"));
+    const made = getSelf(member.client.ptr);
+    try std.testing.expectEqual(&conf, made.configuration);
+    if (metric.enabled) try std.testing.expectEqual(&state, made.metrics.?);
 }

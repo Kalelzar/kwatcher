@@ -136,9 +136,14 @@ fn isConnectivityError(err: anyerror) bool {
 fn recordFailure(self: *CircuitBreakingClient, err: anyerror) !void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    log.err("Error {t}", .{err});
 
-    if (!isConnectivityError(err)) return;
+    // A connectivity error is the breaker's to handle (it counts it and
+    // falls back), so it is a warning; any other is passed on unhandled.
+    if (!isConnectivityError(err)) {
+        log.err("Error {t}", .{err});
+        return;
+    }
+    log.warn("Error {t}", .{err});
 
     self.last_failure_time = std.Io.Clock.real.now(self.io).toMilliseconds();
 

@@ -21,27 +21,26 @@ pub fn build(b: *std.Build) !void {
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    const test_client = b.option(bool, "test-client", "Make every mount's clients KWSPEC test clients, which talk to a test harness in KWRC v4 records instead of to a broker (src/client/test_client.zig).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const o = b.addOptions();
-    o.addOption(bool, "enable_metrics", include_metrics);
-    // Keep generated option modules distinct when packages share the same flag.
-    o.addOption([]const u8, "metrics_package", "amqp");
+    // Dependencies:
+    // 1st Party:
+    const deps: Deps = .{
+        .core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core"),
+        .cache = kwDependency(b, "kw_cache", "kw_cache_vendored", "cache", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-cache"),
+        .klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib"),
+        // 3rd Party:
+        .zamqp = b.dependency("zamqp", .{ .target = target, .optimize = optimize }).module("zamqp"),
+    };
 
-    const kw_amqp = b.addModule("kw-amqp", .{
+    const kw_amqp = amqpModule(b, b.addModule("kw-amqp", .{
         .root_source_file = b.path("src/amqp.zig"),
         .target = target,
         .optimize = optimize,
-    });
-
-    kw_amqp.addOptions("build_config", o);
-
-    const tests = b.addTest(.{
-        .root_module = kw_amqp,
-        .use_llvm = true,
-    });
+    }), include_metrics, test_client, deps);
 
     // Artifacts:
     const lib = b.addLibrary(.{
@@ -53,8 +52,6 @@ pub fn build(b: *std.Build) !void {
     if (build_static_library) {
         b.installArtifact(lib);
     }
-
-    const run_tests = b.addRunArtifact(tests);
 
     const install_docs = b.addInstallDirectory(
         .{
@@ -77,9 +74,24 @@ pub fn build(b: *std.Build) !void {
     const check = b.step("check", "Build without generating artifacts.");
     check.dependOn(&lib.step);
 
-    const test_step = b.step("test", "Run the unit tests.");
-    test_step.dependOn(&run_tests.step);
-    lib.step.dependOn(&run_tests.step);
+    // The tests run in both builds, whatever `-Dtest-client` says: each must
+    // compile, and each makes its mounts' clients with its own factory.
+    const test_step = b.step("test", "Run the unit tests (real and test-client builds).");
+    for ([_]bool{ false, true }) |mode| {
+        const module = amqpModule(b, b.createModule(.{
+            .root_source_file = b.path("src/amqp.zig"),
+            .target = target,
+            .optimize = optimize,
+        }), include_metrics, mode, deps);
+        const tests = b.addTest(.{
+            .name = if (mode) "test-client" else "test",
+            .root_module = module,
+            .use_llvm = true,
+        });
+        const run_tests = b.addRunArtifact(tests);
+        test_step.dependOn(&run_tests.step);
+        lib.step.dependOn(&run_tests.step);
+    }
 
     // - fmt
     const fmt_step = b.step("fmt", "Check formatting");
@@ -91,24 +103,40 @@ pub fn build(b: *std.Build) !void {
     const docs_step = b.step("docs", "Generate docs");
     docs_step.dependOn(&install_docs.step);
     docs_step.dependOn(&lib.step);
+}
 
-    // Dependencies:
-    // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const kw_cache = kwDependency(b, "kw_cache", "kw_cache_vendored", "cache", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-cache");
-    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
+const Deps = struct {
+    core: *std.Build.Module,
+    cache: *std.Build.Module,
+    klib: *std.Build.Module,
+    zamqp: *std.Build.Module,
+};
 
-    // 3rd Party:
-    const zamqp = b.dependency("zamqp", .{ .target = target, .optimize = optimize }).module("zamqp");
+/// Wires the module's options and imports. `test_client` selects the
+/// clients every mount's pool makes (src/client/base_client.zig); nothing
+/// else differs between the builds.
+fn amqpModule(b: *std.Build, module: *std.Build.Module, include_metrics: bool, test_client: bool, deps: Deps) *std.Build.Module {
+    const o = b.addOptions();
+    o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "amqp");
+    module.addOptions("build_config", o);
+    // `-Dtest-client` in a module of its own, imported only by
+    // src/client/base_client.zig.
+    const t = b.addOptions();
+    t.addOption(bool, "test_client", test_client);
+    t.addOption([]const u8, "package", "amqp");
+    module.addOptions("test_client_option", t);
 
     // Imports:
     // 1st Party:
-    kw_amqp.addImport("kw-core", kw_core);
-    kw_amqp.addImport("kw-cache", kw_cache);
-    kw_amqp.addImport("klib", klib);
+    module.addImport("kw-core", deps.core);
+    module.addImport("kw-cache", deps.cache);
+    module.addImport("klib", deps.klib);
 
     // 3rd Party:
-    kw_amqp.addImport("zamqp", zamqp);
+    module.addImport("zamqp", deps.zamqp);
+    return module;
 }
 
 fn kwWorkspace(b: *std.Build) bool {

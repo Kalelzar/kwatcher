@@ -21,6 +21,10 @@ pub const Logging = @import("logging_client.zig");
 pub const DurableCache = @import("durable_cache_client.zig");
 pub const CircuitBreaker = @import("circuit_breaker_client.zig");
 pub const BreakerRegistry = @import("breaker_registry.zig");
+/// How a pool gets its clients (`base_client.zig` picks the factory).
+pub const factory = @import("factory.zig");
+/// KWSPEC's test client (built with `-Dtest-client`).
+pub const Test = @import("test_client.zig");
 
 const std = @import("std");
 const amqp = @import("zamqp");

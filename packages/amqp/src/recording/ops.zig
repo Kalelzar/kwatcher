@@ -19,7 +19,10 @@ pub const driver_name = "amqp";
 
 /// The amqp ops of a KWRC recording; the record layouts are in
 /// kw-core's `src/utils/KWRC.md`. Append only: an op's number is its
-/// position.
+/// position. The durable cache writes `open_channel` to `publish`; the rest
+/// are KWSPEC's test client's (`client/test_client.zig`): `ack` goes both
+/// ways (the SUT's consumer acks; the harness's answers), `nack` to the
+/// harness, and `deliver`, `return` and `error` come from it.
 pub const Ops = enum {
     unknown,
     open_channel,
@@ -29,4 +32,9 @@ pub const Ops = enum {
     bind,
     unbind,
     publish,
+    ack,
+    nack,
+    deliver,
+    @"return",
+    @"error",
 };
