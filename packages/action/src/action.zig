@@ -24,6 +24,7 @@ const log = std.log.scoped(.action);
 
 const dep = @import("kw-core").deps;
 const server = @import("kw-core");
+const route_metrics = server.route_metrics;
 const Event = @import("kw-core").event.Event;
 const EventProperties = @import("kw-core").event.Properties;
 
@@ -40,7 +41,7 @@ pub fn DriverBuilder(
     comptime driver_key: anytype,
     comptime listen: bool,
     comptime _jobs: comptime_int,
-    comptime Routes: []const type,
+    comptime _Routes: []const type,
     comptime ErrorHandler: type,
 ) *const fn (comptime u12) type {
     _ = listen;
@@ -53,7 +54,10 @@ pub fn DriverBuilder(
                 pub const jobs = _jobs;
                 pub const kind = Root.kind;
                 pub const key = driver_key;
+                pub const Routes = _Routes;
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
+                const RouteMetrics = route_metrics.Bindings(Routes, @tagName(key), &.{});
+                pub const metrics_catalog = RouteMetrics.catalog;
                 pub const CallContext = shared.UniteCallContext(Routes);
                 pub const Dependencies = shared.MergeDeps(Routes, &.{*PersistentAllocator});
                 pub const map = shared.RouteMap(Routes);
@@ -79,6 +83,11 @@ pub fn DriverBuilder(
 
                         queue: ?*MPMCQueue(E) = null,
                         io: std.Io,
+                        route_metric_state: RouteMetrics = .{},
+
+                        pub fn snapshotRouteMetrics(self: *const Self) ?RouteMetrics.Snapshot {
+                            return self.route_metric_state.snapshot();
+                        }
 
                         pub const accepts = server.genAccepts(ET, EventType);
 
@@ -165,7 +174,7 @@ pub fn DriverBuilder(
                                 // The stamp lands before the route runs
                                 // (inside dispatch), so a failing route still
                                 // gets its record — same as the queued path.
-                                const result = dispatch(data, inj, true);
+                                const result = self.parent.dispatch(data, inj, true);
                                 const ev = try self.callLater(data, .{ .inj = inj });
                                 const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate");
                                 const heap = try allocator.create(E);
@@ -176,14 +185,15 @@ pub fn DriverBuilder(
                             }
                         };
 
-                        fn dispatch(data: CallContext, inj: *dep.DepCtx, comptime stamp: bool) anyerror!void {
+                        fn dispatch(self: *Self, data: CallContext, inj: *dep.DepCtx, comptime stamp: bool) anyerror!void {
                             switch (data) {
                                 inline else => |rctx, tag| {
-                                    const R = comptime Routes[@backingInt(tag)];
+                                    const i = comptime @backingInt(tag);
+                                    const R = comptime Routes[i];
                                     if (comptime stamp) {
                                         _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                     }
-                                    try R.call(inj, rctx);
+                                    try self.route_metric_state.call(i, self.io, R.call, .{ inj, rctx });
                                 },
                             }
                         }
@@ -229,10 +239,8 @@ pub fn DriverBuilder(
                         pub fn handle(self: *@This(), comptime ehint: ET, event: E, inj: *dep.DepCtx) anyerror!void {
                             const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
                             const ev: EventValues = @field(event.event_data, @tagName(key));
-                            _ = self;
-
                             switch (et) {
-                                inline .call => try dispatch(ev.call, inj, true),
+                                inline .call => try self.dispatch(ev.call, inj, true),
                             }
                         }
                     };
@@ -262,21 +270,38 @@ pub const Capability = union(CapabilityType) {
 };
 
 pub fn RouteBase(comptime HandlerFac: anytype, comptime parsed_id: []const u8) type {
+    return RouteWithMeta(HandlerFac, parsed_id, .{});
+}
+
+fn RouteWithMeta(comptime HandlerFac: anytype, comptime parsed_id: []const u8, comptime md: anytype) type {
     return struct {
         pub const Handler = HandlerFac(@This());
         pub const id = parsed_id;
+        pub const metadata = md;
+        pub const supports_route_metrics = true;
 
         pub const CallContext = Handler.CallContext;
         pub const Dependencies = Handler.Dependencies;
         pub const call = Handler.call;
         pub const name = Handler.name;
 
+        pub fn getMeta(comptime T: type) ?T {
+            inline for (md) |entry| {
+                if (@TypeOf(entry) == T) return entry;
+            }
+            return null;
+        }
+
+        pub fn withMeta(comptime new_md: anytype) type {
+            return RouteWithMeta(HandlerFac, parsed_id, new_md);
+        }
+
         pub fn swap(comptime NextHandler: anytype) type {
-            return RouteBase(NextHandler, parsed_id);
+            return RouteWithMeta(NextHandler, parsed_id, md);
         }
 
         pub fn wrap(comptime NextHandlerFac: anytype) type {
-            return RouteBase(NextHandlerFac(HandlerFac).make, parsed_id);
+            return RouteWithMeta(NextHandlerFac(HandlerFac).make, parsed_id, md);
         }
 
         pub fn requires(comptime ct: anytype) void {
@@ -295,7 +320,7 @@ pub fn RouteBase(comptime HandlerFac: anytype, comptime parsed_id: []const u8) t
             comptime capability: Capability,
         ) type {
             return switch (capability) {
-                inline .name => |n| RouteBase(HandlerFac, n),
+                inline .name => |n| RouteWithMeta(HandlerFac, n, md),
             };
         }
 
@@ -518,4 +543,67 @@ test "callLater builds the event without queueing" {
     try std.testing.expectEqual(@field(TestET, "action_call"), ev.event_type);
     const data = @field(ev.event_data, "action");
     try std.testing.expectEqual(@as(i64, 1), data.call.ping[0]);
+}
+
+test "action dispatch accepts a downstream metric without a driver-specific hook" {
+    const Calls = struct {
+        pub const definition: route_metrics.Definition = .{
+            .name = "test_action_calls_total",
+            .help = "Test action calls.",
+            .kind = .counter,
+            .unit = "calls",
+        };
+        pub const State = route_metrics.Counter;
+
+        pub fn invoke(state: *State, _: std.Io, next: anytype, args: anytype) @TypeOf(next.call(args)) {
+            state.add(1);
+            return next.call(args);
+        }
+    };
+    const timed = comptime route_metrics.Attach(From(TestRoutes), Calls);
+    const routes = comptime &[_]type{
+        timed[0].withMeta(.{}).mod(.{ .name = "untimed" }),
+        timed[0],
+        timed[0].mod(.{ .name = "pong" }),
+    };
+    const driver = comptime Driver.new(.action).listen(false).jobs(0).routes(routes).build();
+    const registry = comptime server.DriverRegistry.new().client(.{ .name = "test" }).registerHandler(driver);
+    const handlers = registry.Handlers(registry.EventList(), registry.EventValues());
+    var h = handlers[1].init(std.testing.io);
+    defer h.deinit(std.testing.allocator);
+
+    const catalog = registry.drivers[1].metrics_catalog;
+    try std.testing.expectEqualStrings("untimed", catalog[0].route_id);
+    try std.testing.expectEqualStrings("action", catalog[0].driver_key);
+    try std.testing.expectEqual(@as(usize, 0), catalog[0].metrics.len);
+    try std.testing.expectEqualStrings("ping", catalog[1].route_id);
+    try std.testing.expectEqualStrings(Calls.definition.name, catalog[1].metrics[0].name);
+    try std.testing.expectEqualStrings("pong", catalog[2].route_id);
+    try std.testing.expectEqualStrings(Calls.definition.name, catalog[2].metrics[0].name);
+
+    var props: EventProperties = .{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var io = std.testing.io;
+    var binders = [_]dep.StaticBinder{
+        .{ .ptr = &props, .tag = "all" },
+        .{ .ptr = &io, .tag = "all" },
+    };
+    var inj: dep.DepCtx = .{ .cache = .empty, .static = &binders, .value = &.{} };
+    defer inj.cache.deinit(std.testing.allocator);
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*EventProperties), .{ .static_ctx = 0 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 1 });
+
+    try h.handle(.action_call, try h.scheduler().callLater(.{ .untimed = .{1} }, .{}), &inj);
+    try h.handle(.action_call, try h.scheduler().callLater(.{ .ping = .{1} }, .{}), &inj);
+    const pong = try h.scheduler().callLater(.{ .pong = .{1} }, .{});
+    try h.handle(.action_call, pong, &inj);
+    try h.handle(.action_call, pong, &inj);
+    if (server.route_metrics.enabled) {
+        const samples = h.snapshotRouteMetrics().?;
+        try std.testing.expectEqual(@as(usize, 0), samples[0].values.len);
+        try std.testing.expectEqual(@as(u64, 1), samples[1].get(Calls));
+        try std.testing.expectEqual(@as(u64, 2), samples[2].get(Calls));
+    } else {
+        try std.testing.expectEqual(null, h.snapshotRouteMetrics());
+        try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(handlers[1], "route_metric_state")));
+    }
 }
