@@ -27,6 +27,11 @@
 //! shown only when it fails: a schema compile that succeeds prints infos
 //! (std's narrowed returns) that are noise in a `zig build`.
 //!
+//! With no ARG it only asks: `dfl compiler` checks pkgdfl.lock against
+//! every package file it resolves (Zettel's extension sources among them)
+//! and fails when they disagree, and build.zig runs that check on every
+//! build, which Zig's cache cannot do for files it does not know of.
+//!
 //! Exit status: the compiler's; 1 when dfl or the compiler cannot be run.
 
 const std = @import("std");
@@ -48,7 +53,7 @@ pub fn main(init: std.process.Init) !u8 {
         .cwd = .{ .path = package_dir },
     }) catch |err| {
         std.debug.print(
-            "zettel-compile: cannot run dfl ('{s}'): {t}. Put dfl on PATH or pass -Ddfl=PATH; " ++
+            "zettel-compile: cannot run dfl ('{s}'): {t}. Put dfl on PATH or pass zig build --search-prefix DIR; " ++
                 "the package's README.md says how to get the dfl Zettel pins.\n",
             .{ dfl, err },
         );
@@ -66,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("zettel-compile: `dfl compiler` in {s} printed no command:\n{s}", .{ package_dir, asked.stderr });
         return 1;
     }
+    if (args.len == 4) return 0;
     for (args[4..]) |arg| try argv.append(arena, arg);
 
     const ran = std.process.run(arena, io, .{ .argv = argv.items }) catch |err| {
