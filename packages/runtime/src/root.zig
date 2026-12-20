@@ -19,14 +19,17 @@
 
 pub const server = @import("server.zig");
 pub const default = @import("default.zig");
+pub const allocator_metrics = @import("allocator_metrics.zig");
 
 /// Driver-agnostic middleware shipped with the runtime. (HTTP-specific
 /// middleware like CORS lives in the http package.)
 pub const middleware = struct {
     pub const enable_if = @import("middleware/enable.zig").EnableIf;
+    pub const latency = @import("middleware/latency.zig").WithLatency;
 };
 
 comptime {
     const std = @import("std");
     std.testing.refAllDecls(@This());
+    _ = middleware.latency;
 }

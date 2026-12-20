@@ -21,6 +21,9 @@ const klib = @import("klib");
 const log = std.log.scoped(.server);
 
 const core = @import("kw-core");
+const metric_identity = core.metric_identity;
+const metric_sources = core.metric_sources;
+const allocator_metrics = @import("allocator_metrics.zig");
 const Drivers = core.driver.Drivers;
 const Event = core.event.Event;
 const Props = core.event.Properties;
@@ -46,11 +49,66 @@ pub const Config = struct {
     } = .{},
 };
 
+const MetricsIdentity = struct {
+    client_id: metric_identity.ClientIdSource = .{ .fixed = metric_identity.unknown },
+    host_buf: [256]u8 = undefined,
+    host_len: usize = 0,
+
+    pub fn init() MetricsIdentity {
+        // The hostname helper returns a trimmed allocation on Windows. Own its
+        // backing storage with an arena instead of freeing the trimmed slice.
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var result: MetricsIdentity = .{};
+        if (klib.host.hostname(a)) |hostname| {
+            if (hostname.len <= result.host_buf.len) {
+                @memcpy(result.host_buf[0..hostname.len], hostname);
+                result.host_len = hostname.len;
+            }
+        } else |err| log.warn("Could not read metrics hostname: {t}", .{err});
+
+        return result;
+    }
+
+    pub fn bindClientId(self: *MetricsIdentity, deps: anytype) !void {
+        // Resolve only the static source at startup. Captures never enter DI.
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var ctx = try deps.compile(.internal, .static, arena.allocator());
+        if (ctx.contains(metric_identity.ClientIdSource)) self.client_id = try ctx.require(metric_identity.ClientIdSource);
+    }
+
+    fn host(self: *const MetricsIdentity) []const u8 {
+        return if (self.host_len > 0) self.host_buf[0..self.host_len] else metric_identity.unknown;
+    }
+};
+
 pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
     const EventType = D.EventList();
     const EventValues = D.EventValues();
     const E = Event(EventType, EventValues);
     const Handlers = D.Handlers(EventType, EventValues);
+    const RouteSnapshots = blk: {
+        var types: [Handlers.len]type = undefined;
+        for (Handlers, 0..) |H, i| {
+            types[i] = if (@hasDecl(H, "snapshotRouteMetrics")) @typeInfo(@TypeOf(H.snapshotRouteMetrics)).@"fn".return_type.? else void;
+        }
+        break :blk @Tuple(&types);
+    };
+    const DriverSnapshots = blk: {
+        var types: [Handlers.len]type = undefined;
+        for (Handlers, 0..) |H, i| {
+            if (@hasDecl(H, "snapshotDriverMetrics")) {
+                const Result = @typeInfo(@TypeOf(H.snapshotDriverMetrics)).@"fn".return_type.?;
+                const Values = @typeInfo(Result).optional.child;
+                types[i] = ?struct { driver: []const u8, values: Values };
+            } else {
+                types[i] = void;
+            }
+        }
+        break :blk @Tuple(&types);
+    };
     const SchCtx = D.SchedulerCtx();
     // The internal driver is always seeded, so its scheduler is always available
     // to bridge into the type-erased shim that framework-level routes depend on.
@@ -74,10 +132,29 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
     return struct {
         const Self = @This();
 
+        pub const MetricsSnapshot = struct {
+            /// Inherited by every series in the capture. Producers contribute
+            /// only source-specific data and cannot override these labels.
+            labels: metric_identity.Labels,
+            routes: RouteSnapshots,
+            /// Native non-route values in mounted driver order. Each group
+            /// contributes its required `driver` label to every series.
+            drivers: DriverSnapshots,
+            allocators: allocator_metrics.Snapshot,
+            components: []const metric_sources.Group,
+            component_arena: std.heap.ArenaAllocator,
+
+            pub fn deinit(self: *MetricsSnapshot, scratch: std.mem.Allocator) void {
+                self.allocators.deinit(scratch);
+                self.component_arena.deinit();
+                scratch.free(self.labels.client_id);
+            }
+        };
+
         should_run: bool,
-        /// Set once every driver handler has been constructed; teardown must
-        /// not touch handlers a failed startup never initialised.
-        bound: bool,
+        /// Publishes fully bound handlers and the live metric ID source to
+        /// collectors. Teardown must not touch uninitialized handlers.
+        bound: std.atomic.Value(bool) = .init(false),
         /// The I/O instance every blocking operation of the server goes through.
         io: std.Io,
         io_ctx: core.IoCtx,
@@ -98,6 +175,58 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         schedulers: @Tuple(&SchCtx) = std.mem.zeroInit(@Tuple(&SchCtx), .{}),
         shim_ctx: ShimCtx = .{},
         deps: Deps,
+        metrics_identity: if (core.route_metrics.enabled) MetricsIdentity else void =
+            if (core.route_metrics.enabled) .{} else {},
+        allocator_metric_sources: if (core.route_metrics.enabled) allocator_metrics.Sources else void =
+            if (core.route_metrics.enabled) .{} else {},
+        component_sources: if (core.route_metrics.enabled) []const metric_sources.Source else void =
+            if (core.route_metrics.enabled) &.{} else {},
+
+        /// Configure before starting the server or collecting from another thread.
+        pub fn bindAllocatorMetrics(self: *Self, sources: []const allocator_metrics.Source) !void {
+            if (core.route_metrics.enabled) self.allocator_metric_sources = try .init(sources);
+        }
+
+        /// One non-draining capture. Before binding completes, only allocator
+        /// values are available and client_id is unknown. Callers must finish
+        /// before teardown and use scratch outside any allocator being collected.
+        pub fn snapshotMetrics(self: *const Self, scratch: std.mem.Allocator) !?MetricsSnapshot {
+            if (!core.route_metrics.enabled) return null;
+            const client_name = D.client_name.?;
+            const bound = self.bound.load(.acquire);
+            const source: metric_identity.ClientIdSource = if (bound) self.metrics_identity.client_id else .{ .fixed = metric_identity.unknown };
+            const client_id = try source.capture(self.io, scratch, client_name);
+            errdefer scratch.free(client_id);
+            var routes: RouteSnapshots = undefined;
+            var drivers: DriverSnapshots = undefined;
+            inline for (Handlers, 0..) |H, i| {
+                routes[i] = if (@hasDecl(H, "snapshotRouteMetrics"))
+                    if (bound) self.handlers[i].snapshotRouteMetrics() else null
+                else {};
+                drivers[i] = if (!@hasDecl(H, "snapshotDriverMetrics")) {} else if (!bound) null else if (self.handlers[i].snapshotDriverMetrics()) |values|
+                    .{ .driver = @tagName(D.drivers[i].key), .values = values }
+                else
+                    null;
+            }
+            var arena = std.heap.ArenaAllocator.init(scratch);
+            errdefer arena.deinit();
+            var groups: std.ArrayList(metric_sources.Group) = .empty;
+            if (bound) for (self.component_sources) |component| {
+                if (try component.read(component.owner, arena.allocator())) |value| {
+                    var group = value;
+                    group.scope = component.scope;
+                    try groups.append(arena.allocator(), group);
+                }
+            };
+            return .{
+                .labels = .{ .client_name = client_name, .client_id = client_id, .host = self.metrics_identity.host() },
+                .routes = routes,
+                .drivers = drivers,
+                .allocators = try self.allocator_metric_sources.capture(scratch),
+                .components = groups.items,
+                .component_arena = arena,
+            };
+        }
 
         pub fn init(
             io: std.Io,
@@ -132,7 +261,6 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             const queue_allocator = try alloc.allocatorFor("queue");
             return .{
                 .should_run = true,
-                .bound = false,
                 .io = io,
                 .io_ctx = .{ .io = io },
                 .env_ctx = .{ .environ = environ },
@@ -147,6 +275,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                     size,
                 ), try queue_allocator.alloc(MCMPQueue(E).Occupancy, size)),
                 .deps = context.become(Deps),
+                .metrics_identity = if (core.route_metrics.enabled) MetricsIdentity.init() else {},
                 .consumers = consumers,
             };
         }
@@ -187,10 +316,11 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         }
 
         pub fn deinit(self: *Self) void {
+            if (core.route_metrics.enabled) self.allocator.allocator().free(self.component_sources);
             self.queue_allocator.free(self.queue.buffer);
             self.queue_allocator.free(self.queue.occupancy);
             self.deps.deinit(self.di_allocator);
-            if (self.bound) {
+            if (self.bound.load(.acquire)) {
                 inline for (Handlers, 0..) |_, i| {
                     self.handlers[i].deinit(self.allocator.allocator());
                 }
@@ -208,8 +338,21 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             self.deps.staticAssumeRegistered(.all, &self.env_ctx);
             const InitDeps = _Deps.Static(.all, *core.IoCtx).Static(.all, *core.EnvCtx);
             var od = self.deps.become(InitDeps);
+            if (core.route_metrics.enabled) try self.metrics_identity.bindClientId(&od);
+            if (core.route_metrics.enabled) self.component_sources = try od.bindMetricSources(self.allocator.allocator());
             self.handlers = try D.initAll(self.allocator.allocator(), &od, EventType, EventValues);
-            self.bound = true;
+            errdefer inline for (Handlers, 0..) |_, i| self.handlers[i].deinit(self.allocator.allocator());
+            if (core.route_metrics.enabled) {
+                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                inline for (Handlers, 0..) |H, i| {
+                    if (@hasDecl(H, "bindDriverMetrics")) {
+                        var ctx = try od.compile(D.drivers[i].key, .static, scratch.allocator());
+                        try self.handlers[i].bindDriverMetrics(&ctx);
+                        _ = scratch.reset(.retain_capacity);
+                    }
+                }
+            }
             inline for (Handlers, 0..) |_, i| {
                 var h = &self.handlers[i];
                 h.bind(&self.queue);
@@ -217,6 +360,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 self.deps.staticAssumeRegistered(.all, &self.schedulers[i]);
             }
             self.deps.staticAssumeRegistered(.all, &self.shim_ctx);
+            self.bound.store(true, .release);
         }
 
         /// Spawns every driver's listener loops. Each loop is a `concurrent`
@@ -525,4 +669,75 @@ test "eventName strips the driver prefix except for the internal driver" {
     try std.testing.expectEqualStrings("raw", comptime eventName(.amqp, .amqp_raw));
     try std.testing.expectEqualStrings("send_owned", comptime eventName(.amqp, .amqp_send_owned));
     try std.testing.expectEqualStrings("noop", comptime eventName(.internal, .noop));
+}
+
+test "metric identity provider resolves with the server's startup dependencies" {
+    const Provider = struct {
+        const Owner = @This();
+        config: Config,
+        observations: u64 = 7,
+
+        pub const metric_source = struct {
+            pub fn bind(provider: *Owner) metric_sources.Source {
+                return .{ .owner = provider, .read = read };
+            }
+
+            fn read(ptr: *const anyopaque, a: std.mem.Allocator) std.mem.Allocator.Error!?metric_sources.Group {
+                const provider: *const Owner = @ptrCast(@alignCast(ptr));
+                return .{
+                    .labels = &.{},
+                    .samples = try a.dupe(metric_sources.Sample, &.{.{
+                        .definition = .{ .name = "test_component_total", .help = "Test observations.", .kind = .counter, .unit = "observations" },
+                        .value = .{ .unsigned = provider.observations },
+                    }}),
+                };
+            }
+        };
+
+        pub fn clientId(io: std.Io, environ: *const std.process.Environ.Map) !metric_identity.ClientIdSource {
+            try std.testing.expectEqual(std.testing.io.vtable, io.vtable);
+            return .{ .fixed = environ.get("TEST_METRICS_CLIENT") orelse return error.MissingTestIdentity };
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var environ = std.process.Environ.Map.init(a);
+    defer environ.deinit();
+    try environ.put("TEST_METRICS_CLIENT", "startup-id");
+    var persistent = core.mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test");
+    const di = try root.suballocator("di");
+    const registry = comptime Drivers.new().client(.{ .name = "metrics-startup" });
+    var provider: Provider = .{ .config = .{ .kwev = .{ .base_dir = path } } };
+    var deps = dep.DependencyContainer(struct {}).newBlank(io, registry, di).static(.all, &provider);
+    var server = Server(@TypeOf(deps), registry).init(io, &environ, root, deps, 0) catch |err| {
+        deps.deinit(di);
+        return err;
+    };
+    defer server.deinit();
+
+    if (core.route_metrics.enabled) {
+        var before = (try server.snapshotMetrics(a)).?;
+        defer before.deinit(a);
+        try std.testing.expectEqualStrings("unknown", before.labels.client_id);
+        try std.testing.expectEqual(0, before.components.len);
+    }
+    try server.bind();
+    if (core.route_metrics.enabled) {
+        var after = (try server.snapshotMetrics(a)).?;
+        defer after.deinit(a);
+        try std.testing.expectEqualStrings("startup-id", after.labels.client_id);
+        try std.testing.expectEqualStrings("metrics-startup", after.labels.client_name);
+        try std.testing.expect(after.labels.host.len > 0);
+        try std.testing.expectEqual(1, after.components.len);
+        try std.testing.expectEqualStrings("all", after.components[0].scope);
+        try std.testing.expectEqual(7, after.components[0].samples[0].value.unsigned);
+    } else {
+        try std.testing.expectEqual(null, try server.snapshotMetrics(a));
+    }
 }

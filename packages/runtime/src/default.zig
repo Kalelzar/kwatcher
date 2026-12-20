@@ -72,11 +72,8 @@ const Scoped = struct {
     pub fn routeAllocator(inj: *dep.DepCtx, persistent: *mem.PersistentAllocator) !mem.TaggedAllocator {
         if (!@import("build_config").enable_metrics) return persistent.suballocator("");
         const operation = inj.operation orelse return error.RouteNotAttributed;
-        if (std.mem.eql(u8, operation.name, "runtime")) {
-            var buffer: [32]u8 = undefined;
-            return persistent.suballocator(try std.fmt.bufPrint(&buffer, "kwatcher:runtime:{x}", .{operation.id}));
-        }
-        return persistent.suballocator(operation.tag);
+        var buffer: [32]u8 = undefined;
+        return persistent.suballocator(operation.allocationTag(&buffer));
     }
 
     pub fn deconstruct(self: *Scoped) void {
@@ -85,6 +82,14 @@ const Scoped = struct {
         }
     }
 };
+
+/// Bind a caller-owned default context. Its pool can also be named in the
+/// metrics source list; DI still runs the context's deconstruct hook.
+pub fn bindDefault(dephub: anytype, comptime category: anytype, context: anytype) @TypeOf(dephub)
+    .Static(category, @TypeOf(context))
+    .Scoped(category, Scoped) {
+    return dephub.static(category, context).scoped(category, Scoped);
+}
 
 pub fn default(
     comptime category: anytype,
@@ -110,9 +115,7 @@ pub fn default(
         );
     }
 
-    return dephub
-        .static(category, &H.fixme_move_elsewhere_cache.?)
-        .scoped(category, Scoped);
+    return bindDefault(dephub, category, &H.fixme_move_elsewhere_cache.?);
 }
 
 // NOTE: This assumes that category is the driver key.
@@ -326,7 +329,7 @@ test "failed scoped work returns its lease and records usage" {
     try std.testing.expectError(error.RouteFailed, Work.run(&pool));
     try std.testing.expectEqual(0, pool.leasedCount());
     if (@import("build_config").enable_metrics) {
-        const usage = pool.metrics.routes.get(71).?;
+        const usage = pool.metrics.routes.get("kwatcher:runtime:47").?;
         try std.testing.expectEqual(17, usage.total_bytes);
         try std.testing.expectEqual(1, usage.count);
     }
