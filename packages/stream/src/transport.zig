@@ -80,6 +80,8 @@ pub const FdInput = struct {
     file: std.Io.File,
     allocator: std.mem.Allocator,
     buffer: []u8,
+    /// What ended the input: never anything here (an fd's end carries no id).
+    closed_by: CorrelationID = .unset,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, max_message_len: usize) !FdInput {
         _ = max_message_len;
@@ -111,6 +113,9 @@ pub const RecordInput = struct {
     pos: usize = 0,
     header_read: bool = false,
     closed: bool = false,
+    /// The correlation id of the harness's `close` record, once `next` has
+    /// returned null for it; unset when the stream ended without one.
+    closed_by: CorrelationID = .unset,
     /// The largest record waited for: a bigger one is refused.
     limit: usize,
 
@@ -188,9 +193,18 @@ pub const RecordInput = struct {
         }
         while (true) {
             const record = r.next() catch |e| switch (e) {
-                error.TruncatedRecording => return null,
+                // Up to the torn record: past any record it skipped (an op this
+                // build doesn't know), so those aren't read again, nor taken for
+                // a torn one when the stream ends right after them.
+                error.TruncatedRecording => {
+                    self.pos = @intCast(r.checkpoint());
+                    return null;
+                },
                 else => return e,
-            } orelse return null;
+            } orelse {
+                self.pos = @intCast(r.checkpoint());
+                return null;
+            };
             switch (record.op) {
                 .read => {
                     const bytes = try r.str();
@@ -199,6 +213,7 @@ pub const RecordInput = struct {
                 },
                 .close => {
                     self.pos = @intCast(r.checkpoint());
+                    self.closed_by = correlationOf(record.correlation);
                     return .closed;
                 },
                 .write, .unknown => self.pos = @intCast(r.checkpoint()),
@@ -376,7 +391,8 @@ test "RecordInput reads read records, split anywhere, until close" {
     try rec.begin(.read, "not-an-id");
     try rec.str("{}");
     try rec.end();
-    try rec.begin(.close, &id_bytes);
+    const close_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:close")).toBytes();
+    try rec.begin(.close, &close_id);
     try rec.end();
     // Anything after `close` is not read.
     try rec.begin(.read, &id_bytes);
@@ -397,9 +413,62 @@ test "RecordInput reads read records, split anywhere, until close" {
         const second = (try input.next()).?;
         try testing.expectEqualStrings("{}", second.bytes);
         try testing.expect(second.correlation.isUnset());
+        try testing.expect(input.closed_by.isUnset());
         try testing.expect(try input.next() == null);
+        // The close record's own id, not the last read's.
+        try testing.expectEqual(CorrelationID.fromBytes(close_id), input.closed_by);
         try testing.expect(try input.next() == null);
         try writer.await(io);
+    }
+}
+
+test "RecordInput: a whole record of an op it doesn't read, then the end, ends the input cleanly" {
+    const io = testing.io;
+    const Tail = enum { future, write, future_then_torn };
+    for ([_]Tail{ .future, .write, .future_then_torn }) |tail| {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        var rec = try core.recorder.Recorder(HarnessOps).init(io, testing.allocator, &aw.writer, driver_name);
+        defer rec.deinit();
+        try rec.begin(.read, "id");
+        try rec.str("one");
+        try rec.end();
+        switch (tail) {
+            .future, .future_then_torn => {
+                try rec.begin(.future, "id");
+                try rec.str("from a later version");
+                try rec.end();
+            },
+            .write => {
+                try rec.begin(.write, "id");
+                try rec.str("echo");
+                try rec.end();
+            },
+        }
+        const whole = aw.written().len;
+        if (tail == .future_then_torn) {
+            try rec.begin(.read, "id");
+            try rec.str("two");
+            try rec.end();
+        }
+        // The stream ends between records, or (torn) 3 bytes into the last.
+        const bytes = aw.written()[0..if (tail == .future_then_torn) whole + 3 else whole];
+        for ([_]usize{ bytes.len, 1, 7 }) |step| {
+            const pipe = try testPipe();
+            defer pipe[0].close(io);
+            var input = try RecordInput.init(io, testing.allocator, pipe[0], 1024);
+            defer input.deinit();
+            var writer = try io.concurrent(writeSlowly, .{ io, pipe[1], bytes, step });
+            defer writer.cancel(io) catch {};
+            try testing.expectEqualStrings("one", (try input.next()).?.bytes);
+            if (tail == .future_then_torn) {
+                try testing.expectError(error.TruncatedRecording, input.next());
+            } else {
+                try testing.expect(try input.next() == null);
+                try testing.expect(input.closed_by.isUnset());
+            }
+            try writer.await(io);
+        }
     }
 }
 

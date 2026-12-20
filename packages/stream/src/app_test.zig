@@ -175,6 +175,9 @@ const Peer = struct {
     from_app: std.Io.File,
     /// What to send: each chunk with the correlation id the harness gives it.
     chunks: []const Chunk = &.{},
+    /// Test client: the id of the harness's `close` record. By default the
+    /// last chunk's, or a new root when there are none.
+    close_correlation: ?CorrelationID = null,
     /// Bytes to send as they are, whatever the build (instead of `chunks`).
     raw_input: ?[]const u8 = null,
     /// What came back: the bytes (test client: the `write` records' data).
@@ -224,7 +227,7 @@ const Peer = struct {
             try rec.end();
         }
         // With nothing sent, the harness's close roots its own trace.
-        const id = if (self.chunks.len > 0) self.chunks[self.chunks.len - 1].correlation.toBytes() else CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:close")).toBytes();
+        const id = if (self.close_correlation) |c| c.toBytes() else if (self.chunks.len > 0) self.chunks[self.chunks.len - 1].correlation.toBytes() else CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:close")).toBytes();
         try rec.begin(.close, &id);
         try rec.end();
         try fw.interface.flush();
@@ -329,6 +332,7 @@ test "an app echoes lines over a pipe pair; every message is a KWEV event on one
         CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:2")),
         CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:3")),
     };
+    const harness_close = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:close"));
     const wiring = try Wiring.init();
     defer wiring.deinit();
     // Lines split across reads and two in one read.
@@ -340,6 +344,7 @@ test "an app echoes lines over a pipe pair; every message is a KWEV event on one
             .{ .bytes = "lo\nwor", .correlation = harness[1] },
             .{ .bytes = "ld\nthird\n", .correlation = harness[2] },
         },
+        .close_correlation = harness_close,
     };
     defer peer.deinit();
     try EchoApp.run(wiring.app, kwev_dir, &peer);
@@ -348,14 +353,15 @@ test "an app echoes lines over a pipe pair; every message is a KWEV event on one
 
     if (transport.test_client) {
         // The harness's ids come back on what they caused: a line's id is
-        // that of the record that completed it.
+        // that of the record that completed it, and the app's close (from
+        // its eof route) is on the trace of the harness's close.
         const records = peer.records.items;
         try testing.expectEqual(@as(usize, 4), records.len);
         const expected = [_]struct { transport.Ops, []const u8, CorrelationID }{
             .{ .write, "hello\n", harness[1] },
             .{ .write, "world\n", harness[2] },
             .{ .write, "third\n", harness[2] },
-            .{ .close, "", harness[2] },
+            .{ .close, "", harness_close },
         };
         for (expected, records) |e, got| {
             try testing.expectEqual(e[0], got.op);
@@ -364,6 +370,7 @@ test "an app echoes lines over a pipe pair; every message is a KWEV event on one
             try testing.expect(got.correlation.isSynthetic());
             try testing.expect(!std.meta.eql(got.correlation, e[2]));
         }
+        try testing.expect(!records[3].correlation.sameTrace(harness[2]));
     }
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -378,6 +385,7 @@ test "an app echoes lines over a pipe pair; every message is a KWEV event on one
     var sends: std.ArrayList(CorrelationID) = .empty;
     defer sends.deinit(testing.allocator);
     var counts = [_]usize{ 0, 0 };
+    var eof_id: CorrelationID = .unset;
     for (events) |record| {
         if (record.event_id == recv) {
             try recvs.append(testing.allocator, try recordedId(record));
@@ -389,11 +397,16 @@ test "an app echoes lines over a pipe pair; every message is a KWEV event on one
             counts[0] += 1;
         } else if (record.event_id == eof) {
             counts[1] += 1;
+            eof_id = try recordedId(record);
         }
     }
     try testing.expectEqual(@as(usize, 3), recvs.items.len);
     try testing.expectEqual(@as(usize, 3), sends.items.len);
     try testing.expectEqual([_]usize{ 1, 1 }, counts);
+    // The end of the input is no line's: on the harness's close's trace in
+    // the test client, its own otherwise.
+    if (transport.test_client) try testing.expect(eof_id.sameTrace(harness_close));
+    for (recvs.items) |r| try testing.expect(!eof_id.sameTrace(r));
     // Each reply continues the trace of the line it answers, and no two
     // lines share one.
     for (recvs.items) |r| {

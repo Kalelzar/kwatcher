@@ -28,7 +28,8 @@ pub const Framing = enum {
     /// `Name: value\r\n` header fields), a blank line `\r\n`, then N bytes.
     content_length,
     /// One message per line. The `\n` (and a `\r` right before it) is not
-    /// part of the message.
+    /// part of the message, so an outbound message can't hold a `\n` or end
+    /// with a `\r`.
     newline,
     /// Every chunk the transport read is one message, as is.
     raw,
@@ -194,6 +195,13 @@ pub const Decoder = struct {
     fn nextRaw(self: *Decoder) ?Item {
         const rest = self.pending();
         if (rest.len == 0) return null;
+        if (self.max_message_len == 0) {
+            // No byte fits a message: skip them all, rather than hand out
+            // empty messages that never get past them.
+            const f = self.fault(.message_too_large);
+            self.consume(rest.len);
+            return f;
+        }
         const n = @min(rest.len, self.max_message_len);
         self.consume(n);
         return .{ .message = rest[0..n] };
@@ -226,9 +234,12 @@ pub const Decoder = struct {
         while (std.mem.startsWith(u8, self.pending(), "\r\n")) self.consume(2);
         const rest = self.pending();
         const found = std.mem.find(u8, rest, "\r\n\r\n");
-        // Checked on the block whether or not its end has arrived yet, so
+        // A block of up to `max_header_len` bytes is accepted. Before its
+        // end has arrived, it is too long only once no blank line can start
+        // within that limit (the last 3 bytes may be the start of one), so
         // the outcome doesn't depend on how the reads were split.
-        if ((found orelse rest.len) > max_header_len) {
+        const too_long = if (found) |end| end > max_header_len else rest.len >= max_header_len + 4;
+        if (too_long) {
             const f = self.fault(.header_too_long);
             self.state = .resync;
             // Past the start of this frame, so the resync finds the next one.
@@ -336,11 +347,14 @@ fn parseHeader(block: []const u8) HeaderError!u64 {
 }
 
 pub const EncodeError = error{
-    /// Newline framing: the message holds a `\n`, which would split it.
+    /// Newline framing: the message holds a `\n`, which would split it, or
+    /// ends with a `\r`, which the reader would take for part of the line
+    /// end and drop.
     InvalidMessage,
 } || std.Io.Writer.Error;
 
-/// Writes `body` with its framing. Does not flush.
+/// Writes `body` with its framing, or nothing when the framing can't carry
+/// it. Does not flush.
 pub fn encode(framing: Framing, body: []const u8, w: *std.Io.Writer) EncodeError!void {
     switch (framing) {
         .content_length => {
@@ -349,6 +363,7 @@ pub fn encode(framing: Framing, body: []const u8, w: *std.Io.Writer) EncodeError
         },
         .newline => {
             if (std.mem.findScalar(u8, body, '\n') != null) return error.InvalidMessage;
+            if (std.mem.endsWith(u8, body, "\r")) return error.InvalidMessage;
             try w.writeAll(body);
             try w.writeByte('\n');
         },
@@ -449,6 +464,49 @@ test "content-length: a header with no end is a fault, then resync" {
     try expectDecodes(.content_length, 1024, header ++ "\r\nContent-Length: 2\r\n\r\nok", &.{ "!header_too_long@0", "ok" });
 }
 
+/// Feeds `input` in two reads, cut at `at`.
+fn decodeCut(framing: Framing, max: usize, input: []const u8, at: usize) ![]const []const u8 {
+    var d = Decoder.init(testing.allocator, framing, max);
+    defer d.deinit();
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |s| testing.allocator.free(s);
+        out.deinit(testing.allocator);
+    }
+    for ([_][]const u8{ input[0..at], input[at..] }) |piece| {
+        try d.feed(piece);
+        while (d.next()) |item| try out.append(testing.allocator, try render(item));
+    }
+    if (d.finish()) |item| try out.append(testing.allocator, try render(item));
+    return out.toOwnedSlice(testing.allocator);
+}
+
+test "content-length: a header block at the size limit is accepted however its end is split" {
+    const first = "Content-Length: 2\r\nX: ";
+    // Exactly `max_header_len` bytes before the blank line, and one more.
+    const at_limit = first ++ @as([max_header_len - first.len]u8, @splat('a'));
+    const over = at_limit ++ "a";
+    const next_frame = "Content-Length: 2\r\nY: z\r\n\r\nhi";
+    const cases = [_]struct { []const u8, []const []const u8 }{
+        .{ at_limit ++ "\r\n\r\nok" ++ next_frame, &.{ "ok", "hi" } },
+        .{ over ++ "\r\n\r\nok" ++ next_frame, &.{ "!header_too_long@0", "hi" } },
+    };
+    for (cases) |case| {
+        const block_len = std.mem.find(u8, case[0], "\r\n\r\n").?;
+        try expectDecodes(.content_length, 1024, case[0], case[1]);
+        // Every cut from a few bytes before the blank line to just after it.
+        for (block_len - 3..block_len + 6) |at| {
+            const got = try decodeCut(.content_length, 1024, case[0], at);
+            defer freeAll(got);
+            testing.expectEqual(case[1].len, got.len) catch |e| {
+                std.debug.print("cut at {d}: {any}\n", .{ at, got });
+                return e;
+            };
+            for (case[1], got) |e, g| try testing.expectEqualStrings(e, g);
+        }
+    }
+}
+
 test "content-length: input ending inside a frame is truncated" {
     try expectDecodes(.content_length, 1024, "Content-Length: 5\r\n\r\nhel", &.{"!truncated@21"});
     try expectDecodes(.content_length, 1024, "Content-Len", &.{"!truncated@0"});
@@ -478,6 +536,19 @@ test "raw: every chunk is a message, cut at the maximum" {
     try testing.expect(d.finish() == null);
 }
 
+test "raw: with a maximum of 0, every chunk is a message_too_large fault and is skipped" {
+    var d = Decoder.init(testing.allocator, .raw, 0);
+    defer d.deinit();
+    try d.feed("a");
+    try testing.expectEqual(Fault{ .kind = .message_too_large, .offset = 0 }, d.next().?.fault);
+    try testing.expect(d.next() == null);
+    try d.feed("bc");
+    try testing.expectEqual(Fault{ .kind = .message_too_large, .offset = 1 }, d.next().?.fault);
+    try testing.expect(d.next() == null);
+    try testing.expect(d.finish() == null);
+    try testing.expectEqual(@as(u64, 3), d.fed());
+}
+
 test "encode frames a message for each framing" {
     var buf: [64]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -485,26 +556,37 @@ test "encode frames a message for each framing" {
     try encode(.newline, "line", &w);
     try encode(.raw, "raw", &w);
     try testing.expectEqualStrings("Content-Length: 2\r\n\r\n{}line\nraw", w.buffered());
+    // What newline framing can't carry is refused, and nothing is written.
     try testing.expectError(error.InvalidMessage, encode(.newline, "a\nb", &w));
+    try testing.expectError(error.InvalidMessage, encode(.newline, "ok\r", &w));
+    try testing.expectEqualStrings("Content-Length: 2\r\n\r\n{}line\nraw", w.buffered());
+    // A `\r` anywhere else is the message's.
+    try encode(.newline, "a\rb", &w);
+    try testing.expectEqualStrings("Content-Length: 2\r\n\r\n{}line\nrawa\rb\n", w.buffered());
 }
 
 test "encode and decode round trip" {
     inline for (.{ Framing.content_length, Framing.newline }) |framing| {
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);
         defer aw.deinit();
-        const bodies = [_][]const u8{ "first", "", "third: with\r\n inside" };
+        const bodies = [_][]const u8{ "first", "", "third: with\r\n inside", "ends with cr\r", "\r", "mid\rdle" };
         for (bodies) |b| {
-            if (framing == .newline and std.mem.findScalar(u8, b, '\n') != null) continue;
-            try encode(framing, b, &aw.writer);
+            encode(framing, b, &aw.writer) catch |e| switch (e) {
+                error.InvalidMessage => if (framing == .newline) continue else return e,
+                else => return e,
+            };
         }
         const got = try decodeAll(framing, 1024, aw.written(), 3);
         defer freeAll(got);
         var i: usize = 0;
         for (bodies) |b| {
-            if (framing == .newline and std.mem.findScalar(u8, b, '\n') != null) continue;
+            if (framing == .newline and (std.mem.findScalar(u8, b, '\n') != null or std.mem.endsWith(u8, b, "\r"))) continue;
             try testing.expectEqualStrings(b, got[i]);
             i += 1;
         }
+        // Every body Content-Length framing carries; newline framing those
+        // without a `\n` or a final `\r`.
+        try testing.expectEqual(@as(usize, if (framing == .newline) 3 else bodies.len), i);
         try testing.expectEqual(i, got.len);
     }
 }

@@ -38,7 +38,7 @@ const lsp_driver = stream.Driver(.{ .framing = .content_length })
 | Option | Default | |
 |---|---|---|
 | `framing` | (required) | `.content_length`, `.newline` or `.raw` |
-| `max_message_len` | 64 MiB | the largest inbound message; a bigger one is a `message_too_large` fault and is skipped |
+| `max_message_len` | 64 MiB | the largest inbound message, at least 1 (0 is a compile error); a bigger one is a `message_too_large` fault and is skipped |
 
 `.listen(true).jobs(1)` starts a reader on the input. A mount that only
 writes is `.listen(false).jobs(0)` and may only have `send` routes. There is
@@ -63,7 +63,7 @@ output.
 | Framing | Inbound | Outbound |
 |---|---|---|
 | `content_length` | LSP's base protocol: header fields `Name: value\r\n` (names in any case), a blank line, then `Content-Length` bytes. Other header fields are ignored. Blank lines between messages are skipped. | `Content-Length: N\r\n\r\n` and the body |
-| `newline` | one message per line; the `\n`, and a `\r` before it, are not part of the message. A last line without `\n` is still a message. | the body and `\n`; a body holding a `\n` is refused (`error.InvalidMessage`) |
+| `newline` | one message per line; the `\n`, and a `\r` before it, are not part of the message. A last line without `\n` is still a message. | the body and `\n`. A body holding a `\n`, or ending with a `\r` (which the reader would drop as part of the line end), is refused with `error.InvalidMessage` and nothing is written |
 | `raw` | every chunk the transport read is a message (cut at `max_message_len`) | the body as is |
 
 Messages may arrive split over any number of reads, and several may arrive
@@ -182,9 +182,11 @@ the driver `stream`, with these ops:
 - A `write` record's correlation id is the id of the `send` or `write`
   event that wrote it, so the harness can pair what it sent with what came
   back (`CorrelationID.sameTrace`).
-- `close` from the harness ends the input (`eof`); `Scheduler.close` sends
-  `close` and closes the output.
-- The SUT skips records of ops it does not read. A torn or corrupt record
+- `close` from the harness ends the input: the `eof` event continues the
+  `close` record's trace (not the last `read`'s), and so does whatever its
+  route causes. `Scheduler.close` sends `close` and closes the output.
+- The SUT skips records of ops it does not read, also when the stream ends
+  right after one. A torn or corrupt record
   stream is a `transport` fault and ends the input, and so is a record over
   `max_message_len` (plus 1 KiB): split bigger inputs over several records.
 

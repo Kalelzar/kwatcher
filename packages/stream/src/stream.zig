@@ -55,7 +55,7 @@ const Root = @This();
 /// Per-mount settings, fixed at comptime.
 pub const Options = struct {
     framing: Framing,
-    /// The largest inbound message, in bytes. A bigger one is a
+    /// The largest inbound message, in bytes, at least 1. A bigger one is a
     /// `message_too_large` fault and is skipped.
     max_message_len: usize = 64 * 1024 * 1024,
 };
@@ -155,6 +155,10 @@ pub fn DriverBuilder(
     const EofRoutes = OfKind(.eof, _Routes);
     const FaultRoutes = OfKind(.fault, _Routes);
     comptime {
+        if (options.max_message_len == 0) @compileError(std.fmt.comptimePrint(
+            "Stream driver '{t}': max_message_len must be at least 1.",
+            .{driver_key},
+        ));
         if (_jobs > 1) @compileError(std.fmt.comptimePrint(
             "Stream driver '{t}': one reader per input, so at most 1 job, found: {d}",
             .{ driver_key, _jobs },
@@ -455,7 +459,10 @@ pub fn DriverBuilder(
                                 while (decoder.next()) |item| try self.deliver(item, &seq, last);
                             }
                             if (decoder.finish()) |item| try self.deliver(item, &seq, last);
-                            try self.push(.{ .eof = .{ .bytes = decoder.fed() } }, last);
+                            // The harness's `close` continues its own trace;
+                            // the end of an fd carries no id of its own.
+                            const end = if (input.closed_by.isUnset()) last else input.closed_by;
+                            try self.push(.{ .eof = .{ .bytes = decoder.fed() } }, end);
                         }
 
                         fn deliver(self: *Self, item: framing.Item, seq: *u64, correlation: CorrelationID) !void {
