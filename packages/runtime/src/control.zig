@@ -53,7 +53,8 @@
 //!   EVENT on the queue now, carrying the call's correlation id (the
 //!   harness's synthetic trace), as the driver itself would. The mount whose
 //!   key is DRIVER must declare `inject(name, CorrelationID) !void` (cron:
-//!   EVENT is a route name or a dynamic job's id). Outcomes: `ok`,
+//!   EVENT is `tick:NAME` for a route job, `fire:ID` for a dynamic job).
+//!   Outcomes: `ok`,
 //!   `unknown-event` (no such mount, a mount that takes no injection, or no
 //!   such event; `error.UnknownEvent`), `backpressure` (the queue is full;
 //!   `error.QueueFull`), `failed` (any other error; its name is the value).
