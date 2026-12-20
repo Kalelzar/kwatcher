@@ -276,8 +276,8 @@ fn kwDependency(
 fn requireOption(dep: *std.Build.Dependency, comptime what: []const u8, comptime name: []const u8) void {
     if (dep.builder.available_options_map.contains(name)) return;
     std.process.fatal(
-        "-D" ++ name ++ ": the " ++ what ++ " this build resolves ({s}) has no such option;" ++
+        "-D" ++ name ++ ": the " ++ what ++ " this build resolves ({f}) has no such option;" ++
             " build in the kwatcher workspace, whose packages/ checkouts have it",
-        .{dep.builder.build_root.path orelse "."},
+        .{dep.builder.root},
     );
 }
