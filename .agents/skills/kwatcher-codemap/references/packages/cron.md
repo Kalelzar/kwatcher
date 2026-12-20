@@ -2,8 +2,9 @@
 
 - **Module**: `@import("kw-cron")` (`.zon`: `.kw_cron`, v0.2.0)
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
-- **Build Options**: `.metrics` (`bool`, default `false`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
-- **Internal Dependencies**: `kw-core` (plus `klib`)
+- **Build Options**: `.metrics` (`bool`, default `false`), `.test-client` (`bool`, default `false`: the KWSPEC test client, `src/harness.zig`; exposed as `build_config.test_client`, read only there), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
+- **Build Steps**: `test` runs the unit tests in **both** builds whatever `-Dtest-client` says, plus `src/app_test.zig` (a whole test-client server and a harness) in the test-client build; `check` = static lib + fmt
+- **Internal Dependencies**: `kw-core` (plus `klib`). Test-only: `kwatcher` (runtime, with `-Dtest-client`) for `src/app_test.zig` (sibling or `vendor/runtime`)
 - **Driver Kind**: `.cron` (`shared.DriverBuilder(DriverBuilder, false)` — no config path)
 
 6-field second-precision cron job and dynamic one-shot timer (`once` / `after`) driver. Next-fire timestamps (`run_at`) are computed against UTC wall time (`std.Io.Clock.real`), while the watcher sleeps on relative monotonic timeouts (`std.Io.Clock.awake`).
@@ -52,13 +53,22 @@ Comptime `Lexer` -> `Parser` -> `VM` compiles expressions into `VMSchedule` (`te
   - Thread safety: `mutex: std.Io.Mutex` guards the heap (`lockUncancelable` in `detach`/`cancel`/`deinit`; cancelable `try lock` elsewhere), `cond.broadcast` wakes the watcher on changes and `stop()`, `should_run` is atomic (`.acquire`/`.release`), and sequence counters in `once`/`after` use monotonic `@atomicRmw`.
 - **Concrete `Scheduler` (`Yield(ET, EV, client_name).Scheduler`)**:
   - `once(comptime schedule: []const u8, event: E) !Id` — comptime-parsed one-shot cron job (optional name prefix). Returns `Id{ .anonymous = "<event_type>_[<name>_]once_<seq>" }` (borrowed from `Schedule`, freed on fire/cancel).
-  - `after(time_s: i64, event: E) !Id` — one-shot delayed event scheduled for `Clock.real + time_s`. Returns `Id{ .anonymous = "<event_type>_after_<seq>" }`. **Gotcha**: `after()` leaves `Schedule.alloc = null`, so its ID string in `after_allocator` is not freed on `Schedule.deinit()` (unlike `once()`).
-  - `cancel(target: Id) ?void` / `detach(target: Id) ?Schedule` — `O(n)` lookup and removal of a `.route` or `.anonymous` job (`cancel` deinits the removed `Schedule`; `detach` transfers ownership to the caller).
+  - `after(time_s: i64, event: E) !Id` — one-shot delayed event scheduled for `Clock.real + time_s`. Returns `Id{ .anonymous = "<event_type>_after_<seq>" }` (borrowed from `Schedule`, freed on fire/cancel, as `once`'s).
+  - `once`/`after` store `Schedule.cause` (the event's `properties.correlation_id`, else a new root at `cron:<key>:dynamic`) and announce the job to a test harness (a no-op in production).
+  - `cancel(target: Id) ?void` / `detach(target: Id) ?Schedule` — `O(n)` lookup and removal of a `.route` or `.anonymous` job (`cancel` deinits the removed `Schedule`; `detach` transfers ownership to the caller). Removing an `.anonymous` job announces `cancelled` to a test harness.
   - `resurrect(route: RouteKeys) !void` — idempotently re-arms a cancelled static route job (no-op if already scheduled).
   - `query(job: Id, allocator) !?JobInfo` — `O(n)` snapshot (`null` if absent). Caller owns `id` and `on_invoke_action`; `kind` (`"route"` / `"anonymous"`) is static.
   - `list(allocator) ![]JobInfo` — snapshots all pending jobs in **heap order (not fire order)**. Caller must free each `ji.id`, `ji.on_invoke_action`, and the returned slice.
-  - `trigger(target: Id, extra: struct { inj: ?*dep.DepCtx = null }) !?void` — fires any scheduled `.route` or `.anonymous` job immediately as an **extra run** without modifying or removing the scheduled entry (`null` if absent). Copies `correlation_id` from `extra.inj` (`core.event.Properties`; logs error if unset) and calls `queue.?.tryPush(io, ev, 100)` (100 ns). **Gotcha**: panics on `error.WouldBlock` (`@panic("Preemptive execution is not implemented!")`) or if `queue == null`.
+  - `trigger(target: Id, extra: struct { inj: ?*dep.DepCtx = null }) !?void` — fires any scheduled `.route` or `.anonymous` job immediately as an **extra run** without modifying or removing the scheduled entry (`null` if absent). Copies `correlation_id` from `extra.inj` (`core.event.Properties`; logs error if unset) and pushes with `tryPush(io, ev, push_timeout_ns)` (1 ms): a full queue is **`error.QueueFull`** (no extra run; it never blocks or panics). Panics only if `queue == null` (unbound).
   - Note: `Id` (`union(enum) { route: RouteKeys, anonymous: []const u8 }`, with `eql`/`deinit`/`dupe`) and `Schedule` are private to `Yield`; pass anonymous enum literals like `.{ .route = .my_job }`.
+
+---
+
+## Test Client & `inject` (`src/harness.zig`, `-Dtest-client`; KWSPEC design §5.3)
+
+- **`harness.Timers`** is the swap (the only reader of the option): `Clock` (production: `fires_itself = true`; announcements are no-ops) or `Harness` (test client: `fires_itself = false`, so `watch` returns at once and cron **never fires by itself**; dynamic jobs are announced). The handler's `init(io, allocator, persistent, environ)` builds it from `environ` (DI: `*const std.process.Environ.Map`); a test-client mount without `KW_TEST_CLIENT_<KEY>=<read>,<write>` fails with `error.TestClientFdsMissing`. Cron writes `<write>`, never reads `<read>`, and owns both.
+- **Records** (KWRC v4, driver `cron`, `harness.Ops`; tabled in core's `KWRC.md`): `scheduled` (id, route, delay `i64?`, deadline `i64`) and `cancelled` (id), each on the job's `cause`. A job fired by `inject` is gone without a `cancelled`. `harness.readAnnouncement(stream, &header_read, alloc)` reads them (tests).
+- **Handler `inject(name, correlation) !void`** (both builds; the runtime's control channel calls it through `Server.inject`): fires the route job `name`, or the dynamic job whose id is `name`, now; its event carries `correlation`, so the route hops from the harness's trace (synthetic flag kept). A dynamic job is removed once fired, a route job stays. `error.UnknownEvent` (no such job), `error.QueueFull` (queue full for `push_timeout_ns`, 1 ms; the job stays).
 
 ---
 
@@ -77,6 +87,9 @@ Comptime `Lexer` -> `Parser` -> `VM` compiles expressions into `VMSchedule` (`te
 - `build.zig`, `build.zig.zon` — Exposes `kw-cron` module (`use_llvm = true` on lib/tests), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core` + `klib` resolution
 - `src/cron.zig` — `kind`, `Driver`, `DriverBuilder`, `VMSchedule`, `Meta`, `TimingSource`, `JobInfo`, `ShimId`, `SchedulerShim`, `SchedulerBridge`, `BridgeShimCtx`, `defaultFor`, `CapabilityType`/`Capability`, `From`, `RouteBase`, `RouteParser`, `calcNext`, unit tests
 - `src/template.zig` — Internal comptime 6-field cron `Lexer`, `Parser`, and bitfield `VM` (`VM.Schedule`), unit tests
+- `src/harness.zig` — `Timers` swap (`Clock`/`Harness`), `Ops`, `Job`, `Announcement`/`readAnnouncement`, tests
+- `src/app_test.zig` — test-client app tests: `inject` through the control channel, `scheduled`/`cancelled` records, no self-firing, `backpressure` on a full queue
+- **Gotcha**: tests use daily schedules (`0 0 12 * * *`): `calcNext` overflows on a yearly `0 0 0 1 1 *`.
 
 ## Related Packages
 - [core.md](./core.md) — `shared.DriverBuilder`, `DriverRegistry`, `PersistentAllocator`, `event.stampRoute`, `MPMCQueue`

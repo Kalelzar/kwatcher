@@ -2,7 +2,8 @@
 
 - **Module**: `@import("kwatcher")` (`.zon`: `.kwatcher`, v0.2.0, Zig >= 0.17.0)
 - **Layer**: 3 (Core Consumers & Transport)
-- **Build Options**: `.metrics` (`bool`, default `false`; forwarded to `kw-core` and `kw-kwev`, exposed internally as `build_config.{ enable_metrics, metrics_package = "runtime" }`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
+- **Build Options**: `.metrics` (`bool`, default `false`; forwarded to `kw-core` and `kw-kwev`, exposed internally as `build_config.{ enable_metrics, metrics_package = "runtime" }`), `.test-client` (`bool`, default `false`: the KWSPEC control channel, `build_config.test_client`, read only by `src/control.zig`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
+- **Build Steps**: `test` runs the unit tests in **both** builds whatever `-Dtest-client` says
 - **Dependencies**: `kw-core`, `kw-kwev` (sibling-or-vendored via `kwDependency`), `klib`
 
 Generic runtime engine assembled by the consumer app (nothing in `packages/` depends on it): event-loop `Server`, default DI helpers, and driver-agnostic route middleware.
@@ -14,6 +15,7 @@ Generic runtime engine assembled by the consumer app (nothing in `packages/` dep
 - `kwatcher.server` (`src/server.zig`) — `Root`, `Config`, `Server`
 - `kwatcher.default` (`src/default.zig`) — `Static`, `default`, `withDefault`, `bindDefault`, `PlaceholderClientInfo`, `defaultClientInfo`, `clientInfo`, `ResolvedConfig`, `ResolvedKeyedConfig`, `defaultConfig`, `defaultKeyedConfig`, `config`, `configKeyed`
 - `kwatcher.allocator_metrics` (`src/allocator_metrics.zig`) — named allocator sources and snapshots
+- `kwatcher.control` (`src/control.zig`) — the KWSPEC control channel (below)
 - `kwatcher.middleware`:
   - `latency` (`src/middleware/latency.zig` -> `WithLatency`)
   - `enable_if` (`src/middleware/enable.zig` -> `EnableIf`)
@@ -64,6 +66,15 @@ Generic runtime engine assembled by the consumer app (nothing in `packages/` dep
 
 ---
 
+## Control Channel (`kwatcher.control`, `-Dtest-client`; KWSPEC design §5.4)
+
+- `control.Endpoint` is the swap: `Live` (test client) or `Absent` (production: nothing; the environment is not read). `Server.init` opens it **first**: a test-client build without `KW_TEST_CONTROL=<read>,<write>` fails with `error.TestClientFdsMissing` before writing anything. `start()` serves calls on an `io.concurrent` task of its own once the handlers are bound, canceled when `start` returns; `deinit` closes the fds.
+- Framing (tabled in core's `KWRC.md`, "control"): KWRC v4 recordings naming the driver `control`; the harness's `call` (name, `u32` count + `str` arguments; correlation = the RPC's), the SUT's `reply` (answering span `u64`, outcome `str`, `u32` count + `str` values; the call's correlation id), one per call, in order. A new RPC is a new name (no format change); an unknown name answers `unknown-rpc`; a wrong argument count, more than `max_args` (16) or an unset/foreign-width correlation id answers `bad-arguments`.
+- `inject DRIVER EVENT` -> **`Server.inject(driver, event, correlation)`**: the mount whose key is DRIVER handles it with its handler's `inject(event, correlation) !void` (cron has one); no such mount, or no `inject`, is `error.UnknownEvent`. Outcomes: `ok`, `unknown-event` (`error.UnknownEvent`), `backpressure` (`error.QueueFull`), `failed` + the error's name.
+- `control.Harness` (tests) plays the harness on pipes (`init`, `fdsValue`, `send`, `reply`, `call`, `inject`); unit tests serve a fake target with `control.Channel`.
+
+---
+
 ## Metrics Capture
 
 - **`server.snapshotMetrics(scratch) !?MetricsSnapshot`** collects `routes`, `drivers`, `allocators`, and `components` without draining counters, or returns `null` with metrics disabled. Keep the server and owners alive through collection, use scratch outside measured allocators, and call `snapshot.deinit(scratch)` with the same allocator.
@@ -104,7 +115,8 @@ Generic runtime engine assembled by the consumer app (nothing in `packages/` dep
 
 - `build.zig`, `build.zig.zon` — Exposes `kwatcher` module (`v0.2.0`), `check`/`test`/`fmt`/`docs` steps, `build_config` options, sibling-or-vendored `kw_core`/`kw_kwev` + `klib`
 - `src/root.zig` — Re-exports `server`, `default`, `allocator_metrics`, `middleware` (`latency`, `enable_if`)
-- `src/server.zig` — `Root`, `Config`, `Server` (DI binding, 1024-slot MPMC queue, worker/watch groups, lifecycle/shutdown, `kwev` static + per-worker recording)
+- `src/server.zig` — `Root`, `Config`, `Server` (DI binding, 1024-slot MPMC queue, worker/watch groups, lifecycle/shutdown, `kwev` static + per-worker recording, control channel + `inject`)
+- `src/control.zig` — `Endpoint` (`Live`/`Absent`), `Channel`, `Ops`, `Outcome`, `writeCall`/`writeReply`, `Harness`/`Reply` (tests)
 - `src/default.zig` — `Static`, `default`/`withDefault`, `PlaceholderClientInfo`/`clientInfo`, `ResolvedConfig`/`config`, `ResolvedKeyedConfig`/`configKeyed`, unit tests
 - `src/allocator_metrics.zig` — Named allocator source binding and capture
 - `src/middleware/latency.zig` — Typed handler latency instrument and route attachment

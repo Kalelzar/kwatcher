@@ -19,6 +19,23 @@ const docgen = @import("kw_docgen").build_docgen;
 const http_template = @import("kw_http_template").build_templates;
 const sqlite_migrations = @import("kw_sqlite").build_migrations;
 
+/// `b.dependency(name, ...)` that passes `-Dtest-client` on only when it is
+/// set, so a production build asks for the same dependency as before the
+/// option existed.
+fn testClientDependency(
+    b: *std.Build,
+    comptime name: []const u8,
+    include_metrics: bool,
+    test_client: bool,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *std.Build.Dependency {
+    return if (test_client)
+        b.dependency(name, .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        b.dependency(name, .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+}
+
 /// Build the example application's module graph for a given target/optimize. Called twice:
 /// once at the user's requested target to produce the installed `kwatcher-example`, and —
 /// for cross-builds — once at the build host to give the build-time docgen generators a
@@ -56,18 +73,18 @@ fn wireApp(
 
     // 1st Party:
     const kw_core = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const kwatcher = b.dependency("kwatcher", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kwatcher");
     const kw_amqp = b.dependency("kw_amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-amqp");
-    const kw_protocol = b.dependency("kw_protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-protocol");
-    const kw_config = b.dependency("kw_config", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-config");
     const kw_http = b.dependency("kw_http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
-    const kw_cron = b.dependency("kw_cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-cron");
     const kw_action = b.dependency("kw_action", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-action");
     const kw_signal = b.dependency("kw_signal", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-signal");
     const kw_sqlite = b.dependency("kw_sqlite", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-sqlite");
     // `-Dtest-client` reaches the packages whose drivers have a KWSPEC test
     // client, and those that depend on them; only a test-client build passes
     // it, so a production build asks for the same dependencies as before.
+    const kwatcher = testClientDependency(b, "kwatcher", include_metrics, test_client, target, optimize).module("kwatcher");
+    const kw_protocol = testClientDependency(b, "kw_protocol", include_metrics, test_client, target, optimize).module("kw-protocol");
+    const kw_config = testClientDependency(b, "kw_config", include_metrics, test_client, target, optimize).module("kw-config");
+    const kw_cron = testClientDependency(b, "kw_cron", include_metrics, test_client, target, optimize).module("kw-cron");
     const kw_auth_oidc = (if (test_client)
         b.dependency("kw_auth_oidc", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
@@ -96,11 +113,7 @@ fn wireApp(
             .optimize = optimize,
             .openapi_version = openapi_version,
         });
-        const kw_docgen_cron_dep = b.dependency("kw_docgen_cron", .{
-            .metrics = include_metrics,
-            .target = target,
-            .optimize = optimize,
-        });
+        const kw_docgen_cron_dep = testClientDependency(b, "kw_docgen_cron", include_metrics, test_client, target, optimize);
         const kw_docgen_signal_dep = b.dependency("kw_docgen_signal", .{
             .metrics = include_metrics,
             .target = target,
@@ -170,7 +183,7 @@ fn wireApp(
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
-    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network (kw-http-client's -Dtest-client).") orelse false;
+    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network, cron is fired by the harness, and the runtime serves its control channel (the packages' -Dtest-client).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_example = b.option(bool, "example", "Build the example application") orelse build_all;
@@ -285,11 +298,7 @@ pub fn build(b: *std.Build) !void {
         .asyncapi_version = asyncapi_version,
     }).module("kw-docgen--amqp");
 
-    const kw_docgen_cron = b.dependency("kw_docgen_cron", .{
-        .metrics = include_metrics,
-        .target = gen_target,
-        .optimize = optimize,
-    }).module("kw-docgen--cron");
+    const kw_docgen_cron = testClientDependency(b, "kw_docgen_cron", include_metrics, test_client, gen_target, optimize).module("kw-docgen--cron");
 
     const kw_docgen_signal = b.dependency("kw_docgen_signal", .{
         .metrics = include_metrics,

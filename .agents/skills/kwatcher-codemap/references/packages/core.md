@@ -13,7 +13,7 @@ Foundation layer of the framework (DI, driver registry, event/tracing model, all
 
 ## Top-Level Exports (`src/root.zig`)
 
-`schema`, `event`, `correlation`, `deps`, `driver`, `DriverRegistry` (`driver.Drivers`), `scheduler`, `lifecycle`, `mem`, `config`, `route_metrics`, `metric_identity`, `metric_sources`, `InternFmtCache`, `recorder`, `reader`, `json`, `meta`, `shared`, `queue`, `sync`, `IoCtx`, `EnvCtx`, `resolver`, `arc`, `pool`, `redact`, `Redacted` (`redact.Redacted`), `owned`, `genAccepts` (`event.genAccepts`).
+`schema`, `event`, `correlation`, `deps`, `driver`, `DriverRegistry` (`driver.Drivers`), `scheduler`, `lifecycle`, `mem`, `config`, `route_metrics`, `metric_identity`, `metric_sources`, `InternFmtCache`, `recorder`, `reader`, `test_client`, `json`, `meta`, `shared`, `queue`, `sync`, `IoCtx`, `EnvCtx`, `resolver`, `arc`, `pool`, `redact`, `Redacted` (`redact.Redacted`), `owned`, `genAccepts` (`event.genAccepts`).
 
 ---
 
@@ -166,6 +166,7 @@ Foundation layer of the framework (DI, driver registry, event/tracing model, all
 - **`core.arc`** (`utils/arc.zig`): `Arc(Data)`, `ArcCtx(Data, Ctx)`, and `ArcSwap(Data, Ctx)` (grace-ring value swapper over `StaticLenient`, requires `grace > 2`).
 - **`core.pool`** (`utils/pool.zig`): `BicyclicBuffer(T, Ctx)` and `Pool(T, Ctx)` (semaphore-throttled resource pool with `initBuffer`, `initPreheated`, `lease`, `release`, `cancel`, `deinit`).
 - **`core.recorder` & `core.reader`** (`utils/recorder.zig`, `utils/reader.zig`; format in `utils/KWRC.md`): Binary `"KWRC"` recordings. `Recorder(Ops)` writes only v4 (header with driver name; framed little-endian records: `u32` length, `u16` op, length-prefixed correlation id, fields, CRC-32C) via `init(io, alloc, writer, driver)`, `begin(op, correlation)`/`str`/`strOpt`/`int`/`intOpt`/`end`, `deinit`. `Reader(Ops)` reads v1-v4 (`header` picks the encoding; `next()` returns `{ op, correlation }` or null, skips unknown v4 ops by length, checks CRCs), bounds-checked `ReadError = error{ TruncatedRecording, InvalidRecording }`, `checkpoint`/`restore`, `str`/`strOpt`/`int`/`intOpt`.
+- **`core.test_client`** (`utils/test_client.zig`): what KWSPEC test-client builds share (KWRC.md "Test clients"). `env_prefix` (`KW_TEST_CLIENT_`), `control_env` (`KW_TEST_CONTROL`), `envName(buf, key)`, `fromEnviron(environ, name)` / `parseFds("<read>,<write>")` -> `[2]File` (`error.TestClientFdsMissing` / `InvalidTestClientFds`), `handleValue`/`fdsValue`, `FrameStream` (`init(io, file)`, `header(driver)` -> `UnexpectedDriver`/`EndOfStream`, `next(alloc)` -> one whole v4 frame, null at a clean end, `TruncatedRecording` mid-record), `frameReader(Ops, frame, alloc)` (a v4 `Reader` over one frame), `testPipe()` (blocking pipe pair; Windows `SYNCHRONOUS_NONALERT`, cancelable reads; tests only).
 
 ---
 
@@ -179,7 +180,7 @@ Foundation layer of the framework (DI, driver registry, event/tracing model, all
 - `src/dep.zig`, `src/dep/{analyser,container,ctx,hub,map,scope}.zig` — Comptime-verified DI system and `Scope` RAII helper
 - `src/mem/{mem,persistent_allocator,pool_allocator}.zig` — `PersistentAllocator`/`TaggedAllocator`, lock-free `PoolAllocator`, `ScopedAllocator`
 - `src/{route_metric_bindings,metric_identity,metric_sources}.zig` — Typed instruments, route bindings, and capture contracts
-- `src/utils/{arc,config,intern_fmt_cache,json,meta,meta_compat,owned,pool,queue,reader,recorder,redact,resolver,shared,sync}.zig` — Core runtime/comptime utilities
+- `src/utils/{arc,config,intern_fmt_cache,json,meta,meta_compat,owned,pool,queue,reader,recorder,redact,resolver,shared,sync,test_client}.zig` — Core runtime/comptime utilities
 - `src/queue_bench.zig`, `src/tsan_pool.zig` — Queue benchmark executable and `PoolAllocator` TSan test root
 
 ## Related Packages
