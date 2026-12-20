@@ -156,6 +156,11 @@ const Harness = struct {
     silence: [2]std.Io.File,
     stream: tc.FrameStream,
     header_read: bool = false,
+    /// What `listen` read and the test hasn't taken yet, and whether it ended.
+    mutex: std.Io.Mutex = .init,
+    heard: std.ArrayList(cron.harness.Announcement) = .empty,
+    ended: bool = false,
+    reader: ?std.Io.Future(anyerror!void) = null,
 
     fn init(self: *Harness) !void {
         try self.control.init(testing.io, testing.allocator);
@@ -163,9 +168,21 @@ const Harness = struct {
         self.silence = try tc.testPipe();
         self.stream.init(testing.io, self.announcements[0]);
         self.header_read = false;
+        self.mutex = .init;
+        self.heard = .empty;
+        self.ended = false;
+        self.reader = try testing.io.concurrent(listen, .{self});
     }
 
     fn deinit(self: *Harness) void {
+        // cron closed its end with the server: the reader is done, or (when
+        // the server never started) still reading, and canceled here.
+        if (self.reader) |*r| r.cancel(testing.io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => std.log.err("announcements: {t}", .{err}),
+        };
+        for (self.heard.items) |a| a.deinit(testing.allocator);
+        self.heard.deinit(testing.allocator);
         self.control.deinit();
         self.announcements[0].close(testing.io);
         self.silence[1].close(testing.io);
@@ -177,8 +194,40 @@ const Harness = struct {
         try map.put("KW_TEST_CLIENT_CRON", try tc.fdsValue(&buf, self.silence[0], self.announcements[1]));
     }
 
+    /// Reads the next record cron wrote, waiting up to 5 s for it: a record
+    /// that never comes fails the test instead of hanging it.
     fn announcement(self: *Harness) !cron.harness.Announcement {
-        return cron.harness.readAnnouncement(&self.stream, &self.header_read, testing.allocator);
+        for (0..500) |_| {
+            {
+                self.mutex.lockUncancelable(testing.io);
+                defer self.mutex.unlock(testing.io);
+                if (self.heard.items.len > 0) return self.heard.orderedRemove(0);
+                if (self.ended) return error.EndOfStream;
+            }
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.Timeout;
+    }
+
+    /// The reader: every record cron writes, until the fds close.
+    fn listen(self: *Harness) anyerror!void {
+        defer {
+            self.mutex.lockUncancelable(testing.io);
+            self.ended = true;
+            self.mutex.unlock(testing.io);
+        }
+        while (true) {
+            const next = cron.harness.readAnnouncement(&self.stream, &self.header_read, testing.allocator) catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => |e| return e,
+            };
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.heard.append(testing.allocator, next) catch |err| {
+                next.deinit(testing.allocator);
+                return err;
+            };
+        }
     }
 
     fn inject(self: *Harness, event: []const u8, id: CorrelationID) !control.Outcome {
