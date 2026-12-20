@@ -102,6 +102,19 @@ pub const Properties = struct {
     attempts: u8 = 0,
     /// The correlation id of each event.
     correlation_id: CorrelationID = .unset,
+    /// The transport delivered this event as a replay. `stampRoute` marks
+    /// the id `is_replay`, whether it continues an incoming id or mints one.
+    replay: bool = false,
+
+    /// Continue the incoming trace at `op_id`, or root a new one.
+    fn stamp(self: *Properties, io: std.Io, user_id: u32, op_id: u32) void {
+        if (self.correlation_id.isUnset()) {
+            self.correlation_id = .newRoot(io, user_id, op_id);
+        } else {
+            self.correlation_id = self.correlation_id.hop(io, op_id);
+        }
+        if (self.replay) self.correlation_id = self.correlation_id.asReplay();
+    }
 };
 
 /// Stamp the route's operation identity into the correlation id.
@@ -129,15 +142,14 @@ pub fn stampOp(inj: *DepCtx, op_id: u32) !Properties {
 fn stampProperties(inj: *DepCtx, op_id: u32) !Properties {
     const props = try inj.require(*Properties);
     const io = try inj.require(std.Io);
-    if (props.correlation_id.isUnset()) {
-        const user: u32 = if (inj.require(*schema.UserInfo)) |u|
-            CorrelationID.hash(u.id)
-        else |_|
-            0;
-        props.correlation_id = .newRoot(io, user, op_id);
-    } else {
-        props.correlation_id = props.correlation_id.hop(io, op_id);
-    }
+    // Only a new root needs the user; looking it up is logged when missing.
+    const user: u32 = if (!props.correlation_id.isUnset())
+        0
+    else if (inj.require(*schema.UserInfo)) |u|
+        CorrelationID.hash(u.id)
+    else |_|
+        0;
+    props.stamp(io, user, op_id);
     return props.*;
 }
 
@@ -247,4 +259,30 @@ test "metrics attribution tolerates contexts without a pooled scoped allocator" 
         try std.testing.expectEqual(0, @sizeOf(@FieldType(DepCtx, "operation")));
         try std.testing.expect(currentOperation(&ctx) == null);
     }
+}
+
+test "stamp marks an unset id and a continued id is_replay when the transport says so" {
+    const io = std.testing.io;
+
+    // Absent or foreign ids arrive unset: the minted root carries the bit.
+    var absent = Properties{ .replay = true };
+    absent.stamp(io, 7, 123);
+    try std.testing.expect(!absent.correlation_id.isUnset());
+    try std.testing.expect(absent.correlation_id.isReplay());
+    try std.testing.expect(!absent.correlation_id.isSynthetic());
+    try std.testing.expectEqual(@as(u32, 123), absent.correlation_id.root_op_id);
+    try std.testing.expectEqual(@as(u32, 7), absent.correlation_id.user_id);
+
+    // A real incoming id keeps its trace bits and gains the replay bit.
+    const incoming = CorrelationID.newSyntheticRoot(io, 1, 2);
+    var known = Properties{ .correlation_id = incoming, .replay = true };
+    known.stamp(io, 0, 3);
+    try std.testing.expect(known.correlation_id.isReplay());
+    try std.testing.expect(known.correlation_id.isSynthetic());
+    try std.testing.expectEqual(incoming.entropy, known.correlation_id.entropy);
+
+    // Live events are untouched.
+    var live = Properties{};
+    live.stamp(io, 0, 123);
+    try std.testing.expect(!live.correlation_id.isReplay());
 }

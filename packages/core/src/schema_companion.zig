@@ -86,6 +86,11 @@ pub const MessageOptions = meta.MergeStructs(ConfigurableMessageOptions, struct 
 
     /// The content type of the serialized body.
     content_type: []const u8 = content_type_json,
+
+    /// The message is a replay of a recorded publish. Transports flag it out
+    /// of band, so the correlation id is delivered exactly as recorded
+    /// (including absent or non-CorrelationID ids).
+    replay: bool = false,
 });
 
 /// A message with configurable options that can be returned from a publishing route.
@@ -108,6 +113,7 @@ pub fn Message(comptime SchemaT: type) type {
             opts.correlation_id = self.options.correlation_id;
             opts.expiration = self.options.expiration;
             opts.content_type = content_type_json;
+            opts.replay = false;
 
             const body = try allocating.toOwnedSlice();
             return .{
