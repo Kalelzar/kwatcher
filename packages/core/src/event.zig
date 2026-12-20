@@ -225,16 +225,16 @@ test "route metrics bind a late scoped lease once and preserve current provider 
     _ = try direct.alloc(u8, 5);
     try pool.reset(direct);
     try pool.reset(scoped.value);
-    try std.testing.expectEqual(20, pool.metrics.routes.get(first.id).?.total_bytes);
-    try std.testing.expectEqualStrings(first.name, pool.metrics.routes.get(first.id).?.name);
-    try std.testing.expectEqual(5, pool.metrics.routes.get(second.id).?.total_bytes);
+    try std.testing.expectEqual(20, pool.metrics.routes.get(first.tag).?.total_bytes);
+    try std.testing.expectEqualStrings(first.name, pool.metrics.routes.get(first.tag).?.name);
+    try std.testing.expectEqual(5, pool.metrics.routes.get(second.tag).?.total_bytes);
     // Simulate the next actualization reusing the same context and block.
     scoped.value = try pool.suballocator();
     ctx.clearOperation();
     try std.testing.expect(currentOperation(&ctx) == null);
     _ = try stampRoute(&ctx, "test", "http", "http", "second");
     try pool.reset(scoped.value);
-    try std.testing.expectEqual(2, pool.metrics.routes.get(second.id).?.count);
+    try std.testing.expectEqual(2, pool.metrics.routes.get(second.tag).?.count);
 }
 
 test "metrics attribution tolerates contexts without a pooled scoped allocator" {

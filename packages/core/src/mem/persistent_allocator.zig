@@ -32,7 +32,7 @@ pub const PersistentAllocator = struct {
         mutex: std.Io.Mutex = .init,
     };
 
-    const Stats = struct {
+    pub const Stats = struct {
         allocated_bytes: u64 = 0,
         freed_bytes: u64 = 0,
         current_bytes: i64 = 0,
@@ -40,6 +40,34 @@ pub const PersistentAllocator = struct {
         allocations: u64 = 0,
         frees: u64 = 0,
     };
+
+    pub const MetricsRow = struct { tag: []const u8, stats: Stats };
+
+    /// Owned rows, with tags borrowed from this live owner. Use scratch
+    /// memory outside the allocator being observed. Counters are not drained.
+    pub fn snapshotMetrics(self: *PersistentAllocator, scratch: std.mem.Allocator) ![]MetricsRow {
+        if (!enabled) return &.{};
+        self.state.mutex.lockUncancelable(self.io);
+        var count = self.state.entries.count();
+        self.state.mutex.unlock(self.io);
+        while (true) {
+            const rows = try scratch.alloc(MetricsRow, count);
+            self.state.mutex.lockUncancelable(self.io);
+            count = self.state.entries.count();
+            if (count != rows.len) {
+                self.state.mutex.unlock(self.io);
+                scratch.free(rows);
+                continue;
+            }
+            defer self.state.mutex.unlock(self.io);
+            var entries = self.state.entries.iterator();
+            for (rows) |*row| {
+                const entry = entries.next().?;
+                row.* = .{ .tag = entry.key_ptr.*, .stats = entry.value_ptr.*.snapshot() };
+            }
+            return rows;
+        }
+    }
 
     const Entry = struct {
         backing: std.mem.Allocator,
@@ -377,6 +405,44 @@ fn acquisitionFailure(backing: std.mem.Allocator) !void {
     const buffer = try allocator.alloc(u8, 16);
     allocator.free(buffer);
     _ = try owner.suballocator("test");
+}
+
+test "live metrics capture every full tag without draining or merging owners" {
+    var left = PersistentAllocator.init(std.testing.io, std.testing.allocator);
+    defer left.deinit();
+    var right = PersistentAllocator.init(std.testing.io, std.testing.allocator);
+    defer right.deinit();
+    var runtime_tag = [_]u8{ 'a', ':', 'b' };
+    const a = try left.allocatorFor(&runtime_tag);
+    runtime_tag[0] = 'x';
+    _ = try left.allocatorFor("");
+    const b = try right.allocatorFor("a:b");
+    const buf_a = try a.alloc(u8, 7);
+    defer a.free(buf_a);
+    const buf_b = try b.alloc(u8, 11);
+    defer b.free(buf_b);
+    const rows = try left.snapshotMetrics(std.testing.allocator);
+    defer std.testing.allocator.free(rows);
+    const other = try right.snapshotMetrics(std.testing.allocator);
+    defer std.testing.allocator.free(other);
+    if (!enabled) {
+        try std.testing.expectEqual(@as(usize, 0), rows.len);
+        return;
+    }
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    for (rows) |row| {
+        if (row.tag.len == 0) {
+            try std.testing.expectEqual(@as(u64, 0), row.stats.allocations);
+        } else {
+            try std.testing.expectEqualStrings("a:b", row.tag);
+            try std.testing.expectEqual(@as(i64, 7), row.stats.current_bytes);
+        }
+    }
+    try std.testing.expectEqualStrings("a:b", other[0].tag);
+    try std.testing.expectEqual(@as(i64, 11), other[0].stats.current_bytes);
+    const again = try left.snapshotMetrics(std.testing.allocator);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualDeep(rows, again);
 }
 
 test "bookkeeping OOM is failure atomic and existing tags need no allocation" {

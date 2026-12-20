@@ -23,8 +23,12 @@ pub const PoolAllocator = struct {
     pub const Operation = struct {
         id: u32,
         name: []const u8 = "runtime",
-        /// `<kind>:<key>:<route>`; the persistent allocator tag of the route.
-        tag: []const u8 = "runtime",
+        /// Full allocation tag. Null uses an ID-based tag for runtime operations.
+        tag: ?[]const u8 = null,
+
+        pub fn allocationTag(self: Operation, buf: *[32]u8) []const u8 {
+            return self.tag orelse (std.fmt.bufPrint(buf, "kwatcher:runtime:{x}", .{self.id}) catch unreachable);
+        }
 
         pub fn route(comptime client: []const u8, comptime kind: []const u8, comptime driver: []const u8, comptime id: []const u8) Operation {
             return .{
@@ -37,15 +41,40 @@ pub const PoolAllocator = struct {
 
     pub const Usage = struct {
         name: []const u8,
+        operation_id: ?u32 = null,
         total_bytes: u64 = 0,
         largest_bytes: usize = 0,
         count: u64 = 0,
     };
 
+    const TagContext = struct {
+        pub fn hash(_: TagContext, tag: ?[]const u8) u64 {
+            return if (tag) |key| std.hash.Wyhash.hash(0, key) else 0;
+        }
+
+        pub fn eql(_: TagContext, a: ?[]const u8, b: ?[]const u8) bool {
+            if (a) |key| return if (b) |other| std.mem.eql(u8, key, other) else false;
+            return b == null;
+        }
+    };
+
     const Metrics = struct {
-        // A separate optional key keeps operation zero distinct from unattributed.
-        routes: std.AutoHashMapUnmanaged(?u32, Usage) = .{},
+        // A trace hash is not a unique identifier for an allocation tag.
+        routes: std.HashMapUnmanaged(?[]const u8, Usage, TagContext, 80) = .{},
         dropped_samples: u64 = 0,
+    };
+
+    pub const MetricsRow = struct { tag: ?[]const u8, usage: Usage };
+    pub const MetricsSnapshot = struct {
+        free_blocks: usize,
+        leased_blocks: usize,
+        dropped_samples: u64 = 0,
+        rows: []MetricsRow = &.{},
+
+        pub fn deinit(self: *MetricsSnapshot, scratch: std.mem.Allocator) void {
+            scratch.free(self.rows);
+            self.rows = &.{};
+        }
     };
 
     metrics: if (metrics_enabled) Metrics else void = if (metrics_enabled) .{} else {},
@@ -112,6 +141,35 @@ pub const PoolAllocator = struct {
     /// Blocks waiting in the pool to be leased.
     pub fn freeCount(self: *const PoolAllocator) usize {
         return self.free_count.load(.monotonic);
+    }
+
+    /// Copy completed intervals only, without modifying leases or counters.
+    /// Rows are owned by scratch; tag and operation strings borrow from the pool.
+    pub fn snapshotMetrics(self: *PoolAllocator, scratch: std.mem.Allocator) !MetricsSnapshot {
+        var result: MetricsSnapshot = .{ .free_blocks = self.freeCount(), .leased_blocks = self.leasedCount() };
+        if (!metrics_enabled) return result;
+        self.metrics_mutex.lockUncancelable(self.io);
+        var count = self.metrics.routes.count();
+        self.metrics_mutex.unlock(self.io);
+        while (true) {
+            const rows = try scratch.alloc(MetricsRow, count);
+            self.metrics_mutex.lockUncancelable(self.io);
+            count = self.metrics.routes.count();
+            if (count != rows.len) {
+                self.metrics_mutex.unlock(self.io);
+                scratch.free(rows);
+                continue;
+            }
+            defer self.metrics_mutex.unlock(self.io);
+            var entries = self.metrics.routes.iterator();
+            for (rows) |*row| {
+                const entry = entries.next().?;
+                row.* = .{ .tag = entry.key_ptr.*, .usage = entry.value_ptr.* };
+            }
+            result.rows = rows;
+            result.dropped_samples = self.metrics.dropped_samples;
+            return result;
+        }
     }
 
     /// The block behind `alloc` if it is a live lease of this pool. Foreign
@@ -188,17 +246,27 @@ pub const PoolAllocator = struct {
     /// Called with `metrics_mutex` held, before a counter is cleared or destroyed.
     fn sample(self: *PoolAllocator, block: *Block) void {
         if (!metrics_enabled) return;
-        const key: ?u32 = if (block.owner) |owner| owner.id else null;
-        const entry = self.metrics.routes.getOrPut(self.underlying, key) catch {
+        const usage = self.usageFor(block.owner) catch {
             self.metrics.dropped_samples += 1;
             return;
         };
-        if (!entry.found_existing) entry.value_ptr.* = .{
-            .name = if (block.owner) |owner| owner.name else "unattributed",
+        usage.total_bytes += block.len;
+        usage.largest_bytes = @max(usage.largest_bytes, block.len);
+        usage.count += 1;
+    }
+
+    fn usageFor(self: *PoolAllocator, owner: ?Operation) !*Usage {
+        var buf: [32]u8 = undefined;
+        const tag = if (owner) |op| op.allocationTag(&buf) else null;
+        if (self.metrics.routes.getPtr(tag)) |value| return value;
+        const key = if (tag) |name| try self.underlying.dupe(u8, name) else null;
+        errdefer if (key) |name| self.underlying.free(name);
+        const entry = try self.metrics.routes.getOrPut(self.underlying, key);
+        entry.value_ptr.* = .{
+            .name = if (owner) |op| op.name else "unattributed",
+            .operation_id = if (owner) |op| op.id else null,
         };
-        entry.value_ptr.total_bytes += block.len;
-        entry.value_ptr.largest_bytes = @max(entry.value_ptr.largest_bytes, block.len);
-        entry.value_ptr.count += 1;
+        return entry.value_ptr;
     }
 
     fn report(self: *PoolAllocator) void {
@@ -207,7 +275,7 @@ pub const PoolAllocator = struct {
         var entries = self.metrics.routes.iterator();
         while (entries.next()) |entry| {
             const usage = entry.value_ptr;
-            if (entry.key_ptr.*) |id| {
+            if (usage.operation_id) |id| {
                 std.debug.print("  {s} [0x{x:0>8}] {d} {d} {d}\n", .{ usage.name, id, usage.total_bytes, usage.largest_bytes, usage.count });
             } else {
                 std.debug.print("  unattributed {d} {d} {d}\n", .{ usage.total_bytes, usage.largest_bytes, usage.count });
@@ -262,6 +330,8 @@ pub const PoolAllocator = struct {
                 if (block.leased.load(.acquire)) self.sample(block);
             }
             self.report();
+            var keys = self.metrics.routes.keyIterator();
+            while (keys.next()) |key| if (key.*) |tag| self.underlying.free(tag);
             self.metrics.routes.deinit(self.underlying);
         }
 
@@ -392,22 +462,56 @@ test "metrics count intervals, retain first owner, and clear returned ownership"
     const freed = try lease.alloc(u8, 7);
     lease.free(freed); // Sample the current bump counter, not a high-water mark.
     try pool.reset(lease);
-    const usage = pool.metrics.routes.get(a.id).?;
+    const usage = pool.metrics.routes.get(a.tag).?;
     try std.testing.expectEqual(30, usage.total_bytes);
     try std.testing.expectEqual(30, usage.largest_bytes);
     try std.testing.expectEqual(2, usage.count);
-    try std.testing.expect(pool.metrics.routes.get(b.id) == null);
+    try std.testing.expect(pool.metrics.routes.get(b.tag) == null);
     try std.testing.expectError(error.InvalidAllocator, pool.reset(lease));
     try std.testing.expectError(error.InvalidAllocator, pool.identify(lease, b));
     lease = try pool.suballocator();
     try pool.identify(lease, b);
     _ = try lease.alloc(u8, 11);
     try pool.reset(lease);
-    try std.testing.expectEqual(11, pool.metrics.routes.get(b.id).?.total_bytes);
+    try std.testing.expectEqual(11, pool.metrics.routes.get(b.tag).?.total_bytes);
     lease = try pool.suballocator();
     try pool.reset(lease);
     try std.testing.expectEqual(1, pool.metrics.routes.get(null).?.count);
     try std.testing.expectEqual(0, pool.metrics.routes.get(null).?.total_bytes);
+}
+
+test "live pool capture keeps full tags despite operation hash collisions" {
+    if (!metrics_enabled) return error.SkipZigTest;
+    var pool = PoolAllocator.init(std.testing.io, std.testing.allocator);
+    defer pool.deinit();
+    const first = try pool.suballocator();
+    try pool.identify(first, .{ .id = 10, .tag = "http:public:first" });
+    _ = try first.alloc(u8, 7);
+    try pool.reset(first);
+    const second = try pool.suballocator();
+    try pool.identify(second, .{ .id = 10, .tag = "http:public:second" });
+    _ = try second.alloc(u8, 11);
+    _ = try pool.recycle(second);
+    _ = try second.alloc(u8, 19); // The active interval is not collected.
+    defer pool.reset(second) catch unreachable;
+    try pool.reset(try pool.suballocator());
+
+    var snap = try pool.snapshotMetrics(std.testing.allocator);
+    defer snap.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), snap.leased_blocks);
+    try std.testing.expectEqual(@as(usize, 1), snap.free_blocks);
+    try std.testing.expectEqual(@as(usize, 3), snap.rows.len);
+    for (snap.rows) |row| {
+        const expected: u64 = if (row.tag) |tag|
+            if (std.mem.eql(u8, tag, "http:public:first")) 7 else if (std.mem.eql(u8, tag, "http:public:second")) 11 else return error.UnexpectedTag
+        else
+            0;
+        try std.testing.expectEqual(expected, row.usage.total_bytes);
+        try std.testing.expectEqual(@as(u64, 1), row.usage.count);
+    }
+    var again = try pool.snapshotMetrics(std.testing.allocator);
+    defer again.deinit(std.testing.allocator);
+    try std.testing.expectEqualDeep(snap, again);
 }
 
 test "metrics reject foreign allocators and distinguish operation zero" {
@@ -463,7 +567,7 @@ test "metrics serialize concurrent lease returns" {
     }
     for (threads) |thread| thread.join();
     started = 0;
-    const usage = pool.metrics.routes.get(42).?;
+    const usage = pool.metrics.routes.get("kwatcher:runtime:2a").?;
     try std.testing.expectEqual(200, usage.count);
     try std.testing.expectEqual(3200, usage.total_bytes);
     try std.testing.expectEqual(16, usage.largest_bytes);

@@ -38,6 +38,31 @@ pub fn DepHub(comptime DM: type, comptime Statics: anytype, comptime Config: typ
         io: std.Io,
         statics: std.ArrayList(StaticBinder),
 
+        /// Explicit opt-ins from registered static owners. Does not call DI
+        /// factories or construct unused components.
+        pub fn bindMetricSources(self: *const @This(), allocator: std.mem.Allocator) ![]const @import("../metric_sources.zig").Source {
+            const Source = @import("../metric_sources.zig").Source;
+            var sources: std.ArrayList(Source) = .empty;
+            errdefer sources.deinit(allocator);
+            inline for (Statics, 0..) |registration, i| {
+                const Owner = meta.Bare(registration.@"1");
+                if (comptime @typeInfo(Owner) == .@"struct" and @hasDecl(Owner, "metric_source")) {
+                    const instance = self.statics.items[i];
+                    var source: Source = Owner.metric_source.bind(@ptrCast(@alignCast(instance.ptr)));
+                    source.scope = instance.tag;
+                    const duplicate = for (sources.items) |existing| {
+                        if (existing.owner == source.owner and existing.read == source.read) break true;
+                        if (!std.mem.eql(u8, existing.scope, source.scope)) continue;
+                        if (source.identity) |identity| if (existing.identity) |other| {
+                            if (identity.eql(other)) return error.DuplicateComponentMetricIdentity;
+                        };
+                    } else false;
+                    if (!duplicate) try sources.append(allocator, source);
+                }
+            }
+            return sources.toOwnedSlice(allocator);
+        }
+
         fn fac(comptime T: type, fun: anytype) *const fn (*DepCtx, ?*anyopaque) anyerror!*anyopaque {
             const H = struct {
                 pub fn get(ctx: *DepCtx, receiver: ?*anyopaque) anyerror!*anyopaque {
