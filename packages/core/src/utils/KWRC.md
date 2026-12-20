@@ -90,6 +90,28 @@ Unframed op streams in the writer's native byte order:
 
 The versions differ only in amqp's `publish` fields (below).
 
+## Test clients
+
+KWSPEC's test clients (design §8; built with `-Dtest-client`) stream KWRC v4
+over one fd pair per inverted channel, so the harness can play the far side
+of a driver:
+
+- Each direction is one recording: a header, then records as they happen.
+  The harness writes one to the SUT, the SUT writes one to the harness.
+  Both name the same driver.
+- The harness passes each mount's fds in the SUT's environment:
+  `KW_TEST_CLIENT_<KEY>=<read>,<write>`. `<KEY>` is the mount's driver key,
+  upper-cased (mount `.github`: `KW_TEST_CLIENT_GITHUB`); `<read>` is the fd
+  the SUT reads the harness's records from, `<write>` the fd it writes its
+  own to, both decimal (on Windows, the values of inheritable handles). The
+  SUT owns both. A test-client mount without the variable fails to start.
+- A record answering another names the span of the record it answers (an
+  `answering span` field) and carries the same correlation id.
+- A reader skips records of ops it doesn't know, as anywhere (above).
+
+http-client's test client uses this convention (below). `kw-stream`'s test
+client (below) uses the fds the app gives the mount.
+
 ## Ops per driver
 
 ### amqp (driver name `amqp`)
@@ -153,6 +175,24 @@ replays these recordings yet.
   response body as received after decompression, read to its end when the
   exchange is released. A response whose body could not be read whole is
   answered by `error` (`other`), whatever the route made of its status.
+
+**Test client.** With `-Dtest-client`, every mount's transport is
+`kw-http-client`'s `TestTransport` (`src/test_transport.zig`) on the fds named
+by `KW_TEST_CLIENT_<KEY>` (see Test clients, above). Each call is a `request`
+record to the harness, which answers it with a `response` or `error` record:
+
+- The `request` carries the headers as they go on the wire, secret ones
+  unredacted (the harness plays the upstream), plus the body's
+  `content-type`; a streamed body is read whole first.
+- A call takes the first answer naming its span (calls of one event share
+  its span and are answered in order). An answer for no waiting call is
+  logged and dropped.
+- `error` fails the call with `ConnectionRefused` (refused), `Timeout`
+  (timeout) or `ConnectionResetByPeer` (other). No answer within the call's
+  timeout fails it with `Timeout`, as a real upstream's silence would.
+- The response reaches the route as sent: redirects are not followed.
+- When the harness's stream ends, every waiting and later call fails with
+  `TestHarnessClosed`.
 
 ### fd stream (driver name `stream`)
 
