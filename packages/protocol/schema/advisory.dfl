@@ -33,7 +33,7 @@ secret is wanted by a client but no secret registry has it.
 IDENTITY is the specific instance of the topic. secret:wanted:koreader.api_key
 would describe an advisory where a client has requested koreader.api_key
 specifically but it is not available anywhere."
-  (string:match "[^\s:]+:[^\s:]+:[^\s:]+" s))
+  (string:match "[^\\s:]+:[^\\s:]+:[^\\s:]+" s))
 
 (defenum severity u3
   "A severity assigned to an advisory."
@@ -172,6 +172,6 @@ entry per client, aggregated."
   (1 "Initial version"
     advisory-key
     (:computed entries (list advisory-entry:v1) "The advisory entry list."
-      (mapcar #'advisory-entry:v1:from (advisory-data-list:entries it)))))
+      (map! (advisory-data-list:entries it) #'advisory-entry:v1:from))))
 
 (export advisory-create advisory-revoke expiration-policy content advisory-entry advisory-list)

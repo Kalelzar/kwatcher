@@ -1,0 +1,9 @@
+;;; pkgdfl.lock: the packages the package kw-protocol depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
+;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
+(lockfile 4 :package kw-protocol)
+(package kw-core :registry local :path "vendor/core")
+(package std:string :registry builtin :version "0.1.0" :hash "55f67321b2f2631707b0a1f4be3885be")
+(package std:traits :registry builtin :version "0.1.0" :hash "a35067a6e16ca0c4d4d512f48a82ad36")
+(package std:units :registry builtin :version "0.1.0" :hash "b4e85bc6dc51a9d5a0b03505f7eee869")
+(package zettel :registry local :path "vendor/core/vendor/zettel")
+(extension zettel-ext :package zettel :module "src/extension.zig" :api 2 :hash "5fcfb6fa909bdb2805d58cff09c7dbbe" :zig-imports (("dfl_host" "src/dfl_host.zig")))

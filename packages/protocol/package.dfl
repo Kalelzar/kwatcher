@@ -1,0 +1,43 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; kw-protocol's schemas as a DFL package (zettel docs/package.md,
+;;; docs/migration-notes.md): they use kw-core's, so it depends on kw-core
+;;; (the vendor/core submodule) and on kw-core's Zettel
+;;; (vendor/core/vendor/zettel): a program has one package of each name.
+;;; `dfl lock` locks both packages' schema versions in zettel.lock. build.zig
+;;; runs the same project compiler (`dfl compiler`), with kw-core's schemas
+;;; as a foreign import (--import kw-core-schema=...), to generate the
+;;; per-domain modules; README.md says how to get dfl.
+
+(module kw-protocol:package)
+(require pkgdfl)
+
+(defpackage kw-protocol "kw-protocol"
+  "kwatcher's protocol schemas, which use kw-core's."
+  (version "0.2.0")
+  (contents (schema-library)))
+
+(defdependency zettel local "vendor/core/vendor/zettel")
+(defdependency kw-core local "vendor/core")
+
+(defartifact schema "schema" "The schemas.")
+
+(defstep schema-library ()
+  "Compile the schemas with kw-core's and Zettel's runtime."
+  (pkgdfl:compile (schema) zettel kw-core))
+
+(export kw-protocol schema-library)

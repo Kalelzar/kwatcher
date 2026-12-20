@@ -14,10 +14,10 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; Umbrella over every protocol schema domain, so the ZPack lock steps
-;;; (build.zig `addLockSteps`) cover the whole package as one program and
-;;; one zettel.lock. Not used for codegen — the per-domain modules stay the
-;;; schemaModule roots.
+;;; Umbrella over every protocol schema domain, so `dfl lock` and the strict
+;;; lock check (build.zig `ztl-verify`) cover the whole package as one
+;;; program and one zettel.lock. Not used for codegen — the per-domain
+;;; modules stay the roots build.zig generates modules for.
 
 (module kwatcher:protocol)
 (require kwatcher:protocol:client-registration)
