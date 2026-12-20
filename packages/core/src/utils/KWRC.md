@@ -175,14 +175,19 @@ fds named by `KW_TEST_CLIENT_<KEY>` (see Test clients, above):
   reconnects), which the circuit breaker counts; `other` (the broker closed
   the channel) with `ChannelClosed`. No answer within the mount's
   `config.timeout` is `Disconnected` too.
-- A `return` comes back to the SUT as `basic.return`: the driver's
-  `unrouted` routes find their publish by its `x-publisher-key` header, so
-  the harness returns the publish's properties with its publisher key in
-  that header.
+- A `return` comes back to the SUT as `basic.return`, to the client that
+  made the publish it answers (as a broker returns it on the publisher's
+  connection); one that answers no waiting publish is logged and dropped.
+  The driver's `unrouted` routes find their publish by its
+  `x-publisher-key` header, so the harness returns the publish's
+  properties with its publisher key in that header.
 - The harness's `deliver` records go to a client that has bound their
   consumer tag; one for a tag nobody bound waits until a client binds it.
   The SUT's `ack` (tag: the delivery tag) or `nack` settling a delivery
   carries the `deliver`'s correlation id.
+- The event a `deliver` or `return` becomes enters the SUT under the
+  record's correlation id, whatever the message's own `correlation_id`
+  property holds (none, or an application's value).
 - A record's correlation id is the one of the event behind the call; a call
   made outside any event gets the id of a new trace rooted at the op
   (`amqp:test_client:<op>`).
