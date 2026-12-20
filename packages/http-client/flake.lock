@@ -9,11 +9,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1794995274,
-        "narHash": "sha256-mKGWS6eNFZnQ9apHHWN2kW0Yk8sxwMND5uGzVozlBtg=",
+        "lastModified": 1797730399,
+        "narHash": "sha256-g/4Hn7jfE2lcecXaQ2Z7jKKjbn4I5hHTGya0JEPUsWc=",
         "ref": "refs/heads/master",
-        "rev": "264d22c46bd09c7146d136be46b784855eeb2497",
-        "revCount": 72,
+        "rev": "2d91ec414aeb34ca01747c50b25783ecef43b082",
+        "revCount": 75,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-cache.git"
       },
@@ -56,11 +56,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1794994278,
-        "narHash": "sha256-Ark0Wfu2PwA0EcYNcwpmsjt0LI5qLOt01nenhVbQMEw=",
+        "lastModified": 1797764272,
+        "narHash": "sha256-O+OFBstm8PWbUSd2lI8XperAMChV6vQZnT2nZ/JOmu4=",
         "ref": "refs/heads/master",
-        "rev": "7b01017d7ac94ce33fb6a8b004efbef328e5dd54",
-        "revCount": 123,
+        "rev": "98e001202457c7e0a2fda2984aec7ee803d871dc",
+        "revCount": 136,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -145,11 +145,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1792864600,
-        "narHash": "sha256-WpUmvYwg7rtfJm2JlbPs303cy9vnnf4srRgPZNKwGSo=",
+        "lastModified": 1797693330,
+        "narHash": "sha256-WgXVu9W0zGUDrhiFGR/SFETREF+pO+2JnTh8Sbc4wjQ=",
         "ref": "refs/heads/master",
-        "rev": "9a584d77b882bcf8ddb70e5a5b61591d36d50c13",
-        "revCount": 58,
+        "rev": "c47e9379e2059cc1e3efcc314a514ef153d1e14a",
+        "revCount": 1214,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
       },
