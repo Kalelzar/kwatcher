@@ -96,7 +96,7 @@ pub const RecordingTransport = @import("recording_transport.zig").RecordingTrans
 /// The KWSPEC test client: every call goes to a test harness as KWRC v4
 /// records (`-Dtest-client`; the fd convention is in its file).
 pub const test_transport = @import("test_transport.zig");
-pub const TestTransport = test_transport.TestTransport;
+pub const TestTransport = @import("test_transport.zig").TestTransport;
 /// URL + query assembly ([param] via the core Resolver).
 pub const url = @import("url.zig");
 /// The one shared request engine (async dispatch + sync invoke).
@@ -1896,7 +1896,7 @@ test "recording is opt-in per mount: the default wiring records only with record
     const AppConfig = struct { driver: struct { http_client: Config } };
     // Over the real transport in either build: `default.zig` tests which one
     // each build constructs.
-    const S = default.StaticOver(StdTransport, struct {}, AppConfig, "driver.http_client", "http_client");
+    const S = default.StaticOver(@import("std_transport.zig").forMount, struct {}, AppConfig, "driver.http_client", "http_client");
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
 
@@ -1905,7 +1905,7 @@ test "recording is opt-in per mount: the default wiring records only with record
     defer plain.deconstruct();
     const plain_tp = try plain.transportFac(io, &test_persistent, &plain_conf, &environ);
     try std.testing.expect(plain.recording == null);
-    try std.testing.expectEqual(@as(*anyopaque, &plain.base.?), plain_tp.ptr);
+    try std.testing.expectEqual(plain.base.?.transport.ptr, plain_tp.ptr);
 
     var recorded_conf = Config{ .base_uri = "http://upstream.test", .recording_dir = path };
     var recorded = S{};
@@ -1930,47 +1930,50 @@ test "recording is opt-in per mount: the default wiring records only with record
 // The KWSPEC test client (`TestTransport`) under a route: a harness on pipes.
 // ---------------------------------------------------------------------------
 
-/// The harness's script for the test below: answers the SUT's four calls of
-/// `getThing` with a response, a refusal, nothing, and a 404. On a mismatch
-/// it ends its stream, so the SUT's waiting call fails instead of hanging.
-fn playGetThing(h: *test_transport.TestHarness, cause: CorrelationID) anyerror!void {
-    errdefer h.close();
-    const a = std.testing.allocator;
-
-    const first = try h.request();
-    defer first.deinit(a);
-    const call = first.entry.record.request;
-    try std.testing.expectEqualStrings("getThing", call.route);
-    try std.testing.expectEqual(std.http.Method.GET, call.method);
-    try std.testing.expectEqualStrings("http://upstream.test/repos/kalelzar/7?verbose=false", call.url);
-    const cause_bytes = cause.toBytes();
-    try std.testing.expectEqualSlices(u8, &cause_bytes, first.entry.correlation);
-    try h.answer(first, .{ .response = .{
-        .span = try test_transport.TestHarness.spanOf(first),
-        .status = .ok,
-        .headers = &.{.{ .name = "content-type", .value = "application/json" }},
-        .body = "{\"ok\":true}",
-    } });
-
-    const refused = try h.request();
-    defer refused.deinit(a);
-    try h.answer(refused, .{ .@"error" = .{ .span = try test_transport.TestHarness.spanOf(refused), .kind = .refused } });
-
-    // Unanswered: the SUT's own timeout fires.
-    const ignored = try h.request();
-    defer ignored.deinit(a);
-
-    const missing = try h.request();
-    defer missing.deinit(a);
-    try h.answer(missing, .{ .response = .{
-        .span = try test_transport.TestHarness.spanOf(missing),
-        .status = .not_found,
-        .headers = &.{},
-        .body = "",
-    } });
-}
-
 test "the test client: the harness answers a route's call on a pipe pair, and the route's handler sees it" {
+    const Script = struct {
+        /// The harness's script for this test: answers the SUT's four
+        /// calls of `getThing` with a response, a refusal, nothing, and a
+        /// 404. On a mismatch it ends its stream, so the SUT's waiting call
+        /// fails instead of hanging.
+        fn play(h: *test_transport.TestHarness, cause: CorrelationID) anyerror!void {
+            errdefer h.close();
+            const a = std.testing.allocator;
+
+            const first = try h.request();
+            defer first.deinit(a);
+            const call = first.entry.record.request;
+            try std.testing.expectEqualStrings("getThing", call.route);
+            try std.testing.expectEqual(std.http.Method.GET, call.method);
+            try std.testing.expectEqualStrings("http://upstream.test/repos/kalelzar/7?verbose=false", call.url);
+            const cause_bytes = cause.toBytes();
+            try std.testing.expectEqualSlices(u8, &cause_bytes, first.entry.correlation);
+            try h.answer(first, .{ .response = .{
+                .span = try test_transport.TestHarness.spanOf(first),
+                .status = .ok,
+                .headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                .body = "{\"ok\":true}",
+            } });
+
+            const refused = try h.request();
+            defer refused.deinit(a);
+            try h.answer(refused, .{ .@"error" = .{ .span = try test_transport.TestHarness.spanOf(refused), .kind = .refused } });
+
+            // Unanswered: the SUT's own timeout fires.
+            const ignored = try h.request();
+            defer ignored.deinit(a);
+
+            const missing = try h.request();
+            defer missing.deinit(a);
+            try h.answer(missing, .{ .response = .{
+                .span = try test_transport.TestHarness.spanOf(missing),
+                .status = .not_found,
+                .headers = &.{},
+                .body = "",
+            } });
+        }
+    };
+
     resetObservations();
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1990,7 +1993,7 @@ test "the test client: the harness answers a route's call on a pipe pair, and th
     defer handler.deinit(std.testing.allocator);
 
     const cause = CorrelationID.newRoot(io, 1, 0xcafe);
-    var harness = try io.concurrent(playGetThing, .{ &h, cause });
+    var harness = try io.concurrent(Script.play, .{ &h, cause });
     defer _ = harness.cancel(io) catch {};
 
     // The harness's response reaches the route's `ok` handler.

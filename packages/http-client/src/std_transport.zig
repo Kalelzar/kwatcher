@@ -43,6 +43,23 @@ const Wire = transport_mod.Wire;
 const Exchange = transport_mod.Exchange;
 const Header = transport_mod.Header;
 
+/// The transport of one mount, as `default.zig` constructs it
+/// (`base_transport.zig`; the test client's `forMount` has the same type).
+/// The real transport needs only the config.
+pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config, mount: transport_mod.Mount) anyerror!transport_mod.Owned {
+    _ = mount;
+    const self = try allocator.create(StdTransport);
+    errdefer allocator.destroy(self);
+    self.* = try StdTransport.init(io, allocator, conf);
+    return .{ .transport = self.transport(), .destroy = destroyOwned, .allocator = allocator };
+}
+
+fn destroyOwned(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+    const self: *StdTransport = @ptrCast(@alignCast(ptr));
+    self.deinit();
+    allocator.destroy(self);
+}
+
 pub const StdTransport = struct {
     io: std.Io,
     client: std.http.Client,
@@ -78,14 +95,6 @@ pub const StdTransport = struct {
         }
 
         return self;
-    }
-
-    /// The transport of one mount, as `default.zig` constructs it: the same
-    /// signature as the test client's (`TestTransport.forMount`). The real
-    /// transport needs only the config.
-    pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config, mount: transport_mod.Mount) !StdTransport {
-        _ = mount;
-        return init(io, allocator, conf);
     }
 
     pub fn deinit(self: *StdTransport) void {

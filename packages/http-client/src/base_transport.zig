@@ -14,13 +14,14 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! The swap: the transport every mount constructs at the bottom of its
+//! The swap: how every mount constructs the transport at the bottom of its
 //! stack, the KWSPEC test client in a `-Dtest-client` build and the real one
-//! otherwise. This is the only file of the package that reads the build
-//! option, and it holds nothing but the swap: `default.zig` checks both at
-//! comptime (see "The test-client build" there).
+//! otherwise. Both construct a `transport.Owned`, the same type either way.
+//! This is the only file of the package that reads the build option, and it
+//! holds nothing but the swap: `default.zig` checks both at comptime (see
+//! "The test-client build" there).
 
-pub const BaseTransport = if (@import("test_client_option").test_client)
-    @import("test_transport.zig").TestTransport
+pub const forMount = if (@import("test_client_option").test_client)
+    @import("test_transport.zig").forMount
 else
-    @import("std_transport.zig").StdTransport;
+    @import("std_transport.zig").forMount;

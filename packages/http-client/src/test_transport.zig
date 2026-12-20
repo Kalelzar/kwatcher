@@ -202,23 +202,31 @@ pub const Received = struct {
     }
 };
 
+/// The test client of one mount, on the fds the harness named for it in the
+/// environment (see the top of this file), as `default.zig` constructs it
+/// (`base_transport.zig`; `StdTransport`'s `forMount` has the same type).
+pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config, mount: transport_mod.Mount) anyerror!transport_mod.Owned {
+    _ = conf;
+    var buf: [128]u8 = undefined;
+    const name = try envName(&buf, mount.key);
+    const value = mount.environ.get(name) orelse {
+        log.warn("test client: mount '{s}' has no harness fds: {s}=<read>,<write> is not set", .{ mount.key, name });
+        return error.TestClientFdsMissing;
+    };
+    const files = try parseFds(value);
+    var tt = try TestTransport.init(io, allocator, files[0], files[1]);
+    return .{ .transport = tt.transport(), .destroy = destroyOwned, .allocator = allocator };
+}
+
+/// The peer frees itself, with the allocator it was created with.
+fn destroyOwned(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+    _ = allocator;
+    var tt: TestTransport = .{ .peer = @ptrCast(@alignCast(ptr)) };
+    tt.deinit();
+}
+
 pub const TestTransport = struct {
     peer: *Peer,
-
-    /// The test client of one mount, on the fds the harness named for it
-    /// in the environment (see the top of this file). The signature is
-    /// `StdTransport.forMount`'s: `default.zig` swaps one for the other.
-    pub fn forMount(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config, mount: transport_mod.Mount) !TestTransport {
-        _ = conf;
-        var buf: [128]u8 = undefined;
-        const name = try envName(&buf, mount.key);
-        const value = mount.environ.get(name) orelse {
-            log.warn("test client: mount '{s}' has no harness fds: {s}=<read>,<write> is not set", .{ mount.key, name });
-            return error.TestClientFdsMissing;
-        };
-        const files = try parseFds(value);
-        return init(io, allocator, files[0], files[1]);
-    }
 
     /// Takes over `input` (the harness's records) and `output` (this
     /// side's): they are closed by `deinit`, or here when this fails.
@@ -808,7 +816,7 @@ test "a mount's fds come from KW_TEST_CLIENT_<KEY>" {
     var environ: std.process.Environ.Map = .init(testing.allocator);
     defer environ.deinit();
     const conf: config_mod.Config = .{ .base_uri = "http://upstream.test" };
-    try testing.expectError(error.TestClientFdsMissing, TestTransport.forMount(testing.io, testing.allocator, &conf, .{ .key = "github", .environ = &environ }));
+    try testing.expectError(error.TestClientFdsMissing, forMount(testing.io, testing.allocator, &conf, .{ .key = "github", .environ = &environ }));
     try environ.put("KW_TEST_CLIENT_GITHUB", "3");
-    try testing.expectError(error.InvalidTestClientFds, TestTransport.forMount(testing.io, testing.allocator, &conf, .{ .key = "github", .environ = &environ }));
+    try testing.expectError(error.InvalidTestClientFds, forMount(testing.io, testing.allocator, &conf, .{ .key = "github", .environ = &environ }));
 }

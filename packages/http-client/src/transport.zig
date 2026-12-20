@@ -113,6 +113,26 @@ pub const Mount = struct {
     environ: *const std.process.Environ.Map,
 };
 
+/// A mount's base transport, constructed and owned: the same type whichever
+/// transport it is, so the code that holds one can't tell the test client
+/// from the real transport (`default.zig`, "The test-client build").
+pub const Owned = struct {
+    transport: Transport,
+    /// Frees what `transport.ptr` points to, with the allocator it was
+    /// constructed with.
+    destroy: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: Owned) void {
+        self.destroy(self.transport.ptr, self.allocator);
+    }
+};
+
+/// How a mount constructs its base transport: `std_transport.zig` and
+/// `test_transport.zig` each have one (`forMount`); `base_transport.zig`
+/// picks this build's.
+pub const ForMount = fn (io: std.Io, allocator: std.mem.Allocator, conf: *const @import("config.zig").Config, mount: Mount) anyerror!Owned;
+
 pub const Transport = struct {
     ptr: *anyopaque,
     vtable: *const VTable,

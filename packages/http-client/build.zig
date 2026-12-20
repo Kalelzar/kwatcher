@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/driver.zig"),
         .target = target,
         .optimize = optimize,
-    }), include_metrics, test_client, sources, deps);
+    }), include_metrics, test_client, sources, false, deps);
 
     // Artifacts:
     const lib = b.addLibrary(.{
@@ -76,14 +76,15 @@ pub fn build(b: *std.Build) !void {
 
     // The tests run in both builds, whatever `-Dtest-client` says: each must
     // compile, and the comptime check that they differ only in the transport
-    // they construct (src/default.zig) runs in each.
+    // they construct (src/default.zig) runs in each, its source scans
+    // included (`check_sources`; see `clientModule`).
     const test_step = b.step("test", "Run the unit tests (real and test-client transports).");
     for ([_]bool{ false, true }) |mode| {
-        const module = if (mode == test_client) kw_http_client else clientModule(b, b.createModule(.{
+        const module = clientModule(b, b.createModule(.{
             .root_source_file = b.path("src/driver.zig"),
             .target = target,
             .optimize = optimize,
-        }), include_metrics, mode, sources, deps);
+        }), include_metrics, mode, sources, true, deps);
         const tests = b.addTest(.{
             .name = if (mode) "test-client" else "test",
             .root_module = module,
@@ -115,21 +116,27 @@ const Deps = struct {
 
 /// Wires the module's options and imports. `test_client` selects the base
 /// transport (src/base_transport.zig); nothing else differs between the
-/// builds.
+/// builds. `check_sources` runs src/default.zig's comptime scans of the
+/// package's sources: seconds of comptime per compile, so this package's
+/// own tests (both builds) run them, and the module consumers get, which
+/// compiles the same sources, doesn't.
 fn clientModule(
     b: *std.Build,
     module: *std.Build.Module,
     include_metrics: bool,
     test_client: bool,
     sources: []const []const u8,
+    check_sources: bool,
     deps: Deps,
 ) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "enable_metrics", include_metrics);
     // Keep generated option modules distinct when packages share the same flag.
     o.addOption([]const u8, "metrics_package", "http-client");
-    // For the check that only src/base_transport.zig reads `-Dtest-client`.
+    // For the checks that only src/base_transport.zig reads `-Dtest-client`
+    // and names a transport.
     o.addOption([]const []const u8, "sources", sources);
+    o.addOption(bool, "check_sources", check_sources);
     module.addOptions("build_config", o);
     // `-Dtest-client` in a module of its own, imported only by
     // src/base_transport.zig (src/default.zig checks that no other file
