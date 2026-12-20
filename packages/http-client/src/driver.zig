@@ -714,6 +714,11 @@ const TestContext = struct {
 var observed_ok: ?bool = null;
 var observed_status: ?std.http.Status = null;
 var observed_failed: ?anyerror = null;
+/// `upload`'s `ok`: it streams the body into the first `stream_room` bytes.
+var observed_stream: [64]u8 = undefined;
+var stream_room: usize = observed_stream.len;
+var observed_stream_len: usize = 0;
+var observed_stream_result: ?(std.Io.Reader.StreamRemainingError!usize) = null;
 
 const TestRoutes = struct {
     // Helper declarations must be skipped by From.
@@ -769,6 +774,7 @@ const TestRoutes = struct {
     pub const @"GET /[...client.prefix] @discovery": TestSchema = undefined;
 
     /// A ctx carrying something ZON cannot serialize (kwev write fixture).
+    /// Its `ok` streams the raw response body (recording fixture).
     pub const @"POST /upload @upload" = struct {
         pub const Ctx = struct { body: *std.Io.Reader };
 
@@ -776,8 +782,10 @@ const TestRoutes = struct {
             return ctx.body;
         }
 
-        pub fn ok(ctx: struct {}) void {
-            _ = ctx;
+        pub fn ok(ctx: struct { body: *std.Io.Reader }) void {
+            var sink = std.Io.Writer.fixed(observed_stream[0..stream_room]);
+            observed_stream_result = ctx.body.streamRemaining(&sink);
+            observed_stream_len = sink.end;
         }
     };
 
@@ -1126,6 +1134,9 @@ fn resetObservations() void {
     test_eh_hits = 0;
     test_eh_phase = null;
     test_relayed = null;
+    stream_room = observed_stream.len;
+    observed_stream_len = 0;
+    observed_stream_result = null;
 }
 
 test "request pushes onto the bound queue with the driver-prefixed event type" {
@@ -1816,6 +1827,60 @@ test "recording leaves the route's outcome alone: a status-only handler never ne
     const resp = e[7].record.response;
     try std.testing.expectEqual(std.http.Status.not_found, resp.status);
     try std.testing.expectEqualStrings("{\"missing\":true}", resp.body);
+}
+
+test "recording leaves a raw response stream alone: a writer with room for exactly the body still sees its end" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+
+    var canned = CannedTransport{ .status = .ok, .body = "hello", .content_type = "application/octet-stream" };
+    const rec = try RecordingTransport.create(io, std.testing.allocator, canned.asTransport(), path, "http_client");
+    var open = true;
+    defer if (open) rec.destroy();
+
+    // `upload`'s `ok` streams the body it is handed (the transport's reader,
+    // or the recording's copy of it) into a fixed writer. Unrecorded, then
+    // recorded: room for exactly the body reaches its end, and one byte
+    // less is the writer's failure, both times.
+    for ([_]Transport{ canned.asTransport(), rec.transport() }) |tp| {
+        var h = try TestHandler.init(io, &test_conf, testTagged(), tp);
+        defer h.deinit(std.testing.allocator);
+        for ([_]usize{ 5, 4 }) |room| {
+            resetObservations();
+            stream_room = room;
+            var upload = std.Io.Reader.fixed("up");
+            const res = try h.scheduler().invoke(.upload, .{ .body = &upload }, .{ .inj = &ti.cm });
+            try std.testing.expect(res == .ok);
+            const result = observed_stream_result orelse return error.HandlerDidNotRun;
+            if (room == 5) {
+                try std.testing.expectEqual(@as(usize, 5), try result);
+                try std.testing.expectEqualStrings("hello", observed_stream[0..observed_stream_len]);
+            } else {
+                try std.testing.expectError(error.WriteFailed, result);
+                try std.testing.expectEqualStrings("hell", observed_stream[0..observed_stream_len]);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), canned.released);
+
+    // Each recorded call: its request, then the whole body (the rest read
+    // at release when the handler stopped short).
+    rec.destroy();
+    open = false;
+    const e = (try readRecording(tmp.dir, path, arena.allocator())).entries;
+    try std.testing.expectEqual(@as(usize, 4), e.len);
+    for ([_]usize{ 0, 2 }) |i| {
+        try std.testing.expectEqualStrings("upload", e[i].record.request.route);
+        try std.testing.expectEqualStrings("up", e[i].record.request.body orelse return error.BodyMissing);
+        try std.testing.expectEqualStrings("hello", e[i + 1].record.response.body);
+    }
 }
 
 test "recording is opt-in per mount: the default wiring records only with recording_dir" {

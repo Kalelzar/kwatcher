@@ -806,6 +806,53 @@ test "a streamed upload answered by 307 stays unrewindable when it is recorded" 
     try t.expectEqual(@as(?recording.Entry, null), try recording.next(&reader, arena.allocator()));
 }
 
+test "a recorded response streamed into a writer with room for exactly its body still ends" {
+    const RecordingTransport = @import("recording_transport.zig").RecordingTransport;
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("hello", .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const up = try Upstream.start(4, H.handle);
+    defer up.stop();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+    const rec = try RecordingTransport.create(t.io, t.allocator, tp.transport(), dir, "up");
+    defer rec.destroy();
+
+    // Unrecorded, then recorded: room for exactly the body reaches its end,
+    // and one byte less is the writer's failure, both times. Checked once
+    // every call was made, so a failure can't leave the upstream waiting.
+    const wire = testWire(try up.url(a, "/"), .none, .{ .max = 0, .cross_origin = false });
+    const rooms = [_]usize{ 5, 4 };
+    var results: [2][rooms.len]std.Io.Reader.StreamRemainingError!usize = undefined;
+    var got: [2][rooms.len][]const u8 = undefined;
+    for ([_]Transport{ tp.transport(), rec.transport() }, 0..) |via, i| {
+        for (rooms, 0..) |room, j| {
+            const ex = try via.open(wire, a);
+            defer ex.release();
+            const backing = try a.alloc(u8, room);
+            var sink = std.Io.Writer.fixed(backing);
+            results[i][j] = ex.reader.streamRemaining(&sink);
+            got[i][j] = sink.buffered();
+        }
+    }
+    for (results, got) |result, bytes| {
+        try t.expectEqual(@as(usize, 5), try result[0]);
+        try t.expectEqualStrings("hello", bytes[0]);
+        try t.expectError(error.WriteFailed, result[1]);
+        try t.expectEqualStrings("hell", bytes[1]);
+    }
+}
+
 test "body on a bodiless method is rejected, not asserted" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

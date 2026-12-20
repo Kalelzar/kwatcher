@@ -315,18 +315,37 @@ const Tee = struct {
         self.copy.deinit(self.gpa);
     }
 
+    /// Fills this reader's own buffer, never `w`: `Reader.stream` hands the
+    /// buffered bytes to `w` itself, and only when there are some. Making
+    /// room in `w` first could fail (a full fixed writer) where `in` has in
+    /// fact ended. Bytes `in` already holds are taken without reading more,
+    /// as `in.stream` would hand them out.
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        _ = w;
         const self: *Tee = @alignCast(@fieldParentPtr("reader", r));
         if (self.done) |end| return end;
-        const data = limit.slice(try w.writableSliceGreedy(1));
-        var vec: [1][]u8 = .{data};
-        const n = self.in.readVec(&vec) catch |end| {
-            self.done = end;
-            return end;
+        if (limit == .nothing) return 0;
+        if (r.seek == r.end) {
+            r.seek = 0;
+            r.end = 0;
+        }
+        const room = limit.slice(r.buffer[r.end..]);
+        const held = self.in.buffered();
+        const n = if (held.len > 0) taken: {
+            const k = @min(held.len, room.len);
+            @memcpy(room[0..k], held[0..k]);
+            self.in.toss(k);
+            break :taken k;
+        } else read: {
+            var vec: [1][]u8 = .{room};
+            break :read self.in.readVec(&vec) catch |end| {
+                self.done = end;
+                return end;
+            };
         };
-        self.keep(data[0..n]);
-        w.advance(n);
-        return n;
+        self.keep(room[0..n]);
+        r.end += n;
+        return 0;
     }
 
     fn keep(self: *Tee, bytes: []const u8) void {
