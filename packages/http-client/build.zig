@@ -114,8 +114,8 @@ const Deps = struct {
 };
 
 /// Wires the module's options and imports. `test_client` selects the base
-/// transport (src/default.zig's `BaseTransport`); nothing else differs
-/// between the builds.
+/// transport (src/base_transport.zig); nothing else differs between the
+/// builds.
 fn clientModule(
     b: *std.Build,
     module: *std.Build.Module,
@@ -128,10 +128,16 @@ fn clientModule(
     o.addOption(bool, "enable_metrics", include_metrics);
     // Keep generated option modules distinct when packages share the same flag.
     o.addOption([]const u8, "metrics_package", "http-client");
-    o.addOption(bool, "test_client", test_client);
-    // For the check that no other source file reads `test_client`.
+    // For the check that only src/base_transport.zig reads `-Dtest-client`.
     o.addOption([]const []const u8, "sources", sources);
     module.addOptions("build_config", o);
+    // `-Dtest-client` in a module of its own, imported only by
+    // src/base_transport.zig (src/default.zig checks that no other file
+    // names it).
+    const t = b.addOptions();
+    t.addOption(bool, "test_client", test_client);
+    t.addOption([]const u8, "package", "http-client");
+    module.addOptions("test_client_option", t);
 
     // Imports:
     // 1st Party:

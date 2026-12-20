@@ -51,10 +51,11 @@
 //!   are sent as they go on the wire, secret ones too (the harness plays the
 //!   upstream), plus the body's `content-type`.
 //! - Harness to SUT: a `response` (status, headers, body) or an `error`
-//!   (refused, timeout, other) naming the span of the request it answers. A
-//!   call takes the first answer for its span (calls of one event share its
-//!   span, and are answered in the order they were made). An answer for no
-//!   waiting call is logged and dropped.
+//!   (refused, timeout, other) naming the span of the request it answers and
+//!   carrying the request's correlation id. A call takes the first answer
+//!   with its correlation id and span (spans of different traces can be
+//!   equal; calls of one event share its id, and are answered in the order
+//!   they were made). An answer for no waiting call is logged and dropped.
 //! - An `error` record fails the call with `error.ConnectionRefused`,
 //!   `error.Timeout` or `error.ConnectionResetByPeer`
 //!   (`recording.ErrorKind.toError`).
@@ -270,8 +271,17 @@ pub const TestTransport = struct {
 
 /// One call waiting for its answer.
 const Call = struct {
+    /// The correlation id its request carries, which its answer carries too:
+    /// spans of different traces can be equal.
+    correlation: []const u8,
     span: u64,
     answer: ?Received = null,
+
+    /// Whether `received`, an answer naming `span`, answers this call.
+    fn takes(call: *const Call, received: Received, span: u64) bool {
+        return call.answer == null and call.span == span and
+            std.mem.eql(u8, call.correlation, received.entry.correlation);
+    }
 };
 
 const Peer = struct {
@@ -330,7 +340,7 @@ const Peer = struct {
         } }).toDeadline(io);
 
         // Waiting before the request goes out, so no answer is missed.
-        var call: Call = .{ .span = cause.span_id };
+        var call: Call = .{ .correlation = &id, .span = cause.span_id };
         {
             try peer.mutex.lock(io);
             defer peer.mutex.unlock(io);
@@ -431,7 +441,7 @@ const Peer = struct {
         peer.mutex.lockUncancelable(peer.io);
         defer peer.mutex.unlock(peer.io);
         for (peer.waiting.items) |call| {
-            if (call.span == span and call.answer == null) {
+            if (call.takes(received, span)) {
                 call.answer = received;
                 peer.answered.broadcast(peer.io);
                 return;
@@ -724,6 +734,43 @@ test "answers pair with calls by span, in any order" {
     try h.answer(req1, .{ .response = .{ .span = try TestHarness.spanOf(req1), .status = .ok, .headers = &.{}, .body = "first" } });
     const ex2 = try second.await(io);
     const ex1 = try first.await(io);
+    try testing.expectEqualStrings("first", try ex1.reader.allocRemaining(arenas[2].allocator(), .unlimited));
+    try testing.expectEqualStrings("second", try ex2.reader.allocRemaining(arenas[2].allocator(), .unlimited));
+}
+
+test "answers pair with calls by correlation id: calls of two traces with the same span get their own answers" {
+    const io = testing.io;
+    var arenas: [3]std.heap.ArenaAllocator = @splat(.init(testing.allocator));
+    defer for (&arenas) |*a| a.deinit();
+    var h: TestHarness = undefined;
+    try h.init(io, testing.allocator);
+    defer h.deinit();
+    var tt = try h.transport();
+    defer tt.deinit();
+
+    // Two traces whose events happen to have the same span id.
+    var cause1 = CorrelationID.newRoot(io, 1, 9);
+    var cause2 = CorrelationID.newRoot(io, 2, 10);
+    cause2.span_id = cause1.span_id;
+    cause1.entropy = 1;
+    cause2.entropy = 2;
+    try testing.expect(!cause1.sameTrace(cause2));
+
+    var first = try io.concurrent(callOnce, .{ tt.transport(), wireFor(cause1, 0), arenas[0].allocator() });
+    const req1 = try h.request();
+    defer req1.deinit(testing.allocator);
+    var second = try io.concurrent(callOnce, .{ tt.transport(), wireFor(cause2, 0), arenas[1].allocator() });
+    const req2 = try h.request();
+    defer req2.deinit(testing.allocator);
+    try testing.expectEqual(try TestHarness.spanOf(req1), try TestHarness.spanOf(req2));
+
+    // The second trace's answer first: it is not the first call's.
+    try h.answer(req2, .{ .response = .{ .span = try TestHarness.spanOf(req2), .status = .created, .headers = &.{}, .body = "second" } });
+    try h.answer(req1, .{ .response = .{ .span = try TestHarness.spanOf(req1), .status = .ok, .headers = &.{}, .body = "first" } });
+    const ex1 = try first.await(io);
+    const ex2 = try second.await(io);
+    try testing.expectEqual(std.http.Status.ok, ex1.status);
+    try testing.expectEqual(std.http.Status.created, ex2.status);
     try testing.expectEqualStrings("first", try ex1.reader.allocRemaining(arenas[2].allocator(), .unlimited));
     try testing.expectEqualStrings("second", try ex2.reader.allocRemaining(arenas[2].allocator(), .unlimited));
 }
