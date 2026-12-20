@@ -20,6 +20,9 @@ pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
+    // Passed on to kw-protocol (and through it kw-cron), so the app and this
+    // package share one instance of each in either build.
+    const test_client = b.option(bool, "test-client", "Build kw-cron's KWSPEC test client (kw-protocol's -Dtest-client).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -32,7 +35,12 @@ pub fn build(b: *std.Build) !void {
 
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     kw_config.addImport("kw-core", kw_core);
-    const kw_protocol = kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-protocol");
+    // Only a test-client build passes the option on: a production build asks
+    // for the same kw-protocol as before it existed.
+    const kw_protocol = (if (test_client)
+        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-protocol");
     kw_config.addImport("kw-protocol", kw_protocol);
 
     const tests = b.addTest(.{
