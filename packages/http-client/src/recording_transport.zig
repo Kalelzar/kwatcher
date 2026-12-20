@@ -22,14 +22,23 @@
 //! - Routes declared `norecord` (`!` after the verb) pass straight through.
 //! - A secret header (`Header.secret`) is recorded as its fingerprint
 //!   (`recording.fromWire`).
-//! - The records hold whole bodies, so a recorded exchange buffers them: a
-//!   streamed request body is read before the call and sent with a length
-//!   (so it is also re-sent on a 307/308 redirect), and the response body is
-//!   read before the route's handler sees it. A failure reading the response
-//!   body is the exchange's failure: the route's `failed` handler runs.
-//! - Recording is best-effort: a record that cannot be written is logged and
-//!   the call goes on. After a failed write to the file (which may leave a
-//!   torn record), nothing more is recorded.
+//! - Recording does not change the call. Bodies are copied as they pass
+//!   (`Tee`): a streamed request body still goes to the transport as a
+//!   stream (so a 307/308 still fails `UnrewindableBody`), and the route's
+//!   handler reads the response body from the transport as it would
+//!   unrecorded. The `response` record is written when the exchange is
+//!   released, after the rest of the body is read (the transport would drain
+//!   it then anyway).
+//! - A streamed request body is recorded as the bytes the transport read
+//!   from it, so its `request` record follows the call. Other requests are
+//!   recorded before the call.
+//! - A response whose body could not be read whole is answered by an `error`
+//!   record (kind `.of(error.ReadFailed)`), even when the route handled its
+//!   status without the body.
+//! - Recording is best-effort: a record that cannot be captured or written
+//!   is logged and the call goes on as it would unrecorded. After a failed
+//!   write to the file (which may leave a torn record), nothing more is
+//!   recorded.
 
 const std = @import("std");
 const core = @import("kw-core");
@@ -122,36 +131,53 @@ pub const RecordingTransport = struct {
         log.warn("recording '{s}': {s} record dropped: {t}", .{ self.path, @tagName(rec), err });
     }
 
-    fn recordRequest(self: *RecordingTransport, scratch: std.mem.Allocator, id: []const u8, wire: Wire, sent: Wire) void {
+    /// `upload` is the copy of a streamed body (`wire.body == .stream`).
+    fn recordRequest(self: *RecordingTransport, scratch: std.mem.Allocator, id: []const u8, wire: Wire, upload: ?*const Tee) void {
         var headers: std.ArrayList(recording.Header) = .fromOwnedSlice(
             recording.fromWire(scratch, wire.headers) catch |e| return self.drop(.request, e),
         );
-        const body: ?[]const u8 = switch (sent.body) {
+        const Body = struct { content_type: []const u8, bytes: []const u8 };
+        const body: ?Body = switch (wire.body) {
             .none => null,
-            .buffered => |b| blk: {
-                // The transport sends the body's content type itself.
-                for (headers.items) |h| {
-                    if (std.ascii.eqlIgnoreCase(h.name, "content-type")) break;
-                } else headers.append(scratch, .{ .name = "content-type", .value = b.content_type }) catch |e| return self.drop(.request, e);
-                break :blk b.bytes;
+            .buffered => |b| .{ .content_type = b.content_type, .bytes = b.bytes },
+            .stream => |s| blk: {
+                const copy = upload.?;
+                if (copy.lost) return self.drop(.request, error.OutOfMemory);
+                break :blk .{ .content_type = s.content_type, .bytes = copy.copy.items };
             },
-            .stream => unreachable, // drained by `open`
         };
+        if (body) |b| {
+            // The transport sends the body's content type itself.
+            for (headers.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "content-type")) break;
+            } else headers.append(scratch, .{ .name = "content-type", .value = b.content_type }) catch |e| return self.drop(.request, e);
+        }
         self.record(id, .{ .request = .{
             .method = wire.method,
             .url = wire.url,
             .headers = headers.items,
-            .body = body,
+            .body = if (body) |b| b.bytes else null,
             .route = wire.route,
         } });
     }
 
-    fn recordResponse(self: *RecordingTransport, scratch: std.mem.Allocator, id: []const u8, span: u64, ex: Exchange, body: []const u8) void {
-        self.record(id, .{ .response = .{
-            .span = span,
-            .status = ex.status,
-            .headers = recording.fromWire(scratch, ex.headers) catch |e| return self.drop(.response, e),
-            .body = body,
+    /// The `response` record, or the `error` one when the body could not be
+    /// read whole.
+    fn recordAnswer(self: *RecordingTransport, held: *const Held) void {
+        const body = &held.tee;
+        const whole = if (body.done) |end| end == error.EndOfStream else false;
+        if (!whole) return self.record(&held.id, .{ .@"error" = .{
+            .span = held.span,
+            .kind = .of(body.done orelse error.ReadFailed),
+        } });
+        if (body.lost) return self.drop(.response, error.OutOfMemory);
+        var scratch: std.heap.ArenaAllocator = .init(self.allocator);
+        defer scratch.deinit();
+        self.record(&held.id, .{ .response = .{
+            .span = held.span,
+            .status = held.inner.status,
+            .headers = recording.fromWire(scratch.allocator(), held.inner.headers) catch |e| return self.drop(.response, e),
+            .body = body.copy.items,
         } });
     }
 
@@ -160,17 +186,26 @@ pub const RecordingTransport = struct {
         log.err("recording '{s}': write failed ({t}); recording stopped", .{ self.path, err });
     }
 
-    /// The response body, read whole; the inner exchange is released by then.
+    /// One recorded response: the route reads the body through `tee`, and
+    /// `release` records it before releasing the inner exchange.
     const Held = struct {
         owner: *RecordingTransport,
-        body: []u8,
-        reader: std.Io.Reader,
+        inner: Exchange,
+        id: IdBytes,
+        span: u64,
+        buffer: []u8,
+        tee: Tee,
 
         fn release(ctx: *anyopaque) void {
             const held: *Held = @ptrCast(@alignCast(ctx));
-            const allocator = held.owner.allocator;
-            allocator.free(held.body);
-            allocator.destroy(held);
+            const owner = held.owner;
+            // The rest of the body, for the record. A failure is recorded.
+            _ = held.tee.reader.discardRemaining() catch {};
+            owner.recordAnswer(held);
+            held.inner.release();
+            held.tee.deinit();
+            owner.allocator.free(held.buffer);
+            owner.allocator.destroy(held);
         }
     };
 
@@ -187,48 +222,118 @@ pub const RecordingTransport = struct {
         const id: IdBytes = cause.toBytes();
         const span: u64 = cause.span_id;
 
-        // Header lists and fingerprints; the bodies are kept apart.
+        // Header lists, fingerprints and the copy of a streamed body.
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
 
+        // A streamed body goes on as a stream, copied as the transport reads it.
         var sent = wire;
-        var drained: ?[]u8 = null;
-        defer if (drained) |bytes| self.allocator.free(bytes);
-        if (wire.body == .stream) {
-            const stream = wire.body.stream;
-            const bytes = stream.reader.allocRemaining(self.allocator, .unlimited) catch return error.StreamBodyFailed;
-            drained = bytes;
-            sent.body = .{ .buffered = .{ .content_type = stream.content_type, .bytes = bytes } };
+        var upload: ?Tee = null;
+        switch (wire.body) {
+            .stream => |s| {
+                const buffer = scratch.allocator().alloc(u8, Tee.bufferLen(s.reader)) catch |e| {
+                    self.drop(.request, e);
+                    return self.inner.open(wire, allocator);
+                };
+                upload = Tee.init(s.reader, scratch.allocator(), buffer);
+                sent.body = .{ .stream = .{
+                    .reader = &upload.?.reader,
+                    .content_type = s.content_type,
+                    .content_length = s.content_length,
+                } };
+            },
+            else => self.recordRequest(scratch.allocator(), &id, wire, null),
         }
 
-        self.recordRequest(scratch.allocator(), &id, wire, sent);
-
         const ex = self.inner.open(sent, allocator) catch |err| {
+            if (upload) |*copy| self.recordRequest(scratch.allocator(), &id, wire, copy);
             self.record(&id, .{ .@"error" = .{ .span = span, .kind = .of(err) } });
             return err;
         };
-        const held = held: {
-            errdefer ex.release();
-            const held = try self.allocator.create(Held);
-            errdefer self.allocator.destroy(held);
-            const response_body = ex.reader.allocRemaining(self.allocator, .unlimited) catch |err| {
-                self.record(&id, .{ .@"error" = .{ .span = span, .kind = .of(err) } });
-                return err;
-            };
-            held.* = .{ .owner = self, .body = response_body, .reader = .fixed(response_body) };
-            break :held held;
-        };
-        // All read: the connection can go back to the pool now. The headers
-        // live in `allocator`, so they outlive it.
-        ex.release();
+        if (upload) |*copy| self.recordRequest(scratch.allocator(), &id, wire, copy);
 
-        self.recordResponse(scratch.allocator(), &id, span, ex, held.body);
+        // The route reads the response through a copy; if there is no room
+        // for one, the response goes to the route unrecorded.
+        const held = self.allocator.create(Held) catch |e| {
+            self.drop(.response, e);
+            return ex;
+        };
+        const buffer = self.allocator.alloc(u8, Tee.bufferLen(ex.reader)) catch |e| {
+            self.allocator.destroy(held);
+            self.drop(.response, e);
+            return ex;
+        };
+        held.* = .{
+            .owner = self,
+            .inner = ex,
+            .id = id,
+            .span = span,
+            .buffer = buffer,
+            .tee = undefined,
+        };
+        held.tee = Tee.init(ex.reader, self.allocator, buffer);
         return .{
             .status = ex.status,
             .headers = ex.headers,
-            .reader = &held.reader,
+            .reader = &held.tee.reader,
             .ctx = held,
             .release_fn = Held.release,
+        };
+    }
+};
+
+/// Reads through to `in`, keeping a copy of every byte that passes. Its
+/// reader hands out what `in` would, when `in` would.
+const Tee = struct {
+    in: *std.Io.Reader,
+    gpa: std.mem.Allocator,
+    copy: std.ArrayList(u8) = .empty,
+    /// The copy could not grow: it is incomplete (and freed).
+    lost: bool = false,
+    /// How `in` ended: end of stream or a failure. `in` is not read again
+    /// after either (a finished HTTP body reader must not be touched again;
+    /// see `std_transport.zig`'s `Holder.release`).
+    done: ?std.Io.Reader.Error = null,
+    reader: std.Io.Reader,
+
+    /// At least `in`'s own buffer, so a consumer can peek as far as it could
+    /// unrecorded.
+    fn bufferLen(in: *const std.Io.Reader) usize {
+        return @max(in.buffer.len, 4096);
+    }
+
+    fn init(in: *std.Io.Reader, gpa: std.mem.Allocator, buffer: []u8) Tee {
+        return .{ .in = in, .gpa = gpa, .reader = .{
+            .vtable = &.{ .stream = stream },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        } };
+    }
+
+    fn deinit(self: *Tee) void {
+        self.copy.deinit(self.gpa);
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *Tee = @alignCast(@fieldParentPtr("reader", r));
+        if (self.done) |end| return end;
+        const data = limit.slice(try w.writableSliceGreedy(1));
+        var vec: [1][]u8 = .{data};
+        const n = self.in.readVec(&vec) catch |end| {
+            self.done = end;
+            return end;
+        };
+        self.keep(data[0..n]);
+        w.advance(n);
+        return n;
+    }
+
+    fn keep(self: *Tee, bytes: []const u8) void {
+        if (self.lost) return;
+        self.copy.appendSlice(self.gpa, bytes) catch {
+            self.lost = true;
+            self.copy.clearAndFree(self.gpa);
         };
     }
 };

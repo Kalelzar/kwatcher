@@ -747,6 +747,65 @@ test "chunked streaming upload" {
     ex.release();
 }
 
+test "a streamed upload answered by 307 stays unrewindable when it is recorded" {
+    const recording = @import("recording.zig");
+    const RecordingTransport = @import("recording_transport.zig").RecordingTransport;
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            var buf: [256]u8 = undefined;
+            const r = try req.readerExpectContinue(&buf);
+            var body: [256]u8 = undefined;
+            const n = try r.readSliceShort(&body);
+            try t.expectEqualStrings("streamed bytes", body[0..n]);
+            try req.respond("", .{
+                .status = .temporary_redirect,
+                .extra_headers = &.{.{ .name = "location", .value = "/again" }},
+            });
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(2, H.handle);
+    defer up.stop();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", arena.allocator());
+
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+    const rec = try RecordingTransport.create(t.io, t.allocator, tp.transport(), dir, "up");
+    var open = true;
+    defer if (open) rec.destroy();
+
+    // Unrecorded, then recorded: the same failure.
+    for ([_]Transport{ tp.transport(), rec.transport() }) |via| {
+        var fixed = std.Io.Reader.fixed("streamed bytes");
+        var wire = testWire(try up.url(arena.allocator(), "/upload"), .{ .stream = .{
+            .reader = &fixed,
+            .content_type = "application/octet-stream",
+        } }, .{ .max = 3, .cross_origin = false });
+        wire.method = .POST;
+        wire.route = "upload";
+        try t.expectError(error.UnrewindableBody, via.open(wire, arena.allocator()));
+    }
+    rec.destroy();
+    open = false;
+
+    // The recording: the bytes that went out, then the `error` answering them.
+    var it = tmp.dir.iterate();
+    const entry = (try it.next(t.io)) orelse return error.NoRecording;
+    var reader = try recording.Reader.init(t.io, arena.allocator(), try std.fs.path.join(arena.allocator(), &.{ dir, entry.name }));
+    _ = try recording.readHeader(&reader);
+    const req = (try recording.next(&reader, arena.allocator())) orelse return error.NoRequest;
+    try t.expectEqualStrings("upload", req.record.request.route);
+    try t.expectEqualStrings("streamed bytes", req.record.request.body orelse return error.NoBody);
+    const answer = (try recording.next(&reader, arena.allocator())) orelse return error.NoAnswer;
+    try t.expect(answer.record == .@"error");
+    try t.expectEqual(recording.ErrorKind.other, answer.record.@"error".kind);
+    try t.expectEqual(@as(?recording.Entry, null), try recording.next(&reader, arena.allocator()));
+}
+
 test "body on a bodiless method is rejected, not asserted" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

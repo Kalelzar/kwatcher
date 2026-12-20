@@ -916,9 +916,15 @@ const CannedTransport = struct {
     last_url: [256]u8 = undefined,
     last_url_len: usize = 0,
     last_body: ?std.meta.Tag(transport.BodyPlan) = null,
+    /// A streamed body, read whole on open as StdTransport sends one.
+    streamed: [64]u8 = undefined,
+    streamed_len: usize = 0,
+    /// Exchanges released so far.
+    released: usize = 0,
 
-    fn noopRelease(ctx: *anyopaque) void {
-        _ = ctx;
+    fn countRelease(ctx: *anyopaque) void {
+        const self: *CannedTransport = @ptrCast(@alignCast(ctx));
+        self.released += 1;
     }
 
     fn open(ptr: *anyopaque, wire: transport.Wire, allocator: std.mem.Allocator) anyerror!transport.Exchange {
@@ -928,6 +934,10 @@ const CannedTransport = struct {
         @memcpy(self.last_url[0..n], wire.url[0..n]);
         self.last_url_len = n;
         self.last_body = std.meta.activeTag(wire.body);
+        if (wire.body == .stream) {
+            var sink = std.Io.Writer.fixed(&self.streamed);
+            self.streamed_len = wire.body.stream.reader.streamRemaining(&sink) catch return error.StreamBodyFailed;
+        }
 
         const reader = try allocator.create(std.Io.Reader);
         reader.* = if (self.fail_body) std.Io.Reader.failing else std.Io.Reader.fixed(self.body);
@@ -938,7 +948,7 @@ const CannedTransport = struct {
             .headers = headers,
             .reader = reader,
             .ctx = ptr,
-            .release_fn = noopRelease,
+            .release_fn = countRelease,
         };
     }
 
@@ -1627,10 +1637,12 @@ test "a recording mount writes its calls as KWRC v4, redacts secret headers and 
     const me = try h.scheduler().invoke(.me, .{}, .{ .inj = &ti.cm });
     try std.testing.expect(me == .success and me.success);
 
-    // A streamed body is recorded whole and sent buffered.
+    // A streamed body still goes to the transport as a stream; the
+    // recording holds what the transport read from it.
     var stream = std.Io.Reader.fixed("streamed bytes");
     _ = try h.scheduler().invoke(.upload, .{ .body = &stream }, .{ .inj = &ti.cm });
-    try std.testing.expectEqual(@as(?std.meta.Tag(transport.BodyPlan), .buffered), canned.last_body);
+    try std.testing.expectEqual(@as(?std.meta.Tag(transport.BodyPlan), .stream), canned.last_body);
+    try std.testing.expectEqualStrings("streamed bytes", canned.streamed[0..canned.streamed_len]);
 
     // A transport failure: an `error` record answers the request.
     canned.fail_with = error.ConnectionRefused;
@@ -1640,15 +1652,21 @@ test "a recording mount writes its calls as KWRC v4, redacts secret headers and 
     } }, .properties = .{ .correlation_id = failing } }, &ti.cm);
     try std.testing.expectEqual(@as(?anyerror, error.ConnectionRefused), observed_failed);
 
-    // A response body that can't be read fails the exchange: `error` (other).
+    // An `ok` body that can't be read: the handler's decode fails as it
+    // would unrecorded (the ErrorHandler gets it); the recording answers
+    // `error`.
     canned.fail_with = null;
     canned.fail_body = true;
     observed_failed = null;
+    test_eh_err = null;
     const torn = CorrelationID.newRoot(io, 1, 0xf00d);
     h.dispatchPooled(.{ .data = .{ .getThing = .{
         .captures = .{ .owner = "x", .id = 2 },
     } }, .properties = .{ .correlation_id = torn } }, &ti.cm);
-    try std.testing.expectEqual(@as(?anyerror, error.ReadFailed), observed_failed);
+    try std.testing.expectEqual(@as(?anyerror, null), observed_failed);
+    try std.testing.expectEqual(@as(?anyerror, error.ReadFailed), test_eh_err);
+    // Every exchange the transport opened was released, once.
+    try std.testing.expectEqual(@as(usize, 5), canned.released);
 
     rec.destroy();
     open = false;
@@ -1722,6 +1740,82 @@ test "a recording mount writes its calls as KWRC v4, redacts secret headers and 
         .request => |r| try std.testing.expect(!std.mem.eql(u8, r.route, "audit")),
         else => {},
     };
+}
+
+test "recording leaves the route's outcome alone: a status-only handler never needs the body" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+
+    // A 404 whose body can't be read: `not_found` takes only the status.
+    var canned = CannedTransport{ .status = .not_found, .fail_body = true };
+    const rec = try RecordingTransport.create(io, std.testing.allocator, canned.asTransport(), path, "http_client");
+    var open = true;
+    defer if (open) rec.destroy();
+
+    // The same calls unrecorded, then recorded: the same handler runs.
+    for ([_]Transport{ canned.asTransport(), rec.transport() }) |tp| {
+        var h = try TestHandler.init(io, &test_conf, testTagged(), tp);
+        defer h.deinit(std.testing.allocator);
+        resetObservations();
+        h.dispatchPooled(.{ .data = .{ .getThing = .{
+            .captures = .{ .owner = "x", .id = 3 },
+        } }, .properties = .{} }, &ti.cm);
+        try std.testing.expectEqual(@as(?std.http.Status, .not_found), observed_status);
+        try std.testing.expectEqual(@as(?anyerror, null), observed_failed);
+        const res = try h.scheduler().invoke(.getThing, .{
+            .captures = .{ .owner = "x", .id = 3 },
+        }, .{ .inj = &ti.cm });
+        try std.testing.expect(res == .not_found);
+
+        // An `ok` whose body can't be read: the decode fails the same way.
+        canned.status = .ok;
+        defer canned.status = .not_found;
+        resetObservations();
+        test_eh_err = null;
+        h.dispatchPooled(.{ .data = .{ .getThing = .{
+            .captures = .{ .owner = "x", .id = 5 },
+        } }, .properties = .{} }, &ti.cm);
+        try std.testing.expectEqual(@as(?bool, null), observed_ok);
+        try std.testing.expectEqual(@as(?anyerror, null), observed_failed);
+        try std.testing.expectEqual(@as(?anyerror, error.ReadFailed), test_eh_err);
+    }
+    try std.testing.expectEqual(@as(usize, 6), canned.released);
+
+    // A readable 404 body the handler never reads is recorded whole.
+    canned.fail_body = false;
+    canned.body = "{\"missing\":true}";
+    {
+        var h = try TestHandler.init(io, &test_conf, testTagged(), rec.transport());
+        defer h.deinit(std.testing.allocator);
+        const res = try h.scheduler().invoke(.getThing, .{
+            .captures = .{ .owner = "x", .id = 4 },
+        }, .{ .inj = &ti.cm });
+        try std.testing.expect(res == .not_found);
+    }
+
+    rec.destroy();
+    open = false;
+    const read = try readRecording(tmp.dir, path, arena.allocator());
+    const e = read.entries;
+    try std.testing.expectEqual(@as(usize, 8), e.len);
+    // The unreadable bodies: each request answered by an `error` (other).
+    for ([_]usize{ 0, 2, 4 }) |i| {
+        try std.testing.expect(e[i].record == .request);
+        try std.testing.expectEqualSlices(u8, e[i].correlation, e[i + 1].correlation);
+        const id = try recordedId(e[i]);
+        try std.testing.expectEqualDeep(recording.Record{ .@"error" = .{ .span = id.span_id, .kind = .other } }, e[i + 1].record);
+    }
+    try std.testing.expect(e[6].record == .request);
+    const resp = e[7].record.response;
+    try std.testing.expectEqual(std.http.Status.not_found, resp.status);
+    try std.testing.expectEqualStrings("{\"missing\":true}", resp.body);
 }
 
 test "recording is opt-in per mount: the default wiring records only with recording_dir" {
