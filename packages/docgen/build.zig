@@ -25,9 +25,10 @@ pub fn build(b: *std.Build) !void {
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_executable = b.option(bool, "exe", "Build an executable") orelse build_all;
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
-    // Passed on to kw-auth-oidc (and through it kw-http-client), so the
-    // introspection UI and the app share one instance of each in either build.
-    const test_client = b.option(bool, "test-client", "Build kw-http-client's KWSPEC test client (kw-http-client's -Dtest-client).") orelse false;
+    // Passed on to kw-auth-oidc (and through it kw-http-client) and to the
+    // runtime (`kwatcher`, its control channel), so the introspection UI and
+    // the app share one instance of each in either build.
+    const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients (kw-http-client's and the runtime's -Dtest-client).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -192,7 +193,10 @@ pub fn build(b: *std.Build) !void {
     // Dependencies:
     // 1st Party:
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const kwatcher = kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kwatcher");
+    const kwatcher = (if (test_client)
+        kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+    else
+        kwDependency(b, "kwatcher", "kwatcher_vendored", "runtime", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kwatcher");
     const kw_docindex = kwDependency(b, "kw_docindex", "kw_docindex_vendored", "docindex", .{ .target = target, .optimize = optimize }).module("kw-docindex");
 
     // Imports:
