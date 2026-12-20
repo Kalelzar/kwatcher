@@ -117,6 +117,13 @@ pub const Properties = struct {
     }
 };
 
+/// `props`' event properties, under `trace` when it is set.
+fn admitted(props: *const Properties, trace: core.event.CorrelationID) core.event.Properties {
+    var ep = props.eventProperties();
+    if (!trace.isUnset()) ep.correlation_id = trace;
+    return ep;
+}
+
 /// A live message
 pub const MessageResponse = struct {
     /// The key that was used to route the message
@@ -139,6 +146,16 @@ pub const MessageResponse = struct {
 
     // The allocator that own the response
     allocator: std.mem.Allocator,
+    /// The trace the client received the message under, apart from its
+    /// properties: a test client's is the KWRC record's correlation id.
+    /// The real client has none (unset).
+    trace: core.event.CorrelationID = .unset,
+
+    /// The event properties the message is admitted with: its properties'
+    /// (`Properties.eventProperties`), under `trace` when it has one.
+    pub fn eventProperties(self: *const MessageResponse) core.event.Properties {
+        return admitted(&self.message.basic_properties, self.trace);
+    }
 
     /// Deinitialize the message.
     pub fn deinit(self: *MessageResponse) void {
@@ -165,6 +182,13 @@ pub const ReturnedMessage = struct {
 
     // The allocator that own the response
     allocator: std.mem.Allocator,
+    /// As `MessageResponse.trace`.
+    trace: core.event.CorrelationID = .unset,
+
+    /// As `MessageResponse.eventProperties`.
+    pub fn eventProperties(self: *const ReturnedMessage) core.event.Properties {
+        return admitted(&self.message.basic_properties, self.trace);
+    }
 
     /// Deinitialize the message.
     pub fn deinit(self: *ReturnedMessage) void {

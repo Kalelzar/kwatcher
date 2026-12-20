@@ -1145,7 +1145,7 @@ pub fn DriverBuilder(
                                             _ = self.queue.?.tryPush(self.io, .{
                                                 .event_type = @field(ET, @tagName(key) ++ "_unrouted"),
                                                 .event_data = val,
-                                                .properties = returned.message.basic_properties.eventProperties(),
+                                                .properties = returned.eventProperties(),
                                             }, std.time.ns_per_ms * 1) catch {
                                                 // The handler will never see it; free it here.
                                                 returned.deinit();
@@ -1174,7 +1174,7 @@ pub fn DriverBuilder(
                             _ = self.queue.?.tryPush(self.io, .{
                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
                                 .event_data = val,
-                                .properties = delivery.message.basic_properties.eventProperties(),
+                                .properties = delivery.eventProperties(),
                             }, std.time.ns_per_ms) catch {
                                 self.metrics().increment(.admission_failures);
                                 client.reject(tag, true, .{}) catch |err| {
@@ -1385,7 +1385,7 @@ pub fn DriverBuilder(
                             _ = self.queue.?.tryPush(self.io, .{
                                 .event_type = @field(ET, @tagName(key) ++ "_unrouted"),
                                 .event_data = val,
-                                .properties = returned.message.basic_properties.eventProperties(),
+                                .properties = returned.eventProperties(),
                             }, std.time.ns_per_ms * 1) catch unreachable;
                         }
 
@@ -3244,7 +3244,8 @@ test "the test client under the driver: a publish comes out as a record, its ret
     };
     var publishing = try io.concurrent(Publisher.run, .{ &h, raw, EventPropertiesEx{ .type = "amqp_raw", .driver = "amqp" }, &inj.ctx, client });
     try harness.acceptConnect();
-    {
+    const IdBytes = @typeInfo(@TypeOf(core.event.CorrelationID.toBytes)).@"fn".return_type.?;
+    const cause = cause: {
         const req = try harness.expect(.publish);
         defer req.deinit(a);
         const p = req.entry.record.publish;
@@ -3252,16 +3253,18 @@ test "the test client under the driver: a publish comes out as a record, its ret
         try std.testing.expectEqualStrings("amq.direct", p.exchange);
         try std.testing.expectEqualStrings("owned", p.routing_key);
         try std.testing.expectEqualStrings("owned-pub", p.publisher_key);
-        const IdBytes = @typeInfo(@TypeOf(core.event.CorrelationID.toBytes)).@"fn".return_type.?;
         try std.testing.expectEqual(@sizeOf(IdBytes), req.entry.correlation.len);
-        const cause = core.event.CorrelationID.fromBytes(req.entry.correlation[0..@sizeOf(IdBytes)].*);
-        try std.testing.expect(cause.sameTrace(inj.props.correlation_id));
+        const id = core.event.CorrelationID.fromBytes(req.entry.correlation[0..@sizeOf(IdBytes)].*);
+        try std.testing.expect(id.sameTrace(inj.props.correlation_id));
         try harness.returnPublish(req);
-    }
+        break :cause id;
+    };
     try publishing.await(io);
-    // basic.return handling: the publish's unrouted route gets the message.
+    // basic.return handling: the publish's unrouted route gets the message,
+    // under the trace of the harness's `return` (the publish's).
     const returned = try queue.pop(io);
     try std.testing.expectEqual(F.ET.amqp_unrouted, returned.event_type);
+    try std.testing.expectEqual(cause, returned.properties.correlation_id);
     try std.testing.expectError(error.ReturnHandled, h.handle(.amqp_unrouted, returned, &inj.ctx));
 
     // The consume route's consumer binds; the harness delivers to it.
@@ -3278,7 +3281,10 @@ test "the test client under the driver: a publish comes out as a record, its ret
         try harness.ack(req);
     }
     _ = try binding.await(io);
-    const origin = core.event.CorrelationID.newRoot(io, 5, 6).toBytes();
+    const origin_id = core.event.CorrelationID.newRoot(io, 5, 6);
+    const origin = origin_id.toBytes();
+    // The message's own correlation id is the application's, not a trace:
+    // the event still enters under the deliver record's.
     try harness.send(&origin, .{ .deliver = .{
         .consumer_tag = "delivery",
         .delivery_tag = 41,
@@ -3286,7 +3292,7 @@ test "the test client under the driver: a publish comes out as a record, its ret
         .exchange = "amq.direct",
         .routing_key = "owned",
         .body = "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":1}",
-        .properties = .{ .content_type = schema.content_type_json },
+        .properties = .{ .content_type = schema.content_type_json, .correlation_id = "app-order-42" },
     } });
     const delivered = (try client.consume(5 * std.time.ns_per_s)).?;
     // Admission acks the delivery: the ack carries the deliver's trace.
@@ -3298,6 +3304,7 @@ test "the test client under the driver: a publish comes out as a record, its ret
         try std.testing.expectEqualSlices(u8, &origin, settled.entry.correlation);
     }
     const event = try queue.pop(io);
+    try std.testing.expectEqual(origin_id, event.properties.correlation_id);
     const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
     try std.testing.expectError(error.HandlerFailed, h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client));
 }

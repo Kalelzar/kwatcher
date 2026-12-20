@@ -40,14 +40,21 @@
 //!   which names the record's span and carries its correlation id: `ack`
 //!   (done; for a publish, a publisher confirm), `error` (failed), or for a
 //!   publish `return` (it went out but was unroutable: the message comes
-//!   back as `basic.return`, from `getReturns` or `consume`).
+//!   back as `basic.return`, from `getReturns` or `consume` of the client
+//!   that published it, as a broker returns it on the publisher's
+//!   connection). A `return` that answers no waiting publish (another
+//!   call's, or one that timed out) is logged and dropped.
 //! - Connecting writes `open_channel` for each channel the real client
 //!   opens as it connects (`__rpc`, `__publish`, `__consume`), so the
 //!   harness can refuse a connection. Disconnecting writes nothing.
 //! - `ack` and `nack` (a consumer's `basic.ack`/`basic.reject`) are not
-//!   answered. Each carries the correlation id of the `deliver` it settles.
+//!   answered. Each carries the correlation id of the `deliver` it settles
+//!   (the client's that consumed it).
 //! - The harness's `deliver` records wait for `consume` on a client that
-//!   has bound their consumer tag.
+//!   has bound their consumer tag. A message received from a `deliver` or
+//!   a `return` carries the record's correlation id as its `trace`, which
+//!   the driver admits its event under, whatever the message's own
+//!   `correlation_id` property says.
 //! - An `error` record fails the call as the real client fails: `refused`
 //!   and `timeout` with `error.Disconnected`, leaving the client
 //!   disconnected (its next call reconnects); `other` (the broker closed
@@ -142,6 +149,14 @@ pub fn spanOf(correlation: []const u8) u64 {
     return CorrelationID.fromBytes(correlation[0..@sizeOf(IdBytes)].*).span_id;
 }
 
+/// The trace a received message gets from its record's correlation id:
+/// the id as core's `CorrelationID` reads it, unset for an id of a width
+/// it doesn't.
+fn traceOf(correlation: []const u8) CorrelationID {
+    if (correlation.len != @sizeOf(IdBytes)) return .unset;
+    return CorrelationID.fromBytes(correlation[0..@sizeOf(IdBytes)].*);
+}
+
 /// The correlation id a record carries: the caller's, or for a call made
 /// outside any event, a new trace rooted at the op, in `buf`.
 fn causeOf(io: std.Io, given: []const u8, comptime op: records.Ops, buf: *IdBytes) []const u8 {
@@ -161,6 +176,8 @@ const Answer = union(enum) {
 
 /// One call waiting for its answer.
 const Call = struct {
+    /// The client making it: a `return` answering it goes to its queue.
+    owner: *TestClient,
     /// The correlation id its record carries, which its answer carries too:
     /// spans of different traces can be equal.
     correlation: []const u8,
@@ -170,6 +187,13 @@ const Call = struct {
     fn takes(call: *const Call, correlation: []const u8, span: u64) bool {
         return call.answer == null and call.span == span and std.mem.eql(u8, call.correlation, correlation);
     }
+};
+
+/// A delivered message no client consumed yet, and the correlation id of
+/// its `deliver` record (owned), which its `ack` or `nack` carries.
+const Delivery = struct {
+    message: Client.MessageResponse,
+    correlation: []u8,
 };
 
 /// One mount's end of the harness's fd pair, shared by every client of its
@@ -198,12 +222,7 @@ const Peer = struct {
     /// The calls waiting for their answers, oldest first.
     waiting: std.ArrayList(*Call) = .empty,
     /// Delivered messages no client consumed yet, oldest first.
-    deliveries: std.ArrayList(Client.MessageResponse) = .empty,
-    /// Returned messages no client took yet, oldest first.
-    returns: std.ArrayList(Client.ReturnedMessage) = .empty,
-    /// The correlation id of each delivery not yet acked or rejected, by
-    /// delivery tag: the `ack` or `nack` carries it.
-    delivered: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    deliveries: std.ArrayList(Delivery) = .empty,
     /// The ephemeral queues named so far.
     queues: u64 = 0,
     /// Why the harness can't be reached any more: every waiting and later
@@ -253,13 +272,11 @@ const Peer = struct {
         peer.recorder.deinit();
         std.debug.assert(peer.waiting.items.len == 0);
         peer.waiting.deinit(allocator);
-        for (peer.deliveries.items) |*d| d.deinit();
+        for (peer.deliveries.items) |*d| {
+            d.message.deinit();
+            allocator.free(d.correlation);
+        }
         peer.deliveries.deinit(allocator);
-        for (peer.returns.items) |*r| r.deinit();
-        peer.returns.deinit(allocator);
-        var it = peer.delivered.valueIterator();
-        while (it.next()) |c| allocator.free(c.*);
-        peer.delivered.deinit(allocator);
         allocator.destroy(peer);
     }
 
@@ -278,8 +295,8 @@ const Peer = struct {
         return .{ .client = tc.client(), .connected = TestClient.isConnected, .destroy = TestClient.destroy };
     }
 
-    /// Writes `record`, then waits for the answer to it.
-    fn call(peer: *Peer, id: []const u8, record: records.Record) !Answer {
+    /// Writes `record` for `owner`, then waits for the answer to it.
+    fn call(peer: *Peer, owner: *TestClient, id: []const u8, record: records.Record) !Answer {
         const io = peer.io;
         const deadline: std.Io.Timeout = if (peer.timeout_ns == 0) .none else (std.Io.Timeout{ .duration = .{
             .raw = .fromNanoseconds(@intCast(peer.timeout_ns)),
@@ -287,7 +304,7 @@ const Peer = struct {
         } }).toDeadline(io);
 
         // Waiting before the record goes out, so no answer is missed.
-        var waiter: Call = .{ .correlation = id, .span = spanOf(id) };
+        var waiter: Call = .{ .owner = owner, .correlation = id, .span = spanOf(id) };
         {
             try peer.mutex.lock(io);
             defer peer.mutex.unlock(io);
@@ -346,10 +363,10 @@ const Peer = struct {
         peer.changed.broadcast(peer.io);
     }
 
-    /// The next returned message, or with `consumer`, the next one
-    /// delivered to a consumer tag it has bound; waits up to `timeout_ns`
-    /// for one. Null when none came.
-    fn take(peer: *Peer, consumer: ?*const TestClient, timeout_ns: i64) !?Client.Response {
+    /// `client`'s next returned message, or with `deliveries`, its next
+    /// returned or delivered one (delivered to a consumer tag it has
+    /// bound); waits up to `timeout_ns` for one. Null when none came.
+    fn take(peer: *Peer, client: *TestClient, deliveries: bool, timeout_ns: i64) !?Client.Response {
         const io = peer.io;
         const deadline: std.Io.Timeout = if (timeout_ns <= 0) .none else (std.Io.Timeout{ .duration = .{
             .raw = .fromNanoseconds(timeout_ns),
@@ -358,9 +375,17 @@ const Peer = struct {
         try peer.mutex.lock(io);
         defer peer.mutex.unlock(io);
         while (true) {
-            if (peer.returns.items.len > 0) return .{ .returned = peer.returns.orderedRemove(0) };
-            if (consumer) |c| for (peer.deliveries.items, 0..) |d, i| {
-                if (c.bindings.contains(d.consumer_tag)) return .{ .incoming = peer.deliveries.orderedRemove(i) };
+            if (client.returns.items.len > 0) return .{ .returned = client.returns.orderedRemove(0) };
+            if (deliveries) for (peer.deliveries.items, 0..) |d, i| {
+                if (!client.bindings.contains(d.message.consumer_tag)) continue;
+                // The client settles it: its ack or nack carries the
+                // deliver's correlation id.
+                try client.delivered.ensureUnusedCapacity(peer.allocator, 1);
+                const taken = peer.deliveries.orderedRemove(i);
+                const gop = client.delivered.getOrPutAssumeCapacity(taken.message.delivery_tag);
+                if (gop.found_existing) peer.allocator.free(gop.value_ptr.*);
+                gop.value_ptr.* = taken.correlation;
+                return .{ .incoming = taken.message };
             };
             if (peer.gone) |e| return e;
             if (timeout_ns <= 0) return null;
@@ -369,15 +394,6 @@ const Peer = struct {
                 error.Canceled => return e,
             };
         }
-    }
-
-    /// The correlation id of the delivery `tag`, taken (owned by the
-    /// caller); null for a tag the harness didn't deliver.
-    fn takeDelivered(peer: *Peer, tag: u64) ?[]u8 {
-        peer.mutex.lockUncancelable(peer.io);
-        defer peer.mutex.unlock(peer.io);
-        const kv = peer.delivered.fetchRemove(tag) orelse return null;
-        return kv.value;
     }
 
     /// The reading task: hands each answer to its call and queues each
@@ -413,6 +429,7 @@ const Peer = struct {
                     .exchange = try allocator.dupe(u8, r.exchange),
                     .routing_key = undefined,
                     .message = .{ .basic_properties = .{}, .body = &.{} },
+                    .trace = traceOf(entry.correlation),
                 };
                 errdefer allocator.free(returned.exchange);
                 returned.routing_key = try allocator.dupe(u8, r.routing_key);
@@ -424,10 +441,17 @@ const Peer = struct {
 
                 peer.mutex.lockUncancelable(peer.io);
                 defer peer.mutex.unlock(peer.io);
-                // Queued before the publish it answers returns, so the
-                // driver's `getReturns` right after the publish finds it.
-                try peer.returns.append(allocator, returned);
-                peer.answerLocked(entry.correlation, r.span, .returned, false);
+                const waiter = peer.waiterFor(entry.correlation, r.span) orelse {
+                    log.warn("test client: a return for span {x} that no call waits for: dropped", .{r.span});
+                    returned.deinit();
+                    return;
+                };
+                // The publishing client's, as a broker returns a message on
+                // the publisher's connection; queued before the publish
+                // returns, so the driver's `getReturns` right after it
+                // finds it.
+                try waiter.owner.returns.append(allocator, returned);
+                waiter.answer = .returned;
                 peer.changed.broadcast(peer.io);
             },
             .deliver => |d| {
@@ -439,6 +463,7 @@ const Peer = struct {
                     .exchange = &.{},
                     .routing_key = &.{},
                     .message = .{ .basic_properties = .{}, .body = &.{} },
+                    .trace = traceOf(entry.correlation),
                 };
                 errdefer message.deinit();
                 message.exchange = try allocator.dupe(u8, d.exchange);
@@ -450,11 +475,7 @@ const Peer = struct {
 
                 peer.mutex.lockUncancelable(peer.io);
                 defer peer.mutex.unlock(peer.io);
-                try peer.deliveries.ensureUnusedCapacity(allocator, 1);
-                const gop = try peer.delivered.getOrPut(allocator, d.delivery_tag);
-                if (gop.found_existing) allocator.free(gop.value_ptr.*);
-                gop.value_ptr.* = correlation;
-                peer.deliveries.appendAssumeCapacity(message);
+                try peer.deliveries.append(allocator, .{ .message = message, .correlation = correlation });
                 peer.changed.broadcast(peer.io);
             },
             else => log.warn("test client: the harness sent a {t} record; it sends only deliver, return, error and ack", .{entry.record.op()}),
@@ -464,18 +485,20 @@ const Peer = struct {
     fn answer(peer: *Peer, correlation: []const u8, span: u64, a: Answer) void {
         peer.mutex.lockUncancelable(peer.io);
         defer peer.mutex.unlock(peer.io);
-        peer.answerLocked(correlation, span, a, true);
+        const waiter = peer.waiterFor(correlation, span) orelse {
+            log.warn("test client: an answer for span {x} that no call waits for: dropped", .{span});
+            return;
+        };
+        waiter.answer = a;
         peer.changed.broadcast(peer.io);
     }
 
-    fn answerLocked(peer: *Peer, correlation: []const u8, span: u64, a: Answer, log_unanswered: bool) void {
+    /// The waiting call an answer naming `correlation` and `span` answers.
+    fn waiterFor(peer: *Peer, correlation: []const u8, span: u64) ?*Call {
         for (peer.waiting.items) |c| {
-            if (c.takes(correlation, span)) {
-                c.answer = a;
-                return;
-            }
+            if (c.takes(correlation, span)) return c;
         }
-        if (log_unanswered) log.warn("test client: an answer for span {x} that no call waits for: dropped", .{span});
+        return null;
     }
 };
 
@@ -513,6 +536,12 @@ const TestClient = struct {
     bindings: std.StringHashMapUnmanaged(void) = .empty,
     /// The names of the ephemeral queues it declared, owned.
     queues: std.ArrayList([]u8) = .empty,
+    /// Its publishes the harness returned, not yet taken, oldest first.
+    /// Guarded by the peer's mutex: the peer's reading task adds to it.
+    returns: std.ArrayList(Client.ReturnedMessage) = .empty,
+    /// The correlation id of each delivery it consumed and didn't ack or
+    /// reject yet, by delivery tag, owned: the `ack` or `nack` carries it.
+    delivered: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
 
     fn create(peer: *Peer, name: []const u8) !*TestClient {
         const allocator = peer.allocator;
@@ -541,6 +570,11 @@ const TestClient = struct {
         self.bindings.deinit(allocator);
         for (self.queues.items) |q| allocator.free(q);
         self.queues.deinit(allocator);
+        for (self.returns.items) |*r| r.deinit();
+        self.returns.deinit(allocator);
+        var it = self.delivered.valueIterator();
+        while (it.next()) |c| allocator.free(c.*);
+        self.delivered.deinit(allocator);
         allocator.free(self.id);
         allocator.free(self.name);
         allocator.destroy(self);
@@ -559,7 +593,7 @@ const TestClient = struct {
     fn request(self: *TestClient, given: []const u8, comptime op: records.Ops, record: records.Record) !void {
         var buf: IdBytes = undefined;
         const id = causeOf(self.peer.io, given, op, &buf);
-        const answer = self.peer.call(id, record) catch |e| switch (e) {
+        const answer = self.peer.call(self, id, record) catch |e| switch (e) {
             error.Timeout => {
                 log.warn("test client '{s}': no answer to {t} in time", .{ self.name, op });
                 self.dropConnection();
@@ -582,10 +616,10 @@ const TestClient = struct {
 
     /// Writes `record` without waiting: `ack` and `nack`.
     fn tell(self: *TestClient, given: []const u8, tag: u64, comptime op: records.Ops, record: records.Record) !void {
-        const delivered = self.peer.takeDelivered(tag);
-        defer if (delivered) |d| self.peer.allocator.free(d);
+        const delivered = self.delivered.fetchRemove(tag);
+        defer if (delivered) |d| self.peer.allocator.free(d.value);
         var buf: IdBytes = undefined;
-        const id = causeOf(self.peer.io, if (given.len > 0) given else delivered orelse "", op, &buf);
+        const id = causeOf(self.peer.io, if (given.len > 0) given else if (delivered) |d| d.value else "", op, &buf);
         try self.peer.send(id, record);
     }
 
@@ -672,13 +706,13 @@ const TestClient = struct {
     fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Client.Response {
         const self = of(ptr);
         try self.ensureConnected();
-        return self.peer.take(self, timeout_ns);
+        return self.peer.take(self, true, timeout_ns);
     }
 
     fn getReturns(ptr: *anyopaque, timeout_ns: i64) anyerror!?Client.ReturnedMessage {
         const self = of(ptr);
         try self.ensureConnected();
-        const taken = try self.peer.take(null, timeout_ns) orelse return null;
+        const taken = try self.peer.take(self, false, timeout_ns) orelse return null;
         return taken.returned;
     }
 
@@ -1015,6 +1049,10 @@ test "a deliver record reaches consume on a client that bound its consumer tag; 
     try testing.expectEqualStrings("{\"id\":7}", m.message.body);
     try testing.expectEqualStrings("back", m.message.basic_properties.reply_to.?);
     try testing.expect(m.message.basic_properties.eventProperties().replay);
+    // The deliver's trace, though the message has no correlation id.
+    try testing.expectEqual(null, m.message.basic_properties.correlation_id);
+    try testing.expectEqual(CorrelationID.fromBytes(origin), m.trace);
+    try testing.expectEqual(CorrelationID.fromBytes(origin), m.eventProperties().correlation_id);
     try testing.expectEqual(null, try c.consume(0));
 
     try c.ack(2, .{});
@@ -1054,6 +1092,76 @@ test "a return answering a publish completes it, and the message comes back as b
     try testing.expectEqualStrings("client.heartbeat", returned.routing_key);
     try testing.expectEqualStrings("heartbeat", returned.message.basic_properties.headers.get("x-publisher-key").?);
     try testing.expectEqual(null, try c.getReturns(0));
+}
+
+fn getReturnsOnce(c: Client) anyerror!?Client.ReturnedMessage {
+    return c.getReturns(0);
+}
+
+test "a return goes to the client that published it; one that answers no waiting publish is dropped" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var h: TestHarness = undefined;
+    try h.init(io, a);
+    defer h.deinit();
+    const f = try h.factory(200 * std.time.ns_per_ms);
+    defer f.deinit();
+    const ma = try f.make("amqp-0");
+    defer ma.deinit();
+    const mb = try f.make("amqp-1");
+    defer mb.deinit();
+    const ca = ma.client;
+    const cb = mb.client;
+    for ([_]Client{ ca, cb }) |c| {
+        var connecting = try io.concurrent(connectOnce, .{c});
+        try h.acceptConnect();
+        try connecting.await(io);
+    }
+
+    // A's publish comes back: B, which consumes and takes returns too,
+    // doesn't get it; A does, by `consume` and by `getReturns`.
+    for ([_][]const u8{ "first", "second" }) |body| {
+        var publishing = try io.concurrent(publishOnce, .{ ca, body, Client.ChannelOpts{} });
+        const req = try h.expect(.publish);
+        defer req.deinit(a);
+        try h.returnPublish(req);
+        try publishing.await(io);
+        try testing.expectEqual(null, try cb.consume(0));
+        try testing.expectEqual(null, try cb.getReturns(0));
+        var got: Client.Response = if (std.mem.eql(u8, body, "first"))
+            (try ca.consume(0)).?
+        else
+            .{ .returned = (try ca.getReturns(0)).? };
+        defer got.deinit();
+        try testing.expectEqualStrings(body, got.returned.message.body);
+        try testing.expectEqual(traceOf(req.entry.correlation), got.returned.trace);
+        try testing.expectEqual(null, try ca.getReturns(0));
+    }
+
+    // A return for a publish that timed out, and one for a call nobody
+    // made: neither reaches a client.
+    var silent = try io.concurrent(publishOnce, .{ ca, "late", Client.ChannelOpts{} });
+    const late = try h.expect(.publish);
+    defer late.deinit(a);
+    try testing.expectError(error.Disconnected, silent.await(io));
+    try h.returnPublish(late);
+    const stranger = CorrelationID.newRoot(io, 3, 0xd00d).toBytes();
+    try h.send(&stranger, .{ .@"return" = .{ .span = spanOf(&stranger), .exchange = "amq.topic", .routing_key = "x", .body = "stranger", .properties = .{} } });
+    // B's publish is answered after both: they were read by the time it
+    // completes.
+    var acked = try io.concurrent(publishOnce, .{ cb, "acked", Client.ChannelOpts{} });
+    {
+        const req = try h.expect(.publish);
+        defer req.deinit(a);
+        try h.ack(req);
+    }
+    try acked.await(io);
+    try testing.expectEqual(null, try cb.consume(0));
+    try testing.expectEqual(null, try cb.getReturns(0));
+    // A reconnects to look.
+    var looking = try io.concurrent(getReturnsOnce, .{ca});
+    try h.acceptConnect();
+    try testing.expectEqual(null, try looking.await(io));
 }
 
 test "an error record fails the call as the real client fails; no answer in time is error.Disconnected" {
