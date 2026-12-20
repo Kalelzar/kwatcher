@@ -214,6 +214,14 @@ pub fn IndexedContext(
             return self.metadata.entries.len;
         }
 
+        pub fn cacheMetrics(self: *@This()) *cache.metrics.State {
+            return self.buf.cacheMetrics();
+        }
+
+        pub fn metricsSnapshot(self: *@This()) cache.metrics.Snapshot {
+            return if (@hasDecl(StorageContext, "metricsSnapshot")) self.buf.metricsSnapshot() else self.cacheMetrics().snapshot();
+        }
+
         fn evict(self: *@This()) !?*Node(void) {
             var last: ?*Node(void) = null;
             while (self.metadata.entries.len >= max_size) {
@@ -406,6 +414,10 @@ pub fn DirectContext(
 
         pub inline fn len(self: *@This()) usize {
             return self.buf.len();
+        }
+
+        pub fn cacheMetrics(self: *@This()) *cache.metrics.State {
+            return self.buf.cacheMetrics();
         }
 
         fn evict(self: *@This()) !?*Node(Data) {

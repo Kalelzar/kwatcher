@@ -68,6 +68,10 @@ pub fn Context(
                     return self.buf.len();
                 }
 
+                pub fn cacheMetrics(self: *@This()) *cache.metrics.State {
+                    return self.buf.cacheMetrics();
+                }
+
                 pub inline fn remove(self: *@This(), key: u64) bool {
                     return self.buf.remove(key);
                 }
@@ -163,4 +167,10 @@ test "ttl context stamps expirations from the Io clock" {
     try std.testing.expectEqual(@as(?u32, null), try ctx.get(8));
     const node = (try ctx.buf.getPtr(7)).?;
     try std.testing.expect(node.expires_at >= 60);
+    if (cache.metrics.enabled) try std.testing.expectEqual(1, ctx.cacheMetrics().snapshot().entries);
+    node.expires_at = ctx.nowSeconds() -| 1;
+    if (ctx.nowSeconds() > 0) {
+        try std.testing.expectEqual(null, try ctx.get(7));
+        if (cache.metrics.enabled) try std.testing.expectEqual(0, ctx.cacheMetrics().snapshot().entries);
+    }
 }

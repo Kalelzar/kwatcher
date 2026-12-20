@@ -43,6 +43,7 @@ fn typedSerialize(
         .null,
         .undefined,
         .type,
+        .spirv,
         => @compileError("Unserializable"),
         .@"enum" => |e| {
             try w.writeInt(e.tag_type, data, .big);
@@ -130,6 +131,7 @@ pub fn typedDeserialize(r: *std.Io.Reader, Data: type, allocator: std.mem.Alloca
         .null,
         .undefined,
         .type,
+        .spirv,
         => @compileError("Unserializable"),
         .@"enum" => |e| {
             return r.takeInt(e.tag_type, .big);

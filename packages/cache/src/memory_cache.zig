@@ -52,24 +52,30 @@ pub fn Dependencies(
     const ContextType = @TypeOf(__interned).Context;
     return struct {
         interface: Interface = __interned.interface,
-        context: ?*ContextType = null,
+        context: std.atomic.Value(?*ContextType) = .init(null),
+        context_lock: std.Io.Mutex = .init,
+        pub const metric_source = cache.metrics.Source(@This(), ContextType, __interned.interface.key, tag);
 
         pub fn contextFactory(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator) !*ContextType {
-            if (self.context) |c| {
+            if (self.context.load(.acquire)) |c| {
                 @branchHint(.likely);
                 return c;
             } else {
                 @branchHint(.cold);
+                try self.context_lock.lock(io);
+                defer self.context_lock.unlock(io);
+                if (self.context.load(.acquire)) |c| return c;
 
                 const persistent = try persistent_owner.allocatorFor(tag);
                 const ptr = try persistent.create(ContextType);
+                errdefer persistent.destroy(ptr);
                 const key = self.interface.key;
                 if (comptime klib.meta.canBeError(ContextType.init)) {
                     ptr.* = try .init(io, persistent, key);
                 } else {
                     ptr.* = .init(io, persistent, key);
                 }
-                self.context = ptr;
+                self.context.store(ptr, .release);
 
                 return ptr;
             }
@@ -80,7 +86,7 @@ pub fn Dependencies(
         }
 
         pub fn deconstruct(self: *@This()) void {
-            if (self.context) |c| {
+            if (self.context.swap(null, .acq_rel)) |c| {
                 const alloc = c.allocator; // Yucky!. We need to update deconstruct to support parameter injection.
                 c.deinit();
                 alloc.destroy(c);
@@ -205,6 +211,11 @@ pub fn Context(comptime Data: type) type {
         buf: std.ArrayHashMapUnmanaged(u64, Data, RawHashContext, false),
         //buf: std.array_hash_map.String(Data),
         allocator: std.mem.Allocator,
+        metric_state: cache.metrics.State = .{},
+
+        pub fn cacheMetrics(self: *@This()) *cache.metrics.State {
+            return &self.metric_state;
+        }
 
         pub fn get(self: *@This(), key: u64) !?Data {
             return self.buf.get(key);
@@ -220,11 +231,12 @@ pub fn Context(comptime Data: type) type {
 
         /// @deprecated Keys are no longer strings so this doesn't make sense
         pub fn putBorrowed(self: *@This(), key: u64, data: Data) !void {
-            return self.buf.put(
+            try self.buf.put(
                 self.allocator,
                 key,
                 data,
             );
+            if (cache.metrics.enabled) self.metric_state.setEntries(self.len());
         }
 
         pub fn init(io: std.Io, allocator: std.mem.Allocator, name: []const u8) @This() {
@@ -241,8 +253,9 @@ pub fn Context(comptime Data: type) type {
         }
 
         pub fn remove(self: *@This(), key: u64) bool {
-            const res = self.buf.swapRemove(key);
-            return res;
+            const removed = self.buf.swapRemove(key);
+            if (cache.metrics.enabled and removed) self.metric_state.setEntries(self.len());
+            return removed;
         }
 
         pub fn ensure(self: *@This(), size: usize) !void {

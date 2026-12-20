@@ -25,7 +25,7 @@ const dep = @import("kw-core").deps;
 pub fn Resolver(
     comptime Data: type,
     comptime Eviction: cache.EvictionStrategy,
-    comptime Residency: cache.Residency,
+    comptime Limit: cache.Residency,
     comptime Expiration: cache.Expiration,
 ) type {
     const WithExpiration = switch (Expiration) {
@@ -35,7 +35,7 @@ pub fn Resolver(
 
     const WithEviction = switch (Eviction) {
         .none => WithExpiration,
-        .lru => eviction.lru.Context(WithExpiration, Residency),
+        .lru => eviction.lru.Context(WithExpiration, Limit),
     };
 
     return WithEviction(Data);
@@ -52,24 +52,30 @@ pub fn Dependencies(
     const ContextType = @TypeOf(__interned).Context;
     return struct {
         interface: Interface = __interned.interface,
-        context: ?*ContextType = null,
+        context: std.atomic.Value(?*ContextType) = .init(null),
+        context_lock: std.Io.Mutex = .init,
+        pub const metric_source = cache.metrics.Source(@This(), ContextType, __interned.interface.key, tag);
 
         pub fn contextFactory(self: *@This(), io: std.Io, environ: *const std.process.Environ.Map, persistent_owner: *PersistentAllocator) !*ContextType {
-            if (self.context) |c| {
+            if (self.context.load(.acquire)) |c| {
                 @branchHint(.likely);
                 return c;
             } else {
                 @branchHint(.cold);
+                try self.context_lock.lock(io);
+                defer self.context_lock.unlock(io);
+                if (self.context.load(.acquire)) |c| return c;
 
                 const persistent = try persistent_owner.allocatorFor(tag);
                 const ptr = try persistent.create(ContextType);
+                errdefer persistent.destroy(ptr);
                 const key = self.interface.key;
                 if (comptime klib.meta.canBeError(ContextType.init)) {
                     ptr.* = try .init(io, environ, persistent, key);
                 } else {
                     ptr.* = .init(io, environ, persistent, key);
                 }
-                self.context = ptr;
+                self.context.store(ptr, .release);
 
                 return ptr;
             }
@@ -80,7 +86,7 @@ pub fn Dependencies(
         }
 
         pub fn deconstruct(self: *@This()) void {
-            if (self.context) |c| {
+            if (self.context.swap(null, .acq_rel)) |c| {
                 const alloc = c.allocator;
                 c.deinit();
                 alloc.destroy(c);
@@ -175,6 +181,60 @@ pub fn SetBuilder(comptime Data: type, comptime Invariant: anytype) type {
     };
 }
 
+/// A backing directory can be opened through more than one typed context.
+/// Share its residency cells and mutation lock, but not the lookup metrics.
+/// This list is used only to attach/detach handles, never for writes or reads
+/// of metrics. The gauge describes mutations made through this process.
+const Residency = struct {
+    const unknown = std.math.maxInt(u64);
+    const storage = std.heap.page_allocator;
+    var mutex: std.Io.Mutex = .init;
+    var head: ?*Residency = null;
+
+    path: []const u8,
+    next: ?*Residency = null,
+    refs: usize = 1,
+    mutations: std.Io.Mutex = .init,
+    initialized: bool = false,
+    entries: std.atomic.Value(u64) = .init(unknown),
+
+    fn attach(io: std.Io, dir: std.Io.Dir) !*Residency {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = buffer[0..try dir.realPath(io, &buffer)];
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        var node = head;
+        while (node) |existing| : (node = existing.next) {
+            if (std.mem.eql(u8, path, existing.path)) {
+                existing.refs += 1;
+                return existing;
+            }
+        }
+        const result = try storage.create(Residency);
+        errdefer storage.destroy(result);
+        result.* = .{ .path = try storage.dupe(u8, path), .next = head };
+        head = result;
+        return result;
+    }
+
+    fn detach(self: *Residency, io: std.Io) void {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        var link = &head;
+        while (link.*.? != self) link = &link.*.?.next;
+        link.* = self.next;
+        storage.free(self.path);
+        storage.destroy(self);
+    }
+
+    fn count(self: *const Residency) ?u64 {
+        const value = self.entries.load(.monotonic);
+        return if (value == unknown) null else value;
+    }
+};
+
 /// A simple filesystem backed cache.
 /// NOTE: This should be converted to a vtable so that the implementation can be swapped by the user.
 pub fn Context(comptime Data: type) type {
@@ -186,6 +246,33 @@ pub fn Context(comptime Data: type) type {
         dir: std.Io.Dir,
         io: std.Io,
         allocator: std.mem.Allocator,
+        metric_state: cache.metrics.State = .{},
+        residency: if (cache.metrics.enabled) ?*Residency else void = if (cache.metrics.enabled) null else {},
+
+        pub fn cacheMetrics(self: *@This()) *cache.metrics.State {
+            return &self.metric_state;
+        }
+
+        pub fn metricsSnapshot(self: *const @This()) cache.metrics.Snapshot {
+            var sample = self.metric_state.snapshot();
+            sample.entries = if (cache.metrics.enabled) if (self.residency) |shared| shared.count() else null else null;
+            return sample;
+        }
+
+        fn createEntry(self: *@This(), dir: std.Io.Dir, name: []const u8) !std.Io.File {
+            const shared = (if (cache.metrics.enabled) self.residency else null) orelse return dir.createFile(self.io, name, .{});
+            shared.mutations.lockUncancelable(self.io);
+            defer shared.mutations.unlock(self.io);
+            const count = shared.count() orelse return dir.createFile(self.io, name, .{});
+            // Count residency, not write calls. Even a failed serialization
+            // leaves a resident file until the cache overwrites or removes it.
+            const file = dir.createFile(self.io, name, .{ .exclusive = true }) catch |err| switch (err) {
+                error.PathAlreadyExists => return dir.createFile(self.io, name, .{}),
+                else => return err,
+            };
+            shared.entries.store(count + 1, .monotonic);
+            return file;
+        }
 
         pub fn get(self: *@This(), ikey: u64) !?Data {
             const key = std.fmt.hex(ikey); // should be 16 bytes
@@ -216,7 +303,7 @@ pub fn Context(comptime Data: type) type {
             const path = try std.fmt.bufPrint(&buf, "{s}/{s}/", .{ pre, post });
             var low = try self.dir.createDirPathOpen(self.io, path, .{});
             defer low.close(self.io);
-            var file = try low.createFile(self.io, rest, .{});
+            var file = try self.createEntry(low, rest);
             defer file.close(self.io);
             var wbuf: [@sizeOf(Data)]u8 = undefined;
             var w = file.writer(self.io, &wbuf);
@@ -236,7 +323,11 @@ pub fn Context(comptime Data: type) type {
             const path = std.fmt.bufPrint(&buf, "{s}/{s}/", .{ pre, post }) catch unreachable;
             var low = self.dir.createDirPathOpen(self.io, path, .{}) catch return false;
             defer low.close(self.io);
+            const shared = if (cache.metrics.enabled) self.residency else null;
+            if (shared) |tracker| tracker.mutations.lockUncancelable(self.io);
+            defer if (shared) |tracker| tracker.mutations.unlock(self.io);
             low.deleteFile(self.io, rest) catch return false;
+            if (shared) |tracker| if (tracker.count()) |count| tracker.entries.store(count -| 1, .monotonic);
             return true;
         }
 
@@ -258,15 +349,60 @@ pub fn Context(comptime Data: type) type {
             const dir = try std.fs.path.join(allocator, &.{ env, name });
             defer allocator.free(dir);
 
-            return .{
+            const cache_dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{});
+            var result: @This() = .{
                 .name = name,
-                .dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{}),
+                .dir = cache_dir,
                 .io = io,
                 .allocator = allocator,
             };
+            if (cache.metrics.enabled) {
+                // Discovery is best-effort. In particular, permission to use
+                // a key does not imply permission to enumerate every shard.
+                if (Residency.attach(io, cache_dir)) |shared| {
+                    result.residency = shared;
+                    shared.mutations.lockUncancelable(io);
+                    defer shared.mutations.unlock(io);
+                    if (!shared.initialized) {
+                        shared.initialized = true;
+                        if (countEntries(io, cache_dir)) |count| shared.entries.store(count, .monotonic) else |_| {}
+                    }
+                } else |_| {}
+            }
+            return result;
+        }
+
+        fn countEntries(io: std.Io, cache_dir: std.Io.Dir) !u64 {
+            const dir = try cache_dir.openDir(io, ".", .{ .iterate = true });
+            defer dir.close(io);
+            var count: u64 = 0;
+            var prefixes = dir.iterate();
+            while (try prefixes.next(io)) |prefix| {
+                if (prefix.kind != .directory or !isKeyPart(prefix.name, 2)) continue;
+                const mid = try dir.openDir(io, prefix.name, .{ .iterate = true });
+                defer mid.close(io);
+                var suffixes = mid.iterate();
+                while (try suffixes.next(io)) |suffix| {
+                    if (suffix.kind != .directory or !isKeyPart(suffix.name, 2)) continue;
+                    const low = try mid.openDir(io, suffix.name, .{ .iterate = true });
+                    defer low.close(io);
+                    var entries = low.iterate();
+                    while (try entries.next(io)) |entry| {
+                        if (entry.kind == .file and isKeyPart(entry.name, 12)) count += 1;
+                    }
+                }
+            }
+            return count;
+        }
+
+        fn isKeyPart(part: []const u8, len: usize) bool {
+            if (part.len != len) return false;
+            for (part) |c| if (!std.ascii.isHex(c)) return false;
+            return true;
         }
 
         pub fn deinit(self: *@This()) void {
+            if (cache.metrics.enabled) if (self.residency) |shared| shared.detach(self.io);
             self.dir.close(self.io);
         }
     };
