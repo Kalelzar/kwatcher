@@ -18,11 +18,11 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+    // Passed on to kw-protocol (and through it kw-amqp and kw-cron), so the
+    // app and this package share one instance of each in either build.
+    const test_client = b.option(bool, "test-client", "Build kw-protocol's kw-amqp and kw-cron with their KWSPEC test clients (kw-protocol's -Dtest-client).") orelse false;
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
-    // Passed on to kw-protocol (and through it kw-cron), so the app and this
-    // package share one instance of each in either build.
-    const test_client = b.option(bool, "test-client", "Build kw-cron's KWSPEC test client (kw-protocol's -Dtest-client).") orelse false;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -35,12 +35,17 @@ pub fn build(b: *std.Build) !void {
 
     const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     kw_config.addImport("kw-core", kw_core);
-    // Only a test-client build passes the option on: a production build asks
-    // for the same kw-protocol as before it existed.
-    const kw_protocol = (if (test_client)
+    // `-Dtest-client` goes on to kw-protocol only when set, so a production
+    // build asks for the same dependency as before. Only a kw-protocol that
+    // declares the option passes it on (to kw-amqp and kw-cron); zig would
+    // ignore it on another (an older vendored pin), so that fails here
+    // instead.
+    const kw_protocol_dep = if (test_client)
         kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
-        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-protocol");
+        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    if (test_client) requireOption(kw_protocol_dep, "kw-protocol", "test-client");
+    const kw_protocol = kw_protocol_dep.module("kw-protocol");
     kw_config.addImport("kw-protocol", kw_protocol);
 
     const tests = b.addTest(.{
@@ -111,5 +116,16 @@ fn kwDependency(
         "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
             " run `git submodule update --init --recursive`",
         .{ sibling_dep, dir_name, dir_name },
+    );
+}
+
+/// Fails the build when `dep` (the dependency `what`) doesn't declare the
+/// option `name` it was given: zig would build it without the option.
+fn requireOption(dep: *std.Build.Dependency, comptime what: []const u8, comptime name: []const u8) void {
+    if (dep.builder.available_options_map.contains(name)) return;
+    std.process.fatal(
+        "-D" ++ name ++ ": the " ++ what ++ " this build resolves ({f}) has no such option;" ++
+            " build in the kwatcher workspace, whose packages/ checkouts have it",
+        .{dep.builder.root},
     );
 }
