@@ -34,16 +34,25 @@
 //!
 //! ## The records (driver `cron`, `Ops`)
 //!
-//! - `scheduled`: job id `str` (what `inject` fires), route `str` (the cron
-//!   route the job triggers when its event is this mount's `trigger_job`,
-//!   otherwise the event's type), delay `i64?` (seconds: `after`; null for
-//!   `once`), deadline `i64` (Unix seconds, wall clock: when it would fire).
+//! - `scheduled`: job id `str` (`inject` fires it as `fire:ID`), route `str`
+//!   (the cron route the job triggers when its event is this mount's
+//!   `trigger_job`, otherwise the event's type), delay `i64?` (seconds:
+//!   `after`; null for `once`), deadline `i64` (Unix seconds, wall clock:
+//!   when it would fire).
 //! - `cancelled`: job id `str`: the job was cancelled (or detached) before
 //!   it fired. A job fired by `inject` is not cancelled; it is gone.
 //!
 //! Each record carries the correlation id of the job's event when the app
 //! set one, else of a new trace rooted at the mount's dynamic jobs; a
 //! job's `cancelled` carries the id its `scheduled` did.
+//!
+//! ## What `inject` fires (`Target`)
+//!
+//! The control channel's `inject cron EVENT` names a job by kind and name:
+//! `tick:NAME` fires the route job NAME (the design's `cron:tick`),
+//! `fire:ID` the dynamic job ID (`cron:fire`). Route names and dynamic ids
+//! are separate namespaces (an `after` id may equal a route's name), so a
+//! bare name fires nothing.
 
 const std = @import("std");
 const core = @import("kw-core");
@@ -80,6 +89,21 @@ pub const Job = struct {
     delay: ?i64,
     /// When it would fire: Unix seconds, wall clock.
     deadline: i64,
+};
+
+/// The job an `inject` EVENT names (module doc, "What `inject` fires").
+pub const Target = union(enum) {
+    /// A route job, by its name.
+    tick: []const u8,
+    /// A dynamic job, by the id its `scheduled` record carried.
+    fire: []const u8,
+
+    /// Null when `event` has neither prefix.
+    pub fn parse(event: []const u8) ?Target {
+        if (std.mem.startsWith(u8, event, "tick:")) return .{ .tick = event["tick:".len..] };
+        if (std.mem.startsWith(u8, event, "fire:")) return .{ .fire = event["fire:".len..] };
+        return null;
+    }
 };
 
 /// Production: the driver's own loop fires jobs; nothing is announced.

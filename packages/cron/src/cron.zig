@@ -651,24 +651,26 @@ pub fn DriverBuilder(
                         }
 
                         /// The control channel's `inject` (KWSPEC design §5.3):
-                        /// fires the job `name` now, as its timer would, with
-                        /// its event carrying `correlation`. `name` is a route
-                        /// job's name or a dynamic job's id (`after`/`once`, as
-                        /// announced). A dynamic job is gone once fired; a
+                        /// fires the job `event` names now, as its timer
+                        /// would, with its event carrying `correlation`.
+                        /// `event` is `tick:NAME` for the route job NAME or
+                        /// `fire:ID` for the dynamic job ID (`after`/`once`,
+                        /// as announced; `harness.Target`): an id may equal a
+                        /// route's name. A dynamic job is gone once fired; a
                         /// route job stays scheduled. `error.UnknownEvent`
-                        /// when there is no such job, `error.QueueFull` when
-                        /// the queue stays full for `push_timeout_ns` (the job
-                        /// is not fired and stays scheduled).
-                        pub fn inject(self: *@This(), name: []const u8, correlation: CorrelationID) !void {
+                        /// when there is no such job (or no prefix),
+                        /// `error.QueueFull` when the queue stays full for
+                        /// `push_timeout_ns` (the job is not fired and stays
+                        /// scheduled).
+                        pub fn inject(self: *@This(), event: []const u8, correlation: CorrelationID) !void {
+                            const target: Id = switch (harness.Target.parse(event) orelse return error.UnknownEvent) {
+                                .tick => |name| .{ .route = std.meta.stringToEnum(RouteKeys, name) orelse return error.UnknownEvent },
+                                .fire => |id| .{ .anonymous = id },
+                            };
                             const sch = self.scheduler();
                             try self.mutex.lock(self.io);
                             defer self.mutex.unlock(self.io);
-                            const index = blk: {
-                                if (std.meta.stringToEnum(RouteKeys, name)) |route| {
-                                    if (sch.findJob(.{ .route = route })) |i| break :blk i;
-                                }
-                                break :blk sch.findJob(.{ .anonymous = name }) orelse return error.UnknownEvent;
-                            };
+                            const index = sch.findJob(target) orelse return error.UnknownEvent;
                             const job = self.schedules.items[index];
                             var ev = eventOf(job);
                             ev.properties.correlation_id = correlation;
@@ -1433,7 +1435,12 @@ fn TestMount(comptime slots: usize) type {
         pub fn @"tick 0 0 12 * * *"() void {}
         pub fn @"fired 0 0 12 * * *"() void {}
     };
-    const Drv = Driver.new(.cron).listen(true).jobs(1).routes(From(Rs)).build();
+    return TestMountOf(slots, From(Rs));
+}
+
+/// `TestMount` with the routes `Rts`, which must have a `fired`.
+fn TestMountOf(comptime slots: usize, comptime Rts: []const type) type {
+    const Drv = Driver.new(.cron).listen(true).jobs(1).routes(Rts).build();
     const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
     return struct {
         pub const ET = Ds.EventList();
@@ -1484,17 +1491,19 @@ test "a full queue: trigger and inject fail with error.QueueFull and fire nothin
 
     // Room for two; then the queue is full and nobody drains it.
     try std.testing.expect((try scheduler.trigger(.{ .route = .tick }, .{})) != null);
-    try m.handler.inject("tick", id);
+    try m.handler.inject("tick:tick", id);
     try std.testing.expectError(error.QueueFull, scheduler.trigger(.{ .route = .tick }, .{}));
-    try std.testing.expectError(error.QueueFull, m.handler.inject("tick", id));
+    try std.testing.expectError(error.QueueFull, m.handler.inject("tick:tick", id));
 
     // A dynamic job whose firing didn't fit stays scheduled, to be fired later.
     const job = try scheduler.after(30, M.routeEvent(.fired));
+    var buf: [64]u8 = undefined;
+    const fire = try std.fmt.bufPrint(&buf, "fire:{s}", .{job.anonymous});
     const job_name = try std.testing.allocator.dupe(u8, job.anonymous);
     defer std.testing.allocator.free(job_name);
-    try std.testing.expectError(error.QueueFull, m.handler.inject(job_name, id));
+    try std.testing.expectError(error.QueueFull, m.handler.inject(fire, id));
     _ = m.queue.tryPop(io, 0).?;
-    try m.handler.inject(job_name, id);
+    try m.handler.inject(fire, id);
     try std.testing.expectEqual(@as(?JobInfo, null), try scheduler.query(.{ .anonymous = job_name }, std.testing.allocator));
 }
 
@@ -1511,9 +1520,10 @@ test "inject fires a route job (it stays scheduled) or a dynamic job by id (it i
     const io = std.testing.io;
     const a = std.testing.allocator;
 
-    // A route job, by name: its event carries the harness's id as is.
+    // A route job, by `tick:` and its name: its event carries the harness's
+    // id as is.
     const tick_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:tick"));
-    try m.handler.inject("tick", tick_id);
+    try m.handler.inject("tick:tick", tick_id);
     const tick = m.queue.tryPop(io, 0).?;
     try std.testing.expectEqual(M.ET.cron_trigger_job, tick.event_type);
     try std.testing.expectEqual(.tick, M.routeOf(tick));
@@ -1523,8 +1533,8 @@ test "inject fires a route job (it stays scheduled) or a dynamic job by id (it i
     a.free(ji.id);
     a.free(ji.on_invoke_action);
 
-    // A dynamic job, by the id `after` returned; the app's event names its
-    // trace, so the announcement carries it.
+    // A dynamic job, by `fire:` and the id `after` returned; the app's event
+    // names its trace, so the announcement carries it.
     const app_id = CorrelationID.newRoot(io, 0, CorrelationID.hash("app"));
     var planned = M.routeEvent(.fired);
     planned.properties.correlation_id = app_id;
@@ -1533,15 +1543,23 @@ test "inject fires a route job (it stays scheduled) or a dynamic job by id (it i
     const after_ = std.Io.Clock.real.now(io).toSeconds();
     const job_name = try a.dupe(u8, job.anonymous);
     defer a.free(job_name);
+    var buf: [64]u8 = undefined;
+    const fire = try std.fmt.bufPrint(&buf, "fire:{s}", .{job_name});
+    var wrong_buf: [64]u8 = undefined;
+    const wrong_kind = try std.fmt.bufPrint(&wrong_buf, "tick:{s}", .{job_name});
     const fire_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:fire"));
-    try m.handler.inject(job_name, fire_id);
+    // A bare id or the wrong kind names no job.
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject(job_name, fire_id));
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject(wrong_kind, fire_id));
+    try m.handler.inject(fire, fire_id);
     const fired = m.queue.tryPop(io, 0).?;
     try std.testing.expectEqual(.fired, M.routeOf(fired));
     try std.testing.expectEqual(fire_id, fired.properties.correlation_id);
     // Fired once: gone.
     try std.testing.expectEqual(@as(?JobInfo, null), try scheduler.query(.{ .anonymous = job_name }, a));
-    try std.testing.expectError(error.UnknownEvent, m.handler.inject(job_name, fire_id));
-    try std.testing.expectError(error.UnknownEvent, m.handler.inject("nope", fire_id));
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject(fire, fire_id));
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject("tick:nope", fire_id));
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject("tick", fire_id));
     try std.testing.expectEqual(@as(?M.E, null), m.queue.tryPop(io, 0));
 
     // A dynamic job cancelled before it fires; its event names no trace.
@@ -1586,4 +1604,68 @@ test "inject fires a route job (it stays scheduled) or a dynamic job by id (it i
     try std.testing.expectEqualSlices(u8, once_cause, cancelled.correlation);
     try std.testing.expectEqualStrings(once_name, try r.str());
     try std.testing.expectEqual(null, try r.next());
+}
+
+test "inject: an `after` id equal to a route's name; `tick:` fires the route job, `fire:` the dynamic one" {
+    const Rs = struct {
+        pub fn @"shadow 0 0 12 * * *"() void {}
+        pub fn @"fired 0 0 12 * * *"() void {}
+    };
+    const rts = comptime From(Rs);
+    // The route takes the name of an `after` id this test reaches.
+    const M = TestMountOf(8, &.{ rts[0].mod(.{ .name = "cron_trigger_job_after_100" }), rts[1] });
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    var m: M = .{};
+    try m.init(&env.environ);
+    defer m.deinit();
+    const scheduler = m.handler.scheduler();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness"));
+
+    // `after` ids count up from one sequence, shared with the other tests:
+    // schedule (and cancel) jobs until one gets the route's name.
+    const job = for (0..101) |_| {
+        const j = try scheduler.after(30, M.routeEvent(.fired));
+        if (std.mem.eql(u8, j.anonymous, "cron_trigger_job_after_100")) break j;
+        if (scheduler.cancel(j) == null) return error.TestUnexpectedResult;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("cron_trigger_job_after_100", job.anonymous);
+
+    // `tick:` is the route job: it fires, and the dynamic job is untouched.
+    try m.handler.inject("tick:cron_trigger_job_after_100", id);
+    try std.testing.expectEqual(.cron_trigger_job_after_100, M.routeOf(m.queue.tryPop(io, 0).?));
+    const dynamic = (try scheduler.query(.{ .anonymous = "cron_trigger_job_after_100" }, a)).?;
+    a.free(dynamic.id);
+    a.free(dynamic.on_invoke_action);
+
+    // `fire:` is the dynamic job: its event fires, and it is gone; the route
+    // job stays.
+    try m.handler.inject("fire:cron_trigger_job_after_100", id);
+    try std.testing.expectEqual(.fired, M.routeOf(m.queue.tryPop(io, 0).?));
+    try std.testing.expectEqual(@as(?JobInfo, null), try scheduler.query(.{ .anonymous = "cron_trigger_job_after_100" }, a));
+    const route = (try scheduler.query(.{ .route = .cron_trigger_job_after_100 }, a)).?;
+    a.free(route.id);
+    a.free(route.on_invoke_action);
+    try std.testing.expectError(error.UnknownEvent, m.handler.inject("fire:cron_trigger_job_after_100", id));
+    try m.handler.inject("tick:cron_trigger_job_after_100", id);
+    try std.testing.expectEqual(.cron_trigger_job_after_100, M.routeOf(m.queue.tryPop(io, 0).?));
+}
+
+test "once: two unnamed schedules of a mount get different ids" {
+    const M = TestMount(8);
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    var m: M = .{};
+    try m.init(&env.environ);
+    defer m.deinit();
+    const scheduler = m.handler.scheduler();
+    const first = try scheduler.once("1 2 3 * * *", M.routeEvent(.fired));
+    const second = try scheduler.once("4 5 6 * * *", M.routeEvent(.fired));
+    try std.testing.expect(!std.mem.eql(u8, first.anonymous, second.anonymous));
+    try std.testing.expect(scheduler.cancel(second) != null);
+    try std.testing.expect(scheduler.cancel(first) != null);
 }

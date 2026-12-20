@@ -230,8 +230,20 @@ const Harness = struct {
         }
     }
 
-    fn inject(self: *Harness, event: []const u8, id: CorrelationID) !control.Outcome {
-        return self.control.inject("cron", event, id);
+    /// Fires the route job `name` (`tick:NAME`).
+    fn tick(self: *Harness, name: []const u8, id: CorrelationID) !control.Outcome {
+        return self.inject("tick:", name, id);
+    }
+
+    /// Fires the dynamic job `job`, by the id its `scheduled` carried
+    /// (`fire:ID`).
+    fn fire(self: *Harness, job: []const u8, id: CorrelationID) !control.Outcome {
+        return self.inject("fire:", job, id);
+    }
+
+    fn inject(self: *Harness, comptime kind: []const u8, name: []const u8, id: CorrelationID) !control.Outcome {
+        var buf: [256]u8 = undefined;
+        return self.control.inject("cron", try std.fmt.bufPrint(&buf, kind ++ "{s}", .{name}), id);
     }
 };
 
@@ -282,7 +294,7 @@ fn quit(h: *Harness) !void {
     const id = CorrelationID.newSyntheticRoot(testing.io, 0, CorrelationID.hash("harness:quit"));
     // The queue may still be draining: retry a full one.
     for (0..500) |_| {
-        switch (try h.inject("quit", id)) {
+        switch (try h.tick("quit", id)) {
             .ok => return,
             .backpressure => try testing.io.sleep(.fromMilliseconds(10), .awake),
             else => |o| {
@@ -308,7 +320,7 @@ test "test client: inject fires a route job with the harness's correlation id; c
     const Play = struct {
         fn play(h_: *Harness) !void {
             const tick_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:tick"));
-            try testing.expectEqual(control.Outcome.ok, try h_.inject("tick", tick_id));
+            try testing.expectEqual(control.Outcome.ok, try h_.tick("tick", tick_id));
             try seen.waitFor("tick", 1);
             // The route ran on the harness's trace, its synthetic flag kept;
             // the route's own span hops from the harness's.
@@ -317,13 +329,15 @@ test "test client: inject fires a route job with the harness's correlation id; c
             try testing.expect(ran.isSynthetic());
             try testing.expectEqual(tick_id.span_id, ran.parent_span_id);
 
-            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.inject("nope", tick_id));
+            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.tick("nope", tick_id));
+            // A bare name names no job: `tick:` or `fire:` says which kind.
+            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.control.inject("cron", "tick", tick_id));
             try testing.expectEqual(control.Outcome.@"unknown-event", try h_.control.inject("signal", "tick", tick_id));
 
             // The app schedules `fired` in 30 s: the harness hears of it.
             const plan_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:plan"));
             const before = std.Io.Clock.real.now(io).toSeconds();
-            try testing.expectEqual(control.Outcome.ok, try h_.inject("plan", plan_id));
+            try testing.expectEqual(control.Outcome.ok, try h_.tick("plan", plan_id));
             const scheduled = try h_.announcement();
             defer scheduled.deinit(testing.allocator);
             const after = std.Io.Clock.real.now(io).toSeconds();
@@ -340,17 +354,17 @@ test "test client: inject fires a route job with the harness's correlation id; c
 
             // Firing it by its id runs it at once, on the harness's trace.
             const fire_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:fire"));
-            try testing.expectEqual(control.Outcome.ok, try h_.inject(scheduled.id, fire_id));
+            try testing.expectEqual(control.Outcome.ok, try h_.fire(scheduled.id, fire_id));
             try seen.waitFor("fired", 0);
             try testing.expect(seen.read("fired").sameTrace(fire_id));
             try testing.expect(seen.read("fired").isSynthetic());
             // It fired: it is gone.
-            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.inject(scheduled.id, fire_id));
+            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.fire(scheduled.id, fire_id));
 
             // A dynamic job cancelled before it fires: `scheduled`, then
             // `cancelled`, both on the scheduling event's trace.
             const cancel_id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:cancel"));
-            try testing.expectEqual(control.Outcome.ok, try h_.inject("plan_cancel", cancel_id));
+            try testing.expectEqual(control.Outcome.ok, try h_.tick("plan_cancel", cancel_id));
             const planned = try h_.announcement();
             defer planned.deinit(testing.allocator);
             try testing.expectEqual(cron.harness.Ops.scheduled, planned.op);
@@ -360,7 +374,7 @@ test "test client: inject fires a route job with the harness's correlation id; c
             try testing.expectEqual(cron.harness.Ops.cancelled, cancelled.op);
             try testing.expectEqualStrings(planned.id, cancelled.id);
             try testing.expect(cancelled.correlation.sameTrace(cancel_id));
-            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.inject(planned.id, cancel_id));
+            try testing.expectEqual(control.Outcome.@"unknown-event", try h_.fire(planned.id, cancel_id));
 
             try quit(h_);
         }
@@ -386,11 +400,11 @@ test "test client: a full queue answers the harness backpressure, never a panic"
             defer seen.release.set(io);
             const id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness"));
             // The only consumer is held: nothing leaves the queue.
-            try testing.expectEqual(control.Outcome.ok, try h_.inject("block", id));
+            try testing.expectEqual(control.Outcome.ok, try h_.tick("block", id));
             try seen.blocked.wait(io);
             var queued: usize = 0;
             const full = for (0..4096) |_| {
-                switch (try h_.inject("tick", id)) {
+                switch (try h_.tick("tick", id)) {
                     .ok => queued += 1,
                     .backpressure => break true,
                     else => |o| {
@@ -406,7 +420,7 @@ test "test client: a full queue answers the harness backpressure, never a panic"
             // Released, the consumer works through every queued tick.
             seen.release.set(io);
             try seen.waitFor("ticks", queued);
-            try testing.expectEqual(control.Outcome.ok, try h_.inject("tick", id));
+            try testing.expectEqual(control.Outcome.ok, try h_.tick("tick", id));
             try seen.waitFor("ticks", queued + 1);
             try quit(h_);
         }
