@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+pub const route_metrics = @import("route_metrics.zig");
+const metrics_enabled = core.route_metrics.enabled;
 const metac = @import("kw-core").meta;
 const PersistentAllocator = @import("kw-core").mem.PersistentAllocator;
 const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
@@ -153,6 +155,8 @@ pub fn DriverBuilder(
                 pub const key = driver_key;
                 pub const Routes = _Routes;
                 pub const RouteKeys = shared.EnumerateRoutes(Routes);
+                const RouteMetrics = core.route_metrics.Bindings(Routes, @tagName(key), &.{route_metrics.Responses});
+                pub const metrics_catalog = RouteMetrics.catalog;
                 pub const CallContext = shared.UniteCallContext(Routes);
                 pub const Dependencies = shared.MergeDeps(
                     Routes,
@@ -217,6 +221,13 @@ pub fn DriverBuilder(
                         /// Request memory when `Config.request_memory` is set. Outlives
                         /// the server, whose connections hand their blocks back on deinit.
                         request_blocks: ?*RequestBlocks = null,
+                        route_metric_state: RouteMetrics = .{},
+
+                        /// Collect cumulative values for the same catalog used by introspection.
+                        /// Individual counters are atomic; this isn't a global point-in-time cut.
+                        pub fn snapshotRouteMetrics(self: *const Self) ?RouteMetrics.Snapshot {
+                            return self.route_metric_state.snapshot();
+                        }
 
                         const Handler = struct {
                             self: *Self,
@@ -627,8 +638,16 @@ pub fn DriverBuilder(
                             }
 
                             event.res.header("x-correlation-id", try event.res.arena.print("{f}", .{evp.correlation_id}));
+                            // Run after postQueue maps handler errors, but before the
+                            // earlier defer wakes the waiter or releases the response.
+                            defer if (metrics_enabled and Routes.len != 0) {
+                                switch (route) {
+                                    inline else => |tag| self.route_metric_state.slot(@backingInt(tag), route_metrics.Responses)
+                                        .record(route_metrics.StatusClass.fromStatus(event.res.status)),
+                                }
+                            };
 
-                            dispatchRequest(
+                            self.dispatchRequest(
                                 route,
                                 injector,
                                 evp,
@@ -640,6 +659,7 @@ pub fn DriverBuilder(
                         }
 
                         fn dispatchRequest(
+                            self: *Self,
                             k: RouteKeys,
                             inj: *dep.DepCtx,
                             evprop: EventPropertiesEx,
@@ -767,11 +787,7 @@ pub fn DriverBuilder(
                                         }
                                     }
 
-                                    const result = try @call(
-                                        .auto,
-                                        R.call,
-                                        .{ inj, rctx, evprop },
-                                    );
+                                    const result = try self.route_metric_state.call(idx, self.io, R.call, .{ inj, rctx, evprop });
 
                                     const typed: *R.Return = @ptrCast(@alignCast(result));
                                     if (comptime @typeInfo(R.Return) == .@"struct" and
@@ -847,6 +863,7 @@ pub fn RouteBase(
         pub const inner = route;
         pub const id = route.identifier;
         pub const metadata = md;
+        pub const supports_route_metrics = true;
 
         pub const CallContext = Handler.CallContext;
         pub const Dependencies = Handler.Dependencies;
@@ -1469,4 +1486,109 @@ test "parseAs builds routes from comptimePrint-computed templates" {
         _ = Ds.Handlers(ET, EV)[0];
         _ = Ds.SchedulerMap()(.http);
     }
+}
+
+test "HTTP route metrics distinguish mounted drivers and observe failed handlers" {
+    const Calls = struct {
+        pub const definition: core.route_metrics.Definition = .{
+            .name = "test_http_calls_total",
+            .help = "Test HTTP calls.",
+            .kind = .counter,
+            .unit = "calls",
+        };
+        pub const State = core.route_metrics.Counter;
+
+        pub fn invoke(state: *@This().State, _: std.Io, next: anytype, args: anytype) @TypeOf(next.call(args)) {
+            defer state.add(1);
+            return next.call(args);
+        }
+    };
+    const Routes = comptime core.route_metrics.Attach(From(struct {
+        pub fn @"GET /probe @probe"(ctx: struct { request: *Request, response: *Response }) ![]const u8 {
+            if (ctx.request.header("x-miss") != null) return error.NotFound;
+            return "ok";
+        }
+    }, void), Calls);
+    // A custom route only needs to carry the metadata for metrics to bind.
+    const CustomRoute = struct {
+        const Base = Routes[0];
+        pub const id = Base.id;
+        pub const method = Base.method;
+        pub const inner = Base.inner;
+        pub const event_id = Base.event_id;
+        pub const CallContext = Base.CallContext;
+        pub const Dependencies = Base.Dependencies;
+        pub const Return = Base.Return;
+        pub const call = &Base.call;
+        pub const metadata = Base.metadata;
+    };
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "metrics-test" })
+        .registerHandler(Driver.new(.public_http).config("public").error_handler(DefaultErrorHandler).routes(&.{CustomRoute}).build())
+        .registerHandler(Driver.new(.private_http).config("private").error_handler(DefaultErrorHandler).routes(Routes).build());
+    const ET = D.EventList();
+    const EV = D.EventValues();
+    const handlers = D.Handlers(ET, EV);
+    var public = handlers[1].init(std.testing.io);
+    var private = handlers[2].init(std.testing.io);
+
+    const catalog = D.drivers[1].metrics_catalog;
+    try std.testing.expectEqualStrings("public_http", catalog[0].driver_key);
+    try std.testing.expectEqualStrings(Routes[0].id, catalog[0].route_id);
+    try std.testing.expectEqualStrings("kwatcher_http_route_responses_total", catalog[0].metrics[0].name);
+    try std.testing.expectEqualStrings(Calls.definition.name, catalog[0].metrics[1].name);
+    try std.testing.expectEqualStrings("private_http", D.drivers[2].metrics_catalog[0].driver_key);
+    if (metrics_enabled) {
+        try std.testing.expectEqual(@as(u64, 0), public.snapshotRouteMetrics().?[0].get(route_metrics.Responses).get(.@"2xx"));
+        try std.testing.expectEqual(@as(u64, 0), public.snapshotRouteMetrics().?[0].get(Calls));
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var props: core.event.Properties = .{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var scoped: mem.ScopedAllocator = .{ .value = arena.allocator() };
+    var io = std.testing.io;
+    var binders = [_]dep.StaticBinder{
+        .{ .ptr = &props, .tag = "all" },
+        .{ .ptr = &scoped, .tag = "all" },
+        .{ .ptr = &io, .tag = "all" },
+    };
+    var inj: dep.DepCtx = .{ .cache = .empty, .static = &binders, .value = &.{} };
+    defer inj.cache.deinit(std.testing.allocator);
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*core.event.Properties), .{ .static_ctx = 0 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 2 });
+
+    const Send = struct {
+        fn request(handler: anytype, comptime tag: ET, ctx: *dep.DepCtx, missing: bool) !void {
+            var fixture = httpz.testing.init(.{});
+            defer fixture.deinit();
+            fixture.url("/probe");
+            if (missing) fixture.header("x-miss", "1");
+            var ready: State = .waiting;
+            const event = try handler.routeEvent(fixture.req, fixture.res, &ready);
+            try handler.handle(tag, event, ctx);
+            try std.testing.expectEqual(@as(u16, if (missing) 404 else 200), fixture.res.status);
+            try std.testing.expectEqual(State.done, ready);
+        }
+    };
+    try Send.request(&public, .public_http_recv, &inj, false);
+    try Send.request(&public, .public_http_recv, &inj, true);
+    try Send.request(&private, .private_http_recv, &inj, false);
+    if (!metrics_enabled) {
+        try std.testing.expectEqual(null, public.snapshotRouteMetrics());
+        try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(handlers[1], "route_metric_state")));
+        return;
+    }
+
+    const p = public.snapshotRouteMetrics().?[0];
+    const q = private.snapshotRouteMetrics().?[0];
+    const p_responses = p.get(route_metrics.Responses);
+    const q_responses = q.get(route_metrics.Responses);
+    try std.testing.expectEqual(@as(u64, 1), p_responses.get(.@"2xx"));
+    try std.testing.expectEqual(@as(u64, 1), p_responses.get(.@"4xx"));
+    try std.testing.expectEqual(@as(u64, 1), q_responses.get(.@"2xx"));
+    try std.testing.expectEqual(@as(u64, 0), q_responses.get(.@"4xx"));
+    try std.testing.expectEqual(@as(u64, 2), p.get(Calls));
+    try std.testing.expectEqual(@as(u64, 1), q.get(Calls));
+    try std.testing.expectEqual(p.values, public.snapshotRouteMetrics().?[0].values);
 }
