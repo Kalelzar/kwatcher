@@ -42,14 +42,14 @@ Remaining params are DI. No `fault` route → faults are logged at warn; no `rec
 ## Framing (`src/framing.zig`, std-only)
 
 - `Decoder.init(alloc, framing, max)`, `feed(bytes)`, `next() ?Item` (`.message` slice valid until next `feed`, or `.fault`), `finish() ?Item` at EOF, `fed()`. `encode(framing, body, writer)`.
-- Content-Length: header names case-insensitive, other fields ignored, blank lines between messages skipped, header block ≤ 8 KiB. Bad header / missing or non-decimal length → fault, then **resync** to the next `Content-Length:` (best effort). Oversized body → `message_too_large`, skipped by length. EOF mid-message → `truncated`.
-- Newline: strips `\n` and a preceding `\r`; a final unterminated line is still a message; oversized lines are skipped. Encoding a body containing `\n` → `error.InvalidMessage`.
-- Raw: each read chunk is one message (cut at `max`).
+- Content-Length: header names case-insensitive, other fields ignored, blank lines between messages skipped, header block ≤ 8 KiB (a block without its blank line yet is refused only once it can't end within 8 KiB, so splits don't matter). Bad header / missing or non-decimal length → fault, then **resync** to the next `Content-Length:` (best effort). Oversized body → `message_too_large`, skipped by length. EOF mid-message → `truncated`.
+- Newline: strips `\n` and a preceding `\r`; a final unterminated line is still a message; oversized lines are skipped. Encoding a body containing `\n` or ending with `\r` → `error.InvalidMessage`, nothing written.
+- Raw: each read chunk is one message (cut at `max`; `max == 0` makes every chunk a `message_too_large` fault, and a mount refuses 0 at compile time).
 
 ## Transport & Test Client (`src/transport.zig`)
 
 - The **only** place `build_config.test_client` is read: `Input = if (test_client) RecordInput else FdInput`, `Output = if (test_client) RecordOutput else FdOutput`.
-- KWRC v4 `Ops = enum(u16) { unknown, read, write, close }`, header driver name `"stream"` (also tabled in core's `KWRC.md`). `RecordInput` parses incrementally with `core.reader.Reader` over a growing buffer (`TruncatedRecording` = wait for more), skips `write`/unknown ops, ends on `close`; errors: `InvalidRecording`, `UnexpectedDriver`, `RecordTooLong` (> `max_message_len + 1024`), `TruncatedRecording` at EOF → a `transport` fault, then `eof`. `RecordOutput` writes one `write` record per framed message and a `close` record, each with the event's `CorrelationID.toBytes()`.
+- KWRC v4 `Ops = enum(u16) { unknown, read, write, close }`, header driver name `"stream"` (also tabled in core's `KWRC.md`). `RecordInput` parses incrementally with `core.reader.Reader` over a growing buffer (`TruncatedRecording` = wait for more), skips `write`/unknown ops (also right before the end of the stream), ends on `close` and keeps its id in `closed_by` (the driver's `eof` continues it; `FdInput.closed_by` is always unset); errors: `InvalidRecording`, `UnexpectedDriver`, `RecordTooLong` (> `max_message_len + 1024`), `TruncatedRecording` at EOF → a `transport` fault, then `eof`. `RecordOutput` writes one `write` record per framed message and a `close` record, each with the event's `CorrelationID.toBytes()`.
 - `correlationOf(bytes)`: a `CorrelationID` only when the bytes have this build's id width, else `.unset`.
 - Test helpers (test builds only): `testPipe()` (blocking pipe pair; Windows via `std.testing.io_instance.windowsCreatePipe`), `testReadAll(file)`.
 
