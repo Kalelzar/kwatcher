@@ -230,7 +230,7 @@ and learns of each dynamic job (`after`, `once`) from these records.
 | # | Op | Fields |
 |---|---|---|
 | 0 | `unknown` | never written |
-| 1 | `scheduled` | job id `str` (the name `inject` fires it by), route `str` (the cron route the job triggers when its event is the mount's `trigger_job`, else the event's type), delay `i64?` (seconds: `after`; null for `once`), deadline `i64` (Unix seconds by the wall clock, when it would fire) |
+| 1 | `scheduled` | job id `str` (`inject` fires it as `fire:ID`), route `str` (the cron route the job triggers when its event is the mount's `trigger_job`, else the event's type), delay `i64?` (seconds: `after`; null for `once`), deadline `i64` (Unix seconds by the wall clock, when it would fire) |
 | 2 | `cancelled` | job id `str`: the job was cancelled or detached before it fired |
 
 A record's correlation id is the one the job's event carries when the app
@@ -266,4 +266,4 @@ writes `call` records; the SUT answers each with one `reply`, in order.
 
 | RPC | Arguments | Effect | Outcomes |
 |---|---|---|---|
-| `inject` | DRIVER, EVENT | puts the event on the queue as the mount DRIVER would, carrying the call's correlation id (cron: EVENT is a route's name or a dynamic job's id; the job fires now) | `ok`, `unknown-event` (no such mount or event, or the mount takes no injection), `backpressure` (the queue stayed full), `failed` (another error; value: its name) |
+| `inject` | DRIVER, EVENT | puts the event on the queue as the mount DRIVER would, carrying the call's correlation id (cron: EVENT is `tick:NAME` for the route job NAME or `fire:ID` for the dynamic job ID of a `scheduled` record; the job fires now. Route names and dynamic ids are separate namespaces, so a bare name is `unknown-event`) | `ok`, `unknown-event` (no such mount or event, or the mount takes no injection), `backpressure` (the queue stayed full), `failed` (another error; value: its name) |
