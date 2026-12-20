@@ -14,7 +14,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 
 - **Driver & Routing**: `kind` (`.http_client`), `From(Container, Context)`, `Driver`, `DriverBuilder`, `RouteBase`, `Meta`, `CapabilityType`, `Capability`
 - **Config, Request & Codecs**: `Config`, `Header`, `StreamBody`, `Request`, `Override`, `Json`, `Raw`, `OneOf`, `HeaderView`
-- **Transport, DI & Errors**: `Transport`, `StdTransport`, `Provided`, `defaultFor`, `ErrorPhase` (`error_handler.Phase`), `DefaultErrorHandler`
+- **Transport, DI & Errors**: `Transport`, `StdTransport`, `RecordingTransport`, `recording` (KWRC ops), `Provided`, `defaultFor`, `ErrorPhase` (`error_handler.Phase`), `DefaultErrorHandler`
 - **Scheduler Shims**: `ClientSchedulerShim`, `SchedulerBridge`, `BridgeShimCtx`
 - **Submodules**: `Route`, `codec`, `routes`, `transport`, `url`, `engine`, `error_handler`, `provide`, `default`
 
@@ -31,7 +31,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 - **Verbs**: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS` (`CONNECT` and `TRACE` are compile errors).
 - **Modifiers**:
   - `PROVIDE`: simple routes only (compile error on operation routes); caches the latest 2xx response.
-  - `!` after verb: sets `Meta.norecord = true` (reserved for future KWRC durable recording; `kwev` still records every handled event unconditionally).
+  - `!` after verb: sets `Meta.norecord = true`: a recording mount (`Config.recording_dir`) leaves the route's calls out of its KWRC recording (`kwev` still records every handled event unconditionally).
 - **Path segments**:
   - Static (`/api/v1`), `{capture}` (operation routes only; percent-encoded), `[param]` (resolved at request time via `core.resolver.Resolver(Context)`, percent-encoded), `[...spread]` (resolved via `Resolver(Context)`, must be `[]const u8`, spliced verbatim with slashes intact and **no** percent-encoding; leading `/` trimmed, empty omitted).
   - Wildcard captures (`{*x}`) and compound segments (`player-{id}`) are compile errors.
@@ -89,6 +89,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
   - `keepalive: struct { max_connections: u16 = 4, idle_timeout_ms: u64 = 60_000 }` (`idle_timeout_ms` is unimplemented in v0)
   - `redirects: struct { max: u8 = 10, cross_origin: bool = false }`
   - `default_headers: []const Header = &.{}`, `propagate_correlation: bool = true` (sends `x-correlation-id`)
+  - `recording_dir: ?[]const u8 = null` — opt-in KWRC v4 recording of this mount's calls (see Recording below)
   - `tls: struct { ca_bundle_paths: []const []const u8 = &.{}, ca_bundle_dirs: []const []const u8 = &.{} }` (when non-empty, pins exactly those CAs and disables system store scanning)
 - **Scheduler (`Scheduler(.my_client)`) (`src/driver.zig`)**:
   - `request(data: CallContext, extra: struct { inj: ?*dep.DepCtx = null }) !void` — copies `correlation_id` from `extra.inj` (logs error if unset) and `tryPush`es (1ms) onto global queue; drops and returns `error.WouldBlock` if full.
@@ -98,15 +99,16 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 - **Library shims (`src/driver.zig`)**: `ClientSchedulerShim(Routes)`, `SchedulerBridge(Shim, RealScheduler)`, and `BridgeShimCtx(Shim, RealScheduler)` erase the app-chosen driver key for library consumers (wraps `.request` only).
 - **Engine & Memory (`src/engine.zig`)**: Allocates URLs/headers from `ScopedAllocator` (~8KiB bump block) and request/response bodies from a lazy scoped `engine.RequestArena` (falling back to `ScopedAllocator` if unregistered). Does **not** perform general request retries.
 - **Transport (`src/transport.zig`, `src/std_transport.zig`)**:
-  - `Transport` is a `ptr + vtable` (`open(ptr, wire, allocator) anyerror!Exchange`).
+  - `Transport` is a `ptr + vtable` (`open(ptr, wire, allocator) anyerror!Exchange`). `Wire` also carries `route` (the route id), `correlation` (the id `x-correlation-id` carries) and `norecord` for recording/test transports; `StdTransport` ignores them.
   - `StdTransport` wraps one shared threadsafe `std.http.Client` per driver; allocates per-exchange `Holder` (~72KiB transfer + flate decompress buffers) on `PersistentAllocator`; advertises `gzip, deflate` (disables `zstd`).
   - Handles redirects manually (`redirect_behavior = .unhandled`): respects route-claimed 3xx, enforces `max` (`error.TooManyRedirects`) and `cross_origin` (`error.CrossOriginRedirect`), rewrites 303 (always) and 301/302 (on POST) to bodyless `GET`; re-sends buffered bodies on redirects, rejects streamed bodies with `error.UnrewindableBody`.
   - Transparently drops dead reused keep-alive connections (`closing = true`) and retries non-streamed requests on a fresh connection.
   - **Gotchas**:
     - Request bodies on bodiless methods (`!method.requestHasBody()`, e.g. `GET`/`HEAD`/`DELETE`) fail with `error.BodyNotAllowedForMethod` rather than asserting in `std.http`.
     - Socket `timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`) is POSIX-only (no-op on Windows).
+- **Recording (`src/recording.zig`, `src/recording_transport.zig`)**: KWRC v4, driver name `http-client`, ops `request` (method, URL, headers, body `str?`, route), `response` (answering span, status, headers, body), `error` (answering span, kind `refused | timeout | other`); `recording.write`/`recording.next`/`recording.readHeader` encode/decode them (op table in kw-core `src/utils/KWRC.md`). `RecordingTransport.create(io, allocator, inner, dir, mount)` wraps any `Transport` and writes `<dir>/<mount>_<secs>_<nonce>.kwrc` (flushed per record, best-effort, stops after a failed write). Skips `norecord` routes; `Header.secret = true` values are recorded as KWEV's `redact` fingerprint (`.{.len=N,.blake3="..."}`). Gotchas: recorded exchanges buffer whole bodies — a streamed request body is drained and sent buffered, and a response-body read failure becomes the exchange's (transport) failure, running `failed`.
 - **DI Wiring (`src/default.zig`, `src/provide.zig`)**:
-  - `.with(.my_client, client.defaultFor(drivers.drivers, RouteContext), allocator)` registers in `.my_client`: `Static` (`ourConfig` -> `*Config`, lazy mutex-guarded `transportFac` -> `Transport`, `context: RouteContext = .{}`) and scoped `engine.RequestArena`.
+  - `.with(.my_client, client.defaultFor(drivers.drivers, RouteContext), allocator)` registers in `.my_client`: `Static` (`ourConfig` -> `*Config`, lazy mutex-guarded `transportFac` -> `Transport` (a `RecordingTransport` over the `StdTransport` when `recording_dir` is set), `context: RouteContext = .{}`) and scoped `engine.RequestArena`.
   - `PROVIDE` caches and `Provided(T)` facades are registered separately via the driver's `DependencyContext` (`provide.ProvideAll`), auto-applied at `.all` by `DepHub`.
 - **Error Handler (`src/error_handler.zig`)**: Async-path only (sync `invoke` propagates errors). Duck-typed `pub fn onError(route_id: []const u8, phase: ErrorPhase, err: anyerror, inj: *dep.DepCtx) void`. `ErrorPhase` = `queue_full | build | transport | decode | handler | unrouted`. `phaseOf` swallows `RequestCancelled`, `HandledTransportFailure`, and `UnroutedSuccess`, and heuristically maps remaining errors by name (`DefaultErrorHandler` logs with `std.log.scoped(.http_client)`).
 
@@ -118,12 +120,14 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 - `src/driver.zig` — Public module entrypoint, `From`, `Driver`/`DriverBuilder`, `Scheduler`, `CallPayload`, `ClientSchedulerShim`/`SchedulerBridge`/`BridgeShimCtx`
 - `src/Route.zig` — Egress route-string parser/flattener built on `kw-http-core.grammar`
 - `src/routes.zig` — Comptime route model (`SimpleRoute`, `OperationRoute`, `RouteBase`, `Bound`, `Meta`, handler routing table, `ResultUnion`)
-- `src/request.zig` — `Header`, `StreamBody`, `Override`, `Request(Ctx, B)`
+- `src/request.zig` — `Header` (`name`, `value`, `secret = false`: recorded as a fingerprint), `StreamBody`, `Override`, `Request(Ctx, B)`
 - `src/url.zig` — `base_uri` + segment/capture/`[param]`/`[...spread]` + typed query URL builder
 - `src/codec.zig` — Codec contract, `Json`, `Raw`, `OneOf`, `HeaderView`, `deriveAccept`, `decodeAs`/`encode`
 - `src/engine.zig` — Shared async/sync request execution engine (`perform`, `Mode`, `RequestArena`)
 - `src/transport.zig` — `Transport` vtable, `Wire`, `Exchange`, `BodyPlan`, `RedirectPolicy`
 - `src/std_transport.zig` — `StdTransport` (`std.http.Client` keep-alive pool, TLS pinning, manual redirects, stale-connection retry, POSIX socket timeouts)
+- `src/recording.zig` — KWRC v4 ops (`Ops`, `Record`, `write`, `next`, `readHeader`, `fromWire` secret-header redaction)
+- `src/recording_transport.zig` — `RecordingTransport` (records each call it passes to an inner `Transport` into a `.kwrc` file)
 - `src/provide.zig` — `Provided(T)`, ZON deep-copy `store`, `ProvideAll` (`kw-cache` containers + injection facades)
 - `src/config.zig` — `Config` struct and defaults
 - `src/default.zig` — `defaultFor` and `Static` DI wiring (`ourConfig`, `transportFac`, `RouteContext`, `RequestArena`)
