@@ -158,10 +158,13 @@ fn accountBytes(self: *DurableCacheClient, rec: *Recording, bytes: u64) void {
     };
 }
 
+/// A new root id's bytes, as wide as core's `CorrelationID` encodes them.
+const RootIdBytes = @typeInfo(@TypeOf(CorrelationID.toBytes)).@"fn".return_type.?;
+
 /// The correlation id a record carries: the caller's (the event that caused
 /// the call), or, for a call made outside any event (topology the driver
 /// sets up itself), the id of a new trace rooted at the op.
-fn recordCause(self: *DurableCacheClient, given: []const u8, comptime op: Ops, buf: *[32]u8) []const u8 {
+fn recordCause(self: *DurableCacheClient, given: []const u8, comptime op: Ops, buf: *RootIdBytes) []const u8 {
     if (given.len > 0) return given;
     const op_id = comptime CorrelationID.hash("amqp:durable_cache:" ++ @tagName(op));
     buf.* = CorrelationID.newRoot(self.io, 0, op_id).toBytes();
@@ -234,7 +237,7 @@ fn openChannel(ptr: *anyopaque, name: []const u8) anyerror!void {
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.open_channel, self.recordCause("", .open_channel, &id));
     try rec.recorder.str(name);
     try rec.recorder.end();
@@ -246,7 +249,7 @@ fn closeChannel(ptr: *anyopaque, name: []const u8) anyerror!void {
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.close_channel, self.recordCause("", .close_channel, &id));
     try rec.recorder.str(name);
     try rec.recorder.end();
@@ -261,7 +264,7 @@ fn declareEphemeralQueue(ptr: *anyopaque) anyerror![]const u8 {
     const rec = self.recording orelse return error.InvalidState;
     const anchor = try rec.recorder.anchor();
     errdefer self.allocator.free(anchor);
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.declare_ephemeral_queue, self.recordCause("", .declare_ephemeral_queue, &id));
     try rec.recorder.str(anchor);
     try rec.recorder.end();
@@ -275,7 +278,7 @@ fn declareDurableQueue(ptr: *anyopaque, queue: []const u8) anyerror![]const u8 {
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.declare_durable_queue, self.recordCause("", .declare_durable_queue, &id));
     try rec.recorder.str(queue);
     try rec.recorder.end();
@@ -299,7 +302,7 @@ fn bind(
     const rec = self.recording orelse return error.InvalidState;
     const consumer_tag = try rec.recorder.anchor();
     errdefer self.allocator.free(consumer_tag);
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.bind, self.recordCause(opts.correlation, .bind, &id));
     try rec.recorder.strOpt(queue);
     try rec.recorder.str(route);
@@ -320,7 +323,7 @@ fn unbind(
     const self = getSelf(ptr);
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.unbind, self.recordCause(opts.correlation, .unbind, &id));
     try rec.recorder.str(consumer_tag);
     try rec.recorder.strOpt(opts.channel_name);
@@ -354,7 +357,7 @@ fn publish(
     errdefer self.failure();
     const rec = self.recording orelse return error.InvalidState;
     if (message.options.norecord) return;
-    var id: [32]u8 = undefined;
+    var id: RootIdBytes = undefined;
     try rec.recorder.begin(.publish, self.recordCause(opts.correlation, .publish, &id));
     try rec.recorder.strOpt(opts.channel_name);
     try rec.recorder.str(message.body);
@@ -572,8 +575,8 @@ test "the durable client writes KWRC v4 with each record's causing correlation i
     // Called outside any event: a new root trace stands in for the cause.
     const open = (try r.next()).?;
     try std.testing.expectEqual(Ops.open_channel, open.op);
-    try std.testing.expectEqual(32, open.correlation.len);
-    const root = CorrelationID.fromBytes(open.correlation[0..32].*);
+    try std.testing.expectEqual(@sizeOf(RootIdBytes), open.correlation.len);
+    const root = CorrelationID.fromBytes(open.correlation[0..@sizeOf(RootIdBytes)].*);
     try std.testing.expect(!root.isUnset());
     try std.testing.expectEqual(0, root.parent_span_id);
     try std.testing.expectEqual(CorrelationID.hash("amqp:durable_cache:open_channel"), root.root_op_id);
@@ -612,5 +615,44 @@ test "the durable client writes KWRC v4 with each record's causing correlation i
     try std.testing.expectEqualSlices(u8, &cause, unbind_record.correlation);
     try std.testing.expectEqualStrings(tag, try r.str());
     try std.testing.expectEqual(null, try r.strOpt());
+    try std.testing.expect((try r.next()) == null);
+}
+
+test "the durable client records a caller's cause of any width: 48 bytes" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var storage = try DurableCacheClient.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path },
+    });
+    defer storage.deinit();
+    const c = storage.client();
+    var cause: [48]u8 = undefined;
+    for (&cause, 0..) |*b, i| b.* = @intCast(i + 1);
+
+    try c.connect();
+    const tag = try c.bind(null, "route", "exchange", .{ .correlation = &cause });
+    defer a.free(tag);
+    try c.publish(.{ .body = "wide", .options = .{
+        .exchange = "exchange",
+        .routing_key = "route",
+        .publisher_key = "key",
+        .norecord = false,
+    } }, .{ .correlation = &cause });
+    try c.unbind(tag, .{ .correlation = &cause });
+    try c.disconnect();
+
+    var r = try readOnlyRecording(tmp.dir, path);
+    defer r.deinit();
+    _ = try r.header();
+    for ([_]Ops{ .bind, .publish, .unbind }) |op| {
+        const record = (try r.next()).?;
+        try std.testing.expectEqual(op, record.op);
+        try std.testing.expectEqualSlices(u8, &cause, record.correlation);
+    }
     try std.testing.expect((try r.next()) == null);
 }

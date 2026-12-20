@@ -3121,8 +3121,9 @@ test "a raw publish records its event's correlation id as the KWRC record's caus
     _ = try r.header();
     const record = (try r.next()).?;
     try std.testing.expectEqual(Ops.publish, record.op);
-    try std.testing.expectEqual(32, record.correlation.len);
-    const cause = core.event.CorrelationID.fromBytes(record.correlation[0..32].*);
+    const IdBytes = @typeInfo(@TypeOf(core.event.CorrelationID.toBytes)).@"fn".return_type.?;
+    try std.testing.expectEqual(@sizeOf(IdBytes), record.correlation.len);
+    const cause = core.event.CorrelationID.fromBytes(record.correlation[0..@sizeOf(IdBytes)].*);
     try std.testing.expect(!cause.isUnset());
     _ = try r.strOpt(); // channel
     try std.testing.expectEqualStrings("{}", try r.str());
