@@ -2,7 +2,7 @@
 name: kwatcher-codemap
 description: >-
   Comprehensive codemap and development guide for the kwatcher Zig 0.17 application framework
-  and its 30 subpackages under packages/. Use this skill whenever developing with kwatcher,
+  and its 29 subpackages under packages/. Use this skill whenever developing with kwatcher,
   adding or modifying routes, drivers, protocols, secrets/configs, SQLite tables/migrations,
   OIDC auth, docgen/introspection UI, kwev recordings, or zettel schemas, so you can locate
   the exact subpackage, module import, and API without crawling the repository.
@@ -21,32 +21,55 @@ Kwatcher is a **compile-time Zig 0.17 application framework**. There is no runti
 
 - **Entrypoint**: `pub fn main(init: std.process.Init) !void` passes `init.gpa`, `init.io`, `init.environ_map` (no global env/cwd/timestamp).
 - **`std.Io` & Environ via DI**: `Server` registers `core.IoCtx` (`std.Io`) and `core.EnvCtx` (`*const std.process.Environ.Map`) on `.all`. Handlers inject `io: std.Io` directly or `try inj.require(std.Io)`.
-- **Clocks & Sync**: Use `std.Io.Clock.real` (wall), `.awake` (cron/timeouts), `.boot` (cache TTLs); `std.Io.Mutex` / `core.sync.{FutexSemaphore, RecursiveMutex}` (no `std.Thread.Mutex`).
+- **Clocks & Sync**: Use `std.Io.Clock.real` for UTC wall time and cron next-fire timestamps; use `std.Io.Clock.awake` for elapsed metrics timings, monotonic timeouts, cron sleep, and cache TTLs. Use `std.Io.Mutex` / `core.sync.{FutexSemaphore, RecursiveMutex}` (no `std.Thread.Mutex`).
 - **Cancellation**: Blocking ops return `error.Canceled`. Returning `null` from an optional route result (`!?T`) also surfaces as `error.Canceled` for unified cancellation/recording.
 - **Comptime reflection**: Use `core.meta` (`fields`, `params`, `enumFields`, `mergeStructs`, `flatten`) instead of raw `@typeInfo` wrappers.
-- **Metrics build option**: Pass `.metrics = include_metrics` consistently to every `kw-*` `b.dependency(...)` call or Zig will instantiate duplicate `kw-core` modules.
+- **Metrics build option**: Pass `.metrics = include_metrics` consistently to every `kw-*` `b.dependency(...)` call that declares it, or Zig will instantiate duplicate `kw-core` modules.
 
-## Task -> Package Quick Lookup
+## Cross-Cutting Guides
 
-| What you want to do | Package(s) | `@import` name(s) | Reference |
-| :--- | :--- | :--- | :--- |
-| Wire app build, docgen, templates, migrations | Root `build.zig`, `packages/docgen`, `packages/kw-http-template`, `packages/sqlite` | `kw_docgen`, `kw_http_template`, `kw_sqlite` (in `build.zig`) | [01-app-wiring-and-docgen.md](./references/01-app-wiring-and-docgen.md) |
-| Serve HTTP endpoints, middleware, CORS, OpenAPI | `packages/http`, `packages/http-core`, `packages/docgen-http` | `kw-http`, `kw-http-core`, `kw-docgen--http`, `kw-introspect--http` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Call outbound HTTP APIs, `PROVIDE` response cache | `packages/http-client`, `packages/docgen-http-client` | `kw-http-client`, `kw-docgen--http_client` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Publish/consume AMQP, circuit breakers, replay | `packages/amqp`, `packages/docgen-amqp`, `packages/asyncapi` | `kw-amqp`, `kw-docgen--amqp`, `kw-asyncapi` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Schedule cron jobs or dynamic timers (`after`/`once`) | `packages/cron`, `packages/docgen-cron` | `kw-cron`, `kw-docgen--cron`, `kw-introspect--cron` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Call in-process async actions | `packages/action` | `kw-action` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Handle POSIX signals & graceful shutdown | `packages/signal`, `packages/docgen-signal` | `kw-signal`, `kw-docgen--signal`, `kw-introspect--signal` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Define SQLite tables, typestate queries, migrations | `packages/sqlite`, `packages/orm-sqlite`, `packages/docgen-sqlite` | `kw-sqlite`, `kw-orm-sqlite`, `kw-docgen--sqlite`, `kw-introspect--sqlite` | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Create a brand-new driver package | `packages/template` | `kw-placeholder` (copy & rename) | [02-drivers-and-routes.md](./references/02-drivers-and-routes.md) |
-| Wire client-registration, secret, or advisory protocols | `packages/protocol` | `kw-protocol` | [03-protocols-config-auth.md](./references/03-protocols-config-auth.md) |
-| Use secret-backed config fields or `${ENV}` expansion | `packages/config` | `kw-config` | [03-protocols-config-auth.md](./references/03-protocols-config-auth.md) |
-| Protect HTTP routes with OIDC JWT/JWKS bearer auth | `packages/auth-oidc` | `kw-auth-oidc` | [03-protocols-config-auth.md](./references/03-protocols-config-auth.md) |
-| DI container, `DriverRegistry`, lifecycle, allocators, queue, metrics | `packages/core` | `kw-core` | [04-core-runtime-cache-kwev-zettel.md](./references/04-core-runtime-cache-kwev-zettel.md) |
-| Assemble `Server`, default DI helpers, runtime middleware | `packages/runtime` | `kwatcher` | [04-core-runtime-cache-kwev-zettel.md](./references/04-core-runtime-cache-kwev-zettel.md) |
-| Memory/file/LRU/TTL/tiered caches & DI cache containers | `packages/cache` | `kw-cache` | [04-core-runtime-cache-kwev-zettel.md](./references/04-core-runtime-cache-kwev-zettel.md) |
-| Record, inspect, graph, or query `.kwev` event traces | `packages/kwev` | `kw-kwev` (exe: `kwev`) | [04-core-runtime-cache-kwev-zettel.md](./references/04-core-runtime-cache-kwev-zettel.md) |
-| Compile `.ztl` wire schemas or ZPack lockfiles | `packages/zettel` | `zettel` (exe: `zettel`) | [04-core-runtime-cache-kwev-zettel.md](./references/04-core-runtime-cache-kwev-zettel.md) |
+- **Root App Wiring (Layer 0)**: `build.zig`, `src/main.zig`, `migrations/`, docgen/template wiring, and the shared driver pipeline -> [app-wiring.md](./references/guides/app-wiring.md)
+- **Maintaining This Codemap**: Template, formatting rules, and checklist for updating package docs or adding new packages -> [maintaining-codemap.md](./references/guides/maintaining-codemap.md)
+
+## Keeping This Codemap Current
+
+If while working in this repository you **change a public API or behavior**, **discover a non-obvious gotcha/trap**, or **add, rename, or remove a package under `packages/`**, update the corresponding `references/packages/<name>.md` (or [app-wiring.md](./references/guides/app-wiring.md) for Layer 0 wiring, plus the index table below for new/removed packages). Follow the structure and source-verification rules in [maintaining-codemap.md](./references/guides/maintaining-codemap.md) so the codemap stays accurate and concise.
+
+## Package Reference Index (Strict 1:1)
+
+Each subpackage under `packages/<name>` has a dedicated reference at `./references/packages/<name>.md`:
+
+| Package | Layer | `@import` / Artifact | Responsibility | Reference |
+| :--- | :---: | :--- | :--- | :--- |
+| `action` | 1 | `kw-action` | In-process async/sync callable route driver | [action.md](./references/packages/action.md) |
+| `amqp` | 2 | `kw-amqp` | AMQP pub/sub driver, circuit breaker, durable replay | [amqp.md](./references/packages/amqp.md) |
+| `asyncapi` | 2 | `kw-asyncapi` | Version-neutral AsyncAPI model & 3.0.0 emitter | [asyncapi.md](./references/packages/asyncapi.md) |
+| `auth-oidc` | 3 | `kw-auth-oidc` | OIDC JWT/JWKS bearer auth middleware & egress sync | [auth-oidc.md](./references/packages/auth-oidc.md) |
+| `cache` | 3 | `kw-cache` | Memory/file/LRU/TTL/tiered caches & DI containers | [cache.md](./references/packages/cache.md) |
+| `config` | 1 | `kw-config` | Secret-backed `Secret(T)` config fields & `${ENV}` expansion | [config.md](./references/packages/config.md) |
+| `core` | 4 | `kw-core` | Framework kernel: DI, `DriverRegistry`, lifecycle, allocators, queue, metrics | [core.md](./references/packages/core.md) |
+| `cron` | 2 | `kw-cron` | 6-field cron jobs & dynamic one-shot timers (`after`/`once`) | [cron.md](./references/packages/cron.md) |
+| `docgen` | 2 | `kw-docgen`, `dummy`, `kw-docschema`, `kw-docexample`, `kw-introspect` | Build-time docgen orchestrator, schema/example synthesis & IntrospectUI core | [docgen.md](./references/packages/docgen.md) |
+| `docgen-amqp` | 1 | `kw-docgen--amqp` | AsyncAPI docgen backend for AMQP drivers | [docgen-amqp.md](./references/packages/docgen-amqp.md) |
+| `docgen-cron` | 1 | `kw-docgen--cron`, `kw-introspect--cron` | Cron IntrospectUI backend & templates | [docgen-cron.md](./references/packages/docgen-cron.md) |
+| `docgen-http` | 1 | `kw-docgen--http`, `kw-introspect--http` | OpenAPI 3.2.0 docgen & HTTP IntrospectUI tab | [docgen-http.md](./references/packages/docgen-http.md) |
+| `docgen-http-client` | 1 | `kw-docgen--http_client` | Structural OpenAPI client docgen backend | [docgen-http-client.md](./references/packages/docgen-http-client.md) |
+| `docgen-none` | 1 | `kw-docgen--none` | No-op docgen backend for undocumented drivers | [docgen-none.md](./references/packages/docgen-none.md) |
+| `docgen-signal` | 1 | `kw-docgen--signal`, `kw-introspect--signal` | Signal IntrospectUI backend & templates | [docgen-signal.md](./references/packages/docgen-signal.md) |
+| `docgen-sqlite` | 1 | `kw-docgen--sqlite`, `kw-introspect--sqlite`, exe `kw-sqlite-commit` | SQLite schema/migration docgen, IntrospectUI SQL console & commit CLI | [docgen-sqlite.md](./references/packages/docgen-sqlite.md) |
+| `docindex` | 5 | `kw-docindex` | Dependency-free Zig AST `///` doc-comment miner | [docindex.md](./references/packages/docindex.md) |
+| `http` | 3 | `kw-http` | HTTP ingress driver, response formatters, CORS & security metadata | [http.md](./references/packages/http.md) |
+| `http-client` | 3 | `kw-http-client` | Outbound HTTP egress driver, codecs & `PROVIDE` response cache | [http-client.md](./references/packages/http-client.md) |
+| `http-core` | 5 | `kw-http-core` | Dependency-free shared HTTP route-string grammar & AST | [http-core.md](./references/packages/http-core.md) |
+| `kw-http-template` | 3 | `kw-http-template` | `zmpl` HTML template rendering & content negotiation for HTTP routes | [kw-http-template.md](./references/packages/kw-http-template.md) |
+| `kwev` | 3 | `kw-kwev`, exe `kwev` | Binary/ZON event trace format, recorder & inspection CLI | [kwev.md](./references/packages/kwev.md) |
+| `orm-sqlite` | 5 | `kw-orm-sqlite` | Dependency-free SQLite ORM markers, typestate queries & migration IR/runner | [orm-sqlite.md](./references/packages/orm-sqlite.md) |
+| `protocol` | 2 | `kw-protocol` | Reusable AMQP/Cron/Lifecycle protocols (`client_registration`, `secret`, `advisory`) | [protocol.md](./references/packages/protocol.md) |
+| `runtime` | 3 | `kwatcher` | `Server` event loop, default DI helpers & runtime route middleware | [runtime.md](./references/packages/runtime.md) |
+| `signal` | 1 | `kw-signal` | Linux POSIX signal driver & graceful shutdown routes | [signal.md](./references/packages/signal.md) |
+| `sqlite` | 2 | `kw-sqlite` | SQLite driver, table/migration route stitching & `build_migrations` helper | [sqlite.md](./references/packages/sqlite.md) |
+| `template` | 1 | `kw-placeholder` | Copy-and-rename starter scaffold for creating new driver packages | [template.md](./references/packages/template.md) |
+| `zettel` | 5 | `zettel`, exe `zettel` | `.ztl` wire schema compiler, ZPack codec & lockfile/migration verifier | [zettel.md](./references/packages/zettel.md) |
 
 ## Build & CLI Cheatsheet
 
@@ -66,12 +89,3 @@ zig build commit-migration -Dmigration-name=<name>
 ```
 
 > **Note:** In sandboxed/managed environments where `~/.cache/zig` is not writable, pass `--global-cache-dir /tmp/kwatcher-zig-cache`.
-
-## Package Topology (Outermost -> Inward)
-
-- **Layer 0 (App):** Root `src/main.zig`, `src/schema.ztl`, `build.zig`, `migrations/` -> [01-app-wiring-and-docgen.md](./references/01-app-wiring-and-docgen.md)
-- **Layer 1 (Leaf Docgen & Drivers):** `docgen-none`, `docgen-http-client`, `docgen-amqp`, `docgen-http`, `docgen-cron`, `docgen-signal`, `docgen-sqlite`, `config`, `template`, `action`, `signal`
-- **Layer 2 (Generators, Protocols & Domain Drivers):** `asyncapi`, `docgen`, `protocol`, `sqlite`, `cron`, `amqp`
-- **Layer 3 (Core Consumers & Transport):** `kw-http-template`, `auth-oidc`, `runtime`, `http`, `http-client`, `kwev`, `cache`
-- **Layer 4 (Framework Kernel):** `core`
-- **Layer 5 (Dependency-Free Foundations):** `zettel`, `docindex`, `http-core`, `orm-sqlite`

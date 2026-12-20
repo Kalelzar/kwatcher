@@ -1,0 +1,137 @@
+# http-client (`packages/http-client`)
+
+- **Module**: `@import("kw-http-client")` (`.zon`: `.kw_http_client`, v0.2.0)
+- **Layer**: 3 (Core Consumers & Transport)
+- **Build Options**: `.metrics` (`bool`, default `false`, forwarded to `kw-core` & `kw-cache`), `.lib`, `.all`
+- **Internal Dependencies**: `kw-core`, `kw-cache`, `kw-http-core` (plus `klib`)
+- **Driver Kind**: `.http_client` (`shared.DriverBuilder(DriverBuilder, true)` — requires `.config(...)`, `.listen(true)`, `.jobs(n >= 1)`)
+
+Outbound HTTP egress driver. One driver instance corresponds to one upstream `base_uri` and runs a dedicated `.jobs(N)` worker pool fed by a driver-owned queue so slow upstreams never stall global event workers.
+
+---
+
+## Public Exports (`src/driver.zig`)
+
+- **Driver & Routing**: `kind` (`.http_client`), `From(Container, Context)`, `Driver`, `DriverBuilder`, `RouteBase`, `Meta`, `CapabilityType`, `Capability`
+- **Config, Request & Codecs**: `Config`, `Header`, `StreamBody`, `Request`, `Override`, `Json`, `Raw`, `OneOf`, `HeaderView`
+- **Transport, DI & Errors**: `Transport`, `StdTransport`, `Provided`, `defaultFor`, `ErrorPhase` (`error_handler.Phase`), `DefaultErrorHandler`
+- **Scheduler Shims**: `ClientSchedulerShim`, `SchedulerBridge`, `BridgeShimCtx`
+- **Submodules**: `Route`, `codec`, `routes`, `transport`, `url`, `engine`, `error_handler`, `provide`, `default`
+
+---
+
+## Route Declarations & `From(Container, Context)` (`src/Route.zig`, `src/routes.zig`)
+
+`From(Container, Context)` scans `std.meta.declarations(Container)`, skips helper declarations that fail `Route.looksLikeRoute`, and parses `pub const` route declarations (`pub fn` route declarations are a compile error):
+
+```
+[PROVIDE ]VERB[!] /path/{capture}/[param]/[...spread] [@identifier]
+```
+
+- **Verbs**: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS` (`CONNECT` and `TRACE` are compile errors).
+- **Modifiers**:
+  - `PROVIDE`: simple routes only (compile error on operation routes); caches the latest 2xx response.
+  - `!` after verb: sets `Meta.norecord = true` (reserved for future KWRC durable recording; `kwev` still records every handled event unconditionally).
+- **Path segments**:
+  - Static (`/api/v1`), `{capture}` (operation routes only; percent-encoded), `[param]` (resolved at request time via `core.resolver.Resolver(Context)`, percent-encoded), `[...spread]` (resolved via `Resolver(Context)`, must be `[]const u8`, spliced verbatim with slashes intact and **no** percent-encoding; leading `/` trimmed, empty omitted).
+  - Wildcard captures (`{*x}`) and compound segments (`player-{id}`) are compile errors.
+- **Route ID**: `@identifier`, or falls back to the raw declaration string.
+
+### Two Route Forms
+
+1. **Simple route** (`pub const @"...": Schema = undefined;`):
+   - `CallContext` is empty (`struct {}`), `Result` is `Schema`.
+   - Rejects `{capture}` segments, streaming types (`*std.Io.Reader`, `StreamBody`), and write-only codecs at comptime.
+   - Non-2xx responses return `error.UnexpectedStatus`.
+   - With `PROVIDE`: deep-copies each successful response via ZON round-trip into a `PoolAllocator` sub-allocator stored in a single-slot `kw-cache` (`Cache(Provided(Schema))`, `.evict(.none)`, unlimited residency/expiration). Duplicate `PROVIDE` schemas within one driver are a compile error.
+   - Consumers inject `client.Provided(T)` (`.value: T`, `.fetched_at: i64` ms, `.allocator: std.mem.Allocator`, `.deinit(pool)`). Before the first successful fetch, injection fails with `error.CacheMiss`.
+
+2. **Operation struct** (`pub const @"..." = struct { ... };`):
+   - Must declare `pub fn request(...)` (type anchor; compile error if absent). Non-function declarations (`Ctx`, helper types) are ignored during handler scanning.
+   - **Ctx vs. DI parameter rule**: For `request` and every response handler, the first parameter is the ctx struct iff it is a plain non-tuple, non-pointer struct; all remaining parameters are resolved via `inj.require(T)` (generic params rejected).
+   - **`request` ctx allowed fields**: `captures` (struct matching path `{captures}` in both directions), `query` (struct), `body`.
+   - **`request` return types**: `void`, body `B`, or `client.Request(Ctx, B)` — optionally wrapped in `!` and/or `?`. Returning `null` cancels the request silently (`error.RequestCancelled`).
+   - **Response handlers**: named by `std.http.Status` tag (`ok`, `created`, `not_found`, ...), class (`success`, `redirect`, `client_error`, `server_error`), `error` (4xx/5xx), `any`, or `failed` (transport failure). Duplicate direct status handlers are a compile error.
+   - **Response handler ctx allowed fields**:
+     - HTTP handlers: `body`, `status: std.http.Status`, `headers: client.HeaderView`, `captures` (structurally matching `Ctx.captures`), `query` (structurally matching `Ctx.query`).
+     - `failed` handler: `err: anyerror`, `attempts: u32` (currently always `1`).
+   - **Precedence**: exact status (`direct`) -> `class` -> `error` (4xx/5xx only) -> `any`.
+   - **Unrouted responses**: unrouted 2xx returns `error.UnroutedSuccess` (swallowed silently in async dispatch, returned in `invoke`); unrouted non-2xx returns `error.UnexpectedStatus` (reported as `.unrouted` in async `ErrorHandler`).
+   - **Redirect opt-out**: declaring a direct 3xx handler, `redirect` class handler, or `any` handler disables auto-following for those statuses so they arrive raw at the handler.
+   - **`Result` type**: tagged union over all non-`failed` response handlers with each handler's peeled return type (`failed` is excluded; transport failures run `failed`, then return the original error in `invoke` or `error.HandledTransportFailure` swallowed in async `dispatch`).
+   - **Route capabilities & middleware (`RouteBase`)**: `CapabilityType = enum { name, method, path }`. Supports `swap`, `wrap`, `wrapWith`, `withMeta`, `getMeta`, `requires`, `satisfies`, `mod`, `query`. Both async dispatch and sync `invoke` go through `R.call(inj, bound)`, so middleware wraps intercept both paths.
+
+---
+
+## Codecs, Request Envelope & URL Assembly (`src/codec.zig`, `src/request.zig`, `src/url.zig`)
+
+- **Codec contract** (duck-typed struct): `pub const ContentType: []const u8`, `pub const Value: type`, `value: Value`, plus `write(self: *const @This(), writer: *std.Io.Writer) !void` (request side) and/or `read(reader: *std.Io.Reader, allocator: std.mem.Allocator) !@This()` (response side).
+- **Body classification & built-ins**:
+  - Plain `T` — sugar for `Json(T)` (`application/json`; encodes with `std.json.fmt`, decodes with `core.json.parseLenient`); handlers see `T` directly.
+  - `[]const u8` — raw bytes (`application/octet-stream` on request; accepts any content type on response).
+  - `*std.Io.Reader` / `StreamBody` — streamed; `StreamBody` has `.reader`, `.content_type = "application/octet-stream"`, `.content_length: ?u64 = null` (`Content-Length` if set, chunked if `null`). On the response side, streaming passes `ex.reader` directly as `*std.Io.Reader`.
+  - `Json(T)`, `Raw(content_type)`, `OneOf(&.{ ... })` (response-only; strips `;params` from `Content-Type`; `.value` is a tagged union keyed by `ContentType` strings; no streams, no duplicates; unmatched/missing returns `error.UnexpectedContentType`).
+  - `HeaderView` — arena-copied response headers with case-insensitive `.get(name)` and `.iterator()`.
+  - `Accept` header is derived automatically at comptime from declared response body types (deduplicated, declaration order, `*/*` fallback) unless an explicit `Accept` is set in `Config.default_headers` or `Request.headers`.
+- **`Request(Ctx, B)` (`src/request.zig`)**: `.body: ?B = null`, `.captures: Override(CapturesOf(Ctx)) = .passthrough`, `.query: Override(QueryOf(Ctx)) = .passthrough`, `.headers: []const Header = &.{}`, `.timeout_ms: ?u64 = null`, `.base_uri: ?[]const u8 = null`. `Override(T)` is `union(enum) { passthrough, value: T }`. Overridden `captures`/`query` apply to both URL assembly and what response handlers observe.
+- **URL assembly (`src/url.zig`)**: Trims trailing `/` from `base_uri`; zero-segment routes (`GET /`) append `/` only when `base_uri` has no path component (allowing full endpoint URLs via `Request.base_uri` verbatim). Path/query values accept ints, floats, bools, enums, `[]const u8`, and string literals (RFC 3986 percent-encoded). Query serialization omits `?T = null` optionals and serializes defaulted non-optionals.
+
+---
+
+## Driver, Config, Scheduler, Transport & DI
+
+- **Builder**: `client.Driver.new(.my_client).config("driver.my_client").listen(true).jobs(N).routes(Rts)[.error_handler(EH)].build()`
+  - `.listen(false)` is a compile error. Reserves 1 event ID (`<key>_call`).
+  - `Dependencies` merges all route deps plus `*PersistentAllocator` and `*Config`.
+  - `CallPayload.write` provides field-granular ZON serialization for `kwev` (non-ZON fields become `.unserializable`; sync `invoke` hop records set `invoked = true` and emit only `.route` + `.invoked = true`).
+- **`Config` (`src/config.zig`)**:
+  - `base_uri: []const u8`, `timeout_ms: u64 = 30_000`, `queue_size: u32 = 256`
+  - `keepalive: struct { max_connections: u16 = 4, idle_timeout_ms: u64 = 60_000 }` (`idle_timeout_ms` is unimplemented in v0)
+  - `redirects: struct { max: u8 = 10, cross_origin: bool = false }`
+  - `default_headers: []const Header = &.{}`, `propagate_correlation: bool = true` (sends `x-correlation-id`)
+  - `tls: struct { ca_bundle_paths: []const []const u8 = &.{}, ca_bundle_dirs: []const []const u8 = &.{} }` (when non-empty, pins exactly those CAs and disables system store scanning)
+- **Scheduler (`Scheduler(.my_client)`) (`src/driver.zig`)**:
+  - `request(data: CallContext, extra: struct { inj: ?*dep.DepCtx = null }) !void` — copies `correlation_id` from `extra.inj` (logs error if unset) and `tryPush`es (1ms) onto global queue; drops and returns `error.WouldBlock` if full.
+  - `requestLater(data: CallContext, extra: struct { inj: ?*dep.DepCtx = null }) !E` — builds the event without queueing (correlation hop happens at dispatch).
+  - `invoke(comptime tag, args, extra: struct { inj: *dep.DepCtx }) anyerror!R.Result` — synchronous blocking call on caller's thread (`extra.inj` is required, non-optional). Saves/restores `inj.operation`, locally hops `correlation_id` for the wire header without mutating caller's `EventProperties`, and best-effort relays a redacted `invoked = true` record via `InternalSchedulerShim.recordIndirect` (even on error).
+  - **Async pipeline**: global worker's `handle` calls `stampRoute` and pushes `Pending` onto driver-owned `req_queue` (1ms `tryPush`; on `error.WouldBlock`, reports `.queue_full` to `ErrorHandler` and drops). `watch` spawns `jobs` `group.concurrent` workers polling `req_queue` (250ms `tryPop`) and running `dispatchPooled`.
+- **Library shims (`src/driver.zig`)**: `ClientSchedulerShim(Routes)`, `SchedulerBridge(Shim, RealScheduler)`, and `BridgeShimCtx(Shim, RealScheduler)` erase the app-chosen driver key for library consumers (wraps `.request` only).
+- **Engine & Memory (`src/engine.zig`)**: Allocates URLs/headers from `ScopedAllocator` (~8KiB bump block) and request/response bodies from a lazy scoped `engine.RequestArena` (falling back to `ScopedAllocator` if unregistered). Does **not** perform general request retries.
+- **Transport (`src/transport.zig`, `src/std_transport.zig`)**:
+  - `Transport` is a `ptr + vtable` (`open(ptr, wire, allocator) anyerror!Exchange`).
+  - `StdTransport` wraps one shared threadsafe `std.http.Client` per driver; allocates per-exchange `Holder` (~72KiB transfer + flate decompress buffers) on `PersistentAllocator`; advertises `gzip, deflate` (disables `zstd`).
+  - Handles redirects manually (`redirect_behavior = .unhandled`): respects route-claimed 3xx, enforces `max` (`error.TooManyRedirects`) and `cross_origin` (`error.CrossOriginRedirect`), rewrites 303 (always) and 301/302 (on POST) to bodyless `GET`; re-sends buffered bodies on redirects, rejects streamed bodies with `error.UnrewindableBody`.
+  - Transparently drops dead reused keep-alive connections (`closing = true`) and retries non-streamed requests on a fresh connection.
+  - **Gotchas**:
+    - Request bodies on bodiless methods (`!method.requestHasBody()`, e.g. `GET`/`HEAD`/`DELETE`) fail with `error.BodyNotAllowedForMethod` rather than asserting in `std.http`.
+    - Socket `timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`) is POSIX-only (no-op on Windows).
+- **DI Wiring (`src/default.zig`, `src/provide.zig`)**:
+  - `.with(.my_client, client.defaultFor(drivers.drivers, RouteContext), allocator)` registers in `.my_client`: `Static` (`ourConfig` -> `*Config`, lazy mutex-guarded `transportFac` -> `Transport`, `context: RouteContext = .{}`) and scoped `engine.RequestArena`.
+  - `PROVIDE` caches and `Provided(T)` facades are registered separately via the driver's `DependencyContext` (`provide.ProvideAll`), auto-applied at `.all` by `DepHub`.
+- **Error Handler (`src/error_handler.zig`)**: Async-path only (sync `invoke` propagates errors). Duck-typed `pub fn onError(route_id: []const u8, phase: ErrorPhase, err: anyerror, inj: *dep.DepCtx) void`. `ErrorPhase` = `queue_full | build | transport | decode | handler | unrouted`. `phaseOf` swallows `RequestCancelled`, `HandledTransportFailure`, and `UnroutedSuccess`, and heuristically maps remaining errors by name (`DefaultErrorHandler` logs with `std.log.scoped(.http_client)`).
+
+---
+
+## File Map (`packages/http-client/`)
+
+- `build.zig`, `build.zig.zon` — Exposes `kw-http-client` module, `build_config` options, `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core`/`kw_cache`/`kw_http_core` resolution
+- `src/driver.zig` — Public module entrypoint, `From`, `Driver`/`DriverBuilder`, `Scheduler`, `CallPayload`, `ClientSchedulerShim`/`SchedulerBridge`/`BridgeShimCtx`
+- `src/Route.zig` — Egress route-string parser/flattener built on `kw-http-core.grammar`
+- `src/routes.zig` — Comptime route model (`SimpleRoute`, `OperationRoute`, `RouteBase`, `Bound`, `Meta`, handler routing table, `ResultUnion`)
+- `src/request.zig` — `Header`, `StreamBody`, `Override`, `Request(Ctx, B)`
+- `src/url.zig` — `base_uri` + segment/capture/`[param]`/`[...spread]` + typed query URL builder
+- `src/codec.zig` — Codec contract, `Json`, `Raw`, `OneOf`, `HeaderView`, `deriveAccept`, `decodeAs`/`encode`
+- `src/engine.zig` — Shared async/sync request execution engine (`perform`, `Mode`, `RequestArena`)
+- `src/transport.zig` — `Transport` vtable, `Wire`, `Exchange`, `BodyPlan`, `RedirectPolicy`
+- `src/std_transport.zig` — `StdTransport` (`std.http.Client` keep-alive pool, TLS pinning, manual redirects, stale-connection retry, POSIX socket timeouts)
+- `src/provide.zig` — `Provided(T)`, ZON deep-copy `store`, `ProvideAll` (`kw-cache` containers + injection facades)
+- `src/config.zig` — `Config` struct and defaults
+- `src/default.zig` — `defaultFor` and `Static` DI wiring (`ourConfig`, `transportFac`, `RouteContext`, `RequestArena`)
+- `src/error_handler.zig` — `Phase` (`ErrorPhase`), `phaseOf`, `DefaultErrorHandler`
+
+## Related Packages
+- [http-core.md](./http-core.md) — Shared HTTP route-string grammar
+- [core.md](./core.md) — `shared.DriverBuilder`, `Resolver`, `InternalSchedulerShim`, `PoolAllocator`, `core.json.parseLenient`
+- [cache.md](./cache.md) — In-memory `kw-cache` containers backing `PROVIDE` routes
+- [docgen-http-client.md](./docgen-http-client.md) — Structural OpenAPI client docgen backend
+- [auth-oidc.md](./auth-oidc.md) — Uses a dedicated `http-client` driver for OIDC discovery & JWKS
