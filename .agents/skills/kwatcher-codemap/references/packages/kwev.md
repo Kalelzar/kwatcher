@@ -33,6 +33,7 @@ Binary/ZON event trace format (`*-static.kwev` definitions linked to rolling `SE
 - **`Reader` vs. `StreamingReader`**:
   - `Reader`: borrows slices from `reader.buffer` (whole file in memory). Errors: `std.Io.Reader.Error || error{ NotKWEV, UnknownChunk, CRCMismatch, FileCorrupt }` (+ `OutOfMemory`).
   - `StreamingReader`: incremental `next(allocator) Error!?ChunkData` / `readAll(allocator)`; copies slices into caller's allocator (supports per-chunk arena reset), validates CRC *before* parsing (rejecting trailing unaccounted payload bytes as `error.FileCorrupt`), grows buffers incrementally in `readOwned` against huge bogus sizes, and supports `skip_events: bool = false` (drops `EVNT`/`EVNC`/`SEVT` payloads while still verifying CRCs).
+- **`Tail` (`src/tail.zig`)**: follows a SEV2/SEVT file another process is still appending to. `init(gpa, io, file)`, `next(allocator, .live | .final) Error!?Item` with `Item = chunk | stream | record`; null = nothing complete yet (never sleeps; the caller polls). Yields a record once its CRC verifies and its end-marker slot lies inside the file (`kwev.append` rolls back only records whose marker does not fit); trusts a SEV2 header only after a record/marker verifies its salt. `.final` (writer known gone) reads the rest as a finished file and sets `end` (`eof`/`sealed`/`torn`). On Windows it reads around the recorder's byte-0 lock.
 - **`compress` (`src/compress.zig`)**: Direct `extern fn` bindings to vendored `libzstd` (no `@cImport`). `default_level = 3`. Exports `trainDict`, `zstdCompress`, `zstdDecompress`, `compressChunks`, `compressRaw`, `expandEvnc`.
   - `compress.Error`: `OutOfMemory`, `CompressionFailed`, `DecompressionFailed`, `DictionaryTrainingFailed`, `LengthMismatch`, `UnsupportedCompression`, `FileCorrupt`.
 
@@ -40,7 +41,7 @@ Binary/ZON event trace format (`*-static.kwev` definitions linked to rolling `SE
 
 ## Core Recording API (`src/kwev.zig`, `recorder.zig`, `mapped_file.zig`)
 
-- **Top-level exports (`src/kwev.zig`)**: `Writer`, `Reader`, `StreamingWriter`, `StreamingReader`, `MappedFile`, `structures`, `recorder`, `compress`, `tools`, `KWEV`, `stream_marker_len` (`44`), `next`, `append`, `inscribe`.
+- **Top-level exports (`src/kwev.zig`)**: `Writer`, `Reader`, `StreamingWriter`, `StreamingReader`, `Tail`, `MappedFile`, `structures`, `recorder`, `compress`, `tools`, `KWEV`, `stream_marker_len` (`44`), `next`, `append`, `inscribe`.
 - **`KWEV`**: Wraps `MappedFile` with `init(io, rel, max_len)`, `finalize(io, final_size)` (truncates), `deinit(io)` (syncs + unmaps + closes).
 - **`inscribe(kwev: *KWEV, comptime driver: drivers.Drivers) !usize`**: Comptime-generates and writes the static definitions file (`HDRA` v1 with `client_name`, per-driver `ETYP`, per-driver `ROPH` for drivers declaring non-empty `RouteKeys`, `DRVS`, and `EOF!`). Compile-errors if `.client(...)` was not set on `Drivers` or if any `EventType` is not an exhaustive enum.
 - **`next(w, header, salt)` & `append(w, salt, evt)`**:
