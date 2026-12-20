@@ -94,9 +94,15 @@ const LspApp = App(stream.Driver(.{ .framing = .content_length, .max_message_len
 
 /// One stream mount in a server, with what its routes need.
 fn App(comptime mount: anytype) type {
+    return AppWith(mount, &.{});
+}
+
+/// `App` with lifecycle routes.
+fn AppWith(comptime mount: anytype, comptime lifecycle: []const type) type {
     return struct {
         pub const drivers = core.DriverRegistry.new()
             .client(.{ .name = "stream-test" })
+            .lifecycle(lifecycle)
             .registerHandler(mount);
         pub const Scheduler = drivers.SchedulerMap();
         const key = drivers.drivers[1].key;
@@ -217,7 +223,8 @@ const Peer = struct {
             try rec.str(c.bytes);
             try rec.end();
         }
-        const id = self.chunks[self.chunks.len - 1].correlation.toBytes();
+        // With nothing sent, the harness's close roots its own trace.
+        const id = if (self.chunks.len > 0) self.chunks[self.chunks.len - 1].correlation.toBytes() else CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness:close")).toBytes();
         try rec.begin(.close, &id);
         try rec.end();
         try fw.interface.flush();
@@ -519,4 +526,51 @@ test "stopping the server cancels a read blocked on an input that stays open" {
     var opener: Opener = .{ .to_app = wiring.to_app };
     try QuitApp.run(wiring.app, kwev_dir, &opener);
     wiring.to_app.close(io);
+}
+
+/// At start: one message through a `send` route, one `send` that writes
+/// nothing, then close the output and stop.
+const Hello = struct {
+    pub fn @"START @hello"(inj: *dep.DepCtx) !void {
+        const sch = try inj.require(OutApp.Scheduler(.out));
+        try sch.send(.{ .greet = .{"hello"} }, .{ .inj = inj });
+        try sch.send(.{ .nothing = .{} }, .{ .inj = inj });
+        try finish(OutApp.Scheduler(.out), inj);
+    }
+};
+
+const OutRoutes = struct {
+    pub fn @"send @greet"(ctx: struct { []const u8 }) ?[]const u8 {
+        return ctx[0];
+    }
+
+    /// Declines: a null result writes nothing.
+    pub fn @"send @nothing"() ?[]const u8 {
+        return null;
+    }
+};
+
+const OutApp = AppWith(stream.Driver(.{ .framing = .newline })
+    .new(.out)
+    .listen(false)
+    .jobs(0)
+    .routes(stream.From(OutRoutes))
+    .build(), core.lifecycle.From(Hello));
+
+test "a mount that only writes: send routes, a declined send, close" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const kwev_dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(kwev_dir);
+    const wiring = try Wiring.init();
+    defer wiring.deinit();
+    var peer: Peer = .{ .to_app = wiring.to_app, .from_app = wiring.from_app };
+    defer peer.deinit();
+    try OutApp.run(wiring.app, kwev_dir, &peer);
+    try testing.expectEqualStrings("hello\n", peer.received.items);
+    if (transport.test_client) {
+        try testing.expectEqual(@as(usize, 2), peer.records.items.len);
+        try testing.expectEqual(transport.Ops.close, peer.records.items[1].op);
+    }
 }

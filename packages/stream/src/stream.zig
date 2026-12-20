@@ -800,6 +800,22 @@ comptime {
         .routes(&.{})
         .build();
     core.driver.AssertDriver(Drv, .stream);
+
+    // A mount that only writes: no reader, send routes only.
+    const WriteOnly = struct {
+        pub fn @"send @out"(ctx: struct { []const u8 }) []const u8 {
+            return ctx[0];
+        }
+    };
+    const Out = Driver(.{ .framing = .raw })
+        .new(.out)
+        .listen(false)
+        .jobs(0)
+        .routes(From(WriteOnly))
+        .build();
+    core.driver.AssertDriver(Out, .out);
+    const Ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Out);
+    _ = Ds.Handlers(Ds.EventList(), Ds.EventValues());
 }
 
 const TestRoutes = struct {
