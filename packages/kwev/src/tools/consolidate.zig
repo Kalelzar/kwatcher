@@ -193,7 +193,8 @@ const Stats = struct {
 };
 
 /// One input's events, chunk by chunk, into the sink. Every chunk is read
-/// into (and an EVNC expanded into) a scratch arena reset per chunk.
+/// into (and an EVNC expanded into) a scratch arena reset per chunk; an
+/// EMT2 waiting for its payloads keeps its own arena for one more chunk.
 fn streamEvents(
     ctx: tools.Ctx,
     path: []const u8,
@@ -211,14 +212,21 @@ fn streamEvents(
     var fr = file.reader(ctx.io, buf);
     var reader = kwev.StreamingReader{ .reader = &fr.interface };
 
-    var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
-    defer scratch.deinit();
+    // Two scratch arenas, used in turn: a pending EMT2 must outlive the read
+    // of the chunk after it, so it stays in its arena while the next chunk
+    // goes into the other one. Every batch is in the sink (written or
+    // serialized) before its iteration ends, so at most two input chunks
+    // are live, however many EMT2 chunks follow each other.
+    var arenas = [2]std.heap.ArenaAllocator{ .init(ctx.gpa), .init(ctx.gpa) };
+    defer for (&arenas) |*s| s.deinit();
+    var cur: usize = 0;
 
     var pairing = kwev.structures.Pairing{};
     while (true) {
-        // A pending EMT2 stays in the scratch arena until the chunk after it
-        // is read and paired with it.
-        if (pairing.pending == null) _ = scratch.reset(.{ .retain_with_limit = 2 * max_evnc_uncompressed });
+        // `arenas[cur]` holds nothing live; a pending EMT2 is in the other.
+        if (pairing.pending == null) _ = arenas[cur ^ 1].reset(.{ .retain_with_limit = 2 * max_evnc_uncompressed });
+        _ = arenas[cur].reset(.{ .retain_with_limit = 2 * max_evnc_uncompressed });
+        const scratch = &arenas[cur];
         const next = reader.next(scratch.allocator()) catch |e| {
             const err = if (e == error.ReadFailed) fr.err orelse e else e;
             try ctx.diag.err("failed to read {s}: {t}", .{ path, err });
@@ -256,6 +264,9 @@ fn streamEvents(
             },
             else => {},
         }
+        // The EMT2 just read is pending: keep its arena, read the next
+        // chunk into the other one.
+        if (pairing.pending != null) cur ^= 1;
     }
 }
 
@@ -845,6 +856,77 @@ test "streaming run keeps gpa memory bounded" {
     try testing.expect(total > 16 * 1024 * 1024);
     try testing.expect(peak.peak.load(.monotonic) < 24 * 1024 * 1024);
     try testing.expectEqual(@as(usize, 0), peak.current.load(.monotonic));
+}
+
+test "streaming run keeps gpa memory bounded across consecutive payload-less EMT2 chunks" {
+    // Each EMT2 waits for the chunk after it; a run of them must not keep
+    // the earlier ones alive. Inputs of 128 and 1024 EMT2 chunks (one
+    // 32 KiB record each) peak alike, records in order.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const props_len = 32 * 1024;
+    const filler = try a.alloc(u8, props_len);
+    @memset(filler, 'p');
+    var peaks: [2]usize = undefined;
+    for ([_]usize{ 128, 1024 }, &peaks) |n, *peak_out| {
+        var chunks = std.ArrayList(S.ChunkData).empty;
+        try chunks.appendSlice(a, &.{ test_header, test_drivers, test_etyps[0], test_etyps[1] });
+        for (0..n) |i| {
+            const props = try a.dupe(u8, filler);
+            _ = try std.fmt.bufPrint(props, "{d:0>8}", .{i});
+            const ev = try a.alloc(S.EventMeta.MetadataEvent, 1);
+            ev[0] = .{ .event_id = @intCast(i % 2), .properties = props };
+            try chunks.append(a, .{ .event_meta = .{ .events = ev } });
+        }
+        try writeInput(tmp.dir, a, "meta.kwev", chunks.items);
+        try testing.expect((try tmp.dir.statFile(testing.io, "meta.kwev", .{})).size > n * props_len);
+
+        for ([_]?S.CompressionType{ null, .zstd }) |compression| {
+            var peak = PeakAllocator{ .child = testing.allocator };
+            const out = try doRun(run, tmp.dir, a, peak.allocator(), "out.kwev", &.{"meta.kwev"}, .{
+                .compression = compression,
+                .parallel_groups = 1,
+            });
+            try testing.expectEqual(n, out.result.records);
+            try testing.expectEqual(@as(usize, 0), peak.current.load(.monotonic));
+            if (compression == null) peak_out.* = peak.peak.load(.monotonic);
+            // A compressed group is at most 4 MiB raw, plus its compressed
+            // copy: bounded, whatever the run length.
+            try testing.expect(peak.peak.load(.monotonic) < 12 * 1024 * 1024);
+
+            // Every record, once, in input order, still without payloads.
+            var fixed = std.Io.Reader.fixed(out.bytes);
+            var reader = kwev.StreamingReader{ .reader = &fixed };
+            var seen: usize = 0;
+            while (try reader.next(a)) |c| {
+                const inner: []const S.ChunkData = switch (c) {
+                    .evnc => |e| try kwev.compress.expandEvnc(a, e, null),
+                    else => &.{c},
+                };
+                for (inner) |ic| switch (ic) {
+                    .event_meta => |m| for (m.events) |e| {
+                        var want: [8]u8 = undefined;
+                        _ = try std.fmt.bufPrint(&want, "{d:0>8}", .{seen});
+                        try testing.expectEqualStrings(&want, e.properties[0..8]);
+                        try testing.expectEqual(props_len, e.properties.len);
+                        try testing.expectEqual(@as(u16, @intCast(seen % 2)), e.event_id);
+                        seen += 1;
+                    },
+                    .event, .event_payloads, .streamed_event => return error.TestUnexpectedResult,
+                    else => {},
+                };
+            }
+            try testing.expectEqual(n, seen);
+        }
+    }
+    // Uncompressed, only the input chunks in flight and the I/O buffers
+    // are held: the same for 8x the input.
+    try testing.expect(peaks[1] < 1024 * 1024);
+    try testing.expect(peaks[1] < peaks[0] + 256 * 1024);
 }
 
 test "failures name the input, free all gpa memory and leave no output" {
