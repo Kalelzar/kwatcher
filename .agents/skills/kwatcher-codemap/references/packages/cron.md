@@ -52,7 +52,7 @@ Comptime `Lexer` -> `Parser` -> `VM` compiles expressions into `VMSchedule` (`te
   - Due recurring routes are popped, re-scheduled via `calcNext(@max(now, sch.run_at), sch.source)` under `mutex`, then pushed to `queue.?.push(...)` (blocking). `handle()` calls `core.event.stampRoute` before `R.call(inj, .{})`.
   - Thread safety: `mutex: std.Io.Mutex` guards the heap (`lockUncancelable` in `detach`/`cancel`/`deinit`; cancelable `try lock` elsewhere), `cond.broadcast` wakes the watcher on changes and `stop()`, `should_run` is atomic (`.acquire`/`.release`), and sequence counters in `once`/`after` use monotonic `@atomicRmw`.
 - **Concrete `Scheduler` (`Yield(ET, EV, client_name).Scheduler`)**:
-  - `once(comptime schedule: []const u8, event: E) !Id` — comptime-parsed one-shot cron job (optional name prefix). Returns `Id{ .anonymous = "<event_type>_[<name>_]once_<seq>" }` (borrowed from `Schedule`, freed on fire/cancel).
+  - `once(comptime schedule: []const u8, event: E) !Id` — comptime-parsed one-shot cron job (optional name prefix). Returns `Id{ .anonymous = "<event_type>_[<name>_]once_<seq>" }` (one `seq` per mount for every schedule; borrowed from `Schedule`, freed on fire/cancel).
   - `after(time_s: i64, event: E) !Id` — one-shot delayed event scheduled for `Clock.real + time_s`. Returns `Id{ .anonymous = "<event_type>_after_<seq>" }` (borrowed from `Schedule`, freed on fire/cancel, as `once`'s).
   - `once`/`after` store `Schedule.cause` (the event's `properties.correlation_id`, else a new root at `cron:<key>:dynamic`) and announce the job to a test harness (a no-op in production).
   - `cancel(target: Id) ?void` / `detach(target: Id) ?Schedule` — `O(n)` lookup and removal of a `.route` or `.anonymous` job (`cancel` deinits the removed `Schedule`; `detach` transfers ownership to the caller). Removing an `.anonymous` job announces `cancelled` to a test harness.
@@ -68,7 +68,7 @@ Comptime `Lexer` -> `Parser` -> `VM` compiles expressions into `VMSchedule` (`te
 
 - **`harness.Timers`** is the swap (the only reader of the option): `Clock` (production: `fires_itself = true`; announcements are no-ops) or `Harness` (test client: `fires_itself = false`, so `watch` returns at once and cron **never fires by itself**; dynamic jobs are announced). The handler's `init(io, allocator, persistent, environ)` builds it from `environ` (DI: `*const std.process.Environ.Map`); a test-client mount without `KW_TEST_CLIENT_<KEY>=<read>,<write>` fails with `error.TestClientFdsMissing`. Cron writes `<write>`, never reads `<read>`, and owns both.
 - **Records** (KWRC v4, driver `cron`, `harness.Ops`; tabled in core's `KWRC.md`): `scheduled` (id, route, delay `i64?`, deadline `i64`) and `cancelled` (id), each on the job's `cause`. A job fired by `inject` is gone without a `cancelled`. `harness.readAnnouncement(stream, &header_read, alloc)` reads them (tests).
-- **Handler `inject(name, correlation) !void`** (both builds; the runtime's control channel calls it through `Server.inject`): fires the route job `name`, or the dynamic job whose id is `name`, now; its event carries `correlation`, so the route hops from the harness's trace (synthetic flag kept). A dynamic job is removed once fired, a route job stays. `error.UnknownEvent` (no such job), `error.QueueFull` (queue full for `push_timeout_ns`, 1 ms; the job stays).
+- **Handler `inject(event, correlation) !void`** (both builds; the runtime's control channel calls it through `Server.inject`): `event` is `tick:NAME` (the route job NAME) or `fire:ID` (the dynamic job ID, as announced), parsed by `harness.Target.parse`; route names and dynamic ids are separate namespaces (an `after` id may equal a route's name), a bare name is unknown. Fires the job now; its event carries `correlation`, so the route hops from the harness's trace (synthetic flag kept). A dynamic job is removed once fired, a route job stays. `error.UnknownEvent` (no such job, no prefix), `error.QueueFull` (queue full for `push_timeout_ns`, 1 ms; the job stays).
 
 ---
 
@@ -87,7 +87,7 @@ Comptime `Lexer` -> `Parser` -> `VM` compiles expressions into `VMSchedule` (`te
 - `build.zig`, `build.zig.zon` — Exposes `kw-cron` module (`use_llvm = true` on lib/tests), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core` + `klib` resolution
 - `src/cron.zig` — `kind`, `Driver`, `DriverBuilder`, `VMSchedule`, `Meta`, `TimingSource`, `JobInfo`, `ShimId`, `SchedulerShim`, `SchedulerBridge`, `BridgeShimCtx`, `defaultFor`, `CapabilityType`/`Capability`, `From`, `RouteBase`, `RouteParser`, `calcNext`, unit tests
 - `src/template.zig` — Internal comptime 6-field cron `Lexer`, `Parser`, and bitfield `VM` (`VM.Schedule`), unit tests
-- `src/harness.zig` — `Timers` swap (`Clock`/`Harness`), `Ops`, `Job`, `Announcement`/`readAnnouncement`, tests
+- `src/harness.zig` — `Timers` swap (`Clock`/`Harness`), `Ops`, `Job`, `Target` (inject's `tick:`/`fire:`), `Announcement`/`readAnnouncement`, tests
 - `src/app_test.zig` — test-client app tests: `inject` through the control channel, `scheduled`/`cancelled` records, no self-firing, `backpressure` on a full queue
 - **Gotcha**: tests use daily schedules (`0 0 12 * * *`): `calcNext` overflows on a yearly `0 0 0 1 1 *`.
 
