@@ -75,12 +75,9 @@ pub fn @"consume:client-ack amq.direct/client.ack.{client.id}"(
     persistent: TaggedAllocator,
     reg: *ClientRegistry,
     client_info: base_schema.ClientInfo,
+    io: std.Io,
 ) !void {
-    const allocator = persistent.allocator();
-    if (reg.assigned_id) |existing| {
-        allocator.free(existing);
-    }
-    reg.assigned_id = try allocator.dupe(u8, ack.id);
+    try reg.assignId(io, persistent.allocator(), ack.id);
     reg.state = .registered;
     log.info(
         "Client [{s}:{s}] was assigned id '{s}' by [{s}:{s}].",

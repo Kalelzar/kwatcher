@@ -27,10 +27,16 @@ const DepCtx = @import("kw-core").deps.DepCtx;
 const amqp = @import("kw-amqp");
 
 const base_schema = @import("kw-core").schema;
+const MetricClientId = @import("kw-core").metric_identity.ClientIdSource;
 
 pub fn ClientInfoCtx(comptime Context: type) type {
     const ContextResolver = resolver.Resolver(Context);
     return struct {
+        pub fn metricsClientIdFac(inj: *DepCtx, context: *Context) !MetricClientId {
+            const reg = try ContextResolver.resolveRef(inj, "client", context);
+            return .{ .live = .{ .owner = reg, .copy = Registry.copyMetricsId } };
+        }
+
         /// ClientInfo that respects the registry-assigned id. Pre-ack it
         /// falls back to the registry's unique fixed-width placeholder
         /// ("anon_{name}_{hex}", generated once per registry), which keeps

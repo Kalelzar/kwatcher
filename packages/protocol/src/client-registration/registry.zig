@@ -30,6 +30,7 @@ const placeholder_pad: u8 = '=';
 
 state: RegistrationState = .unregistered,
 assigned_id: ?[]const u8,
+assigned_id_mutex: std.Io.Mutex = .init,
 placeholder_buf: [placeholder_capacity]u8 = undefined,
 placeholder_ready: std.atomic.Value(bool) = .init(false),
 placeholder_mutex: std.Io.Mutex = .init,
@@ -40,6 +41,22 @@ pub fn id(self: *const ClientRegistry, client: schema.ClientInfo) []const u8 {
     } else {
         return client.id;
     }
+}
+
+pub fn assignId(self: *ClientRegistry, io: std.Io, allocator: std.mem.Allocator, new_id: []const u8) !void {
+    const assigned = try allocator.dupe(u8, new_id);
+    self.assigned_id_mutex.lockUncancelable(io);
+    const previous = self.assigned_id;
+    self.assigned_id = assigned;
+    self.assigned_id_mutex.unlock(io);
+    if (previous) |old| allocator.free(old);
+}
+
+pub fn copyMetricsId(owner: *anyopaque, io: std.Io, scratch: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
+    const self: *ClientRegistry = @ptrCast(@alignCast(owner));
+    self.assigned_id_mutex.lockUncancelable(io);
+    defer self.assigned_id_mutex.unlock(io);
+    return scratch.dupe(u8, self.assigned_id orelse self.placeholder(io, name));
 }
 
 /// The unique pre-ack placeholder id ("anon_{name}_{16 hex chars}" padded
