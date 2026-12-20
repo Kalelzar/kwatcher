@@ -196,6 +196,23 @@ both builds.
 
 ## Building and testing
 
+The build needs `dfl` besides Zig: `vendor/core` compiles its schemas with
+it. Use the `dfl` that core's Zettel pins (`vendor/core/README.md`,
+"Getting `dfl`"), built from the dataflow-lisp archive in
+`vendor/core/vendor/zettel/deps`, once per pinned commit:
+
+```sh
+git submodule update --init --recursive
+mkdir dfl-src
+tar --force-local -xzf vendor/core/vendor/zettel/deps/dataflow-lisp-*.tar.gz -C dfl-src   # --force-local: Windows git-bash only
+(cd dfl-src && zig build install -p "$HOME/.local/dfl")
+```
+
+Then put `$HOME/.local/dfl/bin` on `PATH`, or pass the prefix to every
+build (`--search-prefix "$HOME/.local/dfl"`). Without it the build fails at
+`find program dfl`. In the kwatcher umbrella the same `dfl` is built from
+`packages/core/vendor/zettel/deps`.
+
 ```sh
 zig build test            # unit and app tests, in both transports
 zig build -Dtest-client   # a library whose transport is the test client
