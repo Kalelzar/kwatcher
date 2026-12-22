@@ -216,6 +216,19 @@ pub const RecursiveMutex = struct {
         m.depth = 1;
     }
 
+    /// Takes the lock if that needs no waiting.
+    pub fn tryLock(m: *RecursiveMutex) bool {
+        const me = std.Thread.getCurrentId();
+        if (m.owner.load(.acquire) == me) {
+            m.depth += 1;
+            return true;
+        }
+        if (!m.inner.tryLock()) return false;
+        m.owner.store(me, .release);
+        m.depth = 1;
+        return true;
+    }
+
     pub fn unlock(m: *RecursiveMutex, io: Io) void {
         std.debug.assert(m.owner.load(.acquire) == std.Thread.getCurrentId());
         m.depth -= 1;
@@ -231,6 +244,14 @@ test "recursive mutex re-enters on the owning thread" {
     var m: RecursiveMutex = .init;
     try m.lock(io);
     try m.lock(io);
+    m.unlock(io);
+    try std.testing.expect(!m.inner.tryLock());
+    m.unlock(io);
+    try std.testing.expect(m.inner.tryLock());
+    try std.testing.expect(!m.tryLock());
+    m.inner.unlock(io);
+    try std.testing.expect(m.tryLock());
+    try std.testing.expect(m.tryLock());
     m.unlock(io);
     try std.testing.expect(!m.inner.tryLock());
     m.unlock(io);

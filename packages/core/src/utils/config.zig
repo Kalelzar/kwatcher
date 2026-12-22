@@ -29,6 +29,8 @@ pub const BaseConfig = struct {
     server: struct {
         host: []const u8 = "localhost",
         port: i32 = 5672,
+        /// Seconds between AMQP heartbeats; the broker drops a connection it
+        /// hears nothing from for about two of them. 0 turns them off.
         heartbeat: i32 = 5,
     } = .{},
     credentials: struct {
@@ -50,6 +52,9 @@ pub const BaseConfig = struct {
         recording_dir: []const u8 = ".recording",
         /// Rotate durable recordings once they grow past this many bytes.
         recording_max_bytes: u64 = 1024 * 1024,
+        /// How many deliveries the broker hands each consumer before it
+        /// waits for one to be settled. 1 is one at a time; 0 is no limit.
+        prefetch: u16 = 200,
         heartbeat_interval: u64 = std.time.ns_per_s * 5, //nanoseconds. TODO: Update name.
         polling_interval: u64 = std.time.ns_per_s / 2, //nanoseconds. TODO: Update name.
         timeout: struct {
@@ -93,6 +98,7 @@ pub const _BaseNullable = config.validate(BaseConfig, struct {
         debug: ?bool = null,
         recording_dir: ?[]const u8 = null,
         recording_max_bytes: ?u64 = null,
+        prefetch: ?u16 = null,
         heartbeat_interval: ?u64 = null, //nanoseconds
         polling_interval: ?u64 = null, //nanoseconds
         timeout: struct {
