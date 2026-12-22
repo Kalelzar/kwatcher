@@ -61,6 +61,10 @@ pub const orm = @import("kw-orm-sqlite");
 pub const Db = orm.Db;
 
 pub const kind = .sqlite;
+
+/// Schema work is comptime and grows with tables, columns and foreign keys;
+/// the default quota of 1000 runs out at about ten tables.
+const schema_quota = 100_000;
 const Root = @This();
 
 /// The context handed to a route's generated `call`: the schedulable payload
@@ -182,8 +186,12 @@ pub fn DriverBuilder(
                 /// because the backend cannot import the ORM itself: a second
                 /// kw-orm-sqlite instance in the generator graph would not be
                 /// marker-identity-compatible with the app's table types.
-                pub const schema = orm.SchemaIr(Tables);
+                pub const schema = blk: {
+                    @setEvalBranchQuota(schema_quota);
+                    break :blk orm.SchemaIr(Tables);
+                };
                 pub const schema_sql = blk: {
+                    @setEvalBranchQuota(schema_quota);
                     var s: []const u8 = "";
                     for (Tables) |T| s = s ++ orm.TableGen(T) ++ ";\n";
                     break :blk s;
@@ -203,10 +211,12 @@ pub fn DriverBuilder(
                 /// current schema. Empty when they already match. Applied at
                 /// init by the runner, emitted as files by docgen-sqlite.
                 pub const candidate_up: []const u8 = blk: {
+                    @setEvalBranchQuota(schema_quota);
                     const old: orm.ir.Schema = if (MigrationSrc) |M| M.committed_snapshot else .{ .tables = &.{} };
                     break :blk orm.migration.renderMigration(orm.migration.diff(old, schema), .up);
                 };
                 pub const candidate_down: []const u8 = blk: {
+                    @setEvalBranchQuota(schema_quota);
                     const old: orm.ir.Schema = if (MigrationSrc) |M| M.committed_snapshot else .{ .tables = &.{} };
                     break :blk orm.migration.renderMigration(orm.migration.diff(old, schema), .down);
                 };
@@ -1037,6 +1047,35 @@ test "MigrationSource carrier is partitioned out and publishes decls" {
     try std.testing.expect(std.mem.find(u8, Built.candidate_up, ",UNIQUE(id,n)") != null);
     // The legacy driver publishes no source and an equivalent candidate.
     try std.testing.expect(TestDriver(100).migration_source == null);
+}
+
+const ManyTables = struct {
+    pub const A = orm.Table(.a, struct { id: orm.PK(u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const B = orm.Table(.b, struct { id: orm.PK(u64), up: orm.FK(A, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const C = orm.Table(.c, struct { id: orm.PK(u64), up: orm.FK(B, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const D = orm.Table(.d, struct { id: orm.PK(u64), up: orm.FK(C, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const E = orm.Table(.e, struct { id: orm.PK(u64), up: orm.FK(D, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const F = orm.Table(.f, struct { id: orm.PK(u64), up: orm.FK(E, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const G = orm.Table(.g, struct { id: orm.PK(u64), up: orm.FK(F, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const H = orm.Table(.h, struct { id: orm.PK(u64), up: orm.FK(G, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const I = orm.Table(.i, struct { id: orm.PK(u64), up: orm.FK(H, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const J = orm.Table(.j, struct { id: orm.PK(u64), up: orm.FK(I, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const K = orm.Table(.k, struct { id: orm.PK(u64), up: orm.FK(J, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const L = orm.Table(.l, struct { id: orm.PK(u64), up: orm.FK(K, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const M = orm.Table(.m, struct { id: orm.PK(u64), up: orm.FK(L, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const N = orm.Table(.n, struct { id: orm.PK(u64), up: orm.FK(M, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const O = orm.Table(.o, struct { id: orm.PK(u64), up: orm.FK(N, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+    pub const P = orm.Table(.p, struct { id: orm.PK(u64), up: orm.FK(O, u64), other: orm.FK(A, u64), a: []const u8, b: ?[]const u8, c: i64, d: ?i64, e: bool });
+};
+
+const ManyTablesDriver = Driver.new(.sqlite).config("driver.sqlite").listen(false).jobs(0).routes(From(ManyTables)).build();
+
+test "a schema of many linked tables fits the comptime quota" {
+    const Built = ManyTablesDriver(100);
+    try std.testing.expectEqual(16, Built.tables.len);
+    try std.testing.expectEqual(16, Built.schema.tables.len);
+    try std.testing.expectEqual(16, std.mem.count(u8, Built.schema_sql, "CREATE TABLE"));
+    try std.testing.expectEqual(16, std.mem.count(u8, Built.candidate_up, "CREATE TABLE"));
 }
 
 test "init with a MigrationSource runs the runner instead of auto-migrate" {
