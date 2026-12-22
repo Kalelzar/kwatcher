@@ -51,15 +51,21 @@ const Price = struct { price: Strict(u64, .number) };
 const PricedOrder = struct { item: []const u8, qty: u32, total: u96 };
 const Refusal = struct { @"error": []const u8 };
 
-/// A `T` that is a JSON `token` on the wire. std.json alone also reads a
-/// number from a string, and a string from an array of bytes.
+/// A `T` that is a JSON `token` on the wire; a number is an integer in
+/// digits. std.json alone also reads a number from a string, a string from an
+/// array of bytes, and an integer from a fraction or exponent, which it
+/// rounds to an `f128` first.
 fn Strict(comptime T: type, comptime token: std.json.TokenType) type {
     return struct {
         value: T,
 
         pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             if (try source.peekNextTokenType() != token) return error.UnexpectedToken;
-            return .{ .value = try std.json.innerParse(T, arena, source, options) };
+            if (token != .number) return .{ .value = try std.json.innerParse(T, arena, source, options) };
+            return switch (try source.nextAllocMax(arena, .alloc_if_needed, options.max_value_len.?)) {
+                inline .number, .allocated_number => |digits| .{ .value = try std.fmt.parseInt(T, digits, 10) },
+                else => unreachable, // peeked above
+            };
         }
     };
 }

@@ -343,6 +343,9 @@ test "an upstream that gives no price is answered 502, with nothing published" {
                 .{ .response = .{ .ok, "{\"price\":12.5}" } },
                 .{ .response = .{ .ok, "{\"price\":-1}" } },
                 .{ .response = .{ .ok, "{\"price\":18446744073709551616}" } },
+                // An `f128` rounds it into range.
+                .{ .response = .{ .ok, "{\"price\":18446744073709551615.0000000000000001}" } },
+                .{ .response = .{ .ok, "{\"price\":1250.0}" } },
                 .{ .@"error" = .refused },
             };
             for (answers, 1..) |answer, n| {
@@ -367,6 +370,9 @@ test "a bad body is answered 400, with no upstream call and nothing published" {
                 "{\"item\":[109,117,103],\"qty\":3}",
                 "{\"item\":\"mug\",\"qty\":\"3\"}",
                 "{\"item\":\"mug\",\"qty\":3.5}",
+                // An `f128` rounds it to 3.
+                "{\"item\":\"mug\",\"qty\":3.00000000000000000000000000000000000000001}",
+                "{\"item\":\"mug\",\"qty\":3e0}",
                 "{\"item\":\"mug\",\"qty\":-1}",
                 "{\"item\":\"mug\",\"qty\":4294967296}",
             };
