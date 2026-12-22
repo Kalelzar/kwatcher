@@ -28,7 +28,7 @@
         dirName = "http";
         deps = [ inputs.kw-core inputs.kw-http-core inputs.kw-cache ];
         vendorGrafts."vendor/httpz" = inputs.httpz;
-        depsHash = "sha256-ovtGGK6BXSlRcxKRZG0eRYHyoZJl2Q6400PyJ5vf/pE=";
+        depsHash = "sha256-r4Uu9NftzWF+Rx+TwbMDDtj1KoJceJt+dxZKi90inCs=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
