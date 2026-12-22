@@ -45,10 +45,24 @@ pub const Config = struct {
 /// A config that starts the app; printed when there is none.
 pub const sample_config = @embedFile("kwspec-sut.example.json");
 
-const Order = struct { item: []const u8, qty: u32 };
-const Price = struct { price: u64 };
-const PricedOrder = struct { item: []const u8, qty: u32, total: u64 };
+const Order = struct { item: Strict([]const u8, .string), qty: Strict(u32, .number) };
+const Price = struct { price: Strict(u64, .number) };
+/// `total` holds any `u32` quantity times any `u64` price.
+const PricedOrder = struct { item: []const u8, qty: u32, total: u96 };
 const Refusal = struct { @"error": []const u8 };
+
+/// A `T` that is a JSON `token` on the wire. std.json alone also reads a
+/// number from a string, and a string from an array of bytes.
+fn Strict(comptime T: type, comptime token: std.json.TokenType) type {
+    return struct {
+        value: T,
+
+        pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+            if (try source.peekNextTokenType() != token) return error.UnexpectedToken;
+            return .{ .value = try std.json.innerParse(T, arena, source, options) };
+        }
+    };
+}
 
 /// Nothing in the routes' templates is filled in from a context.
 const RouteContext = struct {};
@@ -61,22 +75,21 @@ const PublicRoutes = struct {
             return .{ .value = .{ .bad_request = .{ .@"error" = "body" } } };
 
         const total = priceOf(order, inj) catch |err| {
-            log.warn("no price for '{s}': {t}", .{ order.item, err });
+            log.warn("no price for '{s}': {t}", .{ order.item.value, err });
             return .{ .value = .{ .bad_gateway = .{ .@"error" = "upstream" } } };
         };
 
-        const priced: PricedOrder = .{ .item = order.item, .qty = order.qty, .total = total };
+        const priced: PricedOrder = .{ .item = order.item.value, .qty = order.qty.value, .total = total };
         const broker = try inj.require(Scheduler(.amqp));
         try broker.publishOwned(.{ .priced = .{priced} }, .{ .inj = inj });
         return .{ .value = .{ .created = priced } };
     }
 
-    /// What `order` costs at the upstream's price. A total over `u64` is
-    /// the upstream's fault too.
-    fn priceOf(order: Order, inj: *core.deps.DepCtx) !u64 {
+    /// What `order` costs at the upstream's price.
+    fn priceOf(order: Order, inj: *core.deps.DepCtx) !u96 {
         const upstream = try inj.require(Scheduler(.upstream));
-        const answer = try upstream.invoke(.price, .{ .query = .{ .item = order.item } }, .{ .inj = inj });
-        return std.math.mul(u64, order.qty, answer.success);
+        const answer = try upstream.invoke(.price, .{ .query = .{ .item = order.item.value } }, .{ .inj = inj });
+        return @as(u96, order.qty.value) * answer.success;
     }
 };
 
@@ -100,7 +113,7 @@ const UpstreamRoutes = struct {
         pub fn request(_: Ctx) void {}
 
         pub fn success(ctx: struct { body: Price }) u64 {
-            return ctx.body.price;
+            return ctx.body.price.value;
         }
 
         /// Claimed so the real transport doesn't follow it: a redirect is

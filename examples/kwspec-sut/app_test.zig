@@ -150,16 +150,16 @@ const Harness = struct {
         };
     }
 
-    /// Waits up to 5 s for the first publish, then `quiet` for more: the
-    /// only publish there was.
-    fn onlyPublish(self: *Harness) !BrokerCall {
+    /// Waits up to 5 s for the `n`th publish, then `quiet` for more: the
+    /// last of exactly `n`.
+    fn lastPublish(self: *Harness, n: usize) !BrokerCall {
         for (0..500) |_| {
-            if (self.count(.publishes) > 0) break;
+            if (self.count(.publishes) >= n) break;
             try io.sleep(.fromMilliseconds(10), .awake);
         }
         try io.sleep(quiet, .awake);
-        try testing.expectEqual(1, self.count(.publishes));
-        return self.publishes.items[0];
+        try testing.expectEqual(n, self.count(.publishes));
+        return self.publishes.items[n - 1];
     }
 
     fn count(self: *Harness, comptime what: enum { requests, publishes }) usize {
@@ -291,7 +291,7 @@ test "an order is priced upstream, published once and answered 201, all in the r
             const id = newTrace("order");
             try h.order(id, "{\"item\":\"blue mug\",\"qty\":3}", .created, "{\"item\":\"blue mug\",\"qty\":3,\"total\":3750}");
 
-            const published = try h.onlyPublish();
+            const published = try h.lastPublish(1);
             const p = published.entry.record.publish;
             try testing.expectEqualStrings("amq.direct", p.exchange);
             try testing.expectEqualStrings("orders.priced", p.routing_key);
@@ -314,6 +314,23 @@ test "an order is priced upstream, published once and answered 201, all in the r
     }.play);
 }
 
+test "a total over u64 is answered and published exactly" {
+    try run(struct {
+        fn play(h: *Harness) anyerror!void {
+            h.setAnswer(.{ .response = .{ .ok, "{\"price\":18446744073709551615}" } });
+            const orders = [_]struct { []const u8, []const u8 }{
+                .{ "{\"item\":\"mug\",\"qty\":3}", "{\"item\":\"mug\",\"qty\":3,\"total\":55340232221128654845}" },
+                .{ "{\"item\":\"mug\",\"qty\":4294967295}", "{\"item\":\"mug\",\"qty\":4294967295,\"total\":79228162495817593515539431425}" },
+            };
+            for (orders, 1..) |order, n| {
+                try h.order(newTrace("wide"), order[0], .created, order[1]);
+                const published = try h.lastPublish(n);
+                try testing.expectEqualStrings(order[1], published.entry.record.publish.body);
+            }
+        }
+    }.play);
+}
+
 test "an upstream that gives no price is answered 502, with nothing published" {
     try run(struct {
         fn play(h: *Harness) anyerror!void {
@@ -322,8 +339,10 @@ test "an upstream that gives no price is answered 502, with nothing published" {
                 .{ .response = .{ .found, "{\"price\":1250}" } },
                 .{ .response = .{ .ok, "not json" } },
                 .{ .response = .{ .ok, "{\"cost\":1250}" } },
-                // Over u64 once multiplied.
-                .{ .response = .{ .ok, "{\"price\":18446744073709551615}" } },
+                .{ .response = .{ .ok, "{\"price\":\"1250\"}" } },
+                .{ .response = .{ .ok, "{\"price\":12.5}" } },
+                .{ .response = .{ .ok, "{\"price\":-1}" } },
+                .{ .response = .{ .ok, "{\"price\":18446744073709551616}" } },
                 .{ .@"error" = .refused },
             };
             for (answers, 1..) |answer, n| {
@@ -345,6 +364,9 @@ test "a bad body is answered 400, with no upstream call and nothing published" {
                 "not json",
                 "{\"item\":\"mug\"}",
                 "{\"item\":7,\"qty\":3}",
+                "{\"item\":[109,117,103],\"qty\":3}",
+                "{\"item\":\"mug\",\"qty\":\"3\"}",
+                "{\"item\":\"mug\",\"qty\":3.5}",
                 "{\"item\":\"mug\",\"qty\":-1}",
                 "{\"item\":\"mug\",\"qty\":4294967296}",
             };
@@ -362,7 +384,7 @@ test "an injected heartbeat tick publishes one heartbeat in the injected trace" 
             const id = newTrace("tick");
             try testing.expectEqual(kwatcher.control.Outcome.ok, try h.control.inject("cron", "tick:heartbeat", id));
 
-            const published = try h.onlyPublish();
+            const published = try h.lastPublish(1);
             const p = published.entry.record.publish;
             try testing.expectEqualStrings("amq.direct", p.exchange);
             try testing.expectEqualStrings("sut.heartbeat", p.routing_key);

@@ -14,6 +14,9 @@ zig build kwspec-sut-test                       # its app tests (also in `zig bu
 
 `POST /orders` with `{"item": string, "qty": u32}` calls
 `GET <upstream>/price?item=ITEM`, which answers `{"price": u64}` in cents.
+`total` is exact, so it can be larger than a `u64`. A field of another JSON
+type (`"qty": "3"`) is not converted: the body is not an order, the price not
+usable.
 
 | Case | Answer | Publish |
 |---|---|---|
