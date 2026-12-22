@@ -19,7 +19,7 @@
         dirName = "core";
         deps = [ inputs.kw-zettel ];
         vendorGrafts."vendor/zettel" = inputs.kw-zettel;
-        depsHash = "sha256-JzVxMfvGxJsY897NAFwOW/a23nXY4I//oc0f/IUPh+A=";
+        depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
       };
       nixpkgs = inputs.kw-nix.inputs.nixpkgs;
       lib = nixpkgs.lib;
