@@ -39,7 +39,7 @@ the workspace, read `../zettel`): `vendor/core/vendor/zettel/build.zig.zon`
 pins dataflow-lisp as an archive of one commit,
 `vendor/core/vendor/zettel/deps/dataflow-lisp-<commit>.tar.gz` (the comment
 above `.dataflow_lisp` names the full commit; for the Zettel this checkout
-pins, `0a46cfa8ef95c9c20ba1ca10872344ae82539788`). Build and install it from
+pins, `cf73253951137f2682dafe8b3ff26a12e2db856b`). Build and install it from
 that archive:
 
 ```sh
@@ -76,7 +76,7 @@ either layout. Commit both.
 | lock new schema versions | `zig build ztl-lock` |
 | update `pkgdfl.lock` after a change to `package.dfl` or of the `dfl` | `dfl lock` |
 | verify the locks (pre-push gate): no unlocked version, no drifted layout or closure | `zig build ztl-verify` |
-| compile and verify as a DFL package | `dfl build` |
+| compile and verify as a DFL package | `dfl build`, `dfl check` |
 | republish one locked version on purpose | `zig build ztl-lock -- --zettel:relock NAME:V` |
 
 Every build verifies `zettel.lock` (a locked version whose layout changed
@@ -87,9 +87,8 @@ which also fails on an unlocked version. After moving `vendor/core`, run
 `zig build ztl-lock`: it locks kw-core's new versions here too.
 `.dfl-cache/` is `dfl`'s build cache.
 
-`dfl lock`, `dfl check` and `dfl compiler` run no step, so with this `dfl`
-they don't see which Zettel `package.dfl` selects and use the stock compiler,
-which has no schema forms: `dfl lock` leaves `zettel.lock` alone (hence
-`ztl-lock`), `dfl check` reports errors in the schemas, and an editor that
-asks `dfl compiler` for its language server does too. `build.zig` names the
-selected dependency to `dfl compiler` itself (kw-core's `tools/zettel_compile.zig`).
+`dfl lock` resolves no lazy dependency, so it has no Zettel and leaves
+`zettel.lock` alone (hence `ztl-lock`). `dfl check` and `dfl compiler`, which
+an editor asks for its language server, take the kw-core and Zettel that
+`package.dfl` selects in this checkout. They need the `dfl` above: an older
+one uses the stock compiler, which has no schema forms.

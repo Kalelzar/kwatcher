@@ -138,31 +138,18 @@ pub fn build(b: *std.Build) !void {
     // schemas into this package's library, a second copy of kw-core's
     // types, so build.zig runs the project compiler itself.
     // README.md says how to get dfl.
-    //
-    // `lazy`: the dependencies package.dfl's step selects in this checkout,
-    // by the same tests.
-    const lazy: []const []const u8 = &.{
-        if (siblingPackage(b, "zettel")) "sibling-zettel" else "zettel",
-        if (siblingPackage(b, "core")) "sibling-core" else "kw-core",
-    };
     const zettel_compile = zettelCompileTool(b, kw_core_dep.namedLazyPath("zettel-compile"));
-    const schema_copy = b.addWriteFiles();
-    // `dfl build` of a package that depends on this one reads every .dfl file
-    // of this directory, .zig-cache included, but those of another package:
-    // the package file keeps it from the copy, which would define each module
-    // a second time.
-    _ = schema_copy.add("package.dfl", ";;; Not a package: keeps dfl build from the copy of the schemas beside it.\n");
-    const schema_dir = schema_copy.addCopyDirectory(b.path("schema"), "schema", .{});
+    const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
     const core_schema_dir = kw_core_dep.namedLazyPath("schema-dir");
     const core_schema = kw_core_dep.module("kw-core-schema");
     const dfl_host = kw_core_dep.module("dfl_host");
-    const lock_check = packageLockCheck(b, zettel_compile, lazy, b.path("."), "kw-protocol");
+    const lock_check = packageLockCheck(b, zettel_compile, b.path("."), "kw-protocol");
     for ([_][2][]const u8{
         .{ "kwatcher:protocol:client-registration", "kw-cr-schema" },
         .{ "kwatcher:protocol:secret", "kw-secret-schema" },
         .{ "kwatcher:protocol:advisory", "kw-advisory-schema" },
     }) |domain| {
-        const gen = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, domain[1]);
+        const gen = zettelCompile(b, zettel_compile, b.path("."), lock_check, domain[1]);
         gen.addArgs(&.{ "--cache=off", "--root", domain[0] });
         gen.addDirectoryArg(schema_dir);
         gen.addArg("--import");
@@ -186,7 +173,7 @@ pub fn build(b: *std.Build) !void {
     // locks new versions (`dfl lock` resolves no lazy dependency, so it has
     // no Zettel and writes pkgdfl.lock only); ztl-verify is the pre-push
     // gate, the strict check.
-    const lock = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, "kw-protocol ztl-lock");
+    const lock = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-protocol ztl-lock");
     lock.has_side_effects = true;
     lock.addArgs(&.{ "--check", "--lock", "--cache=off", "--root", "kwatcher:protocol" });
     lock.addDirectoryArg(schema_dir);
@@ -196,7 +183,7 @@ pub fn build(b: *std.Build) !void {
     lock.addPassthruArgs();
     b.step("ztl-lock", "Lock new schema versions in zettel.lock (-- --zettel:relock NAME:V republishes one)").dependOn(&lock.step);
 
-    const verify = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, "kw-protocol ztl-verify");
+    const verify = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-protocol ztl-verify");
     verify.addArgs(&.{ "--check", "--cache=off", "--root", "kwatcher:protocol" });
     verify.addDirectoryArg(schema_dir);
     verify.addDirectoryArg(core_schema_dir);
@@ -229,14 +216,13 @@ fn zettelCompileTool(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.
 fn zettelCompile(
     b: *std.Build,
     tool: *std.Build.Step.Compile,
-    lazy: []const []const u8,
     package_dir: std.Build.LazyPath,
     lock_check: std.Build.LazyPath,
     name: []const u8,
 ) *std.Build.Step.Run {
     const run = b.addRunArtifact(tool);
     run.setName(b.fmt("zettel-compile {s}", .{name}));
-    addZettelCompileArgs(b, run, lazy, package_dir);
+    addZettelCompileArgs(b, run, package_dir);
     run.addFileInput(package_dir.path(b, "package.dfl"));
     run.addFileInput(package_dir.path(b, "pkgdfl.lock"));
     run.addFileInput(lock_check);
@@ -253,7 +239,6 @@ fn zettelCompile(
 fn packageLockCheck(
     b: *std.Build,
     tool: *std.Build.Step.Compile,
-    lazy: []const []const u8,
     package_dir: std.Build.LazyPath,
     name: []const u8,
 ) std.Build.LazyPath {
@@ -262,33 +247,18 @@ fn packageLockCheck(
     run.has_side_effects = true;
     run.addArg("--command");
     const command = run.addOutputFileArg("compiler-command");
-    addZettelCompileArgs(b, run, lazy, package_dir);
+    addZettelCompileArgs(b, run, package_dir);
     return command;
 }
 
-/// `lazy`: the package's lazy dependencies its step selects in this
-/// checkout, which `dfl compiler` has to be told (the tool's `--lazy`).
 fn addZettelCompileArgs(
     b: *std.Build,
     run: *std.Build.Step.Run,
-    lazy: []const []const u8,
     package_dir: std.Build.LazyPath,
 ) void {
-    for (lazy) |name| run.addArgs(&.{ "--lazy", name });
     run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
-}
-
-/// Whether `../NAME` is a DFL package, as package.dfl's step tests it. Zig
-/// keeps what build.zig decides: the directory whose entries say it is an
-/// input, so a sibling checked out or removed later is seen.
-fn siblingPackage(b: *std.Build, comptime name: []const u8) bool {
-    const io = b.graph.io;
-    const there = if (b.root.access(io, "../" ++ name, .{})) |_| true else |_| false;
-    b.dependOnDirectoryContents(b.path(if (there) "../" ++ name else ".."));
-    b.root.access(io, "../" ++ name ++ "/package.dfl", .{}) catch return false;
-    return true;
 }
 
 fn kwWorkspace(b: *std.Build) bool {

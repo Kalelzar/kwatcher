@@ -22,10 +22,9 @@
 ;;; its vendor/zettel: all are lazy, so the ones not selected need not be
 ;;; there and pkgdfl.lock is the same in either layout. The tests are of
 ;;; the package files, as an uninitialised submodule is an empty directory.
-;;; build.zig selects by the same tests and runs the same project compiler,
-;;; with kw-core's schemas as a foreign import (--import
-;;; kw-core-schema=...), to generate the per-domain modules; README.md says
-;;; how to get dfl.
+;;; build.zig runs the same project compiler, with kw-core's schemas as a
+;;; foreign import (--import kw-core-schema=...), to generate the per-domain
+;;; modules; README.md says how to get dfl.
 
 (module kw-protocol:package)
 (require pkgdfl)
