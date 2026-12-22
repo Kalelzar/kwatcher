@@ -14,6 +14,6 @@
     name = "kw-cron";
     dirName = "cron";
     deps = [ inputs.kw-core ];
-    depsHash = "sha256-J2Ks6b6kraxKtzK56kGvv5Z0778dod5FUPyasGxHNIw=";
+    depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
   };
 }
