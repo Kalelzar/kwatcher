@@ -446,7 +446,7 @@ pub fn DriverBuilder(
                                 .PUT => .put,
                             };
 
-                            const match = out: switch (method) {
+                            const match: struct { key: []const u8, captures: []const []const u8 } = out: switch (method) {
                                 inline else => |m| {
                                     const f = comptime FilterRoutes(Routes, m);
                                     const depth = comptime blk: {
@@ -464,20 +464,19 @@ pub fn DriverBuilder(
                                         0,
                                         req.url.path[1..],
                                         0,
-                                    );
+                                    ) orelse return error.NotFound;
 
-                                    if (match == null) {
-                                        return error.NotFound;
-                                    }
-
-                                    break :out match;
+                                    // The captures point into `buf`, which ends with this block.
+                                    break :out .{
+                                        .key = match.key,
+                                        .captures = try res.arena.dupe([]const u8, match.captures),
+                                    };
                                 },
                             };
 
                             // FIXME: This will be returned as an enum directly after the rest of the refactor
-                            const id = std.meta.stringToEnum(RouteKeys, match.?.key).?;
+                            const id = std.meta.stringToEnum(RouteKeys, match.key).?;
 
-                            const captures = try res.arena.dupe([]const u8, match.?.captures);
                             const correlation = req.header("x-correlation-id");
                             return .{
                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
@@ -485,7 +484,7 @@ pub fn DriverBuilder(
                                     .req = req,
                                     .res = res,
                                     .id = id,
-                                    .captures = captures,
+                                    .captures = match.captures,
                                     .ready = ready,
                                 } }),
                                 .properties = .{
