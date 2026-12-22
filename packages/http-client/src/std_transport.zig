@@ -355,11 +355,19 @@ pub const StdTransport = struct {
                 };
             }
 
-            holder.reader = holder.response.readerDecompressing(
-                &holder.transfer_buf,
-                &holder.decompress,
-                &holder.decompress_buf,
-            );
+            // These never have a body, whatever Content-Length says: there it
+            // is the length a full response would have had. std only knows
+            // this about HEAD, and only in `reader`.
+            if (method == .HEAD or status.class() == .informational or status == .no_content or status == .not_modified) {
+                holder.req.reader.state = .ready;
+                holder.reader = .ending;
+            } else {
+                holder.reader = holder.response.readerDecompressing(
+                    &holder.transfer_buf,
+                    &holder.decompress,
+                    &holder.decompress_buf,
+                );
+            }
 
             return .{
                 .status = status,
@@ -471,6 +479,41 @@ fn testWire(target: []const u8, body: transport_mod.BodyPlan, redirects: transpo
 
 fn readAllBody(ex: *const Exchange, allocator: std.mem.Allocator) ![]const u8 {
     return ex.reader.allocRemaining(allocator, .unlimited);
+}
+
+/// Answers the way a file server answers "only if changed": no body, but the
+/// length and encoding of the one it did not send.
+fn handleBodiless(req: *std.http.Server.Request, port: u16) anyerror!void {
+    _ = port;
+    const out = req.server.out;
+    if (std.mem.eql(u8, req.head.target, "/full")) return req.respond("full", .{});
+    try out.writeAll(if (std.mem.eql(u8, req.head.target, "/head"))
+        "HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\n"
+    else
+        "HTTP/1.1 304 Not Modified\r\ncontent-length: 5000\r\ncontent-encoding: gzip\r\netag: \"x\"\r\n\r\n");
+    try out.flush();
+    req.server.reader.state = .ready;
+}
+
+test "a response without a body is complete at once, and its connection is reused" {
+    var up = try Upstream.start(3, handleBodiless);
+    defer up.stop();
+    var st = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
+    defer st.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // One connection serves all three: a client that waited for the missing
+    // body, or left the connection out of step, would not get to the last.
+    for ([_][]const u8{ "/head", "/unchanged", "/full" }, [_]u16{ 200, 304, 200 }, [_][]const u8{ "", "", "full" }) |path, status, body| {
+        var wire = testWire(try up.url(a, path), .none, .{ .max = 0, .cross_origin = false, .claimed = &.{304} });
+        if (std.mem.eql(u8, path, "/head")) wire.method = .HEAD;
+        var ex = try st.transport().open(wire, a);
+        defer ex.release();
+        try t.expectEqual(status, @backingInt(ex.status));
+        try t.expectEqualStrings(body, try readAllBody(&ex, a));
+    }
 }
 
 test "plain 200 with body and headers" {
