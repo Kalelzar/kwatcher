@@ -210,6 +210,15 @@ pub const UserInfo = struct {
     }
 };
 
+test "UserInfo.deinit frees what init allocated" {
+    var named = try UserInfo.init(std.testing.allocator, null);
+    defer named.deinit();
+    try std.testing.expect(std.mem.endsWith(u8, named.id, named.hostname));
+    var given = try UserInfo.init(std.testing.allocator, "me");
+    defer given.deinit();
+    try std.testing.expectEqualStrings("me", given.id);
+}
+
 // --- native-only generic schemas (until parametric schemas land) -----------
 
 /// The Heartbeat schema namespace.
