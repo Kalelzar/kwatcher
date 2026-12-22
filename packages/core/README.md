@@ -11,17 +11,21 @@ artifacts. The schemas are compiled by `dfl`, so the build needs it (below).
 
 ### Getting `dfl`
 
-Zettel is a DFL package used through `dfl` only (`vendor/zettel`,
-`docs/package.md` and `docs/migration-notes.md` there): `package.dfl` makes
-this checkout a DFL package that depends on it, and `build.zig` runs that
-package's *project compiler* (`dfl` with Zettel's extension, which
-`dfl compiler` builds and names) to write `kw-core-schema` and to verify
-`zettel.lock`.
+Zettel is a DFL package used through `dfl` only (its `docs/package.md` and
+`docs/migration-notes.md`): `package.dfl` makes this checkout a DFL package
+that depends on it, and `build.zig` runs that package's *project compiler*
+(`dfl` with Zettel's extension, which `dfl compiler` builds and names) to
+write `kw-core-schema` and to verify `zettel.lock`.
 
-The `dfl` to use is the one Zettel pins: `vendor/zettel/build.zig.zon` pins
+The Zettel used is the sibling checkout `../zettel` when it has a
+`package.dfl` (in the kwatcher workspace, `packages/zettel`), else the
+submodule `vendor/zettel`, which a workspace need not initialise.
+
+The `dfl` to use is the one Zettel pins (below for `vendor/zettel`; in the
+workspace, read `../zettel`): `vendor/zettel/build.zig.zon` pins
 dataflow-lisp as an archive of one commit, `vendor/zettel/deps/dataflow-lisp-<commit>.tar.gz`
 (the comment above `.dataflow_lisp` names the full commit; for the Zettel this
-checkout pins, `b6cc432ec79adccc80e2813aa6ae1a97c9588b46`). Build and install it
+checkout pins, `0a46cfa8ef95c9c20ba1ca10872344ae82539788`). Build and install it
 from that archive:
 
 ```sh
@@ -49,18 +53,28 @@ build's `PATH`; `nix develop` has it too.
 ### Locks
 
 `zettel.lock` holds each schema version's wire layout hash, its semantic
-closure and acceptance vectors; `pkgdfl.lock` pins the packages and the
-extension (`dfl lock` writes both; commit them).
+closure and acceptance vectors; `pkgdfl.lock` pins the std packages and lists
+the sibling and the vendored Zettel as lazy dependencies, the same in either
+layout. Commit both.
 
 | Task | Command |
 | --- | --- |
-| lock new schema versions | `dfl lock` |
+| lock new schema versions | `zig build ztl-lock` |
+| update `pkgdfl.lock` after a change to `package.dfl` or of the `dfl` | `dfl lock` |
 | verify the locks (pre-push gate): no unlocked version, no drifted layout or closure | `zig build ztl-verify` |
-| compile and verify as a DFL package | `dfl build`, `dfl check` |
-| republish one locked version on purpose | `$(dfl compiler) --check --root kwatcher:core schema --zettel:lockfile zettel.lock --zettel:relock NAME:V` |
+| compile and verify as a DFL package | `dfl build` |
+| republish one locked version on purpose | `zig build ztl-lock -- --zettel:relock NAME:V` |
 
 Every build verifies `zettel.lock` (a locked version whose layout changed
-fails the build), and runs `dfl compiler` (a second or a few) to check
-`pkgdfl.lock` against the package files, Zettel's extension sources included,
-as `dfl build` does; `ztl-verify` is the strict check, which also fails on an
-unlocked version. `.dfl-cache/` is `dfl`'s build cache.
+fails the build), and runs `dfl compiler` (a few seconds) to check
+`pkgdfl.lock` against the package files and to compile the schemas again
+when Zettel's extension sources changed; `ztl-verify` is the strict check,
+which also fails on an unlocked version. `.dfl-cache/` is `dfl`'s build
+cache.
+
+`dfl lock`, `dfl check` and `dfl compiler` run no step, so with this `dfl`
+they don't see which Zettel `package.dfl` selects and use the stock compiler,
+which has no schema forms: `dfl lock` leaves `zettel.lock` alone (hence
+`ztl-lock`), `dfl check` reports errors in the schemas, and an editor that
+asks `dfl compiler` for its language server does too. `build.zig` names the
+selected dependency to `dfl compiler` itself (`tools/zettel_compile.zig`).

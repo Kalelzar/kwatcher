@@ -28,11 +28,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1797693330,
-        "narHash": "sha256-WgXVu9W0zGUDrhiFGR/SFETREF+pO+2JnTh8Sbc4wjQ=",
+        "lastModified": 1797909661,
+        "narHash": "sha256-ArDInH2uaQzRuKBW16yQ5F4YHDDVpbcVgx4e3n2xCaA=",
         "ref": "refs/heads/master",
-        "rev": "c47e9379e2059cc1e3efcc314a514ef153d1e14a",
-        "revCount": 1214,
+        "rev": "1097945ecf7fe00b348e678d065f905a3d4faacc",
+        "revCount": 1218,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
       },

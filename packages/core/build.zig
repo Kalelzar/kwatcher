@@ -130,26 +130,32 @@ pub fn build(b: *std.Build) !void {
 
     // Zettel schema codegen: schema/*.dfl -> the kw-core-schema module.
     // Zettel has no Zig build API any more (zettel docs/migration-notes.md):
-    // package.dfl makes this a DFL package depending on vendor/zettel, and
-    // its project compiler (`dfl compiler`: dfl with Zettel's extension)
-    // writes the module, verifying zettel.lock as it does. The whole std
+    // package.dfl makes this a DFL package depending on Zettel, and its
+    // project compiler (`dfl compiler`: dfl with Zettel's extension) writes
+    // the module, verifying zettel.lock as it does. The whole std
     // tree of dfl's lib directory is the program's std, as schemaModule
     // gave it: kw-protocol's schemas reach std modules through this module.
     // Nothing generated is checked in; dependents compile their schemas
     // against these through the exported "schema-dir" named path, with
     // the "zettel-compile" tool and the "dfl_host" module below.
     // README.md says how to get dfl.
+    //
+    // Zettel is the sibling checkout or the vendored one, by the same test
+    // as package.dfl's step (no .kw-workspace marker, which it can't know
+    // the place of); `lazy` is the dependency it selects.
+    const sibling_zettel = siblingPackage(b, "zettel");
+    const lazy: []const []const u8 = &.{if (sibling_zettel) "sibling-zettel" else "zettel"};
     const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
     const zettel_compile = zettelCompileTool(b, b.path("tools/zettel_compile.zig"));
-    const lock_check = packageLockCheck(b, zettel_compile, b.path("."), "kw-core");
-    const gen = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core-schema");
+    const lock_check = packageLockCheck(b, zettel_compile, lazy, b.path("."), "kw-core");
+    const gen = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, "kw-core-schema");
     gen.addArgs(&.{ "--cache=off", "--root", "kwatcher:core" });
     gen.addDirectoryArg(schema_dir);
     gen.addArg("--zettel:lockfile");
     gen.addFileArg(b.path("zettel.lock"));
     gen.addArg("-o");
     const dfl_host = b.addModule("dfl_host", .{
-        .root_source_file = b.path("vendor/zettel/src/dfl_host.zig"),
+        .root_source_file = b.path(if (sibling_zettel) "../zettel/src/dfl_host.zig" else "vendor/zettel/src/dfl_host.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -163,11 +169,22 @@ pub fn build(b: *std.Build) !void {
     b.addNamedLazyPath("schema-dir", schema_dir);
     b.addNamedLazyPath("zettel-compile", b.path("tools/zettel_compile.zig"));
 
-    // ZPack layout locking (zettel docs/zpack.md §9). `dfl lock` locks new
-    // schema versions in zettel.lock; ztl-verify is the pre-push gate: the
-    // strict check, which fails when a locked version's wire layout or
-    // closure drifts from zettel.lock or a version is unlocked.
-    const verify = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core ztl-verify");
+    // ZPack layout locking (zettel docs/zpack.md §9). ztl-lock locks new
+    // schema versions in zettel.lock (`dfl lock` resolves no lazy
+    // dependency, so it has no Zettel and writes pkgdfl.lock only);
+    // ztl-verify is the pre-push gate: the strict check, which fails when a
+    // locked version's wire layout or closure drifts from zettel.lock or a
+    // version is unlocked.
+    const lock = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, "kw-core ztl-lock");
+    lock.has_side_effects = true;
+    lock.addArgs(&.{ "--check", "--lock", "--cache=off", "--root", "kwatcher:core" });
+    lock.addDirectoryArg(schema_dir);
+    lock.addArg("--zettel:lockfile");
+    lock.addFileArg(b.path("zettel.lock"));
+    lock.addPassthruArgs();
+    b.step("ztl-lock", "Lock new schema versions in zettel.lock (-- --zettel:relock NAME:V republishes one)").dependOn(&lock.step);
+
+    const verify = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, "kw-core ztl-verify");
     verify.addArgs(&.{ "--check", "--cache=off", "--root", "kwatcher:core" });
     verify.addDirectoryArg(schema_dir);
     verify.addArg("--zettel:lockfile");
@@ -192,48 +209,69 @@ fn zettelCompileTool(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.
 /// A run of the project compiler of the DFL package in `package_dir`, the
 /// arguments to be added by the caller. dfl is found when the build runs,
 /// in `zig build --search-prefix DIR`'s DIR/bin, else on PATH (README.md);
-/// its file, the package file and pkgdfl.lock (which pins Zettel's
-/// extension) are inputs of the run. It runs after `lock_check`.
+/// its file, the package file, pkgdfl.lock and `lock_check` (which it runs
+/// after) are inputs of the run.
 fn zettelCompile(
     b: *std.Build,
     tool: *std.Build.Step.Compile,
+    lazy: []const []const u8,
     package_dir: std.Build.LazyPath,
-    lock_check: *std.Build.Step.Run,
+    lock_check: std.Build.LazyPath,
     name: []const u8,
 ) *std.Build.Step.Run {
-    const run = zettelCompileRun(b, tool, package_dir);
+    const run = b.addRunArtifact(tool);
     run.setName(b.fmt("zettel-compile {s}", .{name}));
+    addZettelCompileArgs(b, run, lazy, package_dir);
     run.addFileInput(package_dir.path(b, "package.dfl"));
     run.addFileInput(package_dir.path(b, "pkgdfl.lock"));
-    run.step.dependOn(&lock_check.step);
+    run.addFileInput(lock_check);
     return run;
 }
 
 /// `dfl compiler` in `package_dir`, which fails when pkgdfl.lock disagrees
-/// with any package file it resolves: Zettel's extension sources and the
-/// other files of the package's dependencies, which no zettelCompile run
-/// has as inputs, so a cached one would not see them change. The run has
-/// side effects: it runs on every build, as `dfl compiler` by hand would.
+/// with the package files; gives the file of what it prints, the command of
+/// the project compiler, whose path is keyed by Zettel's extension sources.
+/// pkgdfl.lock doesn't pin those (Zettel is a lazy dependency) and no
+/// zettelCompile run has them as inputs, so a cached one sees them change by
+/// this file. The run has side effects: it runs on every build, as `dfl
+/// compiler` by hand would.
 fn packageLockCheck(
     b: *std.Build,
     tool: *std.Build.Step.Compile,
+    lazy: []const []const u8,
     package_dir: std.Build.LazyPath,
     name: []const u8,
-) *std.Build.Step.Run {
-    const run = zettelCompileRun(b, tool, package_dir);
+) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
     run.setName(b.fmt("dfl compiler {s} (pkgdfl.lock)", .{name}));
     run.has_side_effects = true;
-    return run;
+    run.addArg("--command");
+    const command = run.addOutputFileArg("compiler-command");
+    addZettelCompileArgs(b, run, lazy, package_dir);
+    return command;
 }
 
-fn zettelCompileRun(
+/// `lazy`: the package's lazy dependencies its step selects in this
+/// checkout, which `dfl compiler` has to be told (the tool's `--lazy`).
+fn addZettelCompileArgs(
     b: *std.Build,
-    tool: *std.Build.Step.Compile,
+    run: *std.Build.Step.Run,
+    lazy: []const []const u8,
     package_dir: std.Build.LazyPath,
-) *std.Build.Step.Run {
-    const run = b.addRunArtifact(tool);
+) void {
+    for (lazy) |name| run.addArgs(&.{ "--lazy", name });
     run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
-    return run;
+}
+
+/// Whether `../NAME` is a DFL package, as package.dfl's step tests it. Zig
+/// keeps what build.zig decides: the directory whose entries say it is an
+/// input, so a sibling checked out or removed later is seen.
+fn siblingPackage(b: *std.Build, comptime name: []const u8) bool {
+    const io = b.graph.io;
+    const there = if (b.root.access(io, "../" ++ name, .{})) |_| true else |_| false;
+    b.dependOnDirectoryContents(b.path(if (there) "../" ++ name else ".."));
+    b.root.access(io, "../" ++ name ++ "/package.dfl", .{}) catch return false;
+    return true;
 }
