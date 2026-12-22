@@ -228,6 +228,14 @@ fn ProvideAll(comptime Rs: []const struct { type, type }) type {
     };
 }
 
+/// The keys of the routes a received message can go to. A mount without such
+/// routes still has the event that carries the message, and the server
+/// compiles the dispatch of every event of a mount: `EnumerateRoutes`' empty
+/// enum has no values, so a payload with a field of it can't be read there.
+fn MessageRouteKeys(comptime Routes: []const type) type {
+    return if (Routes.len == 0) enum(u8) { _ } else shared.EnumerateRoutes(Routes);
+}
+
 pub fn DriverBuilder(
     comptime driver_key: @EnumLiteral(),
     comptime config: []const u8,
@@ -341,7 +349,7 @@ pub fn DriverBuilder(
                 pub const UnroutedRoutes = FilterRoutes(Routes, .unrouted);
                 /// The route keys of all `unrouted` routes. These must all match a `publish` key.
                 /// TODO: Verify that `unrouted` routes work for `reply` routes as well and update the comment above.
-                pub const UnroutedRouteKeys = shared.EnumerateRoutes(UnroutedRoutes);
+                pub const UnroutedRouteKeys = MessageRouteKeys(UnroutedRoutes);
                 /// The call context for the `unrouted` routes.
                 pub const UnroutedCallContext = shared.UniteCallContext(UnroutedRoutes);
                 /// The routes for all consuming routes. This unites `.consume`, `.reply` and `.provide` routes.
@@ -349,7 +357,7 @@ pub fn DriverBuilder(
                 /// The routes for just the `provide` method.
                 pub const ProviderRoutes = FilterRoutes(Routes, .provide);
                 /// The route keys for all consuming routes.
-                pub const ConsRouteKeys = shared.EnumerateRoutes(ConsRoutes);
+                pub const ConsRouteKeys = MessageRouteKeys(ConsRoutes);
                 /// The call contexts for all consuming routes.
                 pub const ConsCallContext = shared.UniteCallContext(ConsRoutes);
 
@@ -2793,6 +2801,33 @@ const owned_fixture = struct {
         }
     };
 };
+
+test "a mount that only publishes compiles the dispatch of all its events" {
+    const Drv = comptime Driver
+        .new(.amqp)
+        .config("null")
+        .listen(false)
+        .jobs(0)
+        .routes(From(struct {
+            pub fn @"publish:only amq.direct/only"(ctx: struct { u64 }) struct { n: u64 } {
+                return .{ .n = ctx.@"0" };
+            }
+        }, struct {}))
+        .build();
+    const Ds = comptime core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const ET = Ds.EventList();
+    const EV = Ds.EventValues();
+    const H = Ds.Handlers(ET, EV)[1];
+    inline for (comptime std.enums.values(ET)) |tag| {
+        if (comptime !H.accepts(tag)) continue;
+        // As the server does with each event of a mount.
+        _ = &struct {
+            fn dispatch(h: *H, event: Event(ET, EV), inj: *dep.DepCtx) anyerror!void {
+                return h.handle(tag, event, inj);
+            }
+        }.dispatch;
+    }
+}
 
 test "RawData.write records the names and body length but never the body" {
     const RawData = owned_fixture.Drv(100).RawData;
