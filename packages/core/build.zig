@@ -145,7 +145,13 @@ pub fn build(b: *std.Build) !void {
     // the place of); `lazy` is the dependency it selects.
     const sibling_zettel = siblingPackage(b, "zettel");
     const lazy: []const []const u8 = &.{if (sibling_zettel) "sibling-zettel" else "zettel"};
-    const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
+    const schema_copy = b.addWriteFiles();
+    // `dfl build` of a package that depends on this one reads every .dfl file
+    // of this directory, .zig-cache included, but those of another package:
+    // the package file keeps it from the copy, which would define each module
+    // a second time.
+    _ = schema_copy.add("package.dfl", ";;; Not a package: keeps dfl build from the copy of the schemas beside it.\n");
+    const schema_dir = schema_copy.addCopyDirectory(b.path("schema"), "schema", .{});
     const zettel_compile = zettelCompileTool(b, b.path("tools/zettel_compile.zig"));
     const lock_check = packageLockCheck(b, zettel_compile, lazy, b.path("."), "kw-core");
     const gen = zettelCompile(b, zettel_compile, lazy, b.path("."), lock_check, "kw-core-schema");
