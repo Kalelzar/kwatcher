@@ -9,7 +9,10 @@ kw-core's `kw-core-schema`.
 
 `zig build test` runs the unit tests; `zig build check` compiles without
 artifacts. The schemas are compiled by `dfl`, so the build needs it (below),
-and the submodules `vendor/core` and `vendor/core/vendor/zettel`:
+and kw-core and Zettel. In the kwatcher workspace those are the sibling
+checkouts `../core` and `../zettel`, and no kw submodule of this package need
+be initialised; a standalone checkout needs its submodules, for the schemas
+`vendor/core` and `vendor/core/vendor/zettel`:
 
 ```sh
 git submodule update --init vendor/core
@@ -24,18 +27,19 @@ a kw-amqp or kw-cron it resolves doesn't declare it.
 
 Zettel is a DFL package used through `dfl` only (`docs/package.md` and
 `docs/migration-notes.md` of Zettel): `package.dfl` makes this checkout a DFL
-package that depends on kw-core (`vendor/core`) and on kw-core's Zettel
-(`vendor/core/vendor/zettel`; a program has one package of each name), and
-`build.zig` runs that package's *project compiler* (`dfl` with Zettel's
-extension, which `dfl compiler` builds and names) to write the domain
-modules, with kw-core's schemas as a foreign import, and to verify
-`zettel.lock`.
+package that depends on kw-core (`../core` when it has a `package.dfl`, else
+`vendor/core`) and on Zettel (`../zettel`, else `vendor/core/vendor/zettel`;
+a program has one package of each name), and `build.zig` runs that package's
+*project compiler* (`dfl` with Zettel's extension, which `dfl compiler`
+builds and names) to write the domain modules, with kw-core's schemas as a
+foreign import, and to verify `zettel.lock`.
 
-The `dfl` to use is the one Zettel pins: `vendor/core/vendor/zettel/build.zig.zon`
+The `dfl` to use is the one Zettel pins (below for the vendored Zettel; in
+the workspace, read `../zettel`): `vendor/core/vendor/zettel/build.zig.zon`
 pins dataflow-lisp as an archive of one commit,
 `vendor/core/vendor/zettel/deps/dataflow-lisp-<commit>.tar.gz` (the comment
 above `.dataflow_lisp` names the full commit; for the Zettel this checkout
-pins, `b6cc432ec79adccc80e2813aa6ae1a97c9588b46`). Build and install it from
+pins, `0a46cfa8ef95c9c20ba1ca10872344ae82539788`). Build and install it from
 that archive:
 
 ```sh
@@ -63,20 +67,33 @@ it on the build's `PATH`; `nix develop` has it too.
 
 `zettel.lock` holds each schema version's wire layout hash, its semantic
 closure and acceptance vectors, for this package's versions and kw-core's
-(the program `dfl lock` checks holds both); `pkgdfl.lock` pins the packages
-and the extension (`dfl lock` writes both; commit them).
+(the program holds both); `pkgdfl.lock` pins the std packages and lists the
+sibling and the vendored kw-core and Zettel as lazy dependencies, the same in
+either layout. Commit both.
 
 | Task | Command |
 | --- | --- |
-| lock new schema versions | `dfl lock` |
+| lock new schema versions | `zig build ztl-lock` |
+| update `pkgdfl.lock` after a change to `package.dfl` or of the `dfl` | `dfl lock` |
 | verify the locks (pre-push gate): no unlocked version, no drifted layout or closure | `zig build ztl-verify` |
-| compile and verify as a DFL package | `dfl build`, `dfl check` |
-| republish one locked version on purpose | `$(dfl compiler) --check --root kwatcher:protocol schema vendor/core/schema --zettel:lockfile zettel.lock --zettel:relock NAME:V` |
+| compile and verify as a DFL package | `dfl build` |
+| republish one locked version on purpose | `zig build ztl-lock -- --zettel:relock NAME:V` |
 
 Every build verifies `zettel.lock` (a locked version whose layout changed
-fails the build), and runs `dfl compiler` (a second or a few) to check
-`pkgdfl.lock` against the package files, kw-core's and Zettel's under
-`vendor/core` included, as `dfl build` does; `ztl-verify` is the strict
-check, which also fails on an unlocked version. After moving `vendor/core`,
-run `dfl lock`: it locks kw-core's new versions here too. `.dfl-cache/` is
-`dfl`'s build cache.
+fails the build), and runs `dfl compiler` (a few seconds) to check
+`pkgdfl.lock` against the package files and to compile the schemas again
+when Zettel's extension sources changed; `ztl-verify` is the strict check,
+which also fails on an unlocked version. After moving `vendor/core`, run
+`zig build ztl-lock`: it locks kw-core's new versions here too.
+`.dfl-cache/` is `dfl`'s build cache.
+
+`dfl lock`, `dfl check` and `dfl compiler` run no step, so with this `dfl`
+they don't see which Zettel `package.dfl` selects and use the stock compiler,
+which has no schema forms: `dfl lock` leaves `zettel.lock` alone (hence
+`ztl-lock`), `dfl check` reports errors in the schemas, and an editor that
+asks `dfl compiler` for its language server does too. `build.zig` names the
+selected dependency to `dfl compiler` itself (kw-core's `tools/zettel_compile.zig`).
+
+`dfl build` reads every `.dfl` file of a dependency's directory: in the
+workspace it reports duplicate definitions when `../core` has a `.zig-cache`
+of its own, which holds copies of kw-core's schemas. `zig build` doesn't.
