@@ -64,7 +64,7 @@ Remaining params are DI. No `fault` route → faults are logged at warn; no `rec
 
 ## Gotchas
 
-- App tests need `packages/core/vendor/zettel` and `packages/kwev/vendor/zstd` initialised in an umbrella worktree.
+- App tests need `packages/kwev/vendor/zstd` initialised in an umbrella worktree.
 - In tests, a new trace root looks up `*schema.UserInfo`; register a fixed one (`UserInfo.init` hits klib's Windows hostname bug). Without one, every root logs a `Dependency not found` error, and a logged error fails a Zig test.
 - `tmpDir` must be opened with `.iterate = true` to list the KWEV files on Windows.
 

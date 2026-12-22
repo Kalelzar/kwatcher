@@ -4,8 +4,8 @@
 - **Additional Exports**: `kw-core-schema` module (Zettel-compiled `kwatcher:core`), `"schema-dir"` named lazy path (`schema/`)
 - **Layer**: 4 (Framework Kernel)
 - **Build Options**: `.metrics` (`bool`, default `false` — enables live metric state and allocator telemetry), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
-- **Build Steps**: `check`, `test`, `test-tsan` (TSan on `queue.zig` & `tsan_pool.zig`, pinned `linux-gnu`), `fmt`, `docs`, `ztl-lock-all`, `ztl-lock`, `ztl-verify`
-- **Dependencies**: `zettel` (sibling `../zettel` or `vendor/zettel`, compiled in `.debug`), `klib` (1st-party git)
+- **Build Steps**: `check`, `test`, `test-tsan` (TSan on `queue.zig` & `tsan_pool.zig`, pinned `linux-gnu`), `fmt`, `docs`, `ztl-lock` (locks new schema versions; `-- --zettel:relock NAME:V` republishes one), `ztl-verify`. Needs `dfl` (`--search-prefix`, README "Getting `dfl`")
+- **Dependencies**: `zettel` (a `:lazy` DFL dependency in `package.dfl`: sibling `../zettel` when it has a `package.dfl`, whatever `.kw-workspace` says, else `vendor/zettel`; `build.zig`'s `siblingPackage` makes the same choice), `klib` (1st-party git)
 
 Foundation layer of the framework (DI, driver registry, event/tracing model, allocators, lock-free primitives, wire schemas, comptime utilities). Has no dependency on `runtime` or any driver.
 
