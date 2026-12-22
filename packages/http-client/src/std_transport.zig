@@ -178,7 +178,12 @@ pub const StdTransport = struct {
             .stream => |s| s.content_type,
         };
         const extra = try allocator.alloc(std.http.Header, wire.headers.len);
-        for (wire.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
+        // std sends its own User-Agent unless told not to.
+        var user_agent: std.http.Client.Request.Headers.Value = .default;
+        for (wire.headers, 0..) |h, i| {
+            extra[i] = .{ .name = h.name, .value = h.value };
+            if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) user_agent = .omit;
+        }
 
         while (true) {
             // Acquire any pooled keep-alive connection ourselves (instead of
@@ -212,6 +217,7 @@ pub const StdTransport = struct {
                     else
                         .default,
                     .accept_encoding = .{ .override = "gzip, deflate" },
+                    .user_agent = user_agent,
                 },
                 .extra_headers = extra,
             }) catch |err| {
@@ -491,6 +497,42 @@ test "plain 200 with body and headers" {
     const body = try readAllBody(&ex, arena.allocator());
     try t.expectEqualStrings("{\"total\":1}", body);
     ex.release();
+}
+
+test "a caller's User-Agent replaces the default one" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            var count: usize = 0;
+            var last: []const u8 = "";
+            var it = req.iterateHeaders();
+            while (it.next()) |h| {
+                if (!std.ascii.eqlIgnoreCase(h.name, "user-agent")) continue;
+                count += 1;
+                last = h.value;
+            }
+            var buf: [64]u8 = undefined;
+            try req.respond(try std.fmt.bufPrint(&buf, "{d} {s}", .{ count, last }), .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(2, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    var wire = testWire(try up.url(arena.allocator(), "/"), .none, .{ .max = 0, .cross_origin = false });
+    var got: [2][]const u8 = undefined;
+    for ([_][]const Header{ &.{}, &.{.{ .name = "User-Agent", .value = "caller/1.0" }} }, &got) |headers, *answer| {
+        wire.headers = headers;
+        const ex = try tp.transport().open(wire, arena.allocator());
+        defer ex.release();
+        answer.* = try readAllBody(&ex, arena.allocator());
+    }
+    try t.expect(std.mem.startsWith(u8, got[0], "1 zig/"));
+    try t.expectEqualStrings("1 caller/1.0", got[1]);
 }
 
 test "stale pooled connection is destroyed and retried, not re-pooled" {
