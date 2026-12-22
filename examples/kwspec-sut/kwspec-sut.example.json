@@ -1,0 +1,14 @@
+{
+  "server": {
+    "kwev": { "base_dir": "kwev" }
+  },
+  "driver": {
+    "public": { "host": "127.0.0.1", "port": 2000 },
+    "upstream": { "base_uri": "http://127.0.0.1:2001", "timeout_ms": 5000 },
+    "amqp": {
+      "server": { "host": "localhost", "port": 5672 },
+      "credentials": { "username": "guest", "password": "guest" },
+      "config": { "recording_dir": "recording" }
+    }
+  }
+}

@@ -52,3 +52,10 @@ To scaffold a brand-new driver, see [template.md](../packages/template.md).
 - Build with `-Dmetrics=true`. Route instrumentation is selected during route composition; see [core.md](../packages/core.md#typed-metrics) for custom route metrics.
 - The example owns a `kwatcher.default.Static(Config, client_info)` and registers it with `kwatcher.default.bindDefault(...)`. Before `server.start()`, it calls `server.bindAllocatorMetrics(...)` with the persistent owner named `root` and the default context's request pool named `requests`.
 - Use `server.snapshotMetrics(scratch)` for non-destructive collection. The server supplies `client_name`, `client_id`, and `host` for every series. The example uses client registration for the live ID, and does not install a Prometheus endpoint. See [runtime.md](../packages/runtime.md#metrics-capture) for ownership and cleanup rules.
+
+## 5. The KWSPEC System Under Test (`examples/kwspec-sut/`)
+
+A second, minimal app (http, http-client, amqp, cron; no docgen or UI): `zig build install -Dkwspec-sut [-Dtest-client]` installs `kwspec-sut`; the step `kwspec-sut-test` (part of `test`) runs its app tests against the test-client build whatever `-Dtest-client` says. Its `README.md` has the behaviour and the harness's side.
+
+- **Sync `invoke` needs `client.engine.RequestArena` in the caller's scope**: `client.defaultFor` registers it for the client's own mount only, so an `invoke` from another mount logs an error and falls back to the scoped allocator. The app registers it on `.all`.
+- **`client.defaultFor` keeps one `Static` per process** and doesn't reset it at teardown: a process that serves an app more than once (tests) needs its own `client.default.Static(...)`, as `serve` has.

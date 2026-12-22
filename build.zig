@@ -181,12 +181,37 @@ fn wireApp(
     return app;
 }
 
+/// A module of the KWSPEC spike's system under test (`examples/kwspec-sut`):
+/// its app (`main.zig`) or its tests (`app_test.zig`).
+fn kwspecSutModule(
+    b: *std.Build,
+    comptime root: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    include_metrics: bool,
+    test_client: bool,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("examples/kwspec-sut/" ++ root),
+        .target = target,
+        .optimize = optimize,
+    });
+    module.addImport("kw-core", b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core"));
+    module.addImport("kw-http", b.dependency("kw_http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http"));
+    module.addImport("kwatcher", testClientDependency(b, "kwatcher", include_metrics, test_client, target, optimize).module("kwatcher"));
+    module.addImport("kw-amqp", testClientDependency(b, "kw_amqp", include_metrics, test_client, target, optimize).module("kw-amqp"));
+    module.addImport("kw-cron", testClientDependency(b, "kw_cron", include_metrics, test_client, target, optimize).module("kw-cron"));
+    module.addImport("kw-http-client", testClientDependency(b, "kw_http_client", include_metrics, test_client, target, optimize).module("kw-http-client"));
+    return module;
+}
+
 pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
     const test_client = b.option(bool, "test-client", "Build the KWSPEC test clients: drivers talk to a test harness over KWRC v4 instead of the network, cron is fired by the harness, and the runtime serves its control channel (the packages' -Dtest-client: kw-http-client, kw-amqp, kw-cron, kwatcher).") orelse false;
     // Options
     const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
     const build_example = b.option(bool, "example", "Build the example application") orelse build_all;
+    const build_kwspec_sut = b.option(bool, "kwspec-sut", "Build the KWSPEC spike's system under test (examples/kwspec-sut)") orelse build_all;
     const build_kwev = b.option(bool, "kwev", "Build the kwev tooling ") orelse build_all;
     const openapi_version = b.option([]const u8, "openapi_version", "Target OpenAPI version for HTTP docgen") orelse "3.2.0";
     const asyncapi_version = b.option([]const u8, "asyncapi_version", "Target AsyncAPI version for AMQP docgen") orelse "3.0.0";
@@ -246,9 +271,29 @@ pub fn build(b: *std.Build) !void {
         b.installArtifact(kwev);
     }
 
+    // The KWSPEC spike's system under test. Its app tests are of the
+    // test-client build, whatever `-Dtest-client` says.
+    const sut_use_llvm = !(target.result.cpu.arch == .x86_64 and target.result.abi == .musl and optimize == .debug);
+    const kwspec_sut = b.addExecutable(.{
+        .name = "kwspec-sut",
+        .root_module = kwspecSutModule(b, "main.zig", target, optimize, include_metrics, test_client),
+        .use_llvm = sut_use_llvm,
+    });
+    if (build_kwspec_sut) {
+        b.installArtifact(kwspec_sut);
+    }
+    const kwspec_sut_tests = b.addTest(.{
+        .name = "kwspec-sut-test",
+        .root_module = kwspecSutModule(b, "app_test.zig", target, optimize, include_metrics, true),
+        .use_llvm = sut_use_llvm,
+    });
+    const kwspec_sut_test_step = b.step("kwspec-sut-test", "Run the app tests of examples/kwspec-sut (test-client build).");
+    kwspec_sut_test_step.dependOn(&b.addRunArtifact(kwspec_sut_tests).step);
+
     const fmt = b.addFmt(.{
         .paths = b.pathList(&.{
             "src/",
+            "examples/",
             "build.zig",
             "build.zig.zon",
         }),
@@ -259,6 +304,7 @@ pub fn build(b: *std.Build) !void {
     const check = b.step("check", "Build without generating artifacts.");
     check.dependOn(&example.step);
     check.dependOn(&kwev.step);
+    check.dependOn(&kwspec_sut.step);
 
     // - fmt
     const fmt_step = b.step("fmt", "Check formatting");
@@ -371,6 +417,7 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run the test suites over the example app graph.");
     test_step.dependOn(&run_example_tests.step);
     test_step.dependOn(docs.docgen_tests);
+    test_step.dependOn(kwspec_sut_test_step);
 
     // Promote the generated candidate sqlite migration to a committed one:
     // `zig build commit-migration -Dmigration-name=<name>`.

@@ -1,0 +1,375 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! App tests of the test-client build: the whole app in this process, on its
+//! sample config. The test plays the upstream and the broker over their KWRC
+//! fd pairs, sends HTTP over loopback and fires cron through the control
+//! channel.
+
+const std = @import("std");
+const core = @import("kw-core");
+const kwatcher = @import("kwatcher");
+const amqp = @import("kw-amqp");
+const client = @import("kw-http-client");
+const sut = @import("main.zig");
+
+const tc = core.test_client;
+const CorrelationID = core.correlation.CorrelationID;
+const recording = client.recording;
+const testing = std.testing;
+const io = testing.io;
+const a = testing.allocator;
+
+comptime {
+    if (!kwatcher.control.enabled) @compileError("the app tests are of the test-client build");
+}
+
+/// How long "no more" is waited for.
+const quiet: std.Io.Duration = .fromMilliseconds(500);
+
+/// The far side of every mount. Two tasks play the upstream (each request
+/// gets `answer`) and the broker (every call is acknowledged), and keep what
+/// the app sent them.
+const Harness = struct {
+    port: u16,
+    control: kwatcher.control.Harness,
+    upstream: client.test_transport.TestHarness,
+    broker: amqp.Client.Test.TestHarness,
+    /// What cron announces (`[1]` is the app's end), and its input, which it
+    /// never reads (`[0]` is the app's end).
+    cron_out: [2]std.Io.File,
+    cron_in: [2]std.Io.File,
+
+    mutex: std.Io.Mutex = .init,
+    answer: Answer = .{ .response = .{ .ok, "{\"price\":1250}" } },
+    requests: std.ArrayList(client.test_transport.Received) = .empty,
+    publishes: std.ArrayList(BrokerCall) = .empty,
+
+    /// A record the broker's harness received (kw-amqp doesn't export it).
+    const BrokerCall = @typeInfo(@typeInfo(@TypeOf(amqp.Client.Test.TestHarness.next)).@"fn".return_type.?).error_union.payload;
+
+    const Answer = union(enum) {
+        response: struct { std.http.Status, []const u8 },
+        @"error": recording.ErrorKind,
+    };
+
+    fn init(self: *Harness) !void {
+        self.* = .{
+            .port = try freePort(),
+            .control = undefined,
+            .upstream = undefined,
+            .broker = undefined,
+            .cron_out = try tc.testPipe(),
+            .cron_in = try tc.testPipe(),
+        };
+        try self.control.init(io, a);
+        try self.upstream.init(io, a);
+        try self.broker.init(io, a);
+    }
+
+    fn deinit(self: *Harness) void {
+        for (self.requests.items) |r| r.deinit(a);
+        self.requests.deinit(a);
+        for (self.publishes.items) |p| p.deinit(a);
+        self.publishes.deinit(a);
+        self.cron_out[0].close(io);
+        self.cron_in[1].close(io);
+        self.broker.deinit();
+        self.upstream.deinit();
+        self.control.deinit();
+    }
+
+    fn environ(self: *Harness, map: *std.process.Environ.Map) !void {
+        var buf: [64]u8 = undefined;
+        try map.put(tc.control_env, try self.control.fdsValue(&buf));
+        try map.put("KW_TEST_CLIENT_UPSTREAM", try self.upstream.fdsValue(&buf));
+        try map.put("KW_TEST_CLIENT_AMQP", try self.broker.fdsValue(&buf));
+        try map.put("KW_TEST_CLIENT_CRON", try tc.fdsValue(&buf, self.cron_in[0], self.cron_out[1]));
+    }
+
+    fn setAnswer(self: *Harness, answer: Answer) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.answer = answer;
+    }
+
+    /// The upstream, until the app closes its fds.
+    fn playUpstream(self: *Harness) anyerror!void {
+        while (true) {
+            const request = self.upstream.request() catch |err| return ended(err);
+            const span = try client.test_transport.TestHarness.spanOf(request);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            {
+                errdefer request.deinit(a);
+                try self.requests.append(a, request);
+            }
+            try self.upstream.answer(request, switch (self.answer) {
+                .response => |r| .{ .response = .{ .span = span, .status = r[0], .headers = &.{}, .body = r[1] } },
+                .@"error" => |kind| .{ .@"error" = .{ .span = span, .kind = kind } },
+            });
+        }
+    }
+
+    /// The broker, until the app closes its fds.
+    fn playBroker(self: *Harness) anyerror!void {
+        while (true) {
+            const call = self.broker.next() catch |err| return ended(err);
+            {
+                errdefer call.deinit(a);
+                try self.broker.ack(call);
+            }
+            if (call.entry.record != .publish) {
+                call.deinit(a);
+                continue;
+            }
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            errdefer call.deinit(a);
+            try self.publishes.append(a, call);
+        }
+    }
+
+    fn ended(err: anyerror) anyerror!void {
+        return switch (err) {
+            error.EndOfStream, error.TestHarnessClosed => {},
+            else => err,
+        };
+    }
+
+    /// Waits up to 5 s for the first publish, then `quiet` for more: the
+    /// only publish there was.
+    fn onlyPublish(self: *Harness) !BrokerCall {
+        for (0..500) |_| {
+            if (self.count(.publishes) > 0) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try io.sleep(quiet, .awake);
+        try testing.expectEqual(1, self.count(.publishes));
+        return self.publishes.items[0];
+    }
+
+    fn count(self: *Harness, comptime what: enum { requests, publishes }) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return @field(self, @tagName(what)).items.len;
+    }
+
+    /// `POST /orders` in the trace `id`; expects the answer.
+    fn order(self: *Harness, id: CorrelationID, body: []const u8, status: std.http.Status, answer: []const u8) !void {
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/orders", .{self.port});
+        var id_buf: [128]u8 = undefined;
+        const id_text = try std.fmt.bufPrint(&id_buf, "{f}", .{id});
+
+        var http: std.http.Client = .{ .allocator = a, .io = io };
+        defer http.deinit();
+        var got: std.Io.Writer.Allocating = .init(a);
+        defer got.deinit();
+        // The app may still be starting: a refused connection is retried.
+        const result = for (0..100) |_| {
+            break http.fetch(.{
+                .location = .{ .url = url },
+                .method = .POST,
+                .payload = body,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "x-correlation-id", .value = id_text }},
+                .response_writer = &got.writer,
+            }) catch |err| switch (err) {
+                error.ConnectionRefused => {
+                    try io.sleep(.fromMilliseconds(50), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        } else return error.AppNotListening;
+        try testing.expectEqualStrings(answer, got.written());
+        try testing.expectEqual(status, result.status);
+    }
+};
+
+/// A port nothing listens on (until someone else takes it).
+fn freePort() !u16 {
+    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+    return listener.socket.address.getPort();
+}
+
+/// A new trace, as a harness roots one.
+fn newTrace(comptime name: []const u8) CorrelationID {
+    return .newSyntheticRoot(io, 0, CorrelationID.hash("harness:" ++ name));
+}
+
+/// Whether `bytes`, a record's correlation id, is in the trace of `id`,
+/// synthetic flag included.
+fn expectTrace(id: CorrelationID, bytes: []const u8) !void {
+    const got = kwatcher.control.correlationOf(bytes) orelse return error.NoCorrelation;
+    try testing.expect(got.sameTrace(id));
+    try testing.expect(got.isSynthetic());
+}
+
+/// The same for an id as text: a header's or a message property's.
+fn expectTraceText(id: CorrelationID, text: ?[]const u8) !void {
+    const got = CorrelationID.parse(text orelse return error.NoCorrelation) orelse return error.NoCorrelation;
+    try expectTrace(id, &got.toBytes());
+}
+
+/// Runs the app on its sample config (its own port, files in a temporary
+/// directory) and `play` against it, then stops it.
+fn run(comptime play: fn (*Harness) anyerror!void) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var environ: std.process.Environ.Map = .init(a);
+    defer environ.deinit();
+    try h.environ(&environ);
+
+    const sample = try std.json.parseFromSlice(sut.Config, a, sut.sample_config, .{});
+    defer sample.deinit();
+    var config = sample.value;
+    config.server.kwev.base_dir = dir;
+    config.driver.amqp.config.recording_dir = dir;
+    config.driver.public.port = h.port;
+
+    var upstream = try io.concurrent(Harness.playUpstream, .{&h});
+    defer finish(&upstream) catch {};
+    var broker = try io.concurrent(Harness.playBroker, .{&h});
+    defer finish(&broker) catch {};
+
+    const Runner = struct {
+        harness: *Harness,
+
+        pub fn run(self: @This(), server: anytype) !void {
+            const start = struct {
+                fn start(s: @TypeOf(server)) anyerror!void {
+                    try s.start();
+                }
+            }.start;
+            var serving = try io.concurrent(start, .{server});
+            const played = play(self.harness);
+            server.stop();
+            const served = serving.await(io);
+            try played;
+            try served;
+        }
+    };
+    try sut.serve(a, io, &environ, config, Runner{ .harness = &h });
+
+    // The app is gone; neither far side saw a broken record.
+    try finish(&upstream);
+    try finish(&broker);
+}
+
+/// Ends a far side's task. An app that never published never opened its AMQP
+/// fds, so it didn't close them either: the broker is still reading.
+fn finish(task: *std.Io.Future(anyerror!void)) !void {
+    task.cancel(io) catch |err| if (err != error.Canceled) return err;
+}
+
+test "an order is priced upstream, published once and answered 201, all in the request's trace" {
+    try run(struct {
+        fn play(h: *Harness) anyerror!void {
+            const id = newTrace("order");
+            try h.order(id, "{\"item\":\"blue mug\",\"qty\":3}", .created, "{\"item\":\"blue mug\",\"qty\":3,\"total\":3750}");
+
+            const published = try h.onlyPublish();
+            const p = published.entry.record.publish;
+            try testing.expectEqualStrings("amq.direct", p.exchange);
+            try testing.expectEqualStrings("orders.priced", p.routing_key);
+            try testing.expectEqualStrings("application/json", p.content_type);
+            try testing.expectEqualStrings("{\"item\":\"blue mug\",\"qty\":3,\"total\":3750}", p.body);
+            try expectTrace(id, published.entry.correlation);
+            try expectTraceText(id, p.correlation_id);
+
+            try testing.expectEqual(1, h.count(.requests));
+            const request = h.requests.items[0];
+            const r = request.entry.record.request;
+            try testing.expectEqual(std.http.Method.GET, r.method);
+            try testing.expectEqualStrings("http://127.0.0.1:2001/price?item=blue%20mug", r.url);
+            try expectTrace(id, request.entry.correlation);
+            const header = for (r.headers) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "x-correlation-id")) break header.value;
+            } else null;
+            try expectTraceText(id, header);
+        }
+    }.play);
+}
+
+test "an upstream that gives no price is answered 502, with nothing published" {
+    try run(struct {
+        fn play(h: *Harness) anyerror!void {
+            const answers = [_]Harness.Answer{
+                .{ .response = .{ .internal_server_error, "{\"price\":1250}" } },
+                .{ .response = .{ .found, "{\"price\":1250}" } },
+                .{ .response = .{ .ok, "not json" } },
+                .{ .response = .{ .ok, "{\"cost\":1250}" } },
+                // Over u64 once multiplied.
+                .{ .response = .{ .ok, "{\"price\":18446744073709551615}" } },
+                .{ .@"error" = .refused },
+            };
+            for (answers, 1..) |answer, n| {
+                h.setAnswer(answer);
+                try h.order(newTrace("unpriced"), "{\"item\":\"mug\",\"qty\":3}", .bad_gateway, "{\"error\":\"upstream\"}");
+                try testing.expectEqual(n, h.count(.requests));
+            }
+            try io.sleep(quiet, .awake);
+            try testing.expectEqual(0, h.count(.publishes));
+        }
+    }.play);
+}
+
+test "a bad body is answered 400, with no upstream call and nothing published" {
+    try run(struct {
+        fn play(h: *Harness) anyerror!void {
+            const bodies = [_][]const u8{
+                "",
+                "not json",
+                "{\"item\":\"mug\"}",
+                "{\"item\":7,\"qty\":3}",
+                "{\"item\":\"mug\",\"qty\":-1}",
+                "{\"item\":\"mug\",\"qty\":4294967296}",
+            };
+            for (bodies) |body| try h.order(newTrace("bad"), body, .bad_request, "{\"error\":\"body\"}");
+            try io.sleep(quiet, .awake);
+            try testing.expectEqual(0, h.count(.requests));
+            try testing.expectEqual(0, h.count(.publishes));
+        }
+    }.play);
+}
+
+test "an injected heartbeat tick publishes one heartbeat in the injected trace" {
+    try run(struct {
+        fn play(h: *Harness) anyerror!void {
+            const id = newTrace("tick");
+            try testing.expectEqual(kwatcher.control.Outcome.ok, try h.control.inject("cron", "tick:heartbeat", id));
+
+            const published = try h.onlyPublish();
+            const p = published.entry.record.publish;
+            try testing.expectEqualStrings("amq.direct", p.exchange);
+            try testing.expectEqualStrings("sut.heartbeat", p.routing_key);
+            try testing.expectEqualStrings("{\"n\":1}", p.body);
+            try expectTrace(id, published.entry.correlation);
+            try expectTraceText(id, p.correlation_id);
+            try testing.expectEqual(0, h.count(.requests));
+        }
+    }.play);
+}

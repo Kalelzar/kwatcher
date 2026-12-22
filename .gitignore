@@ -1,4 +1,5 @@
 *.json
+!examples/**/*.example.json
 *.dll
 zig-out/
 zig-pkg/

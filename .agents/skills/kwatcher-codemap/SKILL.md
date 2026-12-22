@@ -79,6 +79,7 @@ Each subpackage under `packages/<name>` has a dedicated reference at `./referenc
 zig build -Dall=true
 zig build -Dexample=true -Dmusl=true      # Fast self-hosted Debug build on x86_64 Linux
 zig build -Dexample=true -Dui=false       # Headless / no introspection UI
+zig build -Dkwspec-sut [-Dtest-client]    # KWSPEC spike's system under test (examples/kwspec-sut)
 zig build -Dexample=true -Dmetrics=true   # Enable metrics collection
 
 # Check formatting & run tests
