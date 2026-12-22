@@ -31,7 +31,7 @@
         deps = [ inputs.kw-core inputs.kw-cache ];
         vendorGrafts."vendor/zamqp" = inputs.zamqp;
         vendorGrafts."vendor/zamqp/vendor/rabbitmq-c" = inputs.rabbitmq-c;
-        depsHash = "sha256-JzVxMfvGxJsY897NAFwOW/a23nXY4I//oc0f/IUPh+A=";
+        depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
