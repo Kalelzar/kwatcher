@@ -117,7 +117,13 @@ rec {
     http = {
       repo = "kw-http"; flake = "kw-http";
       deps = [ "core" "http-core" "cache" ];
-      hasExternals = true; # klib, httpz
+      hasExternals = true; # klib, httpz's own (metrics, websocket)
+      # The fork with the deferred request pipeline, a path dep of kw-http.
+      # Keep the flake input in step with kw-http's vendor/httpz submodule.
+      grafts."vendor/httpz" = {
+        input = "httpz";
+        url = "git+ssh://git@git.kalelzar.xyz/forks/http.zig.git?ref=kw-deferred";
+      };
     };
     http-client = {
       repo = "kw-http-client"; flake = "kw-http-client";

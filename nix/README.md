@@ -7,8 +7,8 @@ stub; everything real lives here.
 ## How a package builds
 
 1. **srcFlat** — the repo source with its physically-required vendor pieces
-   grafted in (C vendors: sqlite3/zamqp/zstd wrapper; `vendor/zettel` for
-   core/protocol whose `build.zig` imports it), and every other zon
+   grafted in (C vendors: sqlite3/zamqp/zstd wrapper; the `httpz` fork for
+   http; `vendor/zettel` for core/protocol whose `build.zig` imports it), and every other zon
    `.path` target ensured to exist as an (empty, never-resolved) directory.
 2. **workspace** — a synthetic umbrella: `.kw-workspace` marker +
    `packages/<dir>` deep-copied for the whole transitive closure (assembled
