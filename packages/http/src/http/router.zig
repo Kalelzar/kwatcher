@@ -22,6 +22,7 @@ const Route = http.RouteGen.Route;
 const RouteState = enum {
     static,
     capture,
+    wildcard,
 };
 
 const RouteGroup = struct {
@@ -43,6 +44,7 @@ fn groupBySegments(
     comptime var buckets: usize = 0;
     comptime var grouped_routes: [routes.len]RouteGroup = undefined;
     comptime var grouped_captures: []const type = &.{};
+    comptime var grouped_wildcards: []const type = &.{};
     outer: inline for (routes) |r| {
         if (comptime r.inner.path.len <= offs) @compileError("BAD! A route was too short for the grouping.");
         switch (r.inner.path[offs]) {
@@ -62,7 +64,9 @@ fn groupBySegments(
                 buckets += 1;
             },
             .capture => |c| {
-                if (comptime c.wildcard) {} else {
+                if (comptime c.wildcard) {
+                    grouped_wildcards = grouped_wildcards ++ .{r};
+                } else {
                     grouped_captures = grouped_captures ++ .{r};
                 }
             },
@@ -73,7 +77,7 @@ fn groupBySegments(
     return .{
         .static = grouped_routes[0..buckets],
         .capture = grouped_captures,
-        .wildcard = &.{},
+        .wildcard = grouped_wildcards,
         .parameter = &.{},
     };
 }
@@ -124,6 +128,19 @@ fn Map(comptime strs: []const RouteGroup) std.StaticStringMap(Enumize(strs)) {
     return .initComptime(res);
 }
 
+fn conflictingRoutes(comptime routes: []const type) noreturn {
+    comptime var affected: []const u8 = "";
+    inline for (routes) |T| {
+        affected = affected ++ "\n\t" ++ T.id;
+    }
+    @compileError("Conflicting routes:" ++ affected);
+}
+
+/// Match `incoming` (a path without its leading slash) against `routes`.
+/// At every segment a static match is preferred over a `{capture}`, and both
+/// over a `{*wildcard}`; when the preferred branch has no match further down,
+/// the next one is tried. A wildcard captures the rest of the path verbatim,
+/// slashes included, and the rest may be empty.
 pub fn route(
     comptime routes: []const type,
     comptime offs: usize,
@@ -133,13 +150,7 @@ pub fn route(
     runtime_offs: usize,
 ) ?struct { key: []const u8, captures: []const []const u8 } {
     const terminal, const nonterminal = comptime terminalSegments(routes, offs);
-    if (comptime terminal.len > 1) {
-        comptime var affected: []const u8 = "";
-        inline for (terminal) |T| {
-            affected = affected ++ "\n\t" ++ T.id;
-        }
-        @compileError("Conflicting routes:" ++ affected);
-    }
+    if (comptime terminal.len > 1) comptime conflictingRoutes(terminal);
 
     if (comptime terminal.len == 1) {
         if (runtime_offs >= incoming.len) {
@@ -154,16 +165,15 @@ pub fn route(
         }
     }
 
-    if (runtime_offs >= incoming.len) {
-        // std.log.debug("Reached end of url without match", .{});
-        return null;
-    }
-
     const groups = comptime groupBySegments(nonterminal, offs);
-    const boundary_offs = std.mem.find(u8, incoming[runtime_offs..], "/") orelse incoming.len - runtime_offs;
-    const raw = incoming[runtime_offs .. runtime_offs + boundary_offs];
+    if (comptime groups.wildcard.len > 1) comptime conflictingRoutes(groups.wildcard);
 
-    const state: RouteState = .static;
+    // One past the end when the last segment had no trailing slash.
+    const rest = incoming[@min(runtime_offs, incoming.len)..];
+    const raw = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
+
+    // At the end of the url only a wildcard can still match.
+    const state: RouteState = if (rest.len == 0) .wildcard else .static;
     branch: switch (state) {
         .static => {
             // inline for (groups.static) |g| {
@@ -209,7 +219,7 @@ pub fn route(
 
             if (comptime groups.capture.len == 0) {
                 // std.log.debug("No more captures. Bailing...", .{});
-                return null;
+                continue :branch .wildcard;
             }
 
             capture_buffer[capture_index] = raw;
@@ -222,7 +232,125 @@ pub fn route(
                 capture_index + 1,
                 incoming,
                 runtime_offs + raw.len + 1,
-            );
+            ) orelse continue :branch .wildcard;
+        },
+        .wildcard => {
+            if (comptime groups.wildcard.len == 0) return null;
+
+            capture_buffer[capture_index] = rest;
+            return .{
+                .key = groups.wildcard[0].inner.identifier,
+                .captures = capture_buffer[0 .. capture_index + 1],
+            };
         },
     }
+}
+
+fn TestRoutes(comptime templates: []const []const u8) []const type {
+    const Target = struct {
+        captures: struct {
+            id: []const u8,
+            rest: []const u8,
+        },
+    };
+    comptime var routes: []const type = &.{};
+    inline for (templates) |template| {
+        routes = routes ++ .{struct {
+            pub const inner = http.RouteGen.genFor(struct {}, fn (Target) void, template);
+            pub const id = inner.identifier;
+        }};
+    }
+    return routes;
+}
+
+/// `incoming` is the path without its leading slash, as the driver passes it.
+fn expectRoute(
+    comptime templates: []const []const u8,
+    incoming: []const u8,
+    key: ?[]const u8,
+    captures: []const []const u8,
+) !void {
+    var buf: [8][]const u8 = undefined;
+    const match = route(comptime TestRoutes(templates), 0, &buf, 0, incoming, 0) orelse {
+        return std.testing.expectEqual(null, key);
+    };
+    try std.testing.expectEqualStrings(key orelse return error.UnexpectedMatch, match.key);
+    try std.testing.expectEqual(captures.len, match.captures.len);
+    for (captures, match.captures) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "wildcard captures the rest of the path verbatim" {
+    const routes: []const []const u8 = &.{"GET /files/{*rest} @files"};
+    try expectRoute(routes, "files/a", "files", &.{"a"});
+    try expectRoute(routes, "files/a/b/c.txt", "files", &.{"a/b/c.txt"});
+    try expectRoute(routes, "files/a//b/", "files", &.{"a//b/"});
+    try expectRoute(routes, "other/a", null, &.{});
+    try expectRoute(routes, "filesystem", null, &.{});
+}
+
+test "wildcard matches an empty rest" {
+    const routes: []const []const u8 = &.{"GET /files/{*rest} @files"};
+    try expectRoute(routes, "files", "files", &.{""});
+    try expectRoute(routes, "files/", "files", &.{""});
+    try expectRoute(routes, "", null, &.{});
+}
+
+test "wildcard at the root matches every path" {
+    const routes: []const []const u8 = &.{"GET /{*rest} @all"};
+    try expectRoute(routes, "", "all", &.{""});
+    try expectRoute(routes, "a", "all", &.{"a"});
+    try expectRoute(routes, "a/b/c", "all", &.{"a/b/c"});
+}
+
+test "wildcard follows captures" {
+    const routes: []const []const u8 = &.{"GET /users/{id}/{*rest} @user"};
+    try expectRoute(routes, "users/7/a/b", "user", &.{ "7", "a/b" });
+    try expectRoute(routes, "users/7", "user", &.{ "7", "" });
+    try expectRoute(routes, "users", null, &.{});
+}
+
+test "static and capture segments win over a wildcard" {
+    const routes: []const []const u8 = &.{
+        "GET /{*rest} @all",
+        "GET /files @list",
+        "GET /files/{id} @one",
+        "GET /files/{id}/meta @meta",
+        "GET /files/new @new",
+    };
+    try expectRoute(routes, "files", "list", &.{});
+    try expectRoute(routes, "files/new", "new", &.{});
+    try expectRoute(routes, "files/7", "one", &.{"7"});
+    try expectRoute(routes, "files/7/meta", "meta", &.{"7"});
+}
+
+test "a dead end falls back to the nearest wildcard" {
+    const routes: []const []const u8 = &.{
+        "GET /{*rest} @all",
+        "GET /files/{id}/meta @meta",
+        "GET /files/new/draft @draft",
+        "GET /files/new/{*rest} @new",
+    };
+    // Captures made on the abandoned branch must not leak into the result.
+    try expectRoute(routes, "files/7/other", "all", &.{"files/7/other"});
+    try expectRoute(routes, "files/7", "all", &.{"files/7"});
+    try expectRoute(routes, "files", "all", &.{"files"});
+    try expectRoute(routes, "files/new/draft", "draft", &.{});
+    try expectRoute(routes, "files/new/draft/2", "new", &.{"draft/2"});
+    try expectRoute(routes, "files/new/meta", "new", &.{"meta"});
+}
+
+test "routes without wildcards" {
+    const routes: []const []const u8 = &.{
+        "GET / @root",
+        "GET /files/{id} @one",
+        "GET /files/new/draft @draft",
+    };
+    try expectRoute(routes, "", "root", &.{});
+    try expectRoute(routes, "files/7", "one", &.{"7"});
+    try expectRoute(routes, "files/7/", "one", &.{"7"});
+    try expectRoute(routes, "files/new", "one", &.{"new"});
+    try expectRoute(routes, "files/7/8", null, &.{});
+    try expectRoute(routes, "files", null, &.{});
 }
