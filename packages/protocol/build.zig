@@ -146,7 +146,13 @@ pub fn build(b: *std.Build) !void {
         if (siblingPackage(b, "core")) "sibling-core" else "kw-core",
     };
     const zettel_compile = zettelCompileTool(b, kw_core_dep.namedLazyPath("zettel-compile"));
-    const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
+    const schema_copy = b.addWriteFiles();
+    // `dfl build` of a package that depends on this one reads every .dfl file
+    // of this directory, .zig-cache included, but those of another package:
+    // the package file keeps it from the copy, which would define each module
+    // a second time.
+    _ = schema_copy.add("package.dfl", ";;; Not a package: keeps dfl build from the copy of the schemas beside it.\n");
+    const schema_dir = schema_copy.addCopyDirectory(b.path("schema"), "schema", .{});
     const core_schema_dir = kw_core_dep.namedLazyPath("schema-dir");
     const core_schema = kw_core_dep.module("kw-core-schema");
     const dfl_host = kw_core_dep.module("dfl_host");

@@ -93,7 +93,3 @@ which has no schema forms: `dfl lock` leaves `zettel.lock` alone (hence
 `ztl-lock`), `dfl check` reports errors in the schemas, and an editor that
 asks `dfl compiler` for its language server does too. `build.zig` names the
 selected dependency to `dfl compiler` itself (kw-core's `tools/zettel_compile.zig`).
-
-`dfl build` reads every `.dfl` file of a dependency's directory: in the
-workspace it reports duplicate definitions when `../core` has a `.zig-cache`
-of its own, which holds copies of kw-core's schemas. `zig build` doesn't.
