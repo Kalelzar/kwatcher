@@ -313,9 +313,15 @@ fn reset(ptr: *anyopaque) void {
     self.getCurrentClient().reset();
 }
 
+/// The main client's: the fallback has none.
+fn connection(ptr: *anyopaque) ?u64 {
+    return getSelf(ptr).main_client.connection();
+}
+
 pub fn client(self: *CircuitBreakingClient) Client {
     return .{
         .vtable = &.{
+            .connection = connection,
             .connect = connect,
             .disconnect = disconnect,
             .openChannel = openChannel,

@@ -92,6 +92,8 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 1 * std.time.ns_per_ms, //TODO: Read from config.
             );
             self.client_pool = pool;
+            const heartbeat = config.server.heartbeat;
+            if (heartbeat > 0) self.client_pool.?.service_interval = .fromMilliseconds(@as(i64, heartbeat) * 500);
             return &self.client_pool.?;
         }
 

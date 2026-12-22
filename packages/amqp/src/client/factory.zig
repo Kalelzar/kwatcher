@@ -34,6 +34,12 @@ pub const Member = struct {
     connected: *const fn (ptr: *anyopaque) bool,
     /// Frees the client (`client.ptr`).
     destroy: *const fn (ptr: *anyopaque) void,
+    /// Keeps an idle client's connection alive, or notices that it is gone.
+    /// Called now and then from the driver's own task, whether the client is
+    /// leased or not, so it must not wait for a client in use.
+    service: *const fn (ptr: *anyopaque) void = noService,
+
+    fn noService(_: *anyopaque) void {}
 
     pub fn isConnected(self: Member) bool {
         return self.connected(self.client.ptr);

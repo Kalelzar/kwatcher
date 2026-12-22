@@ -52,6 +52,13 @@ pub const ChannelOpts = struct {
     /// caller has none. Recording clients write it as the KWRC record's
     /// correlation id; it never goes to the broker.
     correlation: []const u8 = "",
+    /// `ack` and `reject`: the connection the delivery came on
+    /// (`MessageResponse.connection`). When the client has another one by
+    /// now this does nothing: the broker has taken the delivery back, and
+    /// the tag may be another message's.
+    connection: ?u64 = null,
+    /// `ack`: every open delivery up to this one as well.
+    multiple: bool = false,
 };
 
 /// Optional parameters for bind operations.
@@ -136,6 +143,9 @@ pub const MessageResponse = struct {
     delivery_tag: u64,
     /// A value that indicates that the message has been redelivered.
     redelivered: bool,
+    /// The number of the connection it came on, which `delivery_tag` only
+    /// means something to.
+    connection: u64 = 0,
     /// The received message
     message: struct {
         /// Any additional properties attached to the message
@@ -263,6 +273,13 @@ pub const VTable = struct {
     ) anyerror!void,
     /// Frees any non-essential internal buffers.
     reset: *const fn (self_ptr: *anyopaque) void,
+    /// The number of the live connection: no two in a process share one.
+    /// Null without a connection, and for a client that has none to number.
+    connection: *const fn (self_ptr: *anyopaque) ?u64 = noConnection,
+
+    fn noConnection(_: *anyopaque) ?u64 {
+        return null;
+    }
 };
 
 /// Returns the internal id of the client.
@@ -371,6 +388,13 @@ pub fn reject(
 /// Frees any non-essential internal buffers.
 pub fn reset(self: Client) void {
     self.vtable.reset(self.ptr);
+}
+
+/// The number of the live connection: no two in a process share one.
+/// A client reconnects by itself, but its consumers are gone then: whoever
+/// bound them has to notice that this changed and bind them again.
+pub fn connection(self: Client) ?u64 {
+    return self.vtable.connection(self.ptr);
 }
 
 test "eventProperties flags a replay whatever the correlation id is" {

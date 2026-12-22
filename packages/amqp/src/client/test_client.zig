@@ -524,6 +524,8 @@ fn propertiesOf(allocator: std.mem.Allocator, p: records.Properties) !Client.Pro
     return props;
 }
 
+var last_connection: std.atomic.Value(u64) = .init(0);
+
 /// One client of a mount's pool: its own connection state and consumers,
 /// on the mount's shared `Peer`. Used by one thread at a time (the lease's
 /// holder).
@@ -532,6 +534,8 @@ const TestClient = struct {
     name: []u8,
     id: []u8,
     connected: bool = false,
+    /// See `Client.connection`: never reused in a process, as the real one.
+    number: u64 = 0,
     /// The consumer tags bound on this client, owned.
     bindings: std.StringHashMapUnmanaged(void) = .empty,
     /// The names of the ephemeral queues it declared, owned.
@@ -583,6 +587,10 @@ const TestClient = struct {
     /// As the real client loses its connection: its consumers go with it.
     fn dropConnection(self: *TestClient) void {
         self.connected = false;
+        // The deliveries it didn't settle are the harness's again.
+        var open = self.delivered.valueIterator();
+        while (open.next()) |c| self.peer.allocator.free(c.*);
+        self.delivered.clearRetainingCapacity();
         var it = self.bindings.keyIterator();
         while (it.next()) |k| self.peer.allocator.free(k.*);
         self.bindings.clearRetainingCapacity();
@@ -633,6 +641,7 @@ const TestClient = struct {
         for (connect_channels) |channel| {
             try self.request("", .open_channel, .{ .open_channel = channel });
         }
+        self.number = last_connection.fetchAdd(1, .monotonic) + 1;
         self.connected = true;
     }
 
@@ -706,7 +715,19 @@ const TestClient = struct {
     fn consume(ptr: *anyopaque, timeout_ns: i64) anyerror!?Client.Response {
         const self = of(ptr);
         try self.ensureConnected();
-        return self.peer.take(self, true, timeout_ns);
+        var taken = try self.peer.take(self, true, timeout_ns) orelse return null;
+        if (taken == .incoming) taken.incoming.connection = self.number;
+        return taken;
+    }
+
+    fn connection(ptr: *anyopaque) ?u64 {
+        const self = of(ptr);
+        return if (self.connected) self.number else null;
+    }
+
+    fn outdated(self: *TestClient, opts: Client.ChannelOpts) bool {
+        const wanted = opts.connection orelse return false;
+        return !self.connected or self.number != wanted;
     }
 
     fn getReturns(ptr: *anyopaque, timeout_ns: i64) anyerror!?Client.ReturnedMessage {
@@ -734,14 +755,27 @@ const TestClient = struct {
         } });
     }
 
+    /// A `multiple` ack is one record for each delivery it settles, in
+    /// order: the harness's records have no other way to say it.
     fn ack(ptr: *anyopaque, delivery_tag: u64, opts: Client.ChannelOpts) anyerror!void {
         const self = of(ptr);
+        if (self.outdated(opts)) return;
         try self.ensureConnected();
+        while (opts.multiple) {
+            var first: ?u64 = null;
+            var it = self.delivered.keyIterator();
+            while (it.next()) |tag| {
+                if (tag.* < delivery_tag and (first == null or tag.* < first.?)) first = tag.*;
+            }
+            const tag = first orelse break;
+            try self.tell(opts.correlation, tag, .ack, .{ .ack = .{ .tag = tag, .channel = opts.channel_name } });
+        }
         try self.tell(opts.correlation, delivery_tag, .ack, .{ .ack = .{ .tag = delivery_tag, .channel = opts.channel_name } });
     }
 
     fn reject(ptr: *anyopaque, delivery_tag: u64, requeue: bool, opts: Client.ChannelOpts) anyerror!void {
         const self = of(ptr);
+        if (self.outdated(opts)) return;
         try self.ensureConnected();
         try self.tell(opts.correlation, delivery_tag, .nack, .{ .nack = .{ .tag = delivery_tag, .requeue = requeue, .channel = opts.channel_name } });
     }
@@ -770,6 +804,7 @@ const TestClient = struct {
                 .ack = ack,
                 .reject = reject,
                 .id = getId,
+                .connection = connection,
             },
             .ptr = self,
         };
@@ -1094,8 +1129,13 @@ test "a return answering a publish completes it, and the message comes back as b
     try testing.expectEqual(null, try c.getReturns(0));
 }
 
-fn getReturnsOnce(c: Client) anyerror!?Client.ReturnedMessage {
-    return c.getReturns(0);
+/// Whether a returned message was there. Not the message itself: Zig 0.17.1's
+/// `Io.Threaded` writes a task's 16-byte-aligned result up to 8 bytes past its
+/// allocation (`Future.create` sizes it as if the block were so aligned).
+fn getReturnsOnce(c: Client) anyerror!bool {
+    var returned = try c.getReturns(0) orelse return false;
+    returned.deinit();
+    return true;
 }
 
 test "a return goes to the client that published it; one that answers no waiting publish is dropped" {
@@ -1161,7 +1201,7 @@ test "a return goes to the client that published it; one that answers no waiting
     // A reconnects to look.
     var looking = try io.concurrent(getReturnsOnce, .{ca});
     try h.acceptConnect();
-    try testing.expectEqual(null, try looking.await(io));
+    try testing.expect(!try looking.await(io));
 }
 
 test "an error record fails the call as the real client fails; no answer in time is error.Disconnected" {
