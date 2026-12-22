@@ -9,8 +9,8 @@
         },
         .kw_core_vendored = .{ .path = "vendor/core" },
         .klib = .{
-            .url = "git+https://github.com/Kalelzar/klib.git#abf93dac4f9b0fcb62b6a1bdcda1e26b08b1451d",
-            .hash = "klib-0.0.0-vum4ZBKWAADl8pjPnjIVV2FBkRMTepxz5Gw19tY4u5Dx",
+            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
+            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
         },
     },
     .paths = .{
