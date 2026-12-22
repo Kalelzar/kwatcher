@@ -64,6 +64,33 @@ pub const ReplayLifecycle = @import("replay/timers.zig").ReplayLifecycle;
 const BreakerRegistry = @import("client/breaker_registry.zig");
 const ReplayManager = @import("recording/replay.zig").ReplayManager;
 
+/// What a consuming route can ask to know about its message, next to the
+/// payload: a parameter of this type is filled in per delivery instead of
+/// injected.
+pub const Delivery = struct {
+    /// The broker handed this message out before and never heard back: the
+    /// consumer that had it died, froze or lost its connection. It may have
+    /// done the work, or have died of it.
+    redelivered: bool,
+};
+
+fn injectedCount(comptime params: []const type) usize {
+    var n: usize = 0;
+    for (params) |P| n += @intFromBool(P != Delivery);
+    return n;
+}
+
+/// The parameters that come from the injector.
+fn injected(comptime params: []const type) [injectedCount(params)]type {
+    var out: [injectedCount(params)]type = undefined;
+    var n: usize = 0;
+    for (params) |P| if (P != Delivery) {
+        out[n] = P;
+        n += 1;
+    };
+    return out;
+}
+
 pub const Method = enum {
     publish,
     consume,
@@ -917,11 +944,12 @@ pub fn DriverBuilder(
                                         event.internal.incoming.message.basic_properties.content_type,
                                     );
                                     defer rctx.deinit();
+                                    const delivery: Delivery = .{ .redelivered = event.internal.incoming.redelivered };
 
                                     if (comptime R.method == .reply) {
                                         // A null reply (optional return) is a deliberate
                                         // decline: stay silent instead of erroring out.
-                                        var h = self.callConsumerRoute(R, inj, rctx.value, evprop) catch |err| switch (err) {
+                                        var h = self.callConsumerRoute(R, inj, rctx.value, evprop, delivery) catch |err| switch (err) {
                                             error.Canceled => {
                                                 std.log.debug("Reply route '{s}' declined; staying silent.", .{@tagName(e)});
                                                 return;
@@ -950,14 +978,14 @@ pub fn DriverBuilder(
 
                                         try self.publishToClient(client, h, evprop.correlation_id);
                                     } else {
-                                        return self.callConsumerRoute(R, inj, rctx.value, evprop);
+                                        return self.callConsumerRoute(R, inj, rctx.value, evprop, delivery);
                                     }
                                 },
                             }
                         }
 
-                        fn callConsumerRoute(self: *Self, comptime R: type, inj: *dep.DepCtx, ctx: R.CallContext, evprop: EventPropertiesEx) klib.meta.Return(R.call) {
-                            const result = R.call(inj, ctx, evprop) catch |err| {
+                        fn callConsumerRoute(self: *Self, comptime R: type, inj: *dep.DepCtx, ctx: R.CallContext, evprop: EventPropertiesEx, delivery: Delivery) klib.meta.Return(R.call) {
+                            const result = R.call(inj, ctx, evprop, delivery) catch |err| {
                                 self.metrics().increment(if (err == error.Canceled) .consumer_routes_canceled else .consumer_route_errors);
                                 return err;
                             };
@@ -2080,7 +2108,7 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
-                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
+                        pub const Dependencies = injected(&__Dependencies) ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
@@ -2098,6 +2126,7 @@ pub fn RouteParser(comptime Context: type) type {
                             inj: *dep.DepCtx,
                             context: CallContext,
                             evprop: EventPropertiesEx,
+                            delivery: Delivery,
                         ) anyerror!void {
                             // TODO: If any of the requested types for injection are
                             // EventProperties we should inject this instead of pushing it to the
@@ -2117,7 +2146,7 @@ pub fn RouteParser(comptime Context: type) type {
                             args[0] = context;
 
                             inline for (1..args.len) |i| {
-                                args[i] = try inj.require(@TypeOf(args[i]));
+                                args[i] = if (comptime @TypeOf(args[i]) == Delivery) delivery else try inj.require(@TypeOf(args[i]));
                             }
 
                             if (comptime klib.meta.canBeError(f)) {
@@ -2285,7 +2314,7 @@ pub fn RouteParser(comptime Context: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
                         pub const Invariant = klib.meta.Result(f);
-                        pub const Dependencies = __Dependencies ++ .{cache.Cache(Provided(CallContext))} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
+                        pub const Dependencies = injected(&__Dependencies) ++ .{cache.Cache(Provided(CallContext))} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
@@ -2303,6 +2332,7 @@ pub fn RouteParser(comptime Context: type) type {
                             inj: *dep.DepCtx,
                             context: CallContext,
                             evprop: EventPropertiesEx,
+                            delivery: Delivery,
                         ) anyerror!void {
                             // TODO: If any of the requested types for injection are
                             // EventProperties we should inject this instead of pushing it to the
@@ -2325,7 +2355,7 @@ pub fn RouteParser(comptime Context: type) type {
                             args[0] = context;
 
                             inline for (1..args.len) |i| {
-                                args[i] = try inj.require(@TypeOf(args[i]));
+                                args[i] = if (comptime @TypeOf(args[i]) == Delivery) delivery else try inj.require(@TypeOf(args[i]));
                             }
 
                             const inv = if (comptime klib.meta.canBeError(f))
@@ -2423,7 +2453,7 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
-                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
+                        pub const Dependencies = injected(&__Dependencies) ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
@@ -2441,6 +2471,7 @@ pub fn RouteParser(comptime Context: type) type {
                             inj: *dep.DepCtx,
                             context: CallContext,
                             evprop: EventPropertiesEx,
+                            delivery: Delivery,
                         ) anyerror!schema.SendMessage {
                             // TODO: If any of the requested types for injection are
                             // EventProperties we should inject this instead of pushing it to the
@@ -2461,7 +2492,7 @@ pub fn RouteParser(comptime Context: type) type {
                             args[0] = context;
 
                             inline for (1..args.len) |i| {
-                                args[i] = try inj.require(@TypeOf(args[i]));
+                                args[i] = if (comptime @TypeOf(args[i]) == Delivery) delivery else try inj.require(@TypeOf(args[i]));
                             }
 
                             const maybe_result = @call(.auto, f, args);
@@ -2652,13 +2683,13 @@ comptime {
         pub fn @"publish:refpub amq.direct/refkey"(ctx: struct { i64 }) Schema {
             return .{ .value = @intCast(ctx.@"0") };
         }
-        pub fn @"consume:refcons amq.direct/refkey"(msg: Schema) void {
+        pub fn @"consume:refcons amq.direct/refkey"(msg: Schema, _: Delivery) void {
             _ = msg;
         }
-        pub fn @"reply:refrep amq.direct/refkey"(msg: Schema) Schema {
+        pub fn @"reply:refrep amq.direct/refkey"(msg: Schema, _: Delivery) Schema {
             return msg;
         }
-        pub fn @"provide:refprov amq.direct/refkey"(msg: Schema) u64 {
+        pub fn @"provide:refprov amq.direct/refkey"(msg: Schema, _: Delivery) u64 {
             return msg.value;
         }
         pub fn @"unrouted:refother"(msg: Schema) void {
@@ -2671,6 +2702,8 @@ comptime {
     // Force analysis of the (otherwise lazy) route call bodies.
     for (Rts) |R| {
         _ = &R.call;
+        // A delivery isn't something the injector has.
+        for (R.Dependencies) |D| if (D == Delivery) @compileError("BUG: Delivery is a dependency");
     }
 
     // Driver + registry plumbing.
@@ -2912,8 +2945,9 @@ const owned_fixture = struct {
             return .{ .value = @intCast(ctx.@"0") };
         }
 
-        pub fn @"consume:delivery amq.direct/owned"(msg: Schema) !void {
+        pub fn @"consume:delivery amq.direct/owned"(msg: Schema, _: std.Io, delivery: Delivery) !void {
             if (msg.value == 1) return error.HandlerFailed;
+            if (delivery.redelivered) return error.SeenBefore;
         }
 
         pub fn @"unrouted:owned-pub"(msg: Schema) !void {
@@ -3246,6 +3280,46 @@ test "receive admission and consumer route outcome are independent" {
         // A simulated ACK isn't a broker-transport ACK.
         try std.testing.expectEqual(0, after.get(.acked));
     } else try std.testing.expectEqual(null, h.snapshotDriverMetrics());
+}
+
+test "a route that asks for its delivery learns whether it is a redelivery" {
+    const F = owned_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var buf: [2]F.E = undefined;
+    var occ: [2]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init(io);
+    h.bind(&queue);
+    var broker: LoopBroker = .{};
+    defer broker.deinit();
+    var vtable: Client.VTable = undefined;
+    const client = broker.client(&vtable);
+    var settlements: Settlements = .{};
+    defer settlements.deinit(io, a);
+    const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
+
+    for ([_]bool{ false, true }, 1..) |redelivered, tag| {
+        try h.acceptDelivery(a, client, &settlements, .{
+            .allocator = a,
+            .consumer_tag = try a.dupe(u8, "delivery"),
+            .delivery_tag = tag,
+            .redelivered = redelivered,
+            .routing_key = try a.dupe(u8, "owned"),
+            .exchange = try a.dupe(u8, "amq.direct"),
+            .message = .{
+                .basic_properties = .{},
+                .body = try a.dupe(u8, "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":2}"),
+            },
+        });
+        const event = try queue.pop(io);
+        defer event.event_data.amqp.recv.release();
+        const result = h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client);
+        if (redelivered) try std.testing.expectError(error.SeenBefore, result) else try result;
+    }
 }
 
 test "raw publish acceptance can differ from sends and durable writes" {
