@@ -15,16 +15,15 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; kw-core's schemas as a DFL package (zettel docs/package.md,
-;;; docs/migration-notes.md): `dfl lock` writes pkgdfl.lock and zettel.lock,
-;;; `dfl build` / `dfl check` / `dfl test` compile and verify the schemas
-;;; with Zettel's project compiler. Zettel is the sibling checkout
-;;; ../zettel when there is one (the kwatcher workspace, an app's flat
-;;; vendor/), else the vendor/zettel submodule: both are lazy, so the one
-;;; not selected need not be there and pkgdfl.lock is the same in either
+;;; docs/migration-notes.md): `dfl lock` writes pkgdfl.lock and `zig build
+;;; ztl-lock` zettel.lock; `dfl build` / `dfl check` / `dfl test` compile and
+;;; verify the schemas with Zettel's project compiler. Zettel is the sibling
+;;; checkout ../zettel when there is one (the kwatcher workspace, an app's
+;;; flat vendor/), else the vendor/zettel submodule: both are lazy, so the
+;;; one not selected need not be there and pkgdfl.lock is the same in either
 ;;; layout. The test is of the package file, as an uninitialised submodule
-;;; is an empty directory. build.zig selects by the same test and runs the
-;;; same project compiler to generate the kw-core-schema module; README.md
-;;; says how to get dfl.
+;;; is an empty directory. build.zig runs the same project compiler to
+;;; generate the kw-core-schema module; README.md says how to get dfl.
 
 (module kw-core:package)
 (require pkgdfl)
