@@ -318,6 +318,10 @@ pub fn DriverBuilder(
                         io_allocator: std.mem.Allocator,
                         /// The reader task; null when not listening.
                         reader: ?std.Io.Future(void) = null,
+                        /// Set by `stop()`: a reader not yet started never
+                        /// starts.
+                        stopped: bool = false,
+                        /// Guards `reader` and `stopped`.
                         reader_mutex: std.Io.Mutex = .init,
                         /// Guards `output` and `output_state`: one message
                         /// is written at a time, whole.
@@ -443,6 +447,7 @@ pub fn DriverBuilder(
                             // cancels it.
                             self.reader_mutex.lockUncancelable(io);
                             defer self.reader_mutex.unlock(io);
+                            if (self.stopped) return;
                             self.reader = try io.concurrent(readLoop, .{ self, input });
                         }
 
@@ -453,6 +458,7 @@ pub fn DriverBuilder(
                         fn stopReader(self: *Self) void {
                             self.reader_mutex.lockUncancelable(self.io);
                             defer self.reader_mutex.unlock(self.io);
+                            self.stopped = true;
                             if (self.reader) |*r| {
                                 r.cancel(self.io);
                                 self.reader = null;
@@ -957,6 +963,30 @@ test "a full queue is an error for the scheduler, and its copies are freed" {
     try testing.expectError(error.QueueFull, h.scheduler().send(.{ .reply = .{"x"} }, .{}));
     _ = q.tryPop(testing.io, std.time.ns_per_ms).?;
     // testing.allocator reports a leak if the refused copies were kept.
+}
+
+test "a stop before the reader is started keeps it from starting" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const D = comptime core.driver.Drivers.new().client(.{ .name = "test" })
+        .registerHandler(Driver(.{ .framing = .raw }).new(.in).listen(true).jobs(1).routes(&.{}).build());
+    var persistent = mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test");
+    const di = try root.suballocator("di");
+    const pipe = try transport.testPipe();
+    defer for (pipe) |end| end.close(io);
+    var endpoints: EndpointsCtx = .{ .endpoints = .{ .input = pipe[0], .output = pipe[1] } };
+    var deps = dep.DependencyContainer(struct {}).newBlank(io, D, di).static(.in, &endpoints);
+    defer deps.deinit(di);
+
+    var h = try D.Handlers(D.EventList(), D.EventValues())[1].init(io, root);
+    defer h.deinit(a);
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    h.stop();
+    try h.watch(io, &group, &deps, root);
+    try testing.expectEqual(null, h.reader);
 }
 
 test "the recorded payloads name lengths and routes, never bodies" {
