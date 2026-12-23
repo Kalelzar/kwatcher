@@ -10,6 +10,9 @@
     kw-nix.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git?exportIgnore=1";
     kw-core.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git?exportIgnore=1";
     kw-core.inputs.kw-nix.follows = "kw-nix";
+    # For the app tests, which drive a whole server with the test client.
+    kw-runtime.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kw-runtime.git?exportIgnore=1";
+    kw-runtime.inputs.kw-nix.follows = "kw-nix";
   };
 
   outputs = inputs:
@@ -18,7 +21,7 @@
         inherit (inputs) self;
         name = "kw-cron";
         dirName = "cron";
-        deps = [ inputs.kw-core ];
+        deps = [ inputs.kw-core inputs.kw-runtime ];
         depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
