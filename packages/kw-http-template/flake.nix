@@ -22,7 +22,7 @@
         dirName = "kw-http-template";
         deps = [ inputs.kw-http inputs.kw-core ];
         buildFlags = [ ];
-        depsHash = "sha256-Zw5HnE7oYvHpNg4sq4i1wKDnP7xlqok/tU5XZ+0uBtw=";
+        depsHash = "sha256-kOnIltG/0AwjFHMSiNrWi+Dv0ltcKVcLhAbEzFItKZ0=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
