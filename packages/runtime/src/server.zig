@@ -863,7 +863,7 @@ const Ending = enum {
     closed,
     /// The harness closes its stream before any header.
     closed_before_header,
-    /// A record with a wrong checksum: a read error, the stream open.
+    /// A record with a wrong checksum: a framing error, the stream open.
     broken,
     /// A route's `.shutdown`, the stream open.
     route_shutdown,
@@ -1002,7 +1002,7 @@ test "test-client build: a harness stream that ends before its header shuts the 
     try expectEnding(.closed_before_header, 1);
 }
 
-test "test-client build: a harness stream that can't be read shuts the server down" {
+test "test-client build: a broken record on the harness's stream shuts the server down" {
     try expectEnding(.broken, 1);
 }
 
