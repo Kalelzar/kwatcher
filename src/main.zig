@@ -137,6 +137,44 @@ pub const AppConfig = struct {
     api_token: kw_config.Secret([]const u8),
 };
 
+/// Printed when no config file is found. A test loads it, so keep it a config
+/// the example starts with.
+const sample_config =
+    \\{
+    \\  "driver": {
+    \\    "amqp": {
+    \\      "server": {
+    \\        "host": "localhost",
+    \\        "port": 5672,
+    \\        "heartbeat": 5
+    \\      },
+    \\      "credentials": {
+    \\        "username": "guest",
+    \\        "password": "guest"
+    \\      }
+    \\    },
+    \\    "public": {
+    \\      "host": "127.0.0.1",
+    \\      "port": 2000
+    \\    },
+    \\    "private": {
+    \\      "host": "127.0.0.1",
+    \\      "port": 2001
+    \\    }
+    \\  },
+    \\  "middleware": {
+    \\    "cors": {
+    \\      "allowed_origins": ["http://localhost:2000"]
+    \\    }
+    \\  },
+    \\  "app": {
+    \\    "greeting": "Hello",
+    \\    "interval_seconds": 5,
+    \\    "api_token": "@secret"
+    \\  }
+    \\}
+;
+
 // ============================================================================
 // Custom Dependencies
 // ============================================================================
@@ -935,28 +973,7 @@ pub fn juicyMain(backing: std.mem.Allocator, io: std.Io, environ: *const std.pro
     const config_name = if (build_options.ui) "example" else "example.noui";
     config_slot = try core.config.findConfigFile(Config, arena.allocator(), io, environ, config_name) orelse {
         std.log.err("Could not load config! Create '" ++ config_name ++ ".json' with the required fields.", .{});
-        std.log.err("Example config:", .{});
-        std.log.err(
-            \\{{
-            \\  "driver": {{
-            \\    "amqp": {{
-            \\      "server": {{
-            \\        "host": "localhost",
-            \\        "port": 5672,
-            \\        "heartbeat": 5
-            \\      }},
-            \\      "credentials": {{
-            \\        "username": "guest",
-            \\        "password": "guest"
-            \\      }}
-            \\    }}
-            \\  }},
-            \\  "app": {{
-            \\    "greeting": "Hello",
-            \\    "interval_seconds": 5
-            \\  }}
-            \\}}
-        , .{});
+        std.log.err("Example config:\n{s}", .{sample_config});
         return error.MissingConfig;
     };
 
@@ -1111,6 +1128,26 @@ pub fn main(init: std.process.Init) !void {
             };
         },
     }
+}
+
+test "the printed sample config loads" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The loader looks in the working directory, then under XDG_CONFIG_HOME;
+    // the file name keeps a developer's own example.json out of the test.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "kwatcher");
+    try tmp.dir.writeFile(io, .{ .sub_path = "kwatcher/sample-config-test.json", .data = sample_config });
+    var environ = std.process.Environ.Map.init(a);
+    try environ.put("XDG_CONFIG_HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
+
+    const config = (try core.config.findConfigFile(Config, a, io, &environ, "sample-config-test")).?;
+    // `driver.private` has a default, but it is the public driver's port.
+    try std.testing.expect(config.driver.public.port != config.driver.private.port);
 }
 
 test "all server metric sources share the captured client identity" {
