@@ -317,37 +317,57 @@ Costs to be aware of: the check runs on every poll (once per second per job),
 and a rebind is two synchronous broker round-trips. Keep dynamic parameters to
 values that actually change.
 
-* The queue segment is parsed but ignored
+* The queue segment
 
-=ConsumeDeclaration=, =ReplyDeclaration= and =ProvideDeclaration= all accept a
-third path segment for a queue name, and it is parsed and stored on the
-route's =Meta=. *It is not used to bind.* The consume loop calls
-=client.bind(null, ...)= unconditionally, and a =null= queue always means "declare a
-fresh ephemeral queue".
+=consume=, =reply= and =provide= take an optional third path segment, the name
+of the queue to consume from:
 
-This will be respected in the future.
+#+begin_src zig
+pub fn @"consume:job amq.direct/job/work"(job: Job) !void { ... }
+#+end_src
 
-Every consuming route therefore binds to an *exclusive, auto-delete,
-non-durable, broker-named* queue with =x-dead-letter-exchange: kw.grave=. Messages
-published while your service is down are not held for it.
+- *With a queue*, the queue is durable and shared: every consumer that names it
+  takes from the same messages, and each message goes to one of them. Messages
+  published while nobody consumes wait in it, so give it an expiry through a
+  broker policy if nobody may come back for them.
+- *Without one*, the route gets an exclusive, auto-delete, broker-named queue
+  with =x-dead-letter-exchange: kw.grave=. Every consumer receives its own copy,
+  and messages published while the service is down are not held.
 
-If you need a durable queue, you currently have to declare and bind it
-yourself against the injected =Client=.
+The name may contain ={parameters}=. When their value changes the consumer binds
+the new queue; the old one stays behind.
 
 * Delivery, acking and ordering
 
-- Consuming uses =basic_consume= with =no_ack = false= and a prefetch of 200
-  per channel.
-- The message is *acked as soon as it is pushed onto the internal event
-  queue*, before the handler runs.
-  Consequence: a handler that errors, panics, or is still running at shutdown
-  has already acked its message. Delivery is effectively at-most-once from the
-  handler's perspective, even though the broker sees a normal ack.
-  This will change in the future.
-- If the internal queue is full, the message is instead rejected with
-  =requeue = true=.
+- A delivery is settled *after its handler ran*: acked when the handler returned
+  (or declined with =error.Canceled=), rejected without requeue when it failed.
+  A message that makes its handler fail is therefore gone, not retried.
+- A delivery that never reached its handler (full event queue, shutdown) goes
+  back to the queue, once.
+- If the process dies, freezes or loses its connection, the broker hands its
+  open deliveries to another consumer. Delivery is at-least-once: make handlers
+  safe to run twice, or ask for the =Delivery=.
+- RabbitMQ closes the channel of a handler that takes longer than its
+  =consumer_timeout= (30 minutes by default).
+- The broker sends up to =config.prefetch= deliveries ahead of their settlement
+  (see [[file:configuration.org][configuration.org]]). Set it to 1 for long jobs
+  that are shared between machines.
 - Handlers run on the driver's job threads. With =jobs(n)= above 1 there is no
   ordering guarantee between messages.
+
+** Asking for the delivery
+
+A consuming route with a parameter of type =amqp.Delivery= is told whether the
+message was handed out before. It can stand anywhere after the payload, and is
+not injected:
+
+#+begin_src zig
+pub fn @"consume:job amq.direct/job/work"(job: Job, delivery: amqp.Delivery) !void {
+    // The last worker that had this one never reported back.
+    if (delivery.redelivered) return giveBack(job);
+    ...
+}
+#+end_src
 
 * Compile-error reference
 

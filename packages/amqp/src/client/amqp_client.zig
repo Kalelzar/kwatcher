@@ -53,6 +53,22 @@ const Channel = struct {
         queue: []const u8,
         route: []const u8,
         exchange: []const u8,
+
+        /// Copies: a queue name the broker made up is in a buffer that
+        /// `reset` recycles, and a route may be a template's old value.
+        fn init(allocator: std.mem.Allocator, queue: []const u8, route: []const u8, exchange: []const u8) MemError!Binding {
+            const own_queue = try allocator.dupe(u8, queue);
+            errdefer allocator.free(own_queue);
+            const own_route = try allocator.dupe(u8, route);
+            errdefer allocator.free(own_route);
+            return .{ .queue = own_queue, .route = own_route, .exchange = try allocator.dupe(u8, exchange) };
+        }
+
+        fn deinit(self: Binding, allocator: std.mem.Allocator) void {
+            allocator.free(self.queue);
+            allocator.free(self.route);
+            allocator.free(self.exchange);
+        }
     };
 
     this: amqp.Channel,
@@ -70,14 +86,20 @@ const Channel = struct {
         var it = self.bindings.iterator();
         while (it.next()) |entry| {
             allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(allocator);
         }
         self.bindings.deinit(allocator);
     }
 };
 
+/// The number of the last connection made by any client.
+var last_connection: std.atomic.Value(u64) = .init(0);
+
 /// Data related to the active connection.
 const Connection = struct {
     this: amqp.Connection,
+    /// See `Client.connection`.
+    number: u64,
     allocator: std.mem.Allocator,
     socket: amqp.TcpSocket,
     channels: std.StringHashMapUnmanaged(Channel),
@@ -146,7 +168,7 @@ const Connection = struct {
                 },
             },
             .{
-                .heartbeat = 0,
+                .heartbeat = @max(0, configuration.server.heartbeat),
                 .properties = &table,
             },
         ) catch |err| switch (err) {
@@ -159,6 +181,7 @@ const Connection = struct {
 
         return .{
             .io = io,
+            .number = last_connection.fetchAdd(1, .monotonic) + 1,
             .channels = channel_map,
             .socket = socket,
             .this = connection,
@@ -182,7 +205,7 @@ const Connection = struct {
         };
     }
 
-    pub fn openChannel(self: *Connection, allocator: std.mem.Allocator, channel_name: []const u8) !void {
+    pub fn openChannel(self: *Connection, allocator: std.mem.Allocator, channel_name: []const u8, prefetch: u16) !void {
         // We lock before the lookup to avoid a race condition where two threads attempt to create a channel
         // with the same name simultainously.
         self.lock.lockUncancelable(self.io);
@@ -199,7 +222,7 @@ const Connection = struct {
         log.debug("Opened channel: {s} = {}", .{ channel_name, self.counter });
         self.counter += 1;
 
-        try amqp_channel.basic_qos(0, 200, false);
+        try amqp_channel.basic_qos(0, prefetch, false);
 
         log.debug("Configured prefetch for {s}.", .{channel_name});
 
@@ -310,15 +333,9 @@ const Connection = struct {
             .consumer_tag = amqp.bytes_t.init(consumer_tag),
         });
 
-        try rpc_channel.bindings.put(
-            allocator,
-            consumer_tag,
-            .{
-                .queue = queue,
-                .exchange = exchange,
-                .route = route,
-            },
-        );
+        const binding: Channel.Binding = try .init(allocator, queue, route, exchange);
+        errdefer binding.deinit(allocator);
+        try rpc_channel.bindings.put(allocator, consumer_tag, binding);
     }
 
     pub fn unbind(
@@ -330,7 +347,7 @@ const Connection = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
-        var rpc_channel = self.channels.get(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
+        const rpc_channel = self.channels.getPtr(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
         const binding = rpc_channel.bindings.get(consumer_tag) orelse return error.NotAConsumer;
 
         const queue_bytes = amqp.bytes_t.init(binding.queue);
@@ -349,6 +366,7 @@ const Connection = struct {
 
         const e = rpc_channel.bindings.fetchRemove(consumer_tag).?;
         alloc.free(e.key);
+        e.value.deinit(alloc);
         if (metric.enabled) metric.State.count(self.metrics, .consumer_unbindings);
     }
 
@@ -500,6 +518,7 @@ const Connection = struct {
             .incoming = .{
                 .consumer_tag = try self.allocator.dupe(u8, envelope.consumer_tag.slice() orelse unreachable),
                 .delivery_tag = envelope.delivery_tag,
+                .connection = self.number,
                 .exchange = try self.allocator.dupe(u8, envelope.exchange.slice() orelse unreachable),
                 .routing_key = try self.allocator.dupe(u8, envelope.routing_key.slice() orelse unreachable),
                 .redelivered = envelope.redelivered != 0,
@@ -537,7 +556,7 @@ const Connection = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         const rpc_channel = self.channels.get(opts.channel_name orelse "__consume") orelse return error.StateCorrupted;
-        try rpc_channel.this.basic_ack(delivery_tag, false);
+        try rpc_channel.this.basic_ack(delivery_tag, opts.multiple);
     }
 
     pub fn reject(
@@ -552,14 +571,16 @@ const Connection = struct {
         try rpc_channel.this.basic_reject(delivery_tag, requeue);
     }
 
-    pub fn deinit(self: *Connection, allocator: std.mem.Allocator) void {
+    /// Closes the connection and frees everything. One that is `lost` is
+    /// only dropped: each goodbye would wait for an answer that isn't coming.
+    pub fn deinit(self: *Connection, allocator: std.mem.Allocator, lost: bool) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
         var channelIt = self.channels.iterator();
 
         while (channelIt.next()) |channel| {
-            channel.value_ptr.this.close(.REPLY_SUCCESS) catch |e| {
+            if (!lost) channel.value_ptr.this.close(.REPLY_SUCCESS) catch |e| {
                 log.warn("Failed to close channel '{s}' with error {}.", .{ channel.key_ptr.*, e });
             };
             channel.value_ptr.deinit(allocator);
@@ -567,7 +588,17 @@ const Connection = struct {
 
         self.channels.deinit(allocator);
 
-        close(&self.this);
+        if (!lost) return close(&self.this);
+        self.this.destroy() catch |e| {
+            log.warn("Received an error '{}' while destroying amqp connection.", .{e});
+        };
+    }
+
+    /// Whether deliveries may arrive on this connection.
+    fn hasConsumers(self: *Connection) bool {
+        var it = self.channels.valueIterator();
+        while (it.next()) |c| if (c.bindings.count() > 0) return true;
+        return false;
     }
 
     fn getById(self: *Connection, id: u16) ?*Channel {
@@ -605,7 +636,11 @@ metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null
 /// a client registry.
 id: []const u8,
 
-/// The client lock (re-entrant: connect/disconnect paths nest).
+/// Returned messages `service` came across, for the next `getReturns`.
+returns: std.ArrayList(Client.ReturnedMessage) = .empty,
+
+/// The client lock (re-entrant: connect/disconnect paths nest). Held for
+/// the whole of every operation, as `service` runs beside the lease's holder.
 mutex: @import("kw-core").sync.RecursiveMutex = .init,
 /// The I/O instance the lock and the file-backed clients go through.
 io: std.Io,
@@ -642,17 +677,53 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, configuration: *config.Bas
 
 pub fn deinit(self: *AmqpClient) void {
     self.allocator.free(self.name);
-    if (self.connection) |conn| {
-        conn.deinit(self.allocator);
-        self.allocator.destroy(conn);
-        self.connection = null;
-    }
+    self.dropConnection(.close);
+    for (self.returns.items) |*r| r.deinit();
+    self.returns.deinit(self.allocator);
     self.state = .invalid;
     self.allocator.free(self.id);
 }
 
+/// Closes and frees the connection, if there is one.
+fn dropConnection(self: *AmqpClient, how: enum { close, lost }) void {
+    const conn = self.connection orelse return;
+    conn.deinit(self.allocator, how == .lost);
+    self.allocator.destroy(conn);
+    self.connection = null;
+    if (self.state == .connected) self.state = .disconnected;
+}
+
+/// Keeps an idle connection alive. rabbitmq-c sends and expects heartbeats
+/// only while it waits for a frame, so a client that nobody uses goes quiet
+/// and the broker drops it; the first publish after that is written to a
+/// dead socket and lost. A consumer's connection is polled by its loop, and
+/// its deliveries aren't ours to read.
+fn service(ptr: *anyopaque) void {
+    const self = getSelf(ptr);
+    if (!self.mutex.tryLock()) return;
+    defer self.mutex.unlock(self.io);
+    const conn = self.connection orelse return;
+    if (conn.hasConsumers()) return;
+    while (conn.getReturns(0)) |maybe_returned| {
+        var returned = maybe_returned orelse return;
+        self.returns.append(self.allocator, returned) catch returned.deinit();
+    } else |e| if (e != error.Timeout) {
+        log.warn("Client '{s}' lost its connection while idle: {t}.", .{ self.name, e });
+        self.dropConnection(.lost);
+    }
+}
+
+fn connectionNumber(ptr: *anyopaque) ?u64 {
+    const self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return if (self.connection) |conn| conn.number else null;
+}
+
 pub fn reset(ptr: *anyopaque) void {
     const self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     if (self.connection) |conn| {
         conn.reset();
     }
@@ -670,24 +741,27 @@ pub fn connect(ptr: *anyopaque) !void {
         try disconnect(self);
     }
 
-    if (self.connection) |existing| {
+    if (self.connection != null) {
         log.warn("Cleaning up existing connection! Client '{s}' state is invalid.", .{self.name});
-        existing.deinit(self.allocator);
-        self.allocator.destroy(existing);
+        self.dropConnection(.lost);
     }
 
     const cptr = try self.allocator.create(Connection);
-    errdefer self.allocator.destroy(cptr);
     cptr.* = Connection.init(
         self.io,
         self.allocator,
         self.configuration.*,
         self.name,
-    ) catch |e| return recategorizeError(e);
+    ) catch |e| {
+        self.allocator.destroy(cptr);
+        return recategorizeError(e);
+    };
 
     if (metric.enabled) cptr.metrics = self.metrics;
     self.connection = cptr;
     self.state = .connected;
+    // `handleDisconnect` may have dropped it already.
+    errdefer self.dropConnection(.lost);
 
     openChannel(self, "__rpc") catch |e| try self.handleDisconnect(e, cptr);
     openChannel(self, "__publish") catch |e| try self.handleDisconnect(e, cptr);
@@ -710,22 +784,21 @@ pub fn disconnect(ptr: *anyopaque) !void {
         .invalid => return StateError.InvalidState,
         .disconnected => return,
     }
-    var conn = try self.ensureConnected();
-
-    conn.deinit(self.allocator);
-    self.allocator.destroy(conn);
-    self.connection = null;
-    self.state = .disconnected;
+    self.dropConnection(.close);
 }
 
 pub fn openChannel(ptr: *anyopaque, name: []const u8) !void {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
-    conn.openChannel(self.allocator, name) catch |e| try self.handleDisconnect(e, conn);
+    conn.openChannel(self.allocator, name, self.configuration.config.prefetch) catch |e| try self.handleDisconnect(e, conn);
 }
 
 pub fn closeChannel(ptr: *anyopaque, name: []const u8) !void {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
 
     conn.closeChannel(name) catch |e| try self.handleDisconnect(e, conn);
@@ -733,6 +806,8 @@ pub fn closeChannel(ptr: *anyopaque, name: []const u8) !void {
 
 pub fn declareEphemeralQueue(ptr: *anyopaque) ![]const u8 {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
 
     const table_size_max = 1;
@@ -769,6 +844,8 @@ pub fn declareEphemeralQueue(ptr: *anyopaque) ![]const u8 {
 
 pub fn declareDurableQueue(ptr: *anyopaque, queue: []const u8) ![]const u8 {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
 
     return conn.declareQueue(queue, .{
@@ -791,6 +868,8 @@ pub fn bind(
     opts: Client.BindOpts,
 ) ![]const u8 {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
 
     const declared_queue =
@@ -831,6 +910,8 @@ pub fn unbind(
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
     const alloc = self.allocator;
 
@@ -848,6 +929,8 @@ pub fn unbind(
 
 pub fn consume(ptr: *anyopaque, timeout: i64) !?Client.Response {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     errdefer if (metric.enabled) metric.State.count(self.metrics, .consume_errors);
     var conn = try self.ensureConnected();
 
@@ -859,6 +942,9 @@ pub fn consume(ptr: *anyopaque, timeout: i64) !?Client.Response {
 
 pub fn getReturns(ptr: *anyopaque, timeout: i64) !?Client.ReturnedMessage {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (self.returns.items.len > 0) return self.returns.orderedRemove(0);
     var conn = try self.ensureConnected();
 
     return conn.getReturns(timeout) catch |e| {
@@ -868,12 +954,25 @@ pub fn getReturns(ptr: *anyopaque, timeout: i64) !?Client.ReturnedMessage {
     };
 }
 
+/// Whether a delivery came on a connection that is gone. Settling it would
+/// reconnect, and then name a tag the new connection never saw, which the
+/// broker answers by closing the channel.
+fn outdated(self: *AmqpClient, delivery_tag: u64, opts: Client.ChannelOpts) bool {
+    const wanted = opts.connection orelse return false;
+    if (self.connection) |conn| if (conn.number == wanted) return false;
+    log.debug("[{}] Not settling a delivery of closed connection {}.", .{ delivery_tag, wanted });
+    return true;
+}
+
 pub fn ack(
     ptr: *anyopaque,
     delivery_tag: u64,
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (self.outdated(delivery_tag, opts)) return;
     errdefer if (metric.enabled) metric.State.count(self.metrics, .ack_errors);
     var conn = try self.ensureConnected();
     conn.ack(delivery_tag, opts) catch |e| try self.handleDisconnect(e, conn);
@@ -888,6 +987,9 @@ pub fn reject(
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (self.outdated(delivery_tag, opts)) return;
     errdefer if (metric.enabled) metric.State.count(self.metrics, .reject_errors);
     var conn = try self.ensureConnected();
     conn.reject(delivery_tag, requeue, opts) catch |e| try self.handleDisconnect(e, conn);
@@ -901,6 +1003,8 @@ pub fn publish(
     opts: Client.ChannelOpts,
 ) !void {
     var self = getSelf(ptr);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     errdefer if (metric.enabled) metric.State.count(self.metrics, .broker_publish_errors);
     var conn = try self.ensureConnected();
 
@@ -1015,9 +1119,8 @@ fn handleDisconnect(self: *AmqpClient, err: anyerror, conn: *Connection) !void {
         error.Disconnected,
         => {
             log.err("Client '{s}' was disconnected with error: {}.", .{ self.name, err });
-            conn.deinit(self.allocator);
-            self.connection = null;
-            self.state = .disconnected;
+            // Dropped already when the failure passed through here before.
+            if (self.connection == conn) self.dropConnection(.lost);
             return error.Disconnected;
         },
         else => err,
@@ -1089,7 +1192,7 @@ const Factory = struct {
         errdefer self.allocator.destroy(c);
         c.* = try init(self.io, self.allocator, self.configuration, name);
         if (metric.enabled) c.metrics = self.metrics;
-        return .{ .client = c.client(), .connected = isConnected, .destroy = destroy };
+        return .{ .client = c.client(), .connected = isConnected, .destroy = destroy, .service = service };
     }
 
     fn deinit(ptr: *anyopaque) void {
@@ -1098,7 +1201,7 @@ const Factory = struct {
     }
 
     fn isConnected(ptr: *anyopaque) bool {
-        return getSelf(ptr).state == .connected;
+        return connectionNumber(ptr) != null;
     }
 
     fn destroy(ptr: *anyopaque) void {
@@ -1127,6 +1230,7 @@ pub fn client(self: *AmqpClient) Client {
             .ack = ack,
             .reject = reject,
             .id = getId,
+            .connection = connectionNumber,
         },
         .ptr = self,
     };
