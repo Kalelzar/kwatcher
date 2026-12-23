@@ -157,6 +157,9 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         /// Publishes fully bound handlers and the live metric ID source to
         /// collectors. Teardown must not touch uninitialized handlers.
         bound: std.atomic.Value(bool) = .init(false),
+        /// Who stops the handlers for a `stop`, so that it is done once:
+        /// `serve` if the `stop` came before it (`.stopped`), else `stop`.
+        handoff: std.atomic.Value(enum(u8) { starting, stopped, serving }) = .init(.starting),
         /// The I/O instance every blocking operation of the server goes through.
         io: std.Io,
         io_ctx: core.IoCtx,
@@ -371,7 +374,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 self.deps.staticAssumeRegistered(.all, &self.schedulers[i]);
             }
             self.deps.staticAssumeRegistered(.all, &self.shim_ctx);
-            self.bound.store(true, .seq_cst);
+            self.bound.store(true, .release);
         }
 
         /// Spawns every driver's listener loops. Each loop is a `concurrent`
@@ -447,10 +450,9 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
         }
 
         pub fn stop(self: *Self) void {
-            // `.seq_cst` here and in `start`: either this sees the bound
-            // handlers, or `start` sees the stop once they are bound.
-            @atomicStore(bool, &self.should_run, false, .seq_cst);
-            if (self.bound.load(.seq_cst)) self.stopHandlers();
+            @atomicStore(bool, &self.should_run, false, .release);
+            // Before `serve` the handlers may not be bound yet: it stops them.
+            if (self.handoff.cmpxchgStrong(.starting, .stopped, .acq_rel, .acquire) == .serving) self.stopHandlers();
             for (0..self.consumers) |_| {
                 log.debug("Poison", .{});
                 _ = self.queue.pushUncancelable(self.io, .{
@@ -679,8 +681,13 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
 
         pub fn start(self: *@This()) !void {
             try self.bind();
-            // A `stop` before the handlers were bound couldn't stop them.
-            if (!@atomicLoad(bool, &self.should_run, .seq_cst)) self.stopHandlers();
+            try self.serve();
+        }
+
+        /// The rest of `start`, once the handlers are bound.
+        fn serve(self: *Self) !void {
+            // A `stop` before this has left the handlers to it.
+            if (self.handoff.swap(.serving, .acq_rel) == .stopped) self.stopHandlers();
 
             // The queue is empty here (but for the poison of such a `stop`),
             // so `.start` is guaranteed to be the first event any consumer
@@ -880,6 +887,9 @@ const Ending = enum {
     stopped,
     /// `stop()` before `start`, the stream open.
     stopped_before_start,
+    /// `stop()` in `start`, between its `bind` and its `serve`, the stream
+    /// open.
+    stopped_once_bound,
 };
 
 /// A driver whose one task runs until the driver is stopped.
@@ -902,7 +912,7 @@ fn Listener(comptime block_start: u12) type {
                 const Self = @This();
                 const E = Event(ET, EV);
 
-                stopping: std.atomic.Value(bool) = .init(false),
+                stops: std.atomic.Value(u32) = .init(0),
 
                 pub const accepts = core.genAccepts(ET, EventType);
                 pub const Scheduler = struct { parent: *Self };
@@ -924,11 +934,11 @@ fn Listener(comptime block_start: u12) type {
                 }
 
                 fn listen(self: *Self, io: std.Io) void {
-                    while (!self.stopping.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch return;
+                    while (self.stops.load(.acquire) == 0) io.sleep(.fromMilliseconds(5), .awake) catch return;
                 }
 
                 pub fn stop(self: *Self) void {
-                    self.stopping.store(true, .release);
+                    _ = self.stops.fetchAdd(1, .release);
                 }
 
                 pub fn handle(_: *Self, comptime _: ET, _: E, _: *dep.DepCtx) anyerror!void {}
@@ -939,8 +949,8 @@ fn Listener(comptime block_start: u12) type {
 
 /// Runs a server with an END route and a listening driver on a control
 /// channel, ends it by `ending` and expects `start` to return within 5 s,
-/// with the END route run and the `.shutdown` record closing the KWEV log
-/// `shutdowns` times.
+/// with the driver stopped once, and the END route run and the `.shutdown`
+/// record closing the KWEV log `shutdowns` times.
 fn expectEnding(ending: Ending, shutdowns: u32) !void {
     if (!control.enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -990,14 +1000,18 @@ fn expectEnding(ending: Ending, shutdowns: u32) !void {
     };
     defer server.deinit();
     const Runner = struct {
-        fn start(s: *S, done: *std.atomic.Value(bool)) anyerror!void {
+        fn start(s: *S, how: Ending, done: *std.atomic.Value(bool)) anyerror!void {
             defer done.store(true, .release);
-            try s.start();
+            if (how != .stopped_once_bound) return s.start();
+            // `start`, with a `stop()` that is over before `serve` begins.
+            try s.bind();
+            s.stop();
+            try s.serve();
         }
     };
     var done: std.atomic.Value(bool) = .init(false);
     if (ending == .stopped_before_start) server.stop();
-    var task = try io.concurrent(Runner.start, .{ &server, &done });
+    var task = try io.concurrent(Runner.start, .{ &server, ending, &done });
     var running = true;
     defer if (running) {
         server.stop();
@@ -1006,7 +1020,7 @@ fn expectEnding(ending: Ending, shutdowns: u32) !void {
 
     switch (ending) {
         .closed => harness.close(),
-        .closed_before_header, .stopped_before_start => {},
+        .closed_before_header, .stopped_before_start, .stopped_once_bound => {},
         .broken => {
             // A record of 8 bytes, and a checksum that isn't theirs.
             try harness.writer.interface.writeInt(u32, 8, .little);
@@ -1033,6 +1047,8 @@ fn expectEnding(ending: Ending, shutdowns: u32) !void {
     running = false;
     try task.await(io);
 
+    const listener = comptime @backingInt(@as(registry.DriverKeys(), .listener));
+    try std.testing.expectEqual(1, server.handlers[listener].stops.load(.acquire));
     try std.testing.expectEqual(shutdowns, statics.ends.count);
     // Nothing is left for a second shutdown.
     try std.testing.expect(server.queue.empty());
@@ -1084,4 +1100,8 @@ test "test-client build: stop() ends the channel without a shutdown" {
 
 test "test-client build: a stop() before start still stops the drivers" {
     try expectEnding(.stopped_before_start, 0);
+}
+
+test "test-client build: a stop() as start has bound the drivers stops them once" {
+    try expectEnding(.stopped_once_bound, 0);
 }
