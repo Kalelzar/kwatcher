@@ -201,8 +201,8 @@ bump_pin() { # $1 = repo dir, $2 = submodule path within it, $3 = target sha
 # ONE commit, so a run adds a single commit per repo instead of a pin-bump
 # commit followed by a lock commit.
 nix_steps() { # cwd = repo
-  local msg="nix: bump flake locks"
-  git diff --cached --quiet || msg="chore: Bump dependencies"
+  local msg="nix: bump flake locks [skip ci]"
+  git diff --cached --quiet || msg="chore: Bump dependencies [skip ci]"
   if [ ! -f flake.nix ]; then
     echo "    (no flake.nix; skipping nix steps)"
     commit_if_staged "$msg"
