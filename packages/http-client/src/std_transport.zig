@@ -37,6 +37,7 @@ const log = std.log.scoped(.http_client);
 
 const transport_mod = @import("transport.zig");
 const config_mod = @import("config.zig");
+const DeadlineIo = @import("deadline_io.zig");
 
 const Transport = transport_mod.Transport;
 const Wire = transport_mod.Wire;
@@ -118,14 +119,26 @@ pub const StdTransport = struct {
     /// in a client of its own, with its own `now`. The CA bundle is a copy:
     /// on Windows std may replace, and free, the bundle during a handshake.
     ///
-    /// Fails with `error.Timeout`, the connection closed, when connecting
-    /// and the handshake take longer than `timeout_ms`; 0 waits forever.
+    /// Fails with `error.Timeout`, the connection closed, when the handshake
+    /// is still waiting for the server `timeout_ms` after the dial began; 0
+    /// waits forever. Time spent connecting counts, but isn't cut short.
     fn connectTls(self: *StdTransport, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.RequestError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
         const client = &self.client;
+        // Before the clock starts: the first call may load the system's.
+        const ca_bundle = try self.copyCaBundle();
+        // std connects and handshakes in one call and hands out the socket
+        // only afterwards, so the limit goes on the Io it is given.
+        var limited: DeadlineIo = .{
+            .inner = client.io,
+            .deadline = .fromNow(client.io, .{
+                .raw = .fromMilliseconds(std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64)),
+                .clock = .awake,
+            }),
+        };
         var dialer: std.http.Client = .{
             .allocator = client.allocator,
-            .io = client.io,
-            .ca_bundle = try self.copyCaBundle(),
+            .io = if (timeout_ms == 0) client.io else limited.io(),
+            .ca_bundle = ca_bundle,
             .now = std.Io.Clock.real.now(self.io),
             .ssl_key_log = client.ssl_key_log,
             // A connection's allocation is sized by its client's buffer
@@ -136,43 +149,14 @@ pub const StdTransport = struct {
         };
         defer dialer.deinit();
 
-        const conn = if (timeout_ms == 0)
-            try dialer.connectTcp(host, port, .tls)
-        else
-            try dialWithin(&dialer, host, port, timeout_ms);
+        const conn = dialer.connectTcp(host, port, .tls) catch |err| return limited.failure orelse err;
         dialer.connection_pool.used.remove(&conn.pool_node);
         conn.client = client;
+        conn.stream_reader.io = client.io;
+        conn.stream_writer.io = client.io;
         errdefer conn.destroy(self.io);
         try client.connection_pool.addUsed(self.io, conn);
         return conn;
-    }
-
-    /// `dialer.connectTcp` with a deadline. std connects and handshakes in
-    /// one call and hands out the socket only afterwards, so the call runs
-    /// as a task of its own, which is canceled at the deadline: that
-    /// interrupts its I/O on every platform, and it closes its socket.
-    fn dialWithin(dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.ConnectTcpError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
-        const io = dialer.io;
-        const deadline = (std.Io.Timeout{ .duration = .{
-            .raw = .fromMilliseconds(std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64)),
-            .clock = .awake,
-        } }).toDeadline(io);
-        var done: std.Io.Event = .unset;
-        var dialing = try io.concurrent(dial, .{ dialer, host, port, &done });
-        done.waitTimeout(io, deadline) catch |err| {
-            // It may have connected just before it was canceled.
-            if (dialing.cancel(io)) |conn| {
-                dialer.connection_pool.used.remove(&conn.pool_node);
-                conn.destroy(io);
-            } else |_| {}
-            return err;
-        };
-        return dialing.await(io);
-    }
-
-    fn dial(dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, done: *std.Io.Event) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
-        defer done.set(dialer.io);
-        return dialer.connectTcp(host, port, .tls);
     }
 
     /// Without configured CA files, loads the system's certificates first,
@@ -1125,10 +1109,15 @@ const TestClock = struct {
     var vtable: std.Io.VTable = undefined;
 
     fn start(at: i64) std.Io {
+        return startOn(t.io, at);
+    }
+
+    /// `io` is a `std.Io.Threaded`, as the tests' is.
+    fn startOn(io: std.Io, at: i64) std.Io {
         seconds.store(at, .monotonic);
-        vtable = t.io.vtable.*;
+        vtable = io.vtable.*;
         vtable.now = now;
-        return .{ .userdata = t.io.userdata, .vtable = &vtable };
+        return .{ .userdata = io.userdata, .vtable = &vtable };
     }
 
     fn set(at: i64) void {
@@ -1438,27 +1427,77 @@ test "a request canceled during its handshake closes the connection" {
     try StalledTls.expectClosed(conn);
 }
 
-test "the largest timeout is accepted; an Io that can't enforce one fails only requests that have one" {
+test "a server that never stops sending can't hold a handshake past the timeout" {
+    var stalled = try StalledTls.start();
+    defer stalled.stop();
+    var tp = try initPinned(TestClock.start(tls_test.within_validity), 4);
+    defer tp.deinit();
+
+    // The client skips these records, so there is always more to read.
+    const change_cipher_spec: [600][6]u8 = @splat(.{ 20, 3, 3, 0, 1, 1 });
+    var attempt: TlsAttempt = .{};
+    const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, 300 });
+    {
+        defer thread.join();
+        const conn = try stalled.accept();
+        defer conn.close(t.io);
+        var writer = conn.writer(t.io, &.{});
+        const give_up: std.Io.Clock.Timestamp = .fromNow(t.io, milliseconds(5_000).duration);
+        while (writer.interface.writeAll(@ptrCast(&change_cipher_spec))) |_| {
+            if (give_up.durationFromNow(t.io).raw.nanoseconds <= 0) return error.StillConnected;
+        } else |_| {}
+    }
+    try t.expectEqual(error.Timeout, attempt.result.?);
+}
+
+test "a stalled handshake takes nothing from other requests when the Io has few tasks, or none" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var up: tls_test.Server = undefined;
     try up.start(t.io);
     defer up.stop();
-    const io = TestClock.start(tls_test.within_validity);
-    // Nothing is pooled, so every request handshakes.
-    var tp = try initPinned(io, 0);
-    defer tp.deinit();
+    var stalled = try StalledTls.start();
+    defer stalled.stop();
 
+    for ([_]std.Io.Limit{ .limited(1), .nothing }, 1..) |concurrent_limit, round| {
+        var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .nothing, .concurrent_limit = concurrent_limit });
+        defer threaded.deinit();
+        var tp = try initPinned(TestClock.startOn(threaded.io(), tls_test.within_validity), 4);
+        defer tp.deinit();
+        try expectOkOverTls(&tp, up.port, arena.allocator());
+
+        var attempt: TlsAttempt = .{};
+        const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, 2_000 });
+        {
+            defer thread.join();
+            const conn = try stalled.accept();
+            // Ends the attempt if its timeout doesn't.
+            defer conn.close(t.io);
+
+            // Pooled, then new while the pooled one is busy.
+            const ex = try openTls(&tp, up.port, arena.allocator());
+            defer ex.release();
+            try expectOkOverTls(&tp, up.port, arena.allocator());
+            try t.expectEqual(2 * round, up.handshakes.load(.monotonic));
+            try t.expect(!attempt.done.isSet());
+
+            try attempt.done.waitTimeout(t.io, milliseconds(5_000));
+            try StalledTls.expectClosed(conn);
+        }
+        try t.expectEqual(error.Timeout, attempt.result.?);
+    }
+}
+
+test "the largest timeout is accepted" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+    var tp = try initPinned(TestClock.start(tls_test.within_validity), 4);
+    defer tp.deinit();
     const ex = try openTlsWithin(&tp, up.port, std.math.maxInt(u64), arena.allocator());
     ex.release();
-
-    TestClock.vtable.concurrent = std.Io.failing.vtable.concurrent;
-    if (openTlsWithin(&tp, up.port, 5_000, arena.allocator())) |unenforced| {
-        unenforced.release();
-        return error.TimeoutNotEnforced;
-    } else |err| try t.expectEqual(error.ConcurrencyUnavailable, err);
-    const unlimited = try openTlsWithin(&tp, up.port, 0, arena.allocator());
-    unlimited.release();
 }
 
 test "concurrent new TLS connections, the first of which load the system certificates" {
