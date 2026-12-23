@@ -412,11 +412,13 @@ const Ending = enum {
     harness_killed,
     /// It is closed before the app starts: no header, no call.
     closed_at_start,
+    /// The app's end of it can't be read: it is a pipe's write end.
+    unreadable,
 };
 
 /// Spawns the app as a process of its own, ends its control stream by
 /// `ending`, and expects it to exit 0 within 5 s with the `.shutdown` record
-/// closing its KWEV log.
+/// closing its KWEV log. A stream that can't be read is logged once.
 fn spawned(ending: Ending) !void {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -428,6 +430,21 @@ fn spawned(ending: Ending) !void {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
+    // In place of the calls' pipe, which `init` wrote a header into.
+    var read_end: ?std.Io.File = null;
+    defer if (read_end) |f| f.close(io);
+    if (ending != .harness_killed) {
+        const pipe = try tc.testPipe();
+        h.control.sut_input.close(io);
+        if (ending == .closed_at_start) {
+            h.control.sut_input = pipe[0];
+            pipe[1].close(io);
+        } else {
+            h.control.sut_input = pipe[1];
+            read_end = pipe[0];
+        }
+    }
+
     var environ = try testing.environ.createMap(a);
     defer environ.deinit();
     try h.environ(&environ);
@@ -455,14 +472,15 @@ fn spawned(ending: Ending) !void {
         h.broker.sut_input,   h.broker.sut_output,
         h.cron_in[0],         h.cron_out[1],
     };
-    if (ending == .closed_at_start) h.control.close();
+    const stderr = try tmp.dir.createFile(io, "stderr.log", .{});
+    defer stderr.close(io);
     const spawn = std.process.spawn(io, .{
         .argv = &.{exe},
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = .{ .file = stderr },
         .inherit_files = &theirs,
     });
     for (theirs) |f| f.close(io);
@@ -496,6 +514,9 @@ fn spawned(ending: Ending) !void {
         defer holder.kill(io);
         h.control.close();
         try h.order(newTrace("held"), "", .bad_request, "{\"error\":\"body\"}");
+        // A killed harness's other streams end with it.
+        h.upstream.close();
+        h.broker.close();
         if (builtin.os.tag != .windows) try std.posix.kill(holder.id.?, .KILL);
         // `TerminateProcess` on Windows.
         holder.kill(io);
@@ -514,6 +535,11 @@ fn spawned(ending: Ending) !void {
     waiting.await(io);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, exit.term.?);
     try testing.expectEqual(@as(u16, @backingInt(core.event.Base.shutdown)), try lastRecorded(tmp.dir));
+    if (ending == .unreadable) {
+        const log = try tmp.dir.readFileAlloc(io, "stderr.log", a, .limited(1024 * 1024));
+        defer a.free(log);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "control channel: serving stopped"));
+    }
 }
 
 /// The event id of the last record of the one consumer's KWEV file in `dir`.
@@ -542,4 +568,8 @@ test "an app whose harness is killed shuts down" {
 
 test "an app whose control stream is closed before it starts shuts down" {
     try spawned(.closed_at_start);
+}
+
+test "an app whose control stream can't be read shuts down, and logs it once" {
+    try spawned(.unreadable);
 }
