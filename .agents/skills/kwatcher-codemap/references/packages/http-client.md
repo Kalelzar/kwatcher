@@ -104,6 +104,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
   - `StdTransport` wraps one shared threadsafe `std.http.Client` per driver; allocates per-exchange `Holder` (~72KiB transfer + flate decompress buffers) on `PersistentAllocator`; advertises `gzip, deflate` (disables `zstd`).
   - Handles redirects manually (`redirect_behavior = .unhandled`): respects route-claimed 3xx, enforces `max` (`error.TooManyRedirects`) and `cross_origin` (`error.CrossOriginRedirect`), rewrites 303 (always) and 301/302 (on POST) to bodyless `GET`; re-sends buffered bodies on redirects, rejects streamed bodies with `error.UnrewindableBody`.
   - Transparently drops dead reused keep-alive connections (`closing = true`) and retries non-streamed requests on a fresh connection.
+  - New TLS connections check certificates against the current time: `connectTls` handshakes in a temporary `std.http.Client` with its own `now` and a copy of the CA bundle, then moves the connection to the shared pool. The shared client's `now` only says that the bundle is loaded (null until the first HTTPS request without `ca_bundle_*`).
   - **Gotchas**:
     - Request bodies on bodiless methods (`!method.requestHasBody()`, e.g. `GET`/`HEAD`/`DELETE`) fail with `error.BodyNotAllowedForMethod` rather than asserting in `std.http`.
     - Socket `timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`) is POSIX-only (no-op on Windows).
@@ -129,6 +130,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 - `src/engine.zig` — Shared async/sync request execution engine (`perform`, `Mode`, `RequestArena`)
 - `src/transport.zig` — `Transport` vtable, `Wire`, `Exchange`, `BodyPlan`, `RedirectPolicy`, `Mount`, `Owned`/`ForMount` (a mount's constructed base transport)
 - `src/std_transport.zig` — `StdTransport` (`std.http.Client` keep-alive pool, TLS pinning, manual redirects, stale-connection retry, POSIX socket timeouts)
+- `src/tls_test_server.zig` — minimal TLS 1.3 HTTPS upstream for `std_transport.zig`'s tests (its certificate is valid in 2030 only; the tests set the clock)
 - `src/recording.zig` — KWRC v4 ops (`Ops`, `Record`, `write`, `next`, `readHeader`, `fromWire` secret-header redaction)
 - `src/recording_transport.zig` — `RecordingTransport` (records each call it passes to an inner `Transport` into a `.kwrc` file)
 - `src/test_transport.zig` — `TestTransport` (KWSPEC test client over a KWRC v4 fd pair), the `KW_TEST_CLIENT_<KEY>` fd convention, `RecordStream`, `TestHarness` (tests)
