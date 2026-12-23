@@ -59,7 +59,7 @@
       base = inputs.kw-nix.lib.mkKwUmbrella {
         inherit (inputs) self;
         deps = [ inputs.kw-core inputs.kw-runtime inputs.kw-amqp inputs.kw-protocol inputs.kw-http inputs.kw-cron inputs.kw-action inputs.kw-signal inputs.kw-kwev inputs.kw-docgen inputs.kw-docgen-http inputs.kw-docgen-amqp inputs.kw-docgen-cron inputs.kw-docgen-signal inputs.kw-docgen-http-client inputs.kw-docgen-sqlite inputs.kw-asyncapi inputs.kw-http-template inputs.kw-sqlite inputs.kw-http-client inputs.kw-auth-oidc inputs.kw-config ];
-        depsHash = "sha256-8/4PWOOVzpJ43S2Kwsox5ZbIvYAz1eXFNEn35ZaxOiw=";
+        depsHash = "sha256-da/O56lRBZeskmjIeken8kjo8eJ+iGciXNjEl/ZpFDI=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
