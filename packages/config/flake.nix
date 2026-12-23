@@ -21,7 +21,7 @@
         name = "kw-config";
         dirName = "config";
         deps = [ inputs.kw-core inputs.kw-protocol ];
-        depsHash = "sha256-J2Ks6b6kraxKtzK56kGvv5Z0778dod5FUPyasGxHNIw=";
+        depsHash = "sha256-b1zPFNDOWjKlNyL+ZrWG/JVWWuokTSLsITzfrFcWJbE=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
