@@ -1,0 +1,163 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! The externs of the module kwspec:host (src/kwspec/host.dfl), over
+//! `run.zig`. The generated code hands its own structs and closures, whose
+//! types this module cannot name, so they come as `anytype`.
+
+const std = @import("std");
+const process = @import("process.zig");
+const records = @import("records.zig");
+const run_ = @import("run.zig");
+
+const Run = run_.Run;
+
+pub const Record = run_.Record;
+pub const Sut = struct { run: *Run };
+
+/// Thread-safe, as the reading tasks need.
+const gpa = std.heap.smp_allocator;
+
+pub fn start(path: []const u8, name: []const u8, doc: []const u8, seed: u64, channels: anytype, config: anytype) Sut {
+    const run = gpa.create(Run) catch @panic("OOM");
+    const threaded = gpa.create(std.Io.Threaded) catch @panic("OOM");
+    threaded.* = .init(gpa, .{ .environ = std.Io.Threaded.global_single_threaded.environ.process_environ });
+    run.* = .{
+        .gpa = gpa,
+        .proc = .{
+            .gpa = gpa,
+            .io = threaded.io(),
+            .threaded = threaded,
+            .arena = .init(gpa),
+            .inbox = .{ .limit = 64 << 20 },
+            .log = .{},
+            .http_arena = .init(gpa),
+        },
+        .name = name,
+        .doc = doc,
+        .seed = seed,
+    };
+    startRun(run, path, channels, config) catch |err| {
+        run.fail(.environment, "starting the SUT", "  {s}: {t}\n", .{ path, err }) catch {};
+    };
+    return .{ .run = run };
+}
+
+fn startRun(run: *Run, path: []const u8, channels: anytype, config: anytype) !void {
+    // An extern keeps nothing it is given: copy it.
+    const arena = run.proc.arena.allocator();
+    run.name = try arena.dupe(u8, run.name);
+    run.doc = try arena.dupe(u8, run.doc);
+    const specs = try arena.alloc(process.ChannelSpec, channels.len);
+    for (specs, channels) |*to, from| to.* = .{
+        .name = try arena.dupe(u8, from.name),
+        .driver = records.Driver.parse(from.driver) orelse return error.UnknownDriver,
+        .mount = try arena.dupe(u8, from.mount),
+    };
+    run.channels = specs;
+    const settings = try arena.alloc(process.Setting, config.len);
+    for (settings, config) |*to, from| to.* = .{ .path = from.path, .json = from.json };
+    const stem = std.fs.path.stem(path);
+    try run.proc.start(.{
+        .path = path,
+        .config_file = try arena.print("{s}.json", .{stem}),
+        .channels = specs,
+        .settings = settings,
+    });
+}
+
+pub fn install(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!u32 {
+    return sut.run.install(site, channel);
+}
+
+pub fn send(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, m: anytype, ids: []const u32, dispatch: anytype) !Record {
+    const headers = try ctx.allocator.alloc(records.Pair, m.headers.len);
+    for (headers, m.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };
+    return sut.run.send(site, channel, .{
+        .kind = switch (m.kind) {
+            .http_request => .http_request,
+            .cron_tick => .cron_tick,
+        },
+        .method = m.method,
+        .target = m.target,
+        .headers = headers,
+        .body = m.body,
+    }, ids, dispatch);
+}
+
+pub fn await_(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, quantifier: anytype, count: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
+    _ = ctx;
+    const q: run_.Quantifier = switch (quantifier) {
+        .some => .some,
+        .exactly_once => .exactly_once,
+        .count => .count,
+        .none => .none,
+    };
+    return sut.run.awaitRecords(site, channel, q, count, timeout, predicate, ids, dispatch);
+}
+
+pub fn checkFailed(sut: Sut, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {
+    return sut.run.fail(.check, site, "  false: {s}\n{s}", .{ expression, values });
+}
+
+pub fn closed(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!void {
+    return sut.run.closed(site, channel);
+}
+
+pub fn end(ctx: anytype, sut: Sut, ids: []const u32, dispatch: anytype) !void {
+    _ = ctx;
+    sut.run.end(ids, dispatch) catch |err| switch (err) {
+        error.SpecFailed => {}, // `finish` says so
+        else => |e| return e,
+    };
+}
+
+pub fn kill(sut: Sut) void {
+    sut.run.proc.crash();
+}
+
+pub fn finish(sut: Sut, ended: bool) u8 {
+    const run = sut.run;
+    if (!ended) run.fail(.@"error", "the body of the spec", "  it raised an error that is not the harness's\n", .{}) catch {};
+    run.proc.stop();
+    var buf: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(run.proc.io, &buf);
+    run.report(&stderr.interface) catch {};
+    stderr.interface.flush() catch {};
+    const passed = run.failure == null;
+    const threaded = run.proc.threaded;
+    run.deinit();
+    gpa.destroy(run);
+    threaded.deinit();
+    gpa.destroy(threaded);
+    return if (passed) 0 else 1;
+}
+
+pub fn field(r: Record, name: []const u8) ?[]const u8 {
+    return r.r.field(name);
+}
+
+pub fn recordHeader(r: Record, name: []const u8) ?[]const u8 {
+    return r.r.header(name);
+}
+
+pub fn status(r: Record) u16 {
+    return r.r.status;
+}
+
+pub fn body(r: Record) []const u8 {
+    return r.r.body;
+}

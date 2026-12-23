@@ -1,0 +1,131 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The executor's host half (KWSPEC design §5, §6): the types a spec's values
+;;; have, and the externs host/kwspec/host.zig implements. The host keeps the
+;;; SUT, its records, the window and the failure; the module kwspec, whose
+;;; body forms call these, keeps the handlers. A spec calls nothing here.
+
+(module kwspec:host)
+
+(deferrors spec-error
+  "A spec that failed: the host has the report, and `finish` prints it."
+  :spec-failed)
+
+(extern :struct sut
+  "The running SUT and everything the harness heard of it. A copy is the same one.")
+
+(extern :struct record
+  "A record of a channel: what the SUT sent (an upstream request, a publish), or a response to a `send`. The driver modules read it.")
+
+;;; What a suite and a spec are configured with.
+
+(defstruct channel
+  "A channel of the suite (design §4.3): the name the body forms write, bound to a mount of the SUT."
+  (name string "The name in the body forms: `public`.")
+  (driver string "`http` (:real), `http-client` or `amqp` (:inverted), `cron` (:injected).")
+  (mount string "The mount's key, which names its fds, KW_TEST_CLIENT_<MOUNT>, and the DRIVER of `inject`; for `http`, its config, driver.<MOUNT>."))
+
+(defstruct setting
+  "A (PATH VALUE) of a CONFIG (design §4.2)."
+  (path string "Where in the SUT's config file: member names with dots between them, `driver.upstream.timeout_ms`.")
+  (json string "The value, as JSON text."))
+
+;;; Messages and responses, which the driver modules build.
+
+(defstruct header
+  "A header of a request or a response."
+  (name string "Its name.")
+  (value string "Its value."))
+
+(defenum message-kind u8
+  "What a message is, which says the driver that takes it."
+  http-request cron-tick)
+
+(defstruct message
+  "What `send` sends."
+  (kind message-kind "What it is.")
+  (method string "The request's method; \"\" for a tick.")
+  (target string "The request's path and query, or the job's name.")
+  (headers (list header) "The request's headers.")
+  (body (or string nil) "The request's body."))
+
+(defstruct response
+  "What an `on` handler answers a request with."
+  (status u16 "The status.")
+  (headers (list header) "The headers.")
+  (body string "The body."))
+
+(defenum quantifier u8
+  "How many matching records an `await` wants (design §4.5)."
+  some exactly-once count none)
+
+(extern :function start ((path string) (name string) (doc string) (seed u64) (channels (list channel)) (config (list setting))) sut
+  "Starts the SUT binary PATH for the spec NAME (docstring DOC): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
+  :effects (alloc io fs-read fs-write fs-create net proc random time))
+
+(extern :function install ((s sut) (site string) (channel string)) u32
+  "The number of a new handler on CHANNEL, for the records of the window now and those that follow."
+  :effects (io) :raises (:spec-failed))
+
+(extern :function send ((s sut) (site string) (channel string) (m message) (ids (list u32))
+                        (dispatch (fn (u32 u32 record) (or response nil)))) record
+  "Sends M, and waits for the response when the channel has one, running the handlers IDS."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function await ((s sut) (site string) (channel string) (quantifier quantifier) (count u32) (timeout (or u64 nil))
+                         (predicate (fn (record) bool)) (ids (list u32))
+                         (dispatch (fn (u32 u32 record) (or response nil)))) record
+  "Waits until the records of CHANNEL in the window that satisfy PREDICATE are as many as QUANTIFIER says, for TIMEOUT milliseconds (the default when nil) at most. The record that matched, for `some` and `exactly-once`."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function check-failed ((s sut) (site string) (expression string) (values string)) nil
+  "Records the failure of a `check` whose EXPRESSION is false; VALUES says what its operands were."
+  :effects (io) :raises (:spec-failed))
+
+(extern :function closed ((s sut) (site string) (channel string)) nil
+  "At the end of the spec, each record of CHANNEL in the spec's traces must have been matched."
+  :effects (io) :raises (:spec-failed))
+
+(extern :function end ((s sut) (ids (list u32)) (dispatch (fn (u32 u32 record) (or response nil)))) nil
+  "The end of a spec that has not failed: waits until nothing more comes, running the handlers IDS, then checks the closed channels. What it finds is the spec's failure; it does not raise it."
+  :effects (alloc io time) :context)
+
+(extern :function kill ((s sut)) nil
+  "Kills the SUT, as a crash would. For the specs of the harness itself."
+  :effects (io))
+
+(extern :function finish ((s sut) (ended bool)) u8
+  "Stops the SUT, removes its directory, and prints what became of the spec, whose body raised nothing when ENDED. The exit status: 0 when it passed. S is no more."
+  :effects (alloc io fs-read fs-write fs-create proc))
+
+;;; What the driver modules read a record with.
+
+(extern :function field ((r record) (name string)) (or string nil)
+  "The field NAME of R (`url`, `routing-key`), nil when it has none.")
+
+(extern :function record-header ((r record) (name string)) (or string nil)
+  "The first header NAME of R, whatever the case of its letters; nil when it has none.")
+
+(extern :function status ((r record)) u16
+  "The status of R, a response; 0 for another record.")
+
+(extern :function body ((r record)) string
+  "The body of R.")
+
+(export spec-error sut record channel setting header message-kind message response quantifier
+        start install send await check-failed closed end kill finish
+        field record-header status body)

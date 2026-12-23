@@ -1,0 +1,707 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! What the body forms mean (KWSPEC design §6): the window, handlers,
+//! settling, trace scoping, and the report of a failure (§12).
+//!
+//! A `Run` is used by one thread, the spec's. It takes what the reading
+//! tasks put in the inbox (`process.zig`) only while a form waits.
+//!
+//! The readings of §6 it settles on, each argued in docs/spike-findings.md:
+//!
+//! - A `send` completes, for the window rule, when its message is out, not
+//!   when the response is in: a publish may overtake the response.
+//! - An `await` completes at the record that made it hold. The next `await`
+//!   sees what came after that record, and the next `on` that record too.
+//! - `exactly-once` and `(count N)` settle, as `none` does: until nothing
+//!   more comes, one more may.
+//! - `await` and `closed` see the records of the spec's traces and those
+//!   with no correlation; `on` sees every record.
+
+const std = @import("std");
+const process = @import("process.zig");
+const records = @import("records.zig");
+
+const Inbox = process.Inbox;
+const Process = process.Process;
+const nowMs = process.nowMs;
+
+/// A record as DFL holds it.
+pub const Record = struct { r: *const records.Record };
+
+pub const Quantifier = enum { some, exactly_once, count, none };
+
+pub const Kind = enum {
+    check,
+    @"await-timeout",
+    /// `none`, `exactly-once` or `(count N)` with more matches than it
+    /// wants: not in the design's list (§12.1), which has only the timeout.
+    @"await-violation",
+    @"blocked-send",
+    @"closed-violation",
+    crash,
+    @"harness-backpressure",
+    environment,
+    /// The body raised an error that is none of the harness's.
+    @"error",
+};
+
+const Failure = struct { kind: Kind, site: []const u8, text: []const u8 };
+
+pub const Error = error{ SpecFailed, OutOfMemory };
+
+const Entry = struct {
+    record: *records.Record,
+    at_ms: i64,
+    /// An `await` or an `on` matched it (`closed`).
+    matched: bool = false,
+    answered: bool = false,
+};
+
+const Handler = struct {
+    channel: []const u8,
+    /// The first record in its reach.
+    from: usize,
+    /// How many it has answered.
+    used: u32 = 0,
+};
+
+pub const Run = struct {
+    gpa: std.mem.Allocator,
+    proc: Process,
+    name: []const u8,
+    doc: []const u8,
+    seed: u64,
+    channels: []const process.ChannelSpec = &.{},
+    quiet_ms: i64 = 500,
+    timeout_ms: i64 = 10_000,
+
+    /// Every record so far, in the order they arrived.
+    seen: std.ArrayList(Entry) = .empty,
+    /// The first record the next `await` sees, and the next `on`.
+    window: usize = 0,
+    reach: usize = 0,
+    /// When the last record of the spec's traces arrived.
+    last_ms: i64 = 0,
+    handlers: std.ArrayList(Handler) = .empty,
+    closed_channels: std.ArrayList(struct { site: []const u8, channel: []const u8 }) = .empty,
+    failure: ?Failure = null,
+
+    pub fn deinit(run: *Run) void {
+        run.seen.deinit(run.gpa);
+        run.handlers.deinit(run.gpa);
+        run.closed_channels.deinit(run.gpa);
+        run.proc.deinit();
+    }
+
+    // -- Failures ---------------------------------------------------------
+
+    /// The run's failure, unless it has one: what follows a failure is not
+    /// its cause.
+    pub fn fail(run: *Run, kind: Kind, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
+        if (run.failure == null) {
+            const arena = run.proc.arena.allocator();
+            run.failure = .{ .kind = kind, .site = try arena.dupe(u8, site), .text = try arena.print(fmt, args) };
+        }
+        return error.SpecFailed;
+    }
+
+    /// A form starts: not when the run has failed.
+    fn begin(run: *const Run) Error!void {
+        if (run.failure != null) return error.SpecFailed;
+    }
+
+    fn known(run: *Run, site: []const u8, channel: []const u8) Error!process.ChannelSpec {
+        for (run.channels) |c| if (std.mem.eql(u8, c.name, channel)) return c;
+        return run.fail(.environment, site, "  the suite has no channel {s}\n", .{channel});
+    }
+
+    // -- Taking records ---------------------------------------------------
+
+    const Snapshot = struct {
+        version: u64,
+        exited: bool,
+        overflowed: bool,
+        broken: @FieldType(Inbox, "broken"),
+        reply: ?*records.Record,
+        request_failed: ?anyerror,
+    };
+
+    /// Takes what arrived, and fails the run when the SUT or the harness
+    /// cannot go on (§6.1, §8.4).
+    fn take(run: *Run, site: []const u8) Error!Snapshot {
+        var s = try run.snapshot();
+        if (s.overflowed) return run.fail(.@"harness-backpressure", site, "  the harness holds more than {d} bytes of the SUT's records\n", .{run.proc.inbox.limit});
+        // A torn record or a reset connection is often the first thing seen
+        // of a crash.
+        if (!s.exited and (s.broken != null or s.request_failed != null)) {
+            const until = nowMs(run.proc.io) + 1000;
+            while (!s.exited and nowMs(run.proc.io) < until) {
+                run.proc.waitChange(s.version, until);
+                s = try run.snapshot();
+            }
+        }
+        if (s.exited) return run.crashed(site);
+        if (s.broken) |b| return run.fail(.environment, site, "  channel {s}: what the SUT wrote cannot be read: {t}\n", .{ b.channel, b.err });
+        return s;
+    }
+
+    fn snapshot(run: *Run) error{OutOfMemory}!Snapshot {
+        const inbox = &run.proc.inbox;
+        inbox.mutex.lockUncancelable(run.proc.io);
+        defer inbox.mutex.unlock(run.proc.io);
+        for (inbox.arrivals.items[run.seen.items.len..]) |a| {
+            if (Inbox.inScope(inbox.roots.items, a.record.correlation)) run.last_ms = @max(run.last_ms, a.at_ms);
+            try run.seen.append(run.gpa, .{ .record = a.record, .at_ms = a.at_ms });
+        }
+        run.last_ms = @max(run.last_ms, inbox.logged_ms);
+        return .{
+            .version = inbox.version,
+            .exited = inbox.exited,
+            .overflowed = inbox.overflowed,
+            .broken = inbox.broken,
+            .reply = inbox.reply,
+            .request_failed = inbox.request_failed,
+        };
+    }
+
+    fn crashed(run: *Run, site: []const u8) Error {
+        const term = run.proc.reap();
+        const arena = run.proc.arena.allocator();
+        const status = switch (term) {
+            .exited => |code| try arena.print("exit status {d}", .{code}),
+            .signal => |sig| try arena.print("signal {t}", .{sig}),
+            else => "unknown status",
+        };
+        const kwev = if (run.proc.log.last.items.len > 0) run.proc.log.last.items else "none";
+        const kwrc = if (run.seen.items.len > 0) try arena.print("{f}", .{run.seen.items[run.seen.items.len - 1].record}) else "none";
+        return run.fail(.crash, site,
+            \\  the SUT ended while this form ran: {s}
+            \\  its last KWEV record: {s}
+            \\  its last KWRC record: {s}
+            \\  the end of its standard error:
+            \\{s}
+            \\
+        , .{ status, kwev, kwrc, std.mem.trimEnd(u8, run.proc.inbox.stderr.items, "\r\n") });
+    }
+
+    /// Whether `await` and `closed` see `r` on `channel` (§6.6). Of AMQP's
+    /// calls they see the publishes: the rest is the driver's own talk with
+    /// its broker.
+    fn visible(run: *const Run, r: *const records.Record, channel: []const u8) bool {
+        if (!std.mem.eql(u8, r.channel, channel)) return false;
+        if (r.driver == .amqp and !std.mem.eql(u8, r.op, "publish")) return false;
+        return r.correlation == null or Inbox.inScope(run.proc.inbox.roots.items, r.correlation);
+    }
+
+    // -- Handlers (§6.4) --------------------------------------------------
+
+    pub fn install(run: *Run, site: []const u8, channel: []const u8) Error!u32 {
+        try run.begin();
+        const c = try run.known(site, channel);
+        try run.handlers.append(run.gpa, .{ .channel = c.name, .from = run.reach });
+        return @intCast(run.handlers.items.len - 1);
+    }
+
+    /// Answers each request that waits and that a handler of `ids` takes:
+    /// the first, in installation order. `dispatch.call(id, n, record)` is
+    /// the handler's response to its `n`th match, null when it is none.
+    fn handle(run: *Run, site: []const u8, ids: []const u32, dispatch: anytype) !void {
+        for (run.seen.items, 0..) |*entry, i| {
+            if (entry.answered or !entry.record.synchronous()) continue;
+            for (ids) |id| {
+                const handler = &run.handlers.items[id];
+                if (i < handler.from or !std.mem.eql(u8, handler.channel, entry.record.channel)) continue;
+                const response = try dispatch.call(id, handler.used, .{ .r = entry.record }) orelse continue;
+                handler.used += 1;
+                entry.answered = true;
+                entry.matched = true;
+                try run.answer(site, entry.record, response);
+                break;
+            }
+        }
+    }
+
+    fn answer(run: *Run, site: []const u8, r: *const records.Record, response: anytype) Error!void {
+        const channel = run.proc.channel(r.driver, r.channel).?;
+        const headers = try run.gpa.alloc(records.Pair, response.headers.len);
+        defer run.gpa.free(headers);
+        for (headers, response.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };
+        records.respond(&channel.out.upstream, r, response.status, headers, response.body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {}, // the SUT is gone, which `take` reports
+            else => return run.fail(.environment, site, "  {f} cannot be answered: {t}\n", .{ r, err }),
+        };
+    }
+
+    // -- send -------------------------------------------------------------
+
+    pub const Message = struct {
+        kind: enum { http_request, cron_tick },
+        method: []const u8,
+        target: []const u8,
+        headers: []const records.Pair,
+        body: ?[]const u8,
+    };
+
+    pub fn send(run: *Run, site: []const u8, channel: []const u8, m: Message, ids: []const u32, dispatch: anytype) !Record {
+        try run.begin();
+        const spec = try run.known(site, channel);
+        const wanted: records.Driver = switch (m.kind) {
+            .http_request => .http,
+            .cron_tick => .cron,
+        };
+        if (spec.driver != wanted) return run.fail(.environment, site, "  channel {s} is {s}, which takes no such message\n", .{ channel, spec.driver.wireName() });
+        _ = try run.take(site);
+        run.window = run.seen.items.len;
+        run.reach = run.window;
+        const start = nowMs(run.proc.io);
+        const root = try run.proc.newRoot(run.name);
+        return switch (m.kind) {
+            .http_request => run.request(site, spec, m, root, start, ids, dispatch),
+            .cron_tick => run.tick(site, spec, m, root, start, ids, dispatch),
+        };
+    }
+
+    fn request(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
+        run.proc.sendRequest(.{
+            .channel = spec.name,
+            .method = m.method,
+            .target = m.target,
+            .headers = m.headers,
+            .body = m.body,
+            .correlation = root,
+        }) catch |err| return run.fail(.environment, site, "  the request cannot be sent: {t}\n", .{err});
+        defer run.proc.endRequest();
+        var at = run.window;
+        while (true) {
+            const s = try run.take(site);
+            try run.handle(site, ids, dispatch);
+            while (at < run.seen.items.len) : (at += 1) {
+                const entry = &run.seen.items[at];
+                if (entry.record.driver != .http) continue;
+                entry.matched = true;
+                return .{ .r = entry.record };
+            }
+            if (s.request_failed) |err| return run.fail(.environment, site, "  the request failed: {t}\n", .{err});
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}", .{ run.timeout_ms, try run.waiting() });
+            run.proc.waitChange(s.version, start + run.timeout_ms);
+        }
+    }
+
+    fn tick(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
+        const inbox = &run.proc.inbox;
+        inbox.mutex.lockUncancelable(run.proc.io);
+        inbox.reply = null;
+        inbox.mutex.unlock(run.proc.io);
+        const event = try run.proc.arena.allocator().print("tick:{s}", .{m.target});
+        records.inject(&run.proc.channel(.control, "").?.out.control, root, spec.mount, event) catch |err| switch (err) {
+            error.WriteFailed => {}, // the SUT is gone, which `take` reports
+            else => return run.fail(.environment, site, "  the tick cannot be injected: {t}\n", .{err}),
+        };
+        while (true) {
+            const s = try run.take(site);
+            try run.handle(site, ids, dispatch);
+            if (s.reply) |reply| {
+                const outcome = reply.field("outcome") orelse "";
+                if (std.mem.eql(u8, outcome, "ok")) return .{ .r = reply };
+                const kind: Kind = if (std.mem.eql(u8, outcome, "backpressure")) .@"harness-backpressure" else .environment;
+                return run.fail(kind, site, "  the SUT did not take {s} of {s}: {f}\n", .{ event, spec.mount, reply });
+            }
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n", .{run.timeout_ms});
+            run.proc.waitChange(s.version, start + run.timeout_ms);
+        }
+    }
+
+    // -- await ------------------------------------------------------------
+
+    /// Waits until as many records of `channel` in the window as `quantifier`
+    /// wants satisfy `predicate.call(record)`. The first of them, or for
+    /// `none` an empty record.
+    pub fn awaitRecords(run: *Run, site: []const u8, channel: []const u8, quantifier: Quantifier, n: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
+        try run.begin();
+        _ = try run.known(site, channel);
+        const start = nowMs(run.proc.io);
+        const limit: i64 = if (timeout) |ms| std.math.cast(i64, ms) orelse std.math.maxInt(i32) else run.timeout_ms;
+        const wanted: usize = switch (quantifier) {
+            .some, .exactly_once => 1,
+            .count => n,
+            .none => 0,
+        };
+        const from = run.window;
+        var at = from;
+        var matches: std.ArrayList(usize) = .empty;
+        defer matches.deinit(run.gpa);
+        while (true) {
+            const s = try run.take(site);
+            try run.handle(site, ids, dispatch);
+            while (at < run.seen.items.len) : (at += 1) {
+                const r = run.seen.items[at].record;
+                if (run.visible(r, channel) and try predicate.call(.{ .r = r })) try matches.append(run.gpa, at);
+            }
+            const now = nowMs(run.proc.io);
+            var until = start + limit;
+            if (quantifier == .some) {
+                if (matches.items.len > 0) break;
+            } else if (matches.items.len > wanted) {
+                return run.fail(.@"await-violation", site, "  {d} records match, and {d} may:\n{s}{s}", .{
+                    matches.items.len, wanted, try run.listed(matches.items), try run.waiting(),
+                });
+            } else if (matches.items.len == wanted) {
+                // A timeout shorter than the quiet period shortens it.
+                const quiet = @max(start, run.last_ms) + @min(run.quiet_ms, limit);
+                if (now >= quiet) break;
+                until = @min(until, quiet);
+            }
+            if (now >= start + limit) return run.timedOut(site, channel, from, limit, matches.items, wanted);
+            run.proc.waitChange(s.version, until);
+        }
+        // `some` holds at its first match: what matched after it is the
+        // next `await`'s.
+        const held = matches.items[0..if (quantifier == .some) 1 else matches.items.len];
+        for (held) |i| run.seen.items[i].matched = true;
+        if (held.len == 0) {
+            run.window = run.seen.items.len;
+            run.reach = run.window;
+            return .{ .r = &nothing };
+        }
+        run.window = held[held.len - 1] + 1;
+        run.reach = held[0];
+        return .{ .r = run.seen.items[held[0]].record };
+    }
+
+    const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
+
+    fn timedOut(run: *Run, site: []const u8, channel: []const u8, from: usize, limit: i64, matches: []const usize, wanted: usize) Error {
+        if (matches.len == wanted) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n", .{ wanted, limit });
+        var others: std.ArrayList(usize) = .empty;
+        defer others.deinit(run.gpa);
+        for (run.seen.items[from..], from..) |entry, i| {
+            if (run.visible(entry.record, channel) and std.mem.findScalar(usize, matches, i) == null) try others.append(run.gpa, i);
+        }
+        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} records match on {s}\n{s}  {d} other records on {s} in the window{s}\n{s}{s}", .{
+            limit,                      matches.len,      wanted,  channel,
+            try run.listed(matches),    others.items.len, channel, if (others.items.len > 0) ":" else "",
+            try run.listed(others.items), try run.waiting(),
+        });
+    }
+
+    /// The records at `indices`, a line each, for a report.
+    fn listed(run: *Run, indices: []const usize) error{OutOfMemory}![]const u8 {
+        const most = 10;
+        var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        for (indices[0..@min(indices.len, most)]) |i| out.writer.print("    {f}\n", .{run.seen.items[i].record}) catch return error.OutOfMemory;
+        if (indices.len > most) out.writer.print("    and {d} more\n", .{indices.len - most}) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    /// The SUT's requests no handler has answered (§6.5), for a report.
+    fn waiting(run: *Run) error{OutOfMemory}![]const u8 {
+        const now = nowMs(run.proc.io);
+        var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        for (run.seen.items) |entry| {
+            if (entry.answered or !entry.record.synchronous()) continue;
+            out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
+        }
+        return out.written();
+    }
+
+    // -- The end ----------------------------------------------------------
+
+    pub fn closed(run: *Run, site: []const u8, channel: []const u8) Error!void {
+        try run.begin();
+        const c = try run.known(site, channel);
+        try run.closed_channels.append(run.gpa, .{ .site = try run.proc.arena.allocator().dupe(u8, site), .channel = c.name });
+    }
+
+    /// The end of a spec that has not failed (§6.1): waits until nothing more
+    /// comes (§6.3), handlers still answering, then checks the closed
+    /// channels.
+    pub fn end(run: *Run, ids: []const u32, dispatch: anytype) !void {
+        try run.begin();
+        const site = "the end of the spec";
+        const start = nowMs(run.proc.io);
+        while (true) {
+            const s = try run.take(site);
+            try run.handle(site, ids, dispatch);
+            const now = nowMs(run.proc.io);
+            const quiet = @max(start, run.last_ms) + run.quiet_ms;
+            if (now >= quiet) break;
+            if (now >= start + run.timeout_ms) return run.fail(.@"await-timeout", site, "  records kept coming for {d} ms: the spec did not settle\n", .{run.timeout_ms});
+            run.proc.waitChange(s.version, @min(quiet, start + run.timeout_ms));
+        }
+        for (run.closed_channels.items) |c| {
+            var left: std.ArrayList(usize) = .empty;
+            defer left.deinit(run.gpa);
+            for (run.seen.items, 0..) |entry, i| {
+                if (!entry.matched and run.visible(entry.record, c.channel)) try left.append(run.gpa, i);
+            }
+            if (left.items.len > 0) return run.fail(.@"closed-violation", c.site, "  {d} records on {s} were matched by no on and no await:\n{s}", .{ left.items.len, c.channel, try run.listed(left.items) });
+        }
+    }
+
+    /// The report (§12.1), once the SUT is stopped.
+    pub fn report(run: *const Run, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const f = run.failure orelse return w.print("spec {s}: passed\n", .{run.name});
+        try w.print("spec {s}: failed: {t}\n  {s}\n  seed {d}\nat {s}\n{s}", .{ run.name, f.kind, run.doc, run.seed, f.site, f.text });
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+const core = @import("kw-core");
+const CorrelationID = core.correlation.CorrelationID;
+
+/// A run with no SUT, whose records the test puts in the inbox itself.
+const Fixture = struct {
+    run: Run,
+    arena: std.heap.ArenaAllocator,
+
+    fn init(f: *Fixture) void {
+        f.arena = .init(testing.allocator);
+        f.run = .{
+            .gpa = testing.allocator,
+            .proc = .{
+                .gpa = testing.allocator,
+                .io = testing.io,
+                .threaded = undefined,
+                .arena = .init(testing.allocator),
+                .inbox = .{ .limit = 1 << 20 },
+                .log = .{},
+                .http_arena = .init(testing.allocator),
+            },
+            .name = "a-spec",
+            .doc = "A spec.",
+            .seed = 0,
+            .channels = &.{
+                .{ .name = "amqp", .driver = .amqp, .mount = "amqp" },
+                .{ .name = "http-client", .driver = .http_client, .mount = "upstream" },
+            },
+            .quiet_ms = 40,
+            .timeout_ms = 120,
+        };
+        f.run.proc.log.gpa = testing.allocator;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.run.deinit();
+        f.arena.deinit();
+    }
+
+    fn put(f: *Fixture, driver: records.Driver, op: []const u8, body: []const u8, id: ?CorrelationID) !void {
+        const record = try f.arena.allocator().create(records.Record);
+        const bytes: []const u8 = if (id) |i| try f.arena.allocator().dupe(u8, &i.toBytes()) else "";
+        record.* = .{ .channel = driver.wireName(), .driver = driver, .op = op, .correlation = id, .correlation_bytes = bytes, .body = body };
+        try f.run.proc.inbox.arrivals.append(testing.allocator, .{ .record = record, .at_ms = nowMs(testing.io) });
+        f.run.proc.inbox.version += 1;
+    }
+
+    fn publish(f: *Fixture, body: []const u8) !void {
+        try f.put(.amqp, "publish", body, null);
+    }
+
+    fn wait(f: *Fixture, quantifier: Quantifier, n: u32, body: []const u8) !Record {
+        return f.run.awaitRecords("s", "amqp", quantifier, n, null, Is{ .body = body }, &.{}, None{});
+    }
+
+    fn expectFailure(f: *Fixture, kind: Kind, says: []const u8) !void {
+        try testing.expectEqual(kind, f.run.failure.?.kind);
+        if (std.mem.find(u8, f.run.failure.?.text, says) == null) {
+            std.debug.print("the report has no \"{s}\":\n{s}\n", .{ says, f.run.failure.?.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+const Is = struct {
+    body: []const u8,
+    fn call(p: Is, r: Record) error{}!bool {
+        return std.mem.eql(u8, r.r.body, p.body);
+    }
+};
+
+const Response = struct { status: u16, headers: []const records.Pair, body: []const u8 };
+
+const None = struct {
+    fn call(_: None, _: u32, _: u32, _: Record) error{}!?Response {
+        return null;
+    }
+};
+
+test "an await sees what came after the record the one before it matched, not before" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "a", "b", "b", "c" }) |body| try f.publish(body);
+    _ = try f.wait(.some, 0, "b");
+    _ = try f.wait(.some, 0, "b"); // the second one
+    _ = try f.wait(.some, 0, "c");
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+    try f.expectFailure(.@"await-timeout", "0 of 1 records match");
+}
+
+test "exactly-once and count refuse one more, and one that comes before the window settles" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.publish("a");
+    try f.publish("a");
+    try f.publish("b");
+    _ = try f.wait(.count, 2, "a");
+    // The window opened after the second a, though b was there as it settled.
+    _ = try f.wait(.exactly_once, 0, "b");
+    try f.publish("c");
+    // The late one ends the wait, so a long quiet period costs nothing.
+    f.run.quiet_ms = 20_000;
+    f.run.timeout_ms = 40_000;
+    var late = try testing.io.concurrent(struct {
+        fn put(g: *Fixture) void {
+            testing.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            const inbox = &g.run.proc.inbox;
+            const record = inbox.arrivals.items[inbox.arrivals.items.len - 1].record;
+            inbox.mutex.lockUncancelable(testing.io);
+            defer inbox.mutex.unlock(testing.io);
+            inbox.arrivals.append(testing.allocator, .{ .record = record, .at_ms = nowMs(testing.io) }) catch {};
+            inbox.version += 1;
+            inbox.changed.broadcast(testing.io);
+        }
+    }.put, .{&f});
+    defer late.await(testing.io);
+    try testing.expectError(error.SpecFailed, f.wait(.exactly_once, 0, "c"));
+    try f.expectFailure(.@"await-violation", "2 records match, and 1 may");
+}
+
+test "none holds once nothing comes, and what it passed over is out of reach" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.publish("a");
+    const start = nowMs(testing.io);
+    _ = try f.wait(.none, 0, "b");
+    try testing.expect(nowMs(testing.io) - start >= 40);
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+}
+
+test "once the spec has a trace, await and closed see its records and the uncorrelated; AMQP's own calls never" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const other: CorrelationID = .newRoot(testing.io, 0, 1);
+    try f.put(.amqp, "publish", "startup", other);
+    _ = try f.wait(.some, 0, "startup"); // no trace yet: all is the spec's
+    const root = try f.run.proc.newRoot("a-spec");
+    try f.put(.amqp, "open_channel", "", root);
+    try f.put(.amqp, "publish", "other", other);
+    try f.put(.amqp, "publish", "own", root.hop(testing.io, 2));
+    try f.publish("loose");
+    _ = try f.wait(.some, 0, "own");
+    _ = try f.wait(.some, 0, "loose");
+    try f.run.closed("the closed", "amqp");
+    try f.run.end(&.{}, None{});
+
+    try f.put(.amqp, "publish", "left", root);
+    try testing.expectError(error.SpecFailed, f.run.end(&.{}, None{}));
+    try f.expectFailure(.@"closed-violation", "1 records on amqp were matched by no on and no await:\n    amqp publish left");
+    try testing.expectEqualStrings("the closed", f.run.failure.?.site);
+}
+
+test "handlers: the first installed that takes a request answers it, in sequence; one no handler takes is reported" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const Log = struct {
+        calls: std.ArrayList([2]u32) = .empty,
+        fn call(l: *@This(), id: u32, n: u32, r: Record) error{OutOfMemory}!?Response {
+            if (id == 0 and !std.mem.eql(u8, r.r.body, "zero")) return null;
+            if (std.mem.eql(u8, r.r.body, "nobody")) return null;
+            try l.calls.append(testing.allocator, .{ id, n });
+            return .{ .status = 200, .headers = &.{}, .body = "" };
+        }
+    };
+    var log: Log = .{};
+    defer log.calls.deinit(testing.allocator);
+
+    const pipe = try core.test_client.testPipe();
+    defer for (pipe) |end| end.close(testing.io);
+    var channel: process.Channel = .{
+        .spec = f.run.channels[1],
+        .input = pipe[0],
+        .output = pipe[1],
+        .sut_input = undefined,
+        .sut_output = undefined,
+        .out = .{ .upstream = undefined },
+        .arena = undefined,
+    };
+    try channel.out.upstream.init(testing.io, testing.allocator, pipe[1], .http_client);
+    defer channel.out.upstream.deinit();
+    var channels = [_]*process.Channel{&channel};
+    f.run.proc.channels = &channels;
+    defer f.run.proc.channels = &.{};
+
+    const id: CorrelationID = .newRoot(testing.io, 0, 1);
+    try f.put(.http_client, "request", "before", id); // buffered, and in the first window
+    const a = try f.run.install("s", "http-client");
+    const b = try f.run.install("s", "http-client");
+    try f.put(.http_client, "request", "zero", id);
+    try f.put(.http_client, "request", "one", id);
+    try f.put(.http_client, "request", "nobody", id);
+    try f.publish("x");
+    _ = try f.run.awaitRecords("s", "amqp", .some, 0, null, Is{ .body = "x" }, &.{ a, b }, &log);
+    try testing.expectEqualSlices([2]u32, &.{ .{ 1, 0 }, .{ 0, 0 }, .{ 1, 1 } }, log.calls.items);
+
+    try testing.expectError(error.SpecFailed, f.run.awaitRecords("s", "amqp", .some, 0, 30, Is{ .body = "y" }, &.{ a, b }, &log));
+    try f.expectFailure(.@"await-timeout", "http-client request nobody waited");
+}
+
+test "an on reaches the record the await before it matched, and none before that" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.publish("a");
+    try f.publish("b");
+    _ = try f.wait(.some, 0, "b");
+    const id = try f.run.install("s", "http-client");
+    try testing.expectEqual(1, f.run.handlers.items[id].from);
+}
+
+test "a form after a failure fails with it, and the first is the one reported" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try f.run.report(&w);
+    try testing.expectEqualStrings(
+        \\spec a-spec: failed: environment
+        \\  A spec.
+        \\  seed 0
+        \\at specs/x.dfl:1: (on nope)
+        \\  the suite has no channel nope
+        \\
+    , w.buffered());
+}
+
+test "more than the harness holds is harness-backpressure" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    f.run.proc.inbox.overflowed = true;
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+    try f.expectFailure(.@"harness-backpressure", "more than 1048576 bytes");
+}

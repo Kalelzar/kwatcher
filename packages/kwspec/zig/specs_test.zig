@@ -1,0 +1,166 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! Runs the harness's specs against the SUT and checks what became of each:
+//!
+//!   specs_test DFL SUT     (in the package's directory)
+//!
+//! - every spec of `passing` passes, three times over;
+//! - every spec of `failing` exits with 1, and its report names the spec, the
+//!   kind of failure, the form with its place, and the values involved;
+//! - a predicate that reaches `io` does not compile (KWSPEC design §3.2).
+
+const std = @import("std");
+
+const passing = [_][]const u8{
+    "order-is-priced",
+    "upstream-failure-is-502",
+    "upstream-recovers",
+    "each-await-has-its-window",
+    "a-handler-ends-with-its-body",
+    "tick-publishes-one-heartbeat",
+};
+const rounds = 3;
+
+const Failing = struct {
+    spec: []const u8,
+    kind: []const u8,
+    /// How the form reported starts in specs/failing.dfl: the first after
+    /// the spec's `defun`.
+    form: []const u8,
+    says: []const []const u8,
+};
+
+const failing = [_]Failing{
+    .{ .spec = "wrong-total", .kind = "check", .form = "(kwspec:check ", .says = &.{
+        "false: (= (.total it) 9999)",
+        "(.total it) = 3750",
+    } },
+    .{ .spec = "unmatched-request", .kind = "closed-violation", .form = "(kwspec:closed ", .says = &.{
+        "1 records on http-client were matched by no on and no await",
+        "http-client request GET http://upstream.test/price?item=mug",
+    } },
+    .{ .spec = "blocked", .kind = "blocked-send", .form = "(kwspec:send ", .says = &.{
+        "no response in 10000 ms",
+        "http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler",
+    } },
+    .{ .spec = "never-published", .kind = "await-timeout", .form = "(kwspec:await ", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp",
+        "amqp publish amq.direct/sut.heartbeat {\"n\":1}",
+    } },
+    .{ .spec = "published-after-all", .kind = "await-violation", .form = "(kwspec:await ", .says = &.{
+        "1 records match, and 0 may",
+        "amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}",
+    } },
+    .{ .spec = "crash", .kind = "crash", .form = "(kwspec:await (some ", .says = &.{
+        "the SUT ended while this form ran",
+        "its last KWEV record: event ",
+        "its last KWRC record: amqp publish amq.direct/sut.heartbeat {\"n\":1}",
+        "info(server): [0] Starting",
+    } },
+    .{ .spec = "crash-at-startup", .kind = "crash", .form = "(kwspec:send ", .says = &.{
+        "the SUT ended while this form ran: exit status 1",
+        "error: InvalidCharacter",
+    } },
+};
+
+const Runner = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    failures: usize = 0,
+
+    fn run(r: *Runner, argv: []const []const u8) !std.process.RunResult {
+        return std.process.run(r.arena, r.io, .{ .argv = argv });
+    }
+
+    fn wrong(r: *Runner, comptime fmt: []const u8, args: anytype) void {
+        r.failures += 1;
+        std.debug.print("specs_test: " ++ fmt ++ "\n", args);
+    }
+
+    fn expect(r: *Runner, name: []const u8, text: []const u8, wanted: []const u8) void {
+        if (std.mem.find(u8, text, wanted) == null) r.wrong("{s}: no \"{s}\" in\n{s}", .{ name, wanted, text });
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len != 3) {
+        std.debug.print("usage: specs_test DFL SUT\n", .{});
+        return 2;
+    }
+    var r: Runner = .{ .arena = arena, .io = init.io };
+    const dfl = args[1];
+    const sut = args[2];
+
+    // `dfl build` says where the executable is; its directory is named by
+    // a hash.
+    const built = try r.run(&.{ dfl, "build" });
+    if (!built.term.success()) {
+        std.debug.print("specs_test: dfl build fails:\n{s}\n", .{built.stderr});
+        return 1;
+    }
+    const said = "executable 'harness' (";
+    const at = (std.mem.find(u8, built.stderr, said) orelse {
+        std.debug.print("specs_test: dfl build names no harness:\n{s}\n", .{built.stderr});
+        return 1;
+    }) + said.len;
+    const dir = built.stderr[at..std.mem.findScalarPos(u8, built.stderr, at, ')').?];
+    const harness = try arena.print("{s}/zig-out/bin/harness{s}", .{ dir, @import("builtin").target.exeFileExt() });
+
+    for (0..rounds) |_| for (passing) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut });
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, try arena.print("spec {s}: passed\n", .{spec}));
+    };
+
+    const source = try std.Io.Dir.cwd().readFileAlloc(init.io, "specs/failing.dfl", arena, .unlimited);
+    for (failing) |f| {
+        const got = try r.run(&.{ harness, "--spec", f.spec, "--seed", "7", "--sut", sut });
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.spec, got.term, got.stderr });
+        r.expect(f.spec, got.stderr, try arena.print("spec {s}: failed: {s}\n", .{ f.spec, f.kind }));
+        r.expect(f.spec, got.stderr, "\n  seed 7\n");
+        const defun = std.mem.find(u8, source, try arena.print("(defun {s} ", .{f.spec})).?;
+        const form = std.mem.findPos(u8, source, defun, f.form).?;
+        const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
+        // The report's form is without the module of its name.
+        r.expect(f.spec, got.stderr, try arena.print("\nat specs/failing.dfl:{d}: ({s}", .{ line, f.form["(kwspec:".len..] }));
+        for (f.says) |text| r.expect(f.spec, got.stderr, text);
+    }
+
+    {
+        const name = "impure-predicate";
+        const got = try r.run(&.{
+            dfl,                         "--check",                     "--library",             "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",       "src/kwspec/cron.dfl",         "src/kwspec/host.dfl",   "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", "test/fixtures/impure-predicate.dfl",
+        });
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ name, got.term, got.stderr });
+        const text = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });
+        // `effect_outside_bound`, as `dfl --check` words it.
+        r.expect(name, text, "effect outside its with-effects bound in 'kwspec:fixtures:impure-predicate:impure'");
+        r.expect(name, text, "loud-p has io, but the with-effects around it allows alloc");
+    }
+
+    if (r.failures > 0) {
+        std.debug.print("specs_test: {d} failures\n", .{r.failures});
+        return 1;
+    }
+    std.debug.print("specs_test: {d} specs passed {d} times, {d} failed as they must, and the fixture did not compile\n", .{ passing.len, rounds, failing.len });
+    return 0;
+}

@@ -1,0 +1,104 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Orders of examples/kwspec-sut: POST /orders asks the upstream for a
+;;; price, answers with the total and publishes the priced order.
+
+(module kwspec:specs:orders)
+(require kwspec)
+(require kwspec:amqp)
+(require kwspec:cron)
+(require kwspec:http)
+(require kwspec:http-client)
+
+(defstruct priced-order
+  "What the SUT answers an order with, and publishes."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents."))
+
+(defun price-p ((r kwspec:record))
+  "Whether R asks the upstream for a price."
+  (kwspec:http-client:get-p r "/price"))
+
+(defun priced-p ((r kwspec:record))
+  "Whether R publishes a priced order."
+  (kwspec:amqp:publish-p r "amq.direct" "orders.priced"))
+
+(defun order ((item string) (qty u32))
+  "The request that orders QTY of ITEM."
+  (kwspec:http:post "/orders" :body (format "{\"item\":\"~A\",\"qty\":~D}" item qty)))
+
+(defun order-is-priced ((ex kwspec:executor))
+  "An order is answered with its total, and published once with the same."
+  (kwspec:body
+    (kwspec:closed http-client amqp)
+    (kwspec:on http-client (and (price-p raw) (= (kwspec:http-client:query raw) "item=mug"))
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (order "mug" 3)
+      (kwspec:check (= (kwspec:http:status raw) 201)))
+    (kwspec:await (exactly-once amqp priced-order (priced-p raw))
+      (kwspec:check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750)))))
+
+(defun upstream-failure-is-502 ((ex kwspec:executor))
+  "An order the upstream fails to price is answered 502, and not published."
+  (kwspec:body
+    (kwspec:on http-client (price-p raw)
+      (respond 500 "{}"))
+    (kwspec:send public (order "mug" 3)
+      (kwspec:check (= (kwspec:http:status raw) 502)))
+    (kwspec:await (none amqp (priced-p raw)))))
+
+(defun upstream-recovers ((ex kwspec:executor))
+  "The upstream fails the first order's price and gives the second's: only the second order is priced."
+  (kwspec:body
+    (kwspec:on http-client (price-p raw)
+      (respond 503 "{}")
+      (respond 200 "{\"price\":200}"))
+    (kwspec:send public (order "mug" 1)
+      (kwspec:check (= (kwspec:http:status raw) 502)))
+    (kwspec:send public (order "mug" 2)
+      (kwspec:check (= (kwspec:http:status raw) 201)))
+    (kwspec:await (exactly-once amqp priced-order (priced-p raw))
+      (kwspec:check (= (.qty it) 2) (= (.total it) 400)))))
+
+(defun each-await-has-its-window ((ex kwspec:executor))
+  "What an order published is out of reach of the awaits after the one that matched it, and after the next send."
+  (kwspec:body
+    (kwspec:on http-client (price-p raw)
+      (respond 200 "{\"price\":100}"))
+    (kwspec:send public (order "mug" 1))
+    (kwspec:await (some amqp (priced-p raw)))
+    (kwspec:await (none amqp (priced-p raw) :timeout (kwspec:seconds 2)))
+    (kwspec:send public (order "mug" 2))
+    (kwspec:await (exactly-once amqp priced-order (priced-p raw))
+      (kwspec:check (= (.qty it) 2)))))
+
+(defun a-handler-ends-with-its-body ((ex kwspec:executor))
+  "The upstream answers only while the body its handler is in runs; after it the SUT gives up on it (its config)."
+  (kwspec:body
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (some amqp (kwspec:amqp:publish-p raw "amq.direct" "sut.heartbeat"))
+      (kwspec:on http-client (price-p raw)
+        (respond 200 "{\"price\":100}"))
+      (kwspec:send public (order "mug" 1)
+        (kwspec:check (= (kwspec:http:status raw) 201))))
+    (kwspec:send public (order "mug" 2)
+      (kwspec:check (= (kwspec:http:status raw) 502)))))
+
+(export priced-order price-p priced-p order
+        order-is-priced upstream-failure-is-502 upstream-recovers each-await-has-its-window
+        a-handler-ends-with-its-body)

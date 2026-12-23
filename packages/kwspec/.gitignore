@@ -1,0 +1,12 @@
+*.json
+*.dll
+zig-out/
+zig-pkg/
+.zig-cache/
+.dfl-cache/
+*.~undo-tree~
+callgrind.out.*
+cachegrind.out.*
+/.recording/
+/.kwev/
+*.kwev

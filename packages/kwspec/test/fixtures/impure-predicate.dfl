@@ -1,0 +1,35 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A spec whose predicate reaches `io`, which must not compile (KWSPEC design
+;;; §3.2): `dfl --check` says effect_outside_bound. test/specs_test.zig
+;;; checks it.
+
+(module kwspec:fixtures:impure-predicate)
+(require kwspec)
+(require std:io)
+
+(defun loud-p ((r kwspec:record))
+  "Whether R has a body, saying so."
+  (std:io:format-line std:io:err "asked")
+  (> (length (kwspec:host:body r)) 0))
+
+(defun impure ((ex kwspec:executor))
+  "Awaits with a predicate that writes."
+  (kwspec:body
+    (kwspec:await (some amqp (loud-p raw)))))
+
+(export impure)

@@ -1,0 +1,113 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The harness of examples/kwspec-sut's specs, written by hand (KWSPEC design
+;;; §15.1, phase 2a): the suite's channels, each spec's docstring and CONFIG,
+;;; and its call.
+;;;
+;;;   harness --spec NAME [--seed S] --sut PATH
+;;;
+;;; Exit status: 0 when the spec passed, 1 when it failed, 2 when there is
+;;; none of that name.
+
+(module kwspec:specs)
+(require kwspec)
+(require kwspec:host)
+(require kwspec:specs:failing)
+(require kwspec:specs:heartbeat)
+(require kwspec:specs:orders)
+(require std:args)
+(require std:io)
+
+(std:args:defparser cli
+  "The arguments of the harness."
+  (spec string "" "The spec to run.")
+  (seed u64    0  "The seed of the generated inputs; the spike has none, and reports it.")
+  (sut  string "" "The SUT's executable, built with -Dtest-client."))
+
+(defun channels ()
+  "The suite's channels: how the SUT's mounts are bound."
+  (let ((out (list kwspec:host:channel) nil))
+    (push-back out (kwspec:host:make-channel :name "public" :driver "http" :mount "public"))
+    (push-back out (kwspec:host:make-channel :name "http-client" :driver "http-client" :mount "upstream"))
+    (push-back out (kwspec:host:make-channel :name "amqp" :driver "amqp" :mount "amqp"))
+    (push-back out (kwspec:host:make-channel :name "cron" :driver "cron" :mount "cron"))
+    out))
+
+(defun config ((spec string))
+  "The SUT's config for SPEC: what it does not start without, then SPEC's own."
+  (let ((out (list kwspec:host:setting) nil))
+    (push-back out (kwspec:host:make-setting :path "driver.upstream.base_uri" :json "\"http://upstream.test\""))
+    (push-back out (kwspec:host:make-setting :path "driver.amqp.credentials" :json "{\"username\":\"guest\",\"password\":\"guest\"}"))
+    (cond ((= spec "a-handler-ends-with-its-body")
+           (push-back out (kwspec:host:make-setting :path "driver.upstream.timeout_ms" :json "1000")))
+          ((= spec "unmatched-request")
+           (push-back out (kwspec:host:make-setting :path "driver.upstream.timeout_ms" :json "300")))
+          ((= spec "blocked")
+           (push-back out (kwspec:host:make-setting :path "driver.upstream.timeout_ms" :json "60000")))
+          ((= spec "crash-at-startup")
+           (push-back out (kwspec:host:make-setting :path "workers" :json "\"none\"")))
+          (#t nil))
+    out))
+
+(defun doc ((spec string))
+  "SPEC's docstring; nil when there is no such spec."
+  (cond ((= spec "order-is-priced") "An order is answered with its total, and published once with the same.")
+        ((= spec "upstream-failure-is-502") "An order the upstream fails to price is answered 502, and not published.")
+        ((= spec "upstream-recovers") "The upstream fails the first order's price and gives the second's: only the second order is priced.")
+        ((= spec "each-await-has-its-window") "What an order published is out of reach of the awaits after the one that matched it, and after the next send.")
+        ((= spec "a-handler-ends-with-its-body") "The upstream answers only while the body its handler is in runs; after it the SUT gives up on it (its config).")
+        ((= spec "tick-publishes-one-heartbeat") "A tick of the job heartbeat publishes one heartbeat.")
+        ((= spec "wrong-total") "Checks a total the SUT does not give.")
+        ((= spec "unmatched-request") "Leaves the upstream's request unanswered, on a closed channel. The SUT gives up on it (its config).")
+        ((= spec "blocked") "Leaves the upstream's request unanswered, and the SUT waits for it longer than the send does (its config).")
+        ((= spec "never-published") "Awaits a priced order where there is only a heartbeat.")
+        ((= spec "published-after-all") "Says a priced order is not published.")
+        ((= spec "crash") "The SUT ends while an await waits.")
+        ((= spec "crash-at-startup") "The SUT refuses its config.")
+        (#t nil)))
+
+(defun run ((spec string) (ex kwspec:executor))
+  "Runs SPEC."
+  (cond ((= spec "order-is-priced") (kwspec:specs:orders:order-is-priced ex))
+        ((= spec "upstream-failure-is-502") (kwspec:specs:orders:upstream-failure-is-502 ex))
+        ((= spec "upstream-recovers") (kwspec:specs:orders:upstream-recovers ex))
+        ((= spec "each-await-has-its-window") (kwspec:specs:orders:each-await-has-its-window ex))
+        ((= spec "a-handler-ends-with-its-body") (kwspec:specs:orders:a-handler-ends-with-its-body ex))
+        ((= spec "tick-publishes-one-heartbeat") (kwspec:specs:heartbeat:tick-publishes-one-heartbeat ex))
+        ((= spec "wrong-total") (kwspec:specs:failing:wrong-total ex))
+        ((= spec "unmatched-request") (kwspec:specs:failing:unmatched-request ex))
+        ((= spec "blocked") (kwspec:specs:failing:blocked ex))
+        ((= spec "never-published") (kwspec:specs:failing:never-published ex))
+        ((= spec "published-after-all") (kwspec:specs:failing:published-after-all ex))
+        ((= spec "crash") (kwspec:specs:failing:crash ex))
+        ((= spec "crash-at-startup") (kwspec:specs:failing:crash-at-startup ex))
+        (#t nil))
+  nil)
+
+(defun main ((args (list string)))
+  "Runs the spec the arguments name."
+  (let ((parsed cli (cli:parse args))
+        (spec string (.spec parsed))
+        (text (or string nil) (doc spec)))
+    (typecase text
+      (nil (std:io:format-line std:io:err "harness: no spec is named '~A'" spec) (clamp u8 2))
+      ((let ((sut kwspec:host:sut (kwspec:host:start (.sut parsed) spec text (.seed parsed) (channels) (config spec)))
+             (ended bool (catch (progn (run spec (kwspec:make sut)) #t)
+                           (#t #f))))
+         (kwspec:host:finish sut ended))))))
+
+(export main)
