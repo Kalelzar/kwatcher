@@ -25,7 +25,7 @@
         deps = [ inputs.kw-core ];
         vendorGrafts."vendor/zstd" = inputs.zstd-wrapper;
         mainProgram = "kwev";
-        depsHash = "sha256-nMjLzNZGAtGWf3qD1ghOEkooZLfPT2JaMP2/a+eBYHE=";
+        depsHash = "sha256-b1zPFNDOWjKlNyL+ZrWG/JVWWuokTSLsITzfrFcWJbE=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
