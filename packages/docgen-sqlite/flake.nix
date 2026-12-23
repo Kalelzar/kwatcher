@@ -28,7 +28,7 @@
         dirName = "docgen-sqlite";
         deps = [ inputs.kw-docindex inputs.kw-core inputs.kw-http inputs.kw-http-template inputs.kw-sqlite ];
         mainProgram = "kw-sqlite-commit";
-        depsHash = "sha256-bOI9MRiYo1bsW3sxR98nKB47tKpo5gtmHydkLJdgSXI=";
+        depsHash = "sha256-/ulpGOdYVHBK46AxFuzpJd10QGL22G25l2s17g2fYYk=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
