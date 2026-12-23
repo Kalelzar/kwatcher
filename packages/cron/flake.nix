@@ -22,7 +22,7 @@
         name = "kw-cron";
         dirName = "cron";
         deps = [ inputs.kw-core inputs.kw-runtime ];
-        depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
+        depsHash = "sha256-b1zPFNDOWjKlNyL+ZrWG/JVWWuokTSLsITzfrFcWJbE=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
