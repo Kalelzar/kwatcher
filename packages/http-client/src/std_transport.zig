@@ -108,6 +108,66 @@ pub const StdTransport = struct {
         };
     }
 
+    /// Opens a TLS connection, checking certificates against the current
+    /// time, and adds it to the client's pool as in use.
+    ///
+    /// std checks them against `client.now`, which it sets once and reads
+    /// without a lock on the way into the handshake. A lock around that read
+    /// would be held for the whole handshake, so one server that never
+    /// answers would block every new connection. Instead each handshake runs
+    /// in a client of its own, with its own `now`. The CA bundle is a copy:
+    /// on Windows std may replace, and free, the bundle during a handshake.
+    fn connectTls(self: *StdTransport, host: std.Io.net.HostName, port: u16) std.http.Client.RequestError!*std.http.Client.Connection {
+        const client = &self.client;
+        var dialer: std.http.Client = .{
+            .allocator = client.allocator,
+            .io = client.io,
+            .ca_bundle = try self.copyCaBundle(),
+            .now = std.Io.Clock.real.now(self.io),
+            .ssl_key_log = client.ssl_key_log,
+            // A connection's allocation is sized by its client's buffer
+            // sizes, when it is freed too: both clients must agree.
+            .tls_buffer_size = client.tls_buffer_size,
+            .read_buffer_size = client.read_buffer_size,
+            .write_buffer_size = client.write_buffer_size,
+        };
+        defer dialer.deinit();
+
+        const conn = try dialer.connectTcp(host, port, .tls);
+        dialer.connection_pool.used.remove(&conn.pool_node);
+        conn.client = client;
+        errdefer conn.destroy(self.io);
+        try client.connection_pool.addUsed(self.io, conn);
+        return conn;
+    }
+
+    /// Without configured CA files, loads the system's certificates first,
+    /// once: `client.now` is null until then, as it would be with std.
+    fn copyCaBundle(self: *StdTransport) error{ OutOfMemory, Canceled, CertificateBundleLoadFailure }!std.crypto.Certificate.Bundle {
+        const client = &self.client;
+        const gpa = client.allocator;
+        try client.ca_bundle_lock.lock(self.io);
+        defer client.ca_bundle_lock.unlock(self.io);
+        if (client.now == null) {
+            const now = std.Io.Clock.real.now(self.io);
+            client.ca_bundle.rescan(gpa, self.io, now) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => return error.CertificateBundleLoadFailure,
+            };
+            client.now = now;
+        }
+
+        var copy: std.crypto.Certificate.Bundle = .empty;
+        errdefer copy.deinit(gpa);
+        try copy.bytes.appendSlice(gpa, client.ca_bundle.bytes.items);
+        try copy.map.ensureTotalCapacityContext(gpa, client.ca_bundle.map.count(), .{ .cb = &copy });
+        var it = client.ca_bundle.map.iterator();
+        while (it.next()) |entry| {
+            copy.map.putAssumeCapacityNoClobberContext(entry.key_ptr.*, entry.value_ptr.*, .{ .cb = &copy });
+        }
+        return copy;
+    }
+
     /// Everything one live exchange needs, in stable (arena) memory: the
     /// Response holds a pointer to the Request, so the Request must not move
     /// after `receiveHead`.
@@ -208,9 +268,14 @@ pub const StdTransport = struct {
             const holder = try self.allocator.create(Holder);
             holder.gpa = self.allocator;
             errdefer self.allocator.destroy(holder);
+            // `request` opens a plain connection itself.
+            const connection = pooled orelse switch (protocol) {
+                .tls => try self.connectTls(conn_host, conn_port),
+                .plain => null,
+            };
             holder.req = self.client.request(method, uri, .{
                 .redirect_behavior = .unhandled,
-                .connection = pooled,
+                .connection = connection,
                 .headers = .{
                     .content_type = if (content_type != null and body != .none)
                         .{ .override = content_type.? }
@@ -223,7 +288,7 @@ pub const StdTransport = struct {
             }) catch |err| {
                 // `request` never took ownership; the acquired connection
                 // would otherwise be stranded on the pool's used list.
-                if (pooled) |conn| {
+                if (connection) |conn| {
                     conn.closing = true;
                     self.client.connection_pool.release(conn, self.io);
                 }
@@ -381,9 +446,8 @@ pub const StdTransport = struct {
 };
 
 // ---------------------------------------------------------------------------
-// Tests — against an in-process std.http.Server on an ephemeral port.
-// Plain HTTP only: std's Server has no TLS, so the TLS test covers pinning
-// wiring, not a handshake.
+// Tests — against an in-process std.http.Server on an ephemeral port, or for
+// HTTPS (std's Server has no TLS) the server in tls_test_server.zig.
 // ---------------------------------------------------------------------------
 
 const t = std.testing;
@@ -1017,4 +1081,215 @@ test "TLS pinning wiring: pinned bundle disables the system rescan" {
     var tp2 = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
     defer tp2.deinit();
     try t.expect(tp2.client.now == null);
+}
+
+const tls_test = @import("tls_test_server.zig");
+
+/// The tests' Io with a wall clock they set, in Unix seconds.
+const TestClock = struct {
+    var seconds: std.atomic.Value(i64) = .init(0);
+    var vtable: std.Io.VTable = undefined;
+
+    fn start(at: i64) std.Io {
+        seconds.store(at, .monotonic);
+        vtable = t.io.vtable.*;
+        vtable.now = now;
+        return .{ .userdata = t.io.userdata, .vtable = &vtable };
+    }
+
+    fn set(at: i64) void {
+        seconds.store(at, .monotonic);
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .real) return t.io.vtable.now(userdata, clock);
+        return .{ .nanoseconds = @as(i96, seconds.load(.monotonic)) * std.time.ns_per_s };
+    }
+};
+
+/// A transport that trusts exactly the TLS test server's certificate.
+fn initPinned(io: std.Io, max_connections: u16) !StdTransport {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pinned.pem", .data = tls_test.certificate_pem });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pem_path = path_buf[0..try tmp.dir.realPathFile(t.io, "pinned.pem", &path_buf)];
+    return StdTransport.init(io, t.allocator, &.{
+        .base_uri = "unused",
+        .keepalive = .{ .max_connections = max_connections },
+        .tls = .{ .ca_bundle_paths = &.{pem_path} },
+    });
+}
+
+/// Opens `https://127.0.0.1:<port>/`; the caller releases the exchange.
+fn openTls(tp: *StdTransport, port: u16, a: std.mem.Allocator) !Exchange {
+    const target = try a.print("https://127.0.0.1:{d}/", .{port});
+    return tp.transport().open(testWire(target, .none, .{ .max = 0, .cross_origin = false }), a);
+}
+
+fn expectOkOverTls(tp: *StdTransport, port: u16, a: std.mem.Allocator) !void {
+    const ex = try openTls(tp, port, a);
+    defer ex.release();
+    try t.expectEqualStrings("ok", try readAllBody(&ex, a));
+}
+
+fn expectUntrusted(tp: *StdTransport, port: u16, a: std.mem.Allocator) !void {
+    const ex = openTls(tp, port, a) catch |err| return t.expectEqual(error.TlsInitializationFailed, err);
+    ex.release();
+    return error.CertificateAccepted;
+}
+
+test "a certificate issued after the transport started is accepted" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+
+    var tp = try initPinned(TestClock.start(tls_test.before_validity), 4);
+    defer tp.deinit();
+    try expectUntrusted(&tp, up.port, arena.allocator());
+    TestClock.set(tls_test.within_validity);
+    try expectOkOverTls(&tp, up.port, arena.allocator());
+}
+
+test "a certificate that expired since the transport started is rejected on a new connection only" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+
+    var tp = try initPinned(TestClock.start(tls_test.within_validity), 4);
+    defer tp.deinit();
+    try expectOkOverTls(&tp, up.port, arena.allocator());
+    TestClock.set(tls_test.after_validity);
+
+    // The pooled connection needs no handshake; while it is busy, a second
+    // request does.
+    const ex = try openTls(&tp, up.port, arena.allocator());
+    defer ex.release();
+    try expectUntrusted(&tp, up.port, arena.allocator());
+    try t.expectEqualStrings("ok", try readAllBody(&ex, arena.allocator()));
+    try t.expectEqual(@as(usize, 1), up.handshakes.load(.monotonic));
+}
+
+test "without CA files the system certificates are loaded once, and the time still advances" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("ok", .{});
+        }
+    };
+    const plain = try Upstream.start(1, H.handle);
+    defer plain.stop();
+
+    const io = TestClock.start(tls_test.before_validity);
+    var tp = try StdTransport.init(io, t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+    const ex = try tp.transport().open(testWire(try plain.url(arena.allocator(), "/"), .none, .{ .max = 0, .cross_origin = false }), arena.allocator());
+    ex.release();
+    try t.expect(tp.client.now == null);
+
+    // The system doesn't trust the server; the attempt loads what it trusts.
+    try expectUntrusted(&tp, up.port, arena.allocator());
+    try t.expect(tp.client.now != null);
+
+    // Trust the server as if the system did: a second load would drop it.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra.pem", .data = tls_test.certificate_pem });
+    try tp.client.ca_bundle.addCertsFromFilePath(t.allocator, io, tp.client.now.?, tmp.dir, "extra.pem");
+    try expectUntrusted(&tp, up.port, arena.allocator());
+    TestClock.set(tls_test.within_validity);
+    try expectOkOverTls(&tp, up.port, arena.allocator());
+}
+
+test "a handshake that hangs delays neither pooled nor new connections" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var silent = try addr.listen(t.io, .{ .reuse_address = true });
+    defer silent.deinit(t.io);
+
+    var tp = try initPinned(TestClock.start(tls_test.within_validity), 4);
+    defer tp.deinit();
+    try expectOkOverTls(&tp, up.port, arena.allocator());
+
+    const Hung = struct {
+        fn run(transport: *StdTransport, port: u16, result: *?anyerror) void {
+            var a = std.heap.ArenaAllocator.init(t.allocator);
+            defer a.deinit();
+            const ex = openTls(transport, port, a.allocator()) catch |err| {
+                result.* = err;
+                return;
+            };
+            ex.release();
+        }
+    };
+    var result: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Hung.run, .{ &tp, silent.socket.address.getPort(), &result });
+    {
+        defer thread.join();
+        const conn = try silent.accept(t.io);
+        defer conn.close(t.io);
+        // The client is in its handshake once its hello arrives.
+        var buf: [1]u8 = undefined;
+        var reader = conn.reader(t.io, &buf);
+        _ = try reader.interface.takeByte();
+
+        // Pooled, then new while the pooled one is busy.
+        const ex = try openTls(&tp, up.port, arena.allocator());
+        defer ex.release();
+        try expectOkOverTls(&tp, up.port, arena.allocator());
+        try t.expectEqual(@as(usize, 2), up.handshakes.load(.monotonic));
+    }
+    try t.expect(result != null);
+}
+
+test "concurrent new TLS connections, the first of which load the system certificates" {
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+    // Nothing is pooled, so every request handshakes.
+    const io = TestClock.start(tls_test.within_validity);
+    var pinned = try initPinned(io, 0);
+    defer pinned.deinit();
+    var system = try StdTransport.init(io, t.allocator, &.{ .base_uri = "unused" });
+    defer system.deinit();
+
+    const Worker = struct {
+        fn run(trusting: *StdTransport, untrusting: *StdTransport, port: u16, failed: *std.atomic.Value(usize)) void {
+            var a = std.heap.ArenaAllocator.init(t.allocator);
+            defer a.deinit();
+            for (0..4) |_| {
+                expectOkOverTls(trusting, port, a.allocator()) catch {
+                    _ = failed.fetchAdd(1, .monotonic);
+                };
+                expectUntrusted(untrusting, port, a.allocator()) catch {
+                    _ = failed.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+    };
+    var failed: std.atomic.Value(usize) = .init(0);
+    var threads: [6]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer for (threads[0..spawned]) |thread| thread.join();
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &pinned, &system, up.port, &failed });
+            spawned += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 0), failed.load(.monotonic));
+    try t.expectEqual(@as(usize, 24), up.handshakes.load(.monotonic));
 }
