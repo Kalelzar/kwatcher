@@ -242,11 +242,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1798014550,
-        "narHash": "sha256-ldbd/e1nWoneANG5+zs2YZjL/u9zJWU1db/Gb1nwXo4=",
+        "lastModified": 1798019162,
+        "narHash": "sha256-N/uD5FxZ0lBdh0x3aRniVZfEQCNVLMhq7zDK3NrHiSc=",
         "ref": "refs/heads/master",
-        "rev": "8e26be8f5710bef8b8641cb22a12611d17a1ef8d",
-        "revCount": 106,
+        "rev": "3d303e6301b289f699605ab01c2abae47aa14a27",
+        "revCount": 108,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-http.git"
       },
