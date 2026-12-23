@@ -56,6 +56,8 @@ pub const ClientPool = struct {
     members: []Member,
     /// What made `members`.
     factory: Factory,
+    /// How often the driver calls `service`; null is never.
+    service_interval: ?std.Io.Duration = null,
 
     /// Initialize a new pool of the given size, its clients made by
     /// `factory`. Takes over `factory`: `deinit` frees it, or this does when
@@ -79,6 +81,12 @@ pub const ClientPool = struct {
             .factory = factory,
             .pool = pool,
         };
+    }
+
+    /// Keeps the connections of idle clients up (`Member.service`), leased
+    /// or not.
+    pub fn service(self: *ClientPool) void {
+        for (self.members) |m| m.service(m.client.ptr);
     }
 
     /// Deinitializes the client pool. This must accept the same allocator

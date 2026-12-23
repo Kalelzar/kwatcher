@@ -241,7 +241,7 @@ to assert on what a handler would have published without touching a broker.
   defaulting to =__consume= for consumption and =__publish= for publishing.
 - It declares a durable headers exchange named =kw.grave= on connect, and
   every ephemeral queue is declared with =x-dead-letter-exchange: kw.grave=.
-- Prefetch is =basic_qos(0, 200, false)= per channel.
+- Prefetch is =config.prefetch= (default 200) per channel.
 - The connection is guarded by a mutex so several threads may share one
   client, but the underlying library is not thread-safe and one connection per
   thread is the better arrangement.

@@ -44,12 +44,12 @@ offending segment and container type.
 |-------------------+-------------+---------------+--------------------------------------------|
 | =server.host=     | =[]const u8= | ="localhost"= | Broker hostname                            |
 | =server.port=     | =i32=       | =5672=        | Broker port                                |
-| =server.heartbeat= | =i32=      | =5=           | *Not used.* See below.                     |
+| =server.heartbeat= | =i32=      | =5=           | AMQP heartbeat in seconds; =0= turns it off |
 
-=server.heartbeat= is defined in =BaseConfig= but the AMQP client passes a
-hardcoded =heartbeat = 0= to =login_with_properties=, which disables AMQP
-heartbeats entirely. Setting this key has no effect. Broker-side connection
-liveness is therefore detected only when an operation fails.
+rabbitmq-c only sends and checks heartbeats while a client is in use. Consumers
+always are; the driver services idle pooled clients so that theirs go out too.
+The broker drops a client that has been silent for about two heartbeats, and
+hands its open deliveries to others.
 
 ** =credentials=
 
@@ -75,8 +75,12 @@ The vhost is hardcoded to =/= and cannot be configured.
 | =config.debug=               | =bool=     | =false=        | Framework-wide debug flag                   |
 
 =config.timeout= is only applied to the initial socket open. The per-poll
-consume timeout is hardcoded to one second, and the replay lock staleness
+consume timeout is hardcoded, and the replay lock staleness
 threshold to five minutes.
+
+=config.prefetch= (=u16=, default 200) is how many unsettled deliveries the broker
+sends each channel. Deliveries are settled after their handler, so this also
+bounds how many a slow process holds back from others.
 
 Other =config.*= keys exist in =BaseConfig= (=heartbeat_interval= and
 =polling_interval=) but belong to the framework's own scheduling, not to
@@ -105,12 +109,11 @@ listed here so you do not go looking for keys that do not exist.
 | Breaker failure threshold    | 3 connectivity failures        | =circuit_breaker_client.zig= |
 | Breaker recovery timeout     | 30 s                           | =circuit_breaker_client.zig= |
 | Breaker half-open successes  | 3                              | =circuit_breaker_client.zig= |
-| Channel prefetch             | 200                            | =amqp_client.zig=            |
 | Channel names                | =__rpc=, =__publish=, =__consume= | =amqp_client.zig=         |
 | Dead-letter exchange         | =kw.grave= (durable, headers)  | =amqp_client.zig=            |
-| AMQP heartbeat               | 0 (disabled)                   | =amqp_client.zig=            |
 | Virtual host                 | =/=                            | =amqp_client.zig=            |
-| Consume poll timeout         | 1 s                            | =src/amqp.zig=               |
+| Consume poll timeout         | 1 s, 10 ms while handlers run  | =src/amqp.zig=               |
+| Shutdown wait for handlers   | 10 s                           | =src/amqp.zig=               |
 | Event queue push timeout     | 1 ms                           | =src/amqp.zig=               |
 | Replay schedule              | every 15 min                   | =src/replay/timers.zig=      |
 | Replay claim staleness       | 5 min                          | =src/recording/replay.zig=   |

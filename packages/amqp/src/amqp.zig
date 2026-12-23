@@ -29,6 +29,7 @@ const cache = @import("kw-cache");
 const mem = core.mem;
 const InternFmtCache = core.InternFmtCache;
 const AmqpTemplate = @import("template.zig");
+const Settlements = @import("settlement.zig").Settlements;
 
 const meta = core.meta;
 const dep = core.deps;
@@ -40,6 +41,14 @@ const Event = core.event.Event;
 const MPMCQueue = core.queue.StaticStrict;
 
 pub const kind = .amqp;
+
+/// How long a consumer waits for a message before it looks at anything else.
+const idle_poll = 1 * std.time.ns_per_s;
+/// The same while handlers run: what they report goes out after a poll.
+const busy_poll = 10 * std.time.ns_per_ms;
+/// How long a stopping consumer waits for its handlers, to settle their
+/// deliveries. The broker redelivers what is still open after that.
+const stop_grace = std.Io.Duration.fromSeconds(10);
 
 pub const default = @import("amqp/default.zig").default;
 pub const defaultFor = @import("amqp/default.zig").defaultFor;
@@ -54,6 +63,33 @@ pub const Replay = @import("replay/timers.zig").Replay;
 pub const ReplayLifecycle = @import("replay/timers.zig").ReplayLifecycle;
 const BreakerRegistry = @import("client/breaker_registry.zig");
 const ReplayManager = @import("recording/replay.zig").ReplayManager;
+
+/// What a consuming route can ask to know about its message, next to the
+/// payload: a parameter of this type is filled in per delivery instead of
+/// injected.
+pub const Delivery = struct {
+    /// The broker handed this message out before and never heard back: the
+    /// consumer that had it died, froze or lost its connection. It may have
+    /// done the work, or have died of it.
+    redelivered: bool,
+};
+
+fn injectedCount(comptime params: []const type) usize {
+    var n: usize = 0;
+    for (params) |P| n += @intFromBool(P != Delivery);
+    return n;
+}
+
+/// The parameters that come from the injector.
+fn injected(comptime params: []const type) [injectedCount(params)]type {
+    var out: [injectedCount(params)]type = undefined;
+    var n: usize = 0;
+    for (params) |P| if (P != Delivery) {
+        out[n] = P;
+        n += 1;
+    };
+    return out;
+}
 
 pub const Method = enum {
     publish,
@@ -422,6 +458,24 @@ pub fn DriverBuilder(
                     consumer_tag: ConsRouteKeys,
                     body: []const u8,
                     internal: Client.Response,
+                    /// Where its consumer learns how it went.
+                    settlements: *Settlements,
+                    io: std.Io,
+
+                    fn settle(self: ConsumeData, outcome: @import("settlement.zig").Outcome) void {
+                        const in = &self.internal.incoming;
+                        self.settlements.settle(self.io, in.connection, in.delivery_tag, outcome);
+                    }
+
+                    /// Runs once the event is over, however that went. A
+                    /// delivery that isn't settled by now never reached its
+                    /// handler: it goes back to the queue, but only once, so
+                    /// that a lasting failure doesn't send it round forever.
+                    pub fn release(self: ConsumeData) void {
+                        self.settle(if (self.internal.incoming.redelivered) .reject else .requeue);
+                        var internal = self.internal;
+                        internal.deinit();
+                    }
 
                     pub fn write(self: ConsumeData, w: *std.Io.Writer) !void {
                         _ = self;
@@ -551,6 +605,9 @@ pub fn DriverBuilder(
                         /// The shutdown flag is accessed atomically, independently of this mutex.
                         mutex: std.Io.Mutex = .init,
                         should_run: bool = true,
+                        /// One for each consumer loop. Here, as handlers may
+                        /// still report to them after the loops are gone.
+                        settlements: [jobs]Settlements = @splat(.{}),
                         metric_state: driver_metrics.State = .{},
                         mounted_metrics: if (driver_metrics.enabled) ?*driver_metrics.State else void = if (driver_metrics.enabled) null else {},
 
@@ -815,6 +872,9 @@ pub fn DriverBuilder(
                                 if (comptime RET == .dependant) {
                                     CR.exchange.deinit();
                                 }
+                                if (comptime CR.meta.Queue.TemplateType == .dependant) {
+                                    CR.queue.deinit();
+                                }
                             }
                         }
 
@@ -892,11 +952,12 @@ pub fn DriverBuilder(
                                         event.internal.incoming.message.basic_properties.content_type,
                                     );
                                     defer rctx.deinit();
+                                    const delivery: Delivery = .{ .redelivered = event.internal.incoming.redelivered };
 
                                     if (comptime R.method == .reply) {
                                         // A null reply (optional return) is a deliberate
                                         // decline: stay silent instead of erroring out.
-                                        var h = self.callConsumerRoute(R, inj, rctx.value, evprop) catch |err| switch (err) {
+                                        var h = self.callConsumerRoute(R, inj, rctx.value, evprop, delivery) catch |err| switch (err) {
                                             error.Canceled => {
                                                 std.log.debug("Reply route '{s}' declined; staying silent.", .{@tagName(e)});
                                                 return;
@@ -925,14 +986,14 @@ pub fn DriverBuilder(
 
                                         try self.publishToClient(client, h, evprop.correlation_id);
                                     } else {
-                                        return self.callConsumerRoute(R, inj, rctx.value, evprop);
+                                        return self.callConsumerRoute(R, inj, rctx.value, evprop, delivery);
                                     }
                                 },
                             }
                         }
 
-                        fn callConsumerRoute(self: *Self, comptime R: type, inj: *dep.DepCtx, ctx: R.CallContext, evprop: EventPropertiesEx) klib.meta.Return(R.call) {
-                            const result = R.call(inj, ctx, evprop) catch |err| {
+                        fn callConsumerRoute(self: *Self, comptime R: type, inj: *dep.DepCtx, ctx: R.CallContext, evprop: EventPropertiesEx, delivery: Delivery) klib.meta.Return(R.call) {
+                            const result = R.call(inj, ctx, evprop, delivery) catch |err| {
                                 self.metrics().increment(if (err == error.Canceled) .consumer_routes_canceled else .consumer_route_errors);
                                 return err;
                             };
@@ -950,8 +1011,35 @@ pub fn DriverBuilder(
                             };
                         }
 
-                        /// Spawn all the jobs that will be consuming messages.
-                        /// If not listening or jobs is 0 this is a NOOP.
+                        /// Services the client pool until the driver stops: a
+                        /// client that only publishes, or waits for a slow
+                        /// handler, would lose its connection otherwise.
+                        fn servicePool(self: *@This(), deps: anytype, allocator: mem.TaggedAllocator) void {
+                            const alloc = allocator.allocator();
+                            var ctx = deps.compile(key, .static, alloc) catch |e| {
+                                std.log.warn("[{s}] Idle connections won't be kept alive: {t}.", .{ @tagName(key), e });
+                                return;
+                            };
+                            defer ctx.cache.deinit(alloc);
+                            // An application may bring clients of its own.
+                            if (!ctx.contains(*Pool)) return;
+                            const pool = ctx.require(*Pool) catch return;
+                            const interval = pool.service_interval orelse return;
+                            while (@atomicLoad(bool, &self.should_run, .acquire)) {
+                                {
+                                    self.mutex.lockUncancelable(self.io);
+                                    defer self.mutex.unlock(self.io);
+                                    self.cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = interval, .clock = .awake } }) catch |e| switch (e) {
+                                        error.Timeout => {},
+                                        error.Canceled => return,
+                                    };
+                                }
+                                pool.service();
+                            }
+                        }
+
+                        /// Spawn all the jobs that will be consuming messages,
+                        /// if listening, and the pool's upkeep.
                         pub fn watch(
                             self: *@This(),
                             io: std.Io,
@@ -959,6 +1047,12 @@ pub fn DriverBuilder(
                             deps: anytype,
                             allocator: mem.TaggedAllocator,
                         ) anyerror!void {
+                            const Upkeep = struct {
+                                fn run(s: *Self, d: @TypeOf(deps), a: @TypeOf(allocator)) void {
+                                    s.servicePool(d, a);
+                                }
+                            };
+                            try group.concurrent(io, Upkeep.run, .{ self, deps, allocator });
                             if (!listen or jobs == 0) return;
 
                             // Long-lived consumer loops: always `concurrent`, never
@@ -968,17 +1062,17 @@ pub fn DriverBuilder(
                             // `Io.Group.concurrent` needs a non-generic function
                             // (it builds an ArgsTuple), so bind the deps type here.
                             const Runner = struct {
-                                fn run(s: *HandlerSelf, d: @TypeOf(deps), a: @TypeOf(allocator)) void {
-                                    s.watch_inner(d, a);
+                                fn run(s: *HandlerSelf, d: @TypeOf(deps), a: @TypeOf(allocator), job: usize) void {
+                                    s.watch_inner(d, a, &s.settlements[job]);
                                 }
                             };
-                            for (0..jobs) |_| {
-                                try group.concurrent(io, Runner.run, .{ self, deps, allocator });
+                            for (0..jobs) |job| {
+                                try group.concurrent(io, Runner.run, .{ self, deps, allocator, job });
                             }
                         }
 
                         /// FIXME: Should this be pub? I don't think this should be pub.
-                        pub fn watch_inner(self: *@This(), deps: anytype, allocator: mem.TaggedAllocator) void {
+                        pub fn watch_inner(self: *@This(), deps: anytype, allocator: mem.TaggedAllocator, settlements: *Settlements) void {
                             // FIXME: Fuck this function. It needs to be broken up into, like, 8.
                             outer: while (@atomicLoad(bool, &self.should_run, .acquire)) {
                                 var sc = dep.scope(deps, key, allocator.allocator()) catch |e| {
@@ -1018,6 +1112,14 @@ pub fn DriverBuilder(
                                     }
                                     dependant_bindings.deinit(alloc);
                                 }
+                                // Whatever ends this turn, no consumer may
+                                // stay bound on a client that goes back to
+                                // the pool: nobody would read its deliveries.
+                                // The broker takes the open ones back.
+                                defer {
+                                    client.disconnect() catch {};
+                                    settlements.deinit(self.io, alloc);
+                                }
                                 inline for (ConsRoutes, 0..) |CR, i| {
                                     const r = CR.routing_key.get(inj, template_alloc) catch unreachable;
                                     const rstr = if (@TypeOf(r) == *shared.DTValue) blk: {
@@ -1029,6 +1131,12 @@ pub fn DriverBuilder(
                                         dependant_bindings.append(alloc, e) catch unreachable;
                                         break :blk e.ref().data.value;
                                     } else e;
+
+                                    const q = CR.queue.get(inj, template_alloc) catch unreachable;
+                                    const qstr = if (@TypeOf(q) == *shared.DTValue) blk: {
+                                        dependant_bindings.append(alloc, q) catch unreachable;
+                                        break :blk q.ref().data.value;
+                                    } else q;
 
                                     const tag: ConsRouteKeys = comptime @fromBackingInt(@intCast(i));
                                     const static = comptime @tagName(tag);
@@ -1042,18 +1150,20 @@ pub fn DriverBuilder(
                                         estr,
                                     });
                                     _ = client.bind(
-                                        null,
+                                        if (CR.meta.queue == null) null else qstr,
                                         rstr,
                                         estr,
                                         .{
                                             .channel_name = null,
                                             .consumer_tag = dyn,
                                         },
-                                    ) catch {
-                                        client.disconnect() catch {};
-                                        continue :outer;
-                                    };
+                                    ) catch continue :outer;
                                 }
+                                // The breaker hides a lost connection, and
+                                // the client makes a new one by itself; the
+                                // consumers are on neither. Null while the
+                                // broker is away and the fallback stands in.
+                                const bound = client.connection();
                                 inner: while (@atomicLoad(bool, &self.should_run, .acquire)) {
                                     var u: usize = 0;
                                     inline for (ConsRoutes, 0..) |CR, i| {
@@ -1061,9 +1171,12 @@ pub fn DriverBuilder(
                                         const e = CR.exchange.get(inj, template_alloc) catch unreachable;
                                         const RRT = @TypeOf(r);
                                         const RET = @TypeOf(e);
-                                        if (RRT == []const u8 and RET == []const u8) continue;
+                                        const q = CR.queue.get(inj, template_alloc) catch unreachable;
+                                        const RQT = @TypeOf(q);
+                                        if (RRT == []const u8 and RET == []const u8 and RQT == []const u8) continue;
                                         var should_update_r = false;
                                         var should_update_e = false;
+                                        var should_update_q = false;
                                         const rstr = if (@TypeOf(r) == *shared.DTValue) blk: {
                                             defer u += 1;
                                             const exisiting = dependant_bindings.items[u];
@@ -1092,33 +1205,54 @@ pub fn DriverBuilder(
 
                                             break :blk e.ref().data.value;
                                         } else e;
+                                        const qstr = if (@TypeOf(q) == *shared.DTValue) blk: {
+                                            defer u += 1;
+                                            const exisiting = dependant_bindings.items[u];
 
-                                        if (should_update_e or should_update_r) {
+                                            if (exisiting.data.data.invariant == q.data.data.invariant) {
+                                                break :blk exisiting.data.data.value;
+                                            }
+                                            should_update_q = true;
+
+                                            exisiting.unref();
+                                            dependant_bindings.items[u] = q;
+
+                                            break :blk q.ref().data.value;
+                                        } else q;
+
+                                        if (should_update_e or should_update_r or should_update_q) {
                                             const tag: ConsRouteKeys = comptime @fromBackingInt(@intCast(i));
                                             const static = comptime @tagName(tag);
                                             const dyn = static;
                                             client.unbind(dyn, .{ .channel_name = null }) catch {};
                                             _ = client.bind(
-                                                null,
+                                                if (CR.meta.queue == null) null else qstr,
                                                 rstr,
                                                 estr,
                                                 .{
                                                     .channel_name = null,
                                                     .consumer_tag = dyn,
                                                 },
-                                            ) catch {
-                                                client.disconnect() catch {};
-                                                continue :outer;
-                                            };
+                                            ) catch continue :outer;
                                         }
                                     }
-                                    const msg = client.consume(1 * std.time.ns_per_s) catch |e| {
+                                    self.sendSettled(client, settlements) catch continue :outer;
+                                    const poll: i64 = if (settlements.open(self.io)) busy_poll else idle_poll;
+                                    const msg = client.consume(poll) catch |e| {
                                         std.log.warn(
                                             "Encountered an error '{s}' while consuming from queue.",
                                             .{@errorName(e)},
                                         );
                                         continue :outer;
                                     };
+                                    if (client.connection() != bound) {
+                                        std.log.info("[{s}] The broker connection changed; binding the consumers again.", .{@tagName(key)});
+                                        if (msg) |m| {
+                                            var unread = m;
+                                            unread.deinit();
+                                        }
+                                        continue :outer;
+                                    }
                                     if (msg == null) continue;
 
                                     switch (msg.?) {
@@ -1160,14 +1294,53 @@ pub fn DriverBuilder(
                                                 continue :inner;
                                             };
                                         },
-                                        .incoming => |in| self.acceptDelivery(client, in) catch continue :outer,
+                                        .incoming => |in| self.acceptDelivery(alloc, client, settlements, in) catch continue :outer,
                                     }
                                 }
+                                self.settleRemaining(client, settlements);
                             }
                         }
 
-                        /// Owns the delivery until admission transfers it to the queue.
-                        fn acceptDelivery(self: *Self, client: Client, delivery: Client.MessageResponse) !void {
+                        /// Tells the broker what the handlers reported since
+                        /// the last call.
+                        fn sendSettled(self: *Self, client: Client, settlements: *Settlements) !void {
+                            const connection = settlements.connection;
+                            while (settlements.next(self.io)) |action| switch (action) {
+                                .ack => |a| client.ack(a.tag, .{ .connection = connection, .multiple = a.multiple }) catch |err| {
+                                    std.log.warn("Encountered an error '{s}' while acking message {d}.", .{ @errorName(err), a.tag });
+                                    return err;
+                                },
+                                .reject => |r| client.reject(r.tag, r.requeue, .{ .connection = connection }) catch |err| {
+                                    std.log.warn("Encountered an error '{s}' while rejecting message {d}.", .{ @errorName(err), r.tag });
+                                    return err;
+                                },
+                            };
+                        }
+
+                        /// On the way out: the server still drains its queue,
+                        /// and what those handlers did must not be delivered
+                        /// to someone else as well.
+                        fn settleRemaining(self: *Self, client: Client, settlements: *Settlements) void {
+                            const deadline = std.Io.Clock.awake.now(self.io).addDuration(stop_grace);
+                            while (true) {
+                                self.sendSettled(client, settlements) catch return;
+                                if (!settlements.open(self.io)) return;
+                                if (std.Io.Clock.awake.now(self.io).durationTo(deadline).toNanoseconds() <= 0) break;
+                                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+                            }
+                            std.log.warn("[{s}] Stopping with deliveries still in their handlers; the broker will redeliver them.", .{@tagName(key)});
+                        }
+
+                        /// Owns the delivery until admission transfers it to
+                        /// the queue. It is settled once its handler ran
+                        /// (`ConsumeData.settle`), through `settlements`.
+                        fn acceptDelivery(
+                            self: *Self,
+                            allocator: std.mem.Allocator,
+                            client: Client,
+                            settlements: *Settlements,
+                            delivery: Client.MessageResponse,
+                        ) !void {
                             self.metrics().increment(.delivered);
                             if (delivery.redelivered) self.metrics().increment(.redelivered);
                             const consumer_tag = std.meta.stringToEnum(ConsRouteKeys, delivery.consumer_tag) orelse @panic("Unknown message");
@@ -1175,9 +1348,16 @@ pub fn DriverBuilder(
                                 .body = delivery.message.body,
                                 .consumer_tag = consumer_tag,
                                 .internal = .{ .incoming = delivery },
+                                .settlements = settlements,
+                                .io = self.io,
                             };
                             defer client.reset();
-                            const tag = delivery.delivery_tag;
+                            settlements.deliver(self.io, allocator, delivery.connection, delivery.delivery_tag) catch |err| {
+                                std.log.warn("Can't keep track of message {d} ({t}); reconnecting.", .{ delivery.delivery_tag, err });
+                                var owned = delivery;
+                                owned.deinit();
+                                return err;
+                            };
                             const val = @unionInit(EV, @tagName(key), .{ .recv = data });
                             _ = self.queue.?.tryPush(self.io, .{
                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
@@ -1185,20 +1365,12 @@ pub fn DriverBuilder(
                                 .properties = delivery.eventProperties(),
                             }, std.time.ns_per_ms) catch {
                                 self.metrics().increment(.admission_failures);
-                                client.reject(tag, true, .{}) catch |err| {
-                                    std.log.warn("Encountered an error '{s}' while rejecting a message.", .{@errorName(err)});
-                                };
+                                data.settle(.requeue);
                                 var owned = delivery;
                                 owned.deinit();
                                 return;
                             };
                             self.metrics().increment(.admitted);
-
-                            // Queue admission triggers ACK; it does not wait for the handler.
-                            client.ack(tag, .{}) catch |err| {
-                                std.log.warn("Encountered an error '{s}' while acking a message {d}.", .{ @errorName(err), tag });
-                                return err;
-                            };
                         }
 
                         /// Stop the driver.
@@ -1422,7 +1594,9 @@ pub fn DriverBuilder(
                             );
                         }
 
-                        /// Handle a consume event.
+                        /// Handle a consume event. The delivery is acked when
+                        /// its route is done with it, declining included, and
+                        /// rejected when it fails. `release` frees it.
                         fn consume(
                             self: *@This(),
                             event: ConsumeData,
@@ -1430,7 +1604,20 @@ pub fn DriverBuilder(
                             injector: *dep.DepCtx,
                             client: Client,
                         ) anyerror!void {
-                            defer @constCast(&event.internal).deinit();
+                            self.runConsumer(event, evprop, injector, client) catch |err| {
+                                event.settle(if (err == error.Canceled) .ack else .reject);
+                                return err;
+                            };
+                            event.settle(.ack);
+                        }
+
+                        fn runConsumer(
+                            self: *@This(),
+                            event: ConsumeData,
+                            evprop: EventPropertiesEx,
+                            injector: *dep.DepCtx,
+                            client: Client,
+                        ) anyerror!void {
                             const route = event.consumer_tag;
                             var evp = evprop;
                             if (comptime ConsRoutes.len != 0) {
@@ -1507,12 +1694,30 @@ pub const Meta = struct {
     exchange: []const u8,
     /// Raw form; may contain `{param}` placeholders.
     routing_key: []const u8,
+    /// The durable queue it consumes from. Every consumer that names it
+    /// shares its messages: each goes to one of them. Null is a queue of the
+    /// consumer's own, gone with its connection. May contain `{param}`
+    /// placeholders; the queues of earlier values stay behind.
     queue: ?[]const u8 = null,
+    /// The template of `queue`.
+    Queue: type = shared.ComptimeTemplate(""),
     /// Incoming payload (consume/provide/unrouted/reply).
     PayloadIn: ?type = null,
     /// Outgoing payload (publish/reply).
     PayloadOut: ?type = null,
 };
+
+/// The template of a route's queue name (`expr`, if the route names one).
+fn QueueTemplate(comptime Context: type, comptime expr: anytype) type {
+    const q = expr orelse return shared.ComptimeTemplate("");
+    if (q.params.len == 0) return shared.ComptimeTemplate(q.raw);
+    return shared.DependantTemplate(Context, q.raw, q.fmt, q.params);
+}
+
+fn hasParams(comptime expr: anytype) bool {
+    const q = expr orelse return false;
+    return q.params.len != 0;
+}
 
 /// The message payload schema behind a handler's result type: strips an optional
 /// and the `Message(T)` envelope (`{ schema, options }`); a bare schema passes through.
@@ -1561,6 +1766,8 @@ pub fn RouteBase(
         pub const id = parsed_id;
         /// FIXME: This should be a capability
         pub const meta = route_meta;
+        /// The queue its consumer binds, if `meta.queue` names one.
+        pub var queue: route_meta.Queue = .{};
 
         pub const CallContext = Handler.CallContext;
         pub const Dependencies = Handler.Dependencies;
@@ -1909,7 +2116,7 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
-                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ mem.TaggedAllocator, Context } else .{};
+                        pub const Dependencies = injected(&__Dependencies) ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
@@ -1927,6 +2134,7 @@ pub fn RouteParser(comptime Context: type) type {
                             inj: *dep.DepCtx,
                             context: CallContext,
                             evprop: EventPropertiesEx,
+                            delivery: Delivery,
                         ) anyerror!void {
                             // TODO: If any of the requested types for injection are
                             // EventProperties we should inject this instead of pushing it to the
@@ -1946,7 +2154,7 @@ pub fn RouteParser(comptime Context: type) type {
                             args[0] = context;
 
                             inline for (1..args.len) |i| {
-                                args[i] = try inj.require(@TypeOf(args[i]));
+                                args[i] = if (comptime @TypeOf(args[i]) == Delivery) delivery else try inj.require(@TypeOf(args[i]));
                             }
 
                             if (comptime klib.meta.canBeError(f)) {
@@ -1972,6 +2180,7 @@ pub fn RouteParser(comptime Context: type) type {
                     .exchange = consexpr.exchange.raw,
                     .routing_key = consexpr.route.raw,
                     .queue = if (consexpr.queue) |q| q.raw else null,
+                    .Queue = QueueTemplate(Context, consexpr.queue),
                     .PayloadIn = __CallContext,
                 },
             );
@@ -2113,7 +2322,7 @@ pub fn RouteParser(comptime Context: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
                         pub const Invariant = klib.meta.Result(f);
-                        pub const Dependencies = __Dependencies ++ .{cache.Cache(Provided(CallContext))} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ mem.TaggedAllocator, Context } else .{};
+                        pub const Dependencies = injected(&__Dependencies) ++ .{cache.Cache(Provided(CallContext))} ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
@@ -2131,6 +2340,7 @@ pub fn RouteParser(comptime Context: type) type {
                             inj: *dep.DepCtx,
                             context: CallContext,
                             evprop: EventPropertiesEx,
+                            delivery: Delivery,
                         ) anyerror!void {
                             // TODO: If any of the requested types for injection are
                             // EventProperties we should inject this instead of pushing it to the
@@ -2153,7 +2363,7 @@ pub fn RouteParser(comptime Context: type) type {
                             args[0] = context;
 
                             inline for (1..args.len) |i| {
-                                args[i] = try inj.require(@TypeOf(args[i]));
+                                args[i] = if (comptime @TypeOf(args[i]) == Delivery) delivery else try inj.require(@TypeOf(args[i]));
                             }
 
                             const inv = if (comptime klib.meta.canBeError(f))
@@ -2201,6 +2411,7 @@ pub fn RouteParser(comptime Context: type) type {
                     .exchange = consexpr.exchange.raw,
                     .routing_key = consexpr.route.raw,
                     .queue = if (consexpr.queue) |q| q.raw else null,
+                    .Queue = QueueTemplate(Context, consexpr.queue),
                     .PayloadIn = __CallContext,
                 },
             );
@@ -2250,7 +2461,7 @@ pub fn RouteParser(comptime Context: type) type {
                 pub fn make(comptime Base: type) type {
                     return struct {
                         pub const CallContext = __CallContext;
-                        pub const Dependencies = __Dependencies ++ if (exch_is_dynamically_bound or route_is_dynamically_bound) .{ mem.TaggedAllocator, Context } else .{};
+                        pub const Dependencies = injected(&__Dependencies) ++ if (exch_is_dynamically_bound or route_is_dynamically_bound or hasParams(consexpr.queue)) .{ mem.TaggedAllocator, Context } else .{};
 
                         pub fn name(inj: *dep.DepCtx) ![]const u8 {
                             const allocator = (try inj.require(mem.TaggedAllocator)).allocator();
@@ -2268,6 +2479,7 @@ pub fn RouteParser(comptime Context: type) type {
                             inj: *dep.DepCtx,
                             context: CallContext,
                             evprop: EventPropertiesEx,
+                            delivery: Delivery,
                         ) anyerror!schema.SendMessage {
                             // TODO: If any of the requested types for injection are
                             // EventProperties we should inject this instead of pushing it to the
@@ -2288,7 +2500,7 @@ pub fn RouteParser(comptime Context: type) type {
                             args[0] = context;
 
                             inline for (1..args.len) |i| {
-                                args[i] = try inj.require(@TypeOf(args[i]));
+                                args[i] = if (comptime @TypeOf(args[i]) == Delivery) delivery else try inj.require(@TypeOf(args[i]));
                             }
 
                             const maybe_result = @call(.auto, f, args);
@@ -2330,6 +2542,7 @@ pub fn RouteParser(comptime Context: type) type {
                     .exchange = consexpr.exchange.raw,
                     .routing_key = consexpr.route.raw,
                     .queue = if (consexpr.queue) |q| q.raw else null,
+                    .Queue = QueueTemplate(Context, consexpr.queue),
                     .PayloadIn = __CallContext,
                     .PayloadOut = MessagePayload(klib.meta.Result(f)),
                 },
@@ -2478,13 +2691,13 @@ comptime {
         pub fn @"publish:refpub amq.direct/refkey"(ctx: struct { i64 }) Schema {
             return .{ .value = @intCast(ctx.@"0") };
         }
-        pub fn @"consume:refcons amq.direct/refkey"(msg: Schema) void {
+        pub fn @"consume:refcons amq.direct/refkey"(msg: Schema, _: Delivery) void {
             _ = msg;
         }
-        pub fn @"reply:refrep amq.direct/refkey"(msg: Schema) Schema {
+        pub fn @"reply:refrep amq.direct/refkey"(msg: Schema, _: Delivery) Schema {
             return msg;
         }
-        pub fn @"provide:refprov amq.direct/refkey"(msg: Schema) u64 {
+        pub fn @"provide:refprov amq.direct/refkey"(msg: Schema, _: Delivery) u64 {
             return msg.value;
         }
         pub fn @"unrouted:refother"(msg: Schema) void {
@@ -2497,6 +2710,8 @@ comptime {
     // Force analysis of the (otherwise lazy) route call bodies.
     for (Rts) |R| {
         _ = &R.call;
+        // A delivery isn't something the injector has.
+        for (R.Dependencies) |D| if (D == Delivery) @compileError("BUG: Delivery is a dependency");
     }
 
     // Driver + registry plumbing.
@@ -2738,8 +2953,9 @@ const owned_fixture = struct {
             return .{ .value = @intCast(ctx.@"0") };
         }
 
-        pub fn @"consume:delivery amq.direct/owned"(msg: Schema) !void {
+        pub fn @"consume:delivery amq.direct/owned"(msg: Schema, _: std.Io, delivery: Delivery) !void {
             if (msg.value == 1) return error.HandlerFailed;
+            if (delivery.redelivered) return error.SeenBefore;
         }
 
         pub fn @"unrouted:owned-pub"(msg: Schema) !void {
@@ -3012,14 +3228,15 @@ test "receive admission and consumer route outcome are independent" {
     const SimulatedBroker = struct {
         acknowledged: ?u64 = null,
         rejected: ?u64 = null,
+        requeued: bool = false,
         fn ack(ptr: *anyopaque, tag: u64, _: Client.ChannelOpts) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledged = tag;
         }
         fn reject(ptr: *anyopaque, tag: u64, requeue: bool, _: Client.ChannelOpts) !void {
-            try std.testing.expect(requeue);
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.rejected = tag;
+            self.requeued = requeue;
         }
         fn reset(_: *anyopaque) void {}
     };
@@ -3053,9 +3270,16 @@ test "receive admission and consumer route outcome are independent" {
         }
     };
 
-    try h.acceptDelivery(client, try make.delivery(1));
-    // The full queue forces a reject and does not increase admitted.
-    try h.acceptDelivery(client, try make.delivery(2));
+    var settlements: Settlements = .{};
+    defer settlements.deinit(io, std.testing.allocator);
+    try h.acceptDelivery(std.testing.allocator, client, &settlements, try make.delivery(1));
+    // The full queue forces a requeue and does not increase admitted.
+    try h.acceptDelivery(std.testing.allocator, client, &settlements, try make.delivery(2));
+    try h.sendSettled(client, &settlements);
+    // Admission alone settles nothing.
+    try std.testing.expectEqual(null, broker.acknowledged);
+    try std.testing.expectEqual(@as(?u64, 2), broker.rejected);
+    try std.testing.expect(broker.requeued);
     if (driver_metrics.enabled) {
         const before = h.snapshotDriverMetrics().?;
         try std.testing.expectEqual(2, before.get(.delivered));
@@ -3066,16 +3290,71 @@ test "receive admission and consumer route outcome are independent" {
     }
     const event = try queue.pop(io);
     try std.testing.expectError(error.HandlerFailed, h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client));
-    try std.testing.expectEqual(@as(?u64, 1), broker.acknowledged);
-    try std.testing.expectEqual(@as(?u64, 2), broker.rejected);
+    event.event_data.amqp.recv.release();
+    try h.sendSettled(client, &settlements);
+    // The handler failed: rejected for good, whatever `release` says after.
+    try std.testing.expectEqual(null, broker.acknowledged);
+    try std.testing.expectEqual(@as(?u64, 1), broker.rejected);
+    try std.testing.expect(!broker.requeued);
+
+    // An event whose handler never ran goes back once.
+    for ([_]u64{ 3, 4 }) |tag| {
+        var delivery = try make.delivery(tag);
+        delivery.redelivered = tag == 4;
+        try h.acceptDelivery(std.testing.allocator, client, &settlements, delivery);
+        (try queue.pop(io)).event_data.amqp.recv.release();
+        try h.sendSettled(client, &settlements);
+        try std.testing.expectEqual(tag, broker.rejected.?);
+        try std.testing.expectEqual(tag == 3, broker.requeued);
+    }
     if (driver_metrics.enabled) {
         const after = h.snapshotDriverMetrics().?;
-        try std.testing.expectEqual(1, after.get(.admitted));
+        try std.testing.expectEqual(3, after.get(.admitted));
         try std.testing.expectEqual(1, after.get(.consumer_route_errors));
         try std.testing.expectEqual(0, after.get(.consumer_routes_completed));
         // A simulated ACK isn't a broker-transport ACK.
         try std.testing.expectEqual(0, after.get(.acked));
     } else try std.testing.expectEqual(null, h.snapshotDriverMetrics());
+}
+
+test "a route that asks for its delivery learns whether it is a redelivery" {
+    const F = owned_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var inj: F.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var buf: [2]F.E = undefined;
+    var occ: [2]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init(io);
+    h.bind(&queue);
+    var broker: LoopBroker = .{};
+    defer broker.deinit();
+    var vtable: Client.VTable = undefined;
+    const client = broker.client(&vtable);
+    var settlements: Settlements = .{};
+    defer settlements.deinit(io, a);
+    const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
+
+    for ([_]bool{ false, true }, 1..) |redelivered, tag| {
+        try h.acceptDelivery(a, client, &settlements, .{
+            .allocator = a,
+            .consumer_tag = try a.dupe(u8, "delivery"),
+            .delivery_tag = tag,
+            .redelivered = redelivered,
+            .routing_key = try a.dupe(u8, "owned"),
+            .exchange = try a.dupe(u8, "amq.direct"),
+            .message = .{
+                .basic_properties = .{},
+                .body = try a.dupe(u8, "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":2}"),
+            },
+        });
+        const event = try queue.pop(io);
+        defer event.event_data.amqp.recv.release();
+        const result = h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client);
+        if (redelivered) try std.testing.expectError(error.SeenBefore, result) else try result;
+    }
 }
 
 test "raw publish acceptance can differ from sends and durable writes" {
@@ -3330,18 +3609,258 @@ test "the test client under the driver: a publish comes out as a record, its ret
         .properties = .{ .content_type = schema.content_type_json, .correlation_id = "app-order-42" },
     } });
     const delivered = (try client.consume(5 * std.time.ns_per_s)).?;
-    // Admission acks the delivery: the ack carries the deliver's trace.
-    try h.acceptDelivery(client, delivered.incoming);
-    {
-        const settled = try harness.expect(.ack);
-        defer settled.deinit(a);
-        try std.testing.expectEqual(41, settled.entry.record.ack.tag);
-        try std.testing.expectEqualSlices(u8, &origin, settled.entry.correlation);
-    }
+    var settlements: Settlements = .{};
+    defer settlements.deinit(io, a);
+    try h.acceptDelivery(a, client, &settlements, delivered.incoming);
     const event = try queue.pop(io);
     try std.testing.expectEqual(origin_id, event.properties.correlation_id);
     const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
     try std.testing.expectError(error.HandlerFailed, h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client));
+    event.event_data.amqp.recv.release();
+    // The failed handler's delivery is rejected: the nack carries the
+    // deliver's trace.
+    try h.sendSettled(client, &settlements);
+    const settled = try harness.expect(.nack);
+    defer settled.deinit(a);
+    try std.testing.expectEqual(41, settled.entry.record.nack.tag);
+    try std.testing.expect(!settled.entry.record.nack.requeue);
+    try std.testing.expectEqualSlices(u8, &origin, settled.entry.correlation);
+}
+
+/// A client whose broker is in this process: deliveries are handed to
+/// whoever is bound on the live connection.
+const LoopBroker = struct {
+    const a = std.testing.allocator;
+
+    mutex: std.Io.Mutex = .init,
+    connected: ?u64 = null,
+    last: u64 = 0,
+    bound: bool = false,
+    binds: usize = 0,
+    queue: ?[]const u8 = null,
+    /// Messages ready on the queue, by the value in their body.
+    ready: std.ArrayList(u8) = .empty,
+    /// Delivered on this connection and not settled, by tag from 1.
+    open: std.ArrayList(?u8) = .empty,
+    acked: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *LoopBroker) void {
+        self.ready.deinit(a);
+        self.open.deinit(a);
+        self.acked.deinit(a);
+    }
+
+    fn client(self: *LoopBroker, vtable: *Client.VTable) Client {
+        var sink = std.Io.Writer.failing;
+        var logging = Client.Logging.init(std.testing.io, &sink);
+        vtable.* = logging.client().vtable.*;
+        vtable.connect = connect;
+        vtable.disconnect = disconnect;
+        vtable.connection = connection;
+        vtable.bind = bind;
+        vtable.consume = consume;
+        vtable.ack = ack;
+        vtable.reset = reset;
+        return .{ .ptr = self, .vtable = vtable };
+    }
+
+    fn of(ptr: *anyopaque) *LoopBroker {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn lock(self: *LoopBroker) void {
+        self.mutex.lockUncancelable(std.testing.io);
+    }
+
+    fn unlock(self: *LoopBroker) void {
+        self.mutex.unlock(std.testing.io);
+    }
+
+    /// The connection goes away; its open deliveries are ready again.
+    fn drop(self: *LoopBroker) void {
+        self.connected = null;
+        self.bound = false;
+        for (self.open.items) |v| if (v) |value| self.ready.append(a, value) catch @panic("OOM");
+        self.open.clearRetainingCapacity();
+    }
+
+    fn connect(ptr: *anyopaque) anyerror!void {
+        const self = of(ptr);
+        self.lock();
+        defer self.unlock();
+        self.last += 1;
+        self.connected = self.last;
+    }
+
+    fn disconnect(ptr: *anyopaque) anyerror!void {
+        const self = of(ptr);
+        self.lock();
+        defer self.unlock();
+        self.drop();
+    }
+
+    fn connection(ptr: *anyopaque) ?u64 {
+        const self = of(ptr);
+        self.lock();
+        defer self.unlock();
+        return self.connected;
+    }
+
+    fn bind(ptr: *anyopaque, queue: ?[]const u8, _: []const u8, _: []const u8, opts: Client.BindOpts) anyerror![]const u8 {
+        const self = of(ptr);
+        if (connection(ptr) == null) try connect(ptr);
+        self.lock();
+        defer self.unlock();
+        self.bound = true;
+        self.binds += 1;
+        self.queue = queue;
+        return opts.consumer_tag.?;
+    }
+
+    fn consume(ptr: *anyopaque, timeout: i64) anyerror!?Client.Response {
+        const self = of(ptr);
+        // As the real one: a lost connection comes back without a word.
+        if (connection(ptr) == null) try connect(ptr);
+        self.lock();
+        defer self.unlock();
+        if (!self.bound or self.ready.items.len == 0) {
+            self.unlock();
+            defer self.lock();
+            try std.testing.io.sleep(.fromNanoseconds(@min(timeout, 5 * std.time.ns_per_ms)), .awake);
+            return null;
+        }
+        const value = self.ready.orderedRemove(0);
+        try self.open.append(a, value);
+        return .{ .incoming = .{
+            .allocator = a,
+            .consumer_tag = try a.dupe(u8, "job"),
+            .delivery_tag = self.open.items.len,
+            .connection = self.connected.?,
+            .redelivered = false,
+            .routing_key = try a.dupe(u8, "job"),
+            .exchange = try a.dupe(u8, "amq.direct"),
+            .message = .{
+                .basic_properties = .{},
+                .body = try a.print("{{\"schema_name\":\"job\",\"schema_version\":1,\"value\":{d}}}", .{value}),
+            },
+        } };
+    }
+
+    fn ack(ptr: *anyopaque, tag: u64, opts: Client.ChannelOpts) anyerror!void {
+        const self = of(ptr);
+        self.lock();
+        defer self.unlock();
+        if (self.connected != opts.connection) return;
+        const from: usize = if (opts.multiple) 0 else @intCast(tag - 1);
+        for (self.open.items[from..@intCast(tag)]) |*v| if (v.*) |value| {
+            try self.acked.append(a, value);
+            v.* = null;
+        };
+    }
+
+    fn reset(_: *anyopaque) void {}
+
+    fn ackedCount(self: *LoopBroker) usize {
+        self.lock();
+        defer self.unlock();
+        return self.acked.items.len;
+    }
+};
+
+const job_fixture = struct {
+    const Job = schema.Schema(1, "job", struct { value: i64 });
+    const Routes = struct {
+        pub fn @"consume:job amq.direct/job/work"(_: Job) void {}
+    };
+    const Drv = Driver.new(.amqp).config("amqp").listen(true).jobs(1).routes(From(Routes, struct {})).build();
+    const ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const ET = ds.EventList();
+    const EV = ds.EventValues();
+    const E = Event(ET, EV);
+    const H = ds.Handlers(ET, EV)[1];
+    const Queue = MPMCQueue(E);
+};
+
+test "a consumer acks after its handler, binds again after a lost connection, and settles before it stops" {
+    const F = job_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var broker: LoopBroker = .{};
+    defer broker.deinit();
+    var vtable: Client.VTable = undefined;
+    const client = broker.client(&vtable);
+
+    var persistent = PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const allocator = try persistent.suballocator("test:di");
+    const config: struct {} = .{};
+    var common = struct { client: Client, persistent: *PersistentAllocator }{ .client = client, .persistent = &persistent };
+    var hub = dep.DependencyContainer(@TypeOf(config)).new(io, F.ds, allocator)
+        .static(.all, &common);
+    defer hub.deinit(allocator);
+
+    var buf: [8]F.E = undefined;
+    var occ: [8]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init(io);
+    h.bind(&queue);
+    try broker.ready.appendSlice(a, &.{ 1, 2, 3 });
+
+    const Loop = struct {
+        fn run(hd: *F.H, d: @TypeOf(&hub), t: mem.TaggedAllocator) void {
+            hd.watch_inner(d, t, &hd.settlements[0]);
+        }
+    };
+    var loop = try io.concurrent(Loop.run, .{ &h, &hub, allocator });
+    var running = true;
+    defer if (running) {
+        h.stop();
+        loop.await(io);
+    };
+
+    // Three are taken, none is acked while its handler runs.
+    var events: [3]F.E = undefined;
+    for (&events) |*e| e.* = queue.tryPop(io, 5 * std.time.ns_per_s) orelse return error.NothingDelivered;
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try std.testing.expectEqual(0, broker.ackedCount());
+    try std.testing.expectEqualStrings("work", broker.queue.?);
+
+    // The first two finish; then the connection drops under the third,
+    // whose late report must not touch the new connection's tags.
+    for (events[0..2]) |e| {
+        e.event_data.amqp.recv.settle(.ack);
+        e.event_data.amqp.recv.release();
+    }
+    for (0..5000) |_| {
+        if (broker.ackedCount() == 2) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.NotAcked;
+    {
+        broker.lock();
+        defer broker.unlock();
+        broker.drop();
+        try broker.ready.append(a, 4);
+    }
+    var again: [2]F.E = undefined;
+    for (&again) |*e| e.* = queue.tryPop(io, 5 * std.time.ns_per_s) orelse return error.NotBoundAgain;
+    try std.testing.expectEqual(2, broker.binds);
+    events[2].event_data.amqp.recv.settle(.ack);
+    events[2].event_data.amqp.recv.release();
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try std.testing.expectEqual(2, broker.ackedCount());
+
+    // Stopping waits for the two that are still in their handlers.
+    h.stop();
+    running = false;
+    try io.sleep(.fromMilliseconds(50), .awake);
+    for (again) |e| {
+        e.event_data.amqp.recv.settle(.ack);
+        e.event_data.amqp.recv.release();
+    }
+    loop.await(io);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, broker.acked.items);
+    try std.testing.expectEqual(null, broker.connected);
+    try std.testing.expectEqual(0, broker.ready.items.len);
 }
 
 test "default metrics factory binds independent states for named mounts" {

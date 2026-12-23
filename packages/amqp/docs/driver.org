@@ -91,15 +91,19 @@ Each job thread runs the same loop independently:
 1. Open a fresh dependency scope. On failure, log and retry after 500 ms.
 2. Take the injected =Client= (a breaker-wrapped pool lease).
 3. Bind *every* consuming route, using the route's event name as the
-   =consumer_tag=. Each bind declares its own ephemeral queue.
-4. Poll =consume(1s)= in a loop; on each iteration, first re-check every
-   dynamic routing key/exchange and rebind any that changed.
-5. Dispatch each delivery onto the shared event queue and ack it.
+   =consumer_tag=, to the queue it names or an ephemeral one of its own.
+4. Poll =consume= in a loop (1 s, or 10 ms while handlers run); on each
+   iteration, first settle what handlers have finished, bind everything again
+   if the connection was lost, and rebind any dynamic routing key, exchange or
+   queue that changed.
+5. Dispatch each delivery onto the shared event queue. It is settled once its
+   handler ran.
+6. On shutdown, wait up to 10 s for running handlers and settle them.
 
 Consequences of running =jobs(n)= with n > 1:
 
-- Each job binds its own queue for each route, so *every job receives its own
-  copy* of a fanout-style message. For a topic/direct exchange with the same
+- Each job binds its own queue for each route that names none, so *every job
+  receives its own copy* of a fanout-style message. For a topic/direct exchange with the same
   binding key, the broker round-robins between the queues.
 - Each job holds a pool lease for its entire lifetime. The pool is fixed at 4
   clients, so =jobs(4)= exhausts it and a fifth consumer anywhere in the
@@ -303,7 +307,7 @@ capture; =-Dmetrics=false= keeps the definitions but has no live samples.
 - *Consume* separates observed deliveries (including redeliveries), admission
   to the event queue, transport ACK/reject, and the consume/provide/reply
   route call outcome. Route outcomes exclude input decoding and the reply
-  send. ACKs do not wait for the handler.
+  send. A transport ACK follows its handler.
 - *Topology* counts successful operations on broker connections, not current
   broker inventory. Repeat declarations and rebinds can increment counters.
 - *Durable fallback* counts operations flushed to the writer, not fsyncs.
