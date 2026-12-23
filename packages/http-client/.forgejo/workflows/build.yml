@@ -26,11 +26,10 @@ jobs:
         uses: https://github.com/mlugg/setup-zig@v2
       - name: Get dfl
         # The dfl Zettel pins (vendor/core/README.md, "Getting dfl"): built
-        # from the dataflow-lisp archive in vendor/core/vendor/zettel/deps.
+        # from Zettel's vendor/dataflow-lisp submodule.
         run: |
-          mkdir -p "$HOME/dfl-src"
-          tar -xzf vendor/core/vendor/zettel/deps/dataflow-lisp-*.tar.gz -C "$HOME/dfl-src"
-          cd "$HOME/dfl-src" && zig build install -p "$HOME/.local/dfl"
+          git -C vendor/core/vendor/zettel submodule update --init vendor/dataflow-lisp
+          cd vendor/core/vendor/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl"
       - name: Check
         run: zig build check --summary all --search-prefix "$HOME/.local/dfl"
       - name: Test

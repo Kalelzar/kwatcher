@@ -178,7 +178,12 @@ pub const StdTransport = struct {
             .stream => |s| s.content_type,
         };
         const extra = try allocator.alloc(std.http.Header, wire.headers.len);
-        for (wire.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
+        // std sends its own User-Agent unless told not to.
+        var user_agent: std.http.Client.Request.Headers.Value = .default;
+        for (wire.headers, 0..) |h, i| {
+            extra[i] = .{ .name = h.name, .value = h.value };
+            if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) user_agent = .omit;
+        }
 
         while (true) {
             // Acquire any pooled keep-alive connection ourselves (instead of
@@ -212,6 +217,7 @@ pub const StdTransport = struct {
                     else
                         .default,
                     .accept_encoding = .{ .override = "gzip, deflate" },
+                    .user_agent = user_agent,
                 },
                 .extra_headers = extra,
             }) catch |err| {
@@ -349,11 +355,19 @@ pub const StdTransport = struct {
                 };
             }
 
-            holder.reader = holder.response.readerDecompressing(
-                &holder.transfer_buf,
-                &holder.decompress,
-                &holder.decompress_buf,
-            );
+            // These never have a body, whatever Content-Length says: there it
+            // is the length a full response would have had. std only knows
+            // this about HEAD, and only in `reader`.
+            if (method == .HEAD or status.class() == .informational or status == .no_content or status == .not_modified) {
+                holder.req.reader.state = .ready;
+                holder.reader = .ending;
+            } else {
+                holder.reader = holder.response.readerDecompressing(
+                    &holder.transfer_buf,
+                    &holder.decompress,
+                    &holder.decompress_buf,
+                );
+            }
 
             return .{
                 .status = status,
@@ -467,6 +481,41 @@ fn readAllBody(ex: *const Exchange, allocator: std.mem.Allocator) ![]const u8 {
     return ex.reader.allocRemaining(allocator, .unlimited);
 }
 
+/// Answers the way a file server answers "only if changed": no body, but the
+/// length and encoding of the one it did not send.
+fn handleBodiless(req: *std.http.Server.Request, port: u16) anyerror!void {
+    _ = port;
+    const out = req.server.out;
+    if (std.mem.eql(u8, req.head.target, "/full")) return req.respond("full", .{});
+    try out.writeAll(if (std.mem.eql(u8, req.head.target, "/head"))
+        "HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\n"
+    else
+        "HTTP/1.1 304 Not Modified\r\ncontent-length: 5000\r\ncontent-encoding: gzip\r\netag: \"x\"\r\n\r\n");
+    try out.flush();
+    req.server.reader.state = .ready;
+}
+
+test "a response without a body is complete at once, and its connection is reused" {
+    var up = try Upstream.start(3, handleBodiless);
+    defer up.stop();
+    var st = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
+    defer st.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // One connection serves all three: a client that waited for the missing
+    // body, or left the connection out of step, would not get to the last.
+    for ([_][]const u8{ "/head", "/unchanged", "/full" }, [_]u16{ 200, 304, 200 }, [_][]const u8{ "", "", "full" }) |path, status, body| {
+        var wire = testWire(try up.url(a, path), .none, .{ .max = 0, .cross_origin = false, .claimed = &.{304} });
+        if (std.mem.eql(u8, path, "/head")) wire.method = .HEAD;
+        var ex = try st.transport().open(wire, a);
+        defer ex.release();
+        try t.expectEqual(status, @backingInt(ex.status));
+        try t.expectEqualStrings(body, try readAllBody(&ex, a));
+    }
+}
+
 test "plain 200 with body and headers" {
     const H = struct {
         fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
@@ -491,6 +540,42 @@ test "plain 200 with body and headers" {
     const body = try readAllBody(&ex, arena.allocator());
     try t.expectEqualStrings("{\"total\":1}", body);
     ex.release();
+}
+
+test "a caller's User-Agent replaces the default one" {
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            var count: usize = 0;
+            var last: []const u8 = "";
+            var it = req.iterateHeaders();
+            while (it.next()) |h| {
+                if (!std.ascii.eqlIgnoreCase(h.name, "user-agent")) continue;
+                count += 1;
+                last = h.value;
+            }
+            var buf: [64]u8 = undefined;
+            try req.respond(try std.fmt.bufPrint(&buf, "{d} {s}", .{ count, last }), .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const up = try Upstream.start(2, H.handle);
+    defer up.stop();
+
+    var tp = try StdTransport.init(t.io, t.allocator, &.{ .base_uri = "unused" });
+    defer tp.deinit();
+
+    var wire = testWire(try up.url(arena.allocator(), "/"), .none, .{ .max = 0, .cross_origin = false });
+    var got: [2][]const u8 = undefined;
+    for ([_][]const Header{ &.{}, &.{.{ .name = "User-Agent", .value = "caller/1.0" }} }, &got) |headers, *answer| {
+        wire.headers = headers;
+        const ex = try tp.transport().open(wire, arena.allocator());
+        defer ex.release();
+        answer.* = try readAllBody(&ex, arena.allocator());
+    }
+    try t.expect(std.mem.startsWith(u8, got[0], "1 zig/"));
+    try t.expectEqualStrings("1 caller/1.0", got[1]);
 }
 
 test "stale pooled connection is destroyed and retried, not re-pooled" {

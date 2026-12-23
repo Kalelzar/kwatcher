@@ -23,7 +23,7 @@
         name = "kw-http-client";
         dirName = "http-client";
         deps = [ inputs.kw-core inputs.kw-cache inputs.kw-http-core ];
-        depsHash = "sha256-J2Ks6b6kraxKtzK56kGvv5Z0778dod5FUPyasGxHNIw=";
+        depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from kw-core's Zettel pin: kw-core's build,
