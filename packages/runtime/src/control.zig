@@ -27,6 +27,13 @@
 //! one it writes its replies to. The server owns both. A test-client build
 //! without the variable fails `Server.init` (`error.TestClientFdsMissing`).
 //!
+//! Lifetime: the end of the harness's stream ends the SUT (design §5.4), so
+//! a harness that dies leaves none running. When the stream ends, before its
+//! header or after it, or can no longer be served, the server shuts down as
+//! on a `.shutdown` event: END routes run, the shutdown is recorded and
+//! `Server.start` returns. `Live.stop`, on the server's own shutdown, is not
+//! such an end.
+//!
 //! ## The framing
 //!
 //! Each direction is one KWRC v4 recording naming the driver `control`
@@ -138,7 +145,8 @@ pub const Live = struct {
     }
 
     /// Serves the harness's calls against `target` (`*Server`) on a task of
-    /// its own, until `stop` or the end of the harness's stream.
+    /// its own, until `stop` or the end of the harness's stream, which ends
+    /// the SUT (`target.controlEnded()`).
     pub fn start(self: *Live, target: anytype) !void {
         std.debug.assert(self.serving == null);
         self.serving = try self.channel.io.concurrent(Serving(@TypeOf(target)).run, .{ self.channel, target });
@@ -159,12 +167,17 @@ pub const Live = struct {
 fn Serving(comptime Target: type) type {
     return struct {
         fn run(channel: *Channel, target: Target) void {
-            channel.serve(target) catch |e| switch (e) {
-                error.Canceled => {},
+            const ended = "control channel: the harness's stream ended; shutting down";
+            if (channel.serve(target)) {
+                log.info(ended, .{});
+            } else |e| switch (e) {
+                // `Live.stop`: the server is already shutting down.
+                error.Canceled => return,
                 // The harness ended its stream before its header.
-                error.EndOfStream => {},
-                else => log.err("control channel: serving stopped: {t}", .{e}),
-            };
+                error.EndOfStream => log.info(ended, .{}),
+                else => log.warn("control channel: serving stopped: {t}; shutting down", .{e}),
+            }
+            target.controlEnded();
         }
     };
 }
@@ -246,6 +259,9 @@ pub const Channel = struct {
                 // Any target's error set: compare as `anyerror`.
                 const err: anyerror = e;
                 return switch (err) {
+                    // `Live.stop`: answered as `failed` it would be lost, and
+                    // `stop` would wait for the harness.
+                    error.Canceled => err,
                     error.UnknownEvent => self.reply(correlation, span, .@"unknown-event", &.{}),
                     error.QueueFull => self.reply(correlation, span, .backpressure, &.{}),
                     else => self.reply(correlation, span, .failed, &.{@errorName(err)}),
@@ -435,7 +451,8 @@ pub const Harness = struct {
 const testing = std.testing;
 
 /// Stands in for a server: knows the event `cron tick`, is full for `cron
-/// full`, fails `cron broken`, and remembers what it was given.
+/// full`, fails `cron broken`, is canceled in `cron canceled`, and remembers
+/// what it was given.
 const FakeServer = struct {
     driver: [16]u8 = undefined,
     driver_len: usize = 0,
@@ -451,6 +468,7 @@ const FakeServer = struct {
         if (std.mem.eql(u8, event, "tick")) return;
         if (std.mem.eql(u8, event, "full")) return error.QueueFull;
         if (std.mem.eql(u8, event, "broken")) return error.Broken;
+        if (std.mem.eql(u8, event, "canceled")) return error.Canceled;
         return error.UnknownEvent;
     }
 };
@@ -558,6 +576,25 @@ test "an unknown RPC, bad arguments and records of other ops never reach the ser
     pending = false;
     try task.await(io);
     try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a cancelation that reaches an inject ends serving, not answered as a failure" {
+    const io = testing.io;
+    var h: Harness = undefined;
+    try h.init(io, testing.allocator);
+    defer h.deinit();
+    const channel = try Channel.create(io, testing.allocator, h.sut_input, h.sut_output);
+    defer channel.destroy();
+    var fake: FakeServer = .{};
+    var task = try io.concurrent(Served.run, .{ channel, &fake });
+    var pending = true;
+    defer if (pending) task.cancel(io) catch {};
+
+    const id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness"));
+    try h.send(&id.toBytes(), "inject", &.{ "cron", "canceled" });
+    h.close();
+    pending = false;
+    try testing.expectError(error.Canceled, task.await(io));
 }
 
 test "the endpoint of this build: the control channel only with -Dtest-client" {

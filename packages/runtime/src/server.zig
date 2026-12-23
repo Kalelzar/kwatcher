@@ -417,6 +417,15 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
             return error.UnknownEvent;
         }
 
+        /// The harness's stream ended (`control.zig`, "Lifetime"): queues the
+        /// internal `.shutdown`, unless the server is already stopping.
+        pub fn controlEnded(self: *Self) void {
+            if (!@atomicLoad(bool, &self.should_run, .acquire)) return;
+            const internal_idx = comptime @backingInt(@as(D.DriverKeys(), .internal));
+            // Only an injector (none here) can fail it.
+            self.handlers[internal_idx].scheduler().shutdown(.{}) catch unreachable;
+        }
+
         /// Runs the consumer loops: one `concurrent` task per configured
         /// consumer. Shutdown stays cooperative (`stop` + poison events); the
         /// group is only canceled on the error path.
@@ -846,4 +855,161 @@ test "test-client build: the server serves the harness's control calls while it 
     running = false;
     server.stop();
     try task.await(io);
+}
+
+/// How a test ends a running server.
+const Ending = enum {
+    /// The harness writes its header, then closes its stream.
+    closed,
+    /// The harness closes its stream before any header.
+    closed_before_header,
+    /// A record with a wrong checksum: a read error, the stream open.
+    broken,
+    /// A route's `.shutdown`, the stream open.
+    route_shutdown,
+    /// `stop()`, the stream open.
+    stopped,
+};
+
+/// Runs a server with an END route on a control channel, ends it by `ending`
+/// and expects `start` to return within 5 s, with the END route run and the
+/// `.shutdown` record closing the KWEV log `shutdowns` times.
+fn expectEnding(ending: Ending, shutdowns: u32) !void {
+    if (!control.enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var environ = std.process.Environ.Map.init(a);
+    defer environ.deinit();
+    var persistent = core.mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test");
+    const di = try root.suballocator("di");
+    const Ends = struct { count: u32 = 0 };
+    const Routes = struct {
+        pub fn @"END @count"(ends: *Ends) void {
+            ends.count += 1;
+        }
+    };
+    const registry = comptime Drivers.new().client(.{ .name = "control" }).lifecycle(core.lifecycle.From(Routes));
+    const Statics = struct { config: Config, user: core.schema.UserInfo, ends: Ends };
+    const Scoped = struct { properties: Props = .{} };
+    var statics: Statics = .{
+        .config = .{ .kwev = .{ .base_dir = path } },
+        .user = .{ .hostname = "host", .username = "user", .id = "user@host", .allocator = a },
+        .ends = .{},
+    };
+    var deps = dep.DependencyContainer(struct {}).newBlank(io, registry, di).static(.all, &statics).scoped(.all, Scoped);
+    const S = Server(@TypeOf(deps), registry);
+
+    var harness: control.Harness = undefined;
+    try harness.init(io, a);
+    defer harness.deinit();
+    if (ending == .closed_before_header) {
+        // A stream with nothing in it, not even the header `init` wrote.
+        const empty = try core.test_client.testPipe();
+        empty[1].close(io);
+        harness.sut_input.close(io);
+        harness.sut_input = empty[0];
+    }
+    var buf: [64]u8 = undefined;
+    try environ.put(core.test_client.control_env, try harness.fdsValue(&buf));
+    var server = S.init(io, &environ, root, deps, 1) catch |err| {
+        deps.deinit(di);
+        return err;
+    };
+    defer server.deinit();
+    const Runner = struct {
+        fn start(s: *S, done: *std.atomic.Value(bool)) anyerror!void {
+            defer done.store(true, .release);
+            try s.start();
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var task = try io.concurrent(Runner.start, .{ &server, &done });
+    var running = true;
+    defer if (running) {
+        server.stop();
+        task.await(io) catch {};
+    };
+
+    switch (ending) {
+        .closed => harness.close(),
+        .closed_before_header => {},
+        .broken => {
+            // A record of 8 bytes, and a checksum that isn't theirs.
+            try harness.writer.interface.writeInt(u32, 8, .little);
+            try harness.writer.interface.writeAll(&@as([12]u8, @splat(0xff)));
+            try harness.writer.interface.flush();
+        },
+        .route_shutdown, .stopped => {
+            // An answered call: the channel is serving, so ending it has a
+            // read to cancel.
+            const id = CorrelationID.newSyntheticRoot(io, 0, CorrelationID.hash("harness"));
+            try std.testing.expectEqual(control.Outcome.@"unknown-event", try harness.inject("nope", "tick", id));
+            if (ending == .stopped) {
+                server.stop();
+            } else {
+                const internal = comptime @backingInt(@as(registry.DriverKeys(), .internal));
+                try server.handlers[internal].scheduler().shutdown(.{});
+            }
+        },
+    }
+    for (0..500) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.ServerStillRunning;
+    running = false;
+    try task.await(io);
+
+    try std.testing.expectEqual(shutdowns, statics.ends.count);
+    // Nothing is left for a second shutdown.
+    try std.testing.expect(server.queue.empty());
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const shutdown_id: u16 = @backingInt(@as(registry.EventList(), .shutdown));
+    var recorded: u32 = 0;
+    var last: ?u16 = null;
+    var files = tmp.dir.iterate();
+    while (try files.next(io)) |entry| {
+        // The one consumer's file.
+        if (std.mem.indexOf(u8, entry.name, "-thread-") == null) continue;
+        const file = try tmp.dir.openFile(io, entry.name, .{});
+        defer file.close(io);
+        var tail: kwev.Tail = .init(a, io, file);
+        defer tail.deinit();
+        while (try tail.next(arena.allocator(), .final)) |item| switch (item) {
+            .record => |r| {
+                last = r.event_id;
+                if (r.event_id == shutdown_id) recorded += 1;
+            },
+            else => {},
+        };
+    }
+    try std.testing.expectEqual(shutdowns, recorded);
+    if (shutdowns > 0) try std.testing.expectEqual(shutdown_id, last.?);
+}
+
+test "test-client build: the end of the harness's stream shuts the server down" {
+    try expectEnding(.closed, 1);
+}
+
+test "test-client build: a harness stream that ends before its header shuts the server down" {
+    try expectEnding(.closed_before_header, 1);
+}
+
+test "test-client build: a harness stream that can't be read shuts the server down" {
+    try expectEnding(.broken, 1);
+}
+
+test "test-client build: a route's shutdown ends the channel and the server shuts down once" {
+    try expectEnding(.route_shutdown, 1);
+}
+
+test "test-client build: stop() ends the channel without a shutdown" {
+    try expectEnding(.stopped, 0);
 }
