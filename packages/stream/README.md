@@ -288,20 +288,20 @@ fixed order (see [the scheduler](#the-scheduler)).
 
 The build needs `dfl` besides Zig: `vendor/core` compiles its schemas with
 it. Use the `dfl` that core's Zettel pins (`vendor/core/README.md`,
-"Getting `dfl`"), built from the dataflow-lisp archive in
-`vendor/core/vendor/zettel/deps`, once per pinned commit:
+"Getting `dfl`"), built from Zettel's `vendor/dataflow-lisp` submodule, once
+per pinned commit:
 
 ```sh
 git submodule update --init --recursive
-mkdir dfl-src
-tar --force-local -xzf vendor/core/vendor/zettel/deps/dataflow-lisp-*.tar.gz -C dfl-src   # --force-local: Windows git-bash only
-(cd dfl-src && zig build install -p "$HOME/.local/dfl")
+git -C vendor/core/vendor/zettel submodule update --init vendor/dataflow-lisp
+(cd vendor/core/vendor/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl")
 ```
 
 Then put `$HOME/.local/dfl/bin` on `PATH`, or pass the prefix to every
 build (`--search-prefix "$HOME/.local/dfl"`). Without it the build fails at
 `find program dfl`. In the kwatcher umbrella the same `dfl` is built from
-`packages/core/vendor/zettel/deps`.
+`packages/zettel/vendor/dataflow-lisp` (`git -C packages/zettel submodule
+update --init vendor/dataflow-lisp`, then `zig build install` in it).
 
 ```sh
 zig build test            # unit and app tests, in both transports
