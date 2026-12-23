@@ -120,8 +120,8 @@ pub const StdTransport = struct {
     /// on Windows std may replace, and free, the bundle during a handshake.
     ///
     /// Fails with `error.Timeout`, the connection closed, when the handshake
-    /// is still waiting for the server `timeout_ms` after the dial began; 0
-    /// waits forever. Time spent connecting counts, but isn't cut short.
+    /// is still waiting for the server, to answer or to take what it is sent,
+    /// `timeout_ms` after the dial began; 0 waits forever. Time spent connecting counts, but isn't cut short.
     fn connectTls(self: *StdTransport, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.RequestError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
         const client = &self.client;
         // Before the clock starts: the first call may load the system's.
@@ -1486,6 +1486,126 @@ test "a stalled handshake takes nothing from other requests when the Io has few 
         }
         try t.expectEqual(error.Timeout, attempt.result.?);
     }
+}
+
+/// An Io whose next connection the test can clog: fill until the socket takes
+/// no more, as when the server has stopped reading.
+const Clog = struct {
+    var inner: std.Io.VTable = undefined;
+    var vtable: std.Io.VTable = undefined;
+    var at_connect: bool = undefined;
+    var socket: std.Io.net.Socket.Handle = undefined;
+    var closed: std.Io.Event = undefined;
+
+    /// With `clog_at_connect` not even the client's hello can be sent.
+    fn start(io: std.Io, clog_at_connect: bool) std.Io {
+        inner = io.vtable.*;
+        vtable = inner;
+        vtable.netConnectIp = connect;
+        vtable.netClose = close;
+        at_connect = clog_at_connect;
+        closed = .unset;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    /// Later connections are left alone.
+    fn stop() void {
+        vtable.netConnectIp = inner.netConnectIp;
+        vtable.netClose = inner.netClose;
+    }
+
+    fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        const connected = try inner.netConnectIp(userdata, address, options);
+        socket = connected.handle;
+        if (at_connect) fill() catch return error.Unexpected;
+        return connected;
+    }
+
+    fn close(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
+        inner.netClose(userdata, sockets);
+        for (sockets) |s| if (s.handle == socket) closed.set(t.io);
+    }
+
+    fn fill() !void {
+        var sent: std.atomic.Value(usize) = .init(0);
+        var pumping = try t.io.concurrent(pump, .{&sent});
+        defer pumping.cancel(t.io);
+        var before: usize = 0;
+        while (true) {
+            try t.io.sleep(.fromMilliseconds(100), .awake);
+            const now = sent.load(.monotonic);
+            if (now != 0 and now == before) return;
+            before = now;
+        }
+    }
+
+    fn pump(sent: *std.atomic.Value(usize)) void {
+        const zeroes: [16 << 10]u8 = @splat(0);
+        while (true) {
+            const result = t.io.operate(.{ .net_write = .{ .socket_handle = socket, .data = &.{&zeroes} } }) catch return;
+            _ = sent.fetchAdd(result.net_write catch return, .monotonic);
+        }
+    }
+};
+
+test "a handshake whose hello can't be sent fails at the request's timeout and closes its connection" {
+    var stalled = try StalledTls.start();
+    defer stalled.stop();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var tp = try initPinned(Clog.start(TestClock.startOn(threaded.io(), tls_test.within_validity), true), 4);
+    defer tp.deinit();
+
+    var attempt: TlsAttempt = .{};
+    const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, 1_500 });
+    {
+        defer thread.join();
+        const conn = try stalled.accept();
+        // Ends the attempt if its timeout doesn't.
+        defer conn.close(t.io);
+        try attempt.done.waitTimeout(t.io, milliseconds(5_000));
+        try StalledTls.expectClosed(conn);
+    }
+    try t.expectEqual(error.Timeout, attempt.result.?);
+    try t.expect(tp.client.connection_pool.used.first == null);
+    try t.expect(tp.client.connection_pool.free.first == null);
+}
+
+test "a handshake whose last message can't be sent fails at the request's timeout and closes its connection" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+    var pauses: tls_test.Server.Pauses = .{};
+    up.pauses = &pauses;
+    var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var tp = try initPinned(Clog.start(TestClock.startOn(threaded.io(), tls_test.within_validity), false), 4);
+    defer tp.deinit();
+
+    var attempt: TlsAttempt = .{};
+    const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, up.port, 1_500 });
+    {
+        defer thread.join();
+        // Ends the attempt if its timeout doesn't: the server reads zeroes
+        // where it expects a record, and hangs up.
+        defer pauses.read.set(t.io);
+        defer pauses.answer.set(t.io);
+        try pauses.hello.waitTimeout(t.io, milliseconds(5_000));
+        try Clog.fill();
+        try t.expect(!attempt.done.isSet());
+        // The client now gets all it waits for; only its Finished is left.
+        pauses.answer.set(t.io);
+        try attempt.done.waitTimeout(t.io, milliseconds(5_000));
+        try t.expect(Clog.closed.isSet());
+    }
+    try t.expectEqual(error.Timeout, attempt.result.?);
+    try t.expect(tp.client.connection_pool.used.first == null);
+    try t.expect(tp.client.connection_pool.free.first == null);
+
+    Clog.stop();
+    try expectOkOverTls(&tp, up.port, arena.allocator());
 }
 
 test "the largest timeout is accepted" {

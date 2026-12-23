@@ -61,6 +61,17 @@ pub const Server = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// Connections whose handshake the client completed.
     handshakes: std.atomic.Value(usize) = .init(0),
+    /// Lets a test act in the middle of a handshake.
+    pauses: ?*Pauses = null,
+
+    pub const Pauses = struct {
+        /// Set once a client's hello has arrived.
+        hello: std.Io.Event = .unset,
+        /// The answer to the hello isn't sent before this is set.
+        answer: std.Io.Event = .unset,
+        /// Nothing after the hello is read before this is set.
+        read: std.Io.Event = .unset,
+    };
 
     const max_connections = 64;
 
@@ -108,7 +119,7 @@ pub const Server = struct {
         const in = &reader.interface;
         const out = &writer.interface;
 
-        var session = try Session.handshake(self.io, in, out);
+        var session = try Session.handshake(self.io, in, out, self.pauses);
         _ = self.handshakes.fetchAdd(1, .monotonic);
 
         var request: [4096]u8 = undefined;
@@ -162,13 +173,17 @@ const Session = struct {
     client: Keys,
     server: Keys,
 
-    fn handshake(io: std.Io, in: *std.Io.Reader, out: *std.Io.Writer) !Session {
+    fn handshake(io: std.Io, in: *std.Io.Reader, out: *std.Io.Writer, pauses: ?*Server.Pauses) !Session {
         var transcript = Hash.init(.{});
 
         const hello = try in.take(tls.record_header_len);
         const client_hello = try in.take(std.mem.readInt(u16, hello[3..5], .big));
         transcript.update(client_hello);
         const offer = try ClientHello.parse(client_hello);
+        if (pauses) |p| {
+            p.hello.set(io);
+            try p.answer.wait(io);
+        }
 
         const share: X25519.KeyPair = .generate(io);
         const shared = try X25519.scalarmult(share.secret_key, offer.x25519);
@@ -235,6 +250,7 @@ const Session = struct {
         transcript.update(&finished);
         try keys.send(out, .handshake, &finished);
         try out.flush();
+        if (pauses) |p| try p.read.wait(io);
 
         // The client's change_cipher_spec, then its Finished: it accepted
         // the certificate. A client that didn't closed the connection.
