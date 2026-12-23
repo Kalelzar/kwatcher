@@ -1207,7 +1207,7 @@ test "handle stamps and queues; dispatchPooled runs the matched handler" {
     try ti.ctx.pool.reset(ti.ctx.scoped.value);
     if (@import("build_config").enable_metrics) {
         const operation = comptime server.mem.PoolAllocator.Operation.route("test", "http_client", "http_client", "getThing");
-        const usage = ti.ctx.pool.metrics.routes.get(operation.id).?;
+        const usage = ti.ctx.pool.metrics.routes.get(operation.tag).?;
         try std.testing.expectEqualStrings(operation.name, usage.name);
         try std.testing.expectEqual(1, usage.count);
         try std.testing.expect(usage.total_bytes > 0);
@@ -1397,14 +1397,14 @@ test "PROVIDE stores the freshest value and Provided(T) injects it" {
     try std.testing.expect(!replaced.value.ok);
     if (@import("build_config").enable_metrics) {
         const operation = comptime server.mem.PoolAllocator.Operation.route("test", "http_client", "http_client", "users");
-        const usage = ti.ctx.pool.metrics.routes.get(operation.id).?;
+        const usage = ti.ctx.pool.metrics.routes.get(operation.tag).?;
         try std.testing.expectEqualStrings(operation.name, usage.name);
         try std.testing.expectEqual(1, usage.count); // First cached value ended at recycle.
         try std.testing.expect(usage.total_bytes > 0);
         // Synchronous dispatch restores the caller's current operation.
         try std.testing.expect(ti.cm.operation == null);
         try ti.ctx.pool.reset(replaced.allocator);
-        try std.testing.expectEqual(2, ti.ctx.pool.metrics.routes.get(operation.id).?.count);
+        try std.testing.expectEqual(2, ti.ctx.pool.metrics.routes.get(operation.tag).?.count);
     }
 }
 
