@@ -446,7 +446,7 @@ pub fn DriverBuilder(
                                 .PUT => .put,
                             };
 
-                            const match = out: switch (method) {
+                            const match: struct { key: []const u8, captures: []const []const u8 } = out: switch (method) {
                                 inline else => |m| {
                                     const f = comptime FilterRoutes(Routes, m);
                                     const depth = comptime blk: {
@@ -464,20 +464,19 @@ pub fn DriverBuilder(
                                         0,
                                         req.url.path[1..],
                                         0,
-                                    );
+                                    ) orelse return error.NotFound;
 
-                                    if (match == null) {
-                                        return error.NotFound;
-                                    }
-
-                                    break :out match;
+                                    // The captures point into `buf`, which ends with this block.
+                                    break :out .{
+                                        .key = match.key,
+                                        .captures = try res.arena.dupe([]const u8, match.captures),
+                                    };
                                 },
                             };
 
                             // FIXME: This will be returned as an enum directly after the rest of the refactor
-                            const id = std.meta.stringToEnum(RouteKeys, match.?.key).?;
+                            const id = std.meta.stringToEnum(RouteKeys, match.key).?;
 
-                            const captures = try res.arena.dupe([]const u8, match.?.captures);
                             const correlation = req.header("x-correlation-id");
                             return .{
                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
@@ -485,7 +484,7 @@ pub fn DriverBuilder(
                                     .req = req,
                                     .res = res,
                                     .id = id,
-                                    .captures = captures,
+                                    .captures = match.captures,
                                     .ready = ready,
                                 } }),
                                 .properties = .{
@@ -1486,6 +1485,60 @@ test "parseAs builds routes from comptimePrint-computed templates" {
         _ = Ds.Handlers(ET, EV)[0];
         _ = Ds.SchedulerMap()(.http);
     }
+}
+
+test "wildcard routes reach their handler with the rest of the path" {
+    const Routes = comptime From(struct {
+        pub fn @"GET /files/{id}/{*rest} @files"(ctx: struct {
+            request: *Request,
+            response: *Response,
+            captures: struct { id: u64, rest: []const u8 },
+        }) ![]const u8 {
+            try std.testing.expectEqual(@as(u64, 7), ctx.captures.id);
+            return ctx.captures.rest;
+        }
+    }, void);
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "wildcard-test" })
+        .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).routes(Routes).build());
+    const ET = D.EventList();
+    var handler = D.Handlers(ET, D.EventValues())[1].init(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var props: core.event.Properties = .{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var scoped: mem.ScopedAllocator = .{ .value = arena.allocator() };
+    var io = std.testing.io;
+    var binders = [_]dep.StaticBinder{
+        .{ .ptr = &props, .tag = "all" },
+        .{ .ptr = &scoped, .tag = "all" },
+        .{ .ptr = &io, .tag = "all" },
+    };
+    var inj: dep.DepCtx = .{ .cache = .empty, .static = &binders, .value = &.{} };
+    defer inj.cache.deinit(std.testing.allocator);
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*core.event.Properties), .{ .static_ctx = 0 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 2 });
+
+    // The query string is not part of the path.
+    inline for (.{
+        .{ "/files/7/a/b.txt?q=c/d", "\"a/b.txt\"" },
+        .{ "/files/7", "\"\"" },
+    }) |case| {
+        var fixture = httpz.testing.init(.{});
+        defer fixture.deinit();
+        fixture.url(case[0]);
+        var ready: State = .waiting;
+        const event = try handler.routeEvent(fixture.req, fixture.res, &ready);
+        try handler.handle(.http_recv, event, &inj);
+        try std.testing.expectEqual(@as(u16, 200), fixture.res.status);
+        try fixture.expectBody(case[1]);
+    }
+
+    // CORS preflight routes are generated for wildcard paths too.
+    const preflight = comptime FilterRoutes(middleware.cors(Routes), .options);
+    var capture_buf: [3][]const u8 = undefined;
+    const match = Router.route(preflight, 0, &capture_buf, 0, "files/7/a/b", 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("[CORS] files", match.key);
 }
 
 test "HTTP route metrics distinguish mounted drivers and observe failed handlers" {
