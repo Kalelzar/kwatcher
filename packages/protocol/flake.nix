@@ -25,7 +25,7 @@
         dirName = "protocol";
         deps = [ inputs.kw-core inputs.kw-amqp inputs.kw-cron ];
         vendorGrafts."vendor/core" = inputs.kw-core;
-        depsHash = "sha256-M18p/VGkmoIUEpe73dQvGhRyonzpYaNvWlG8WuV/M5w=";
+        depsHash = "sha256-b1zPFNDOWjKlNyL+ZrWG/JVWWuokTSLsITzfrFcWJbE=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the vendor/core graft.
