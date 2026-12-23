@@ -37,7 +37,6 @@ const log = std.log.scoped(.http_client);
 
 const transport_mod = @import("transport.zig");
 const config_mod = @import("config.zig");
-const DeadlineIo = @import("deadline_io.zig");
 
 const Transport = transport_mod.Transport;
 const Wire = transport_mod.Wire;
@@ -68,14 +67,21 @@ pub const StdTransport = struct {
     /// transfer + decompression buffers (~72KiB), far too big for the pooled
     /// scope arenas the engine allocates from.
     allocator: std.mem.Allocator,
+    /// Runs the TLS dials that have a timeout, one thread each while they
+    /// last. Not tasks of `io`: the app may limit those, and then servers
+    /// that never answer would take them from other requests.
+    dial_threads: std.Io.Threaded,
 
+    /// `io` must be a `std.Io.Threaded`, or wrap one: it is also used from
+    /// `dial_threads`, which can interrupt its calls to cancel a dial.
     pub fn init(io: std.Io, allocator: std.mem.Allocator, conf: *const config_mod.Config) !StdTransport {
         var self = StdTransport{
             .io = io,
             .client = .{ .allocator = allocator, .io = io },
             .allocator = allocator,
+            .dial_threads = .init(allocator, .{}),
         };
-        errdefer self.client.deinit();
+        errdefer self.deinit();
 
         self.client.connection_pool.free_size = conf.keepalive.max_connections;
 
@@ -100,6 +106,7 @@ pub const StdTransport = struct {
 
     pub fn deinit(self: *StdTransport) void {
         self.client.deinit();
+        self.dial_threads.deinit();
     }
 
     pub fn transport(self: *StdTransport) Transport {
@@ -119,26 +126,14 @@ pub const StdTransport = struct {
     /// in a client of its own, with its own `now`. The CA bundle is a copy:
     /// on Windows std may replace, and free, the bundle during a handshake.
     ///
-    /// Fails with `error.Timeout`, the connection closed, when the handshake
-    /// is still waiting for the server, to answer or to take what it is sent,
-    /// `timeout_ms` after the dial began; 0 waits forever. Time spent connecting counts, but isn't cut short.
+    /// Fails with `error.Timeout`, the connection closed, when connecting
+    /// and the handshake take longer than `timeout_ms`; 0 waits forever.
     fn connectTls(self: *StdTransport, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.RequestError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
         const client = &self.client;
-        // Before the clock starts: the first call may load the system's.
-        const ca_bundle = try self.copyCaBundle();
-        // std connects and handshakes in one call and hands out the socket
-        // only afterwards, so the limit goes on the Io it is given.
-        var limited: DeadlineIo = .{
-            .inner = client.io,
-            .deadline = .fromNow(client.io, .{
-                .raw = .fromMilliseconds(std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64)),
-                .clock = .awake,
-            }),
-        };
         var dialer: std.http.Client = .{
             .allocator = client.allocator,
-            .io = if (timeout_ms == 0) client.io else limited.io(),
-            .ca_bundle = ca_bundle,
+            .io = client.io,
+            .ca_bundle = try self.copyCaBundle(),
             .now = std.Io.Clock.real.now(self.io),
             .ssl_key_log = client.ssl_key_log,
             // A connection's allocation is sized by its client's buffer
@@ -149,14 +144,45 @@ pub const StdTransport = struct {
         };
         defer dialer.deinit();
 
-        const conn = dialer.connectTcp(host, port, .tls) catch |err| return limited.failure orelse err;
+        const conn = if (timeout_ms == 0)
+            try dialer.connectTcp(host, port, .tls)
+        else
+            try self.dialWithin(&dialer, host, port, timeout_ms);
         dialer.connection_pool.used.remove(&conn.pool_node);
         conn.client = client;
-        conn.stream_reader.io = client.io;
-        conn.stream_writer.io = client.io;
         errdefer conn.destroy(self.io);
         try client.connection_pool.addUsed(self.io, conn);
         return conn;
+    }
+
+    /// `dialer.connectTcp` with a deadline. std connects and handshakes in
+    /// one call and hands out the socket only afterwards, so the call runs
+    /// on a thread of its own and is canceled at the deadline: that
+    /// interrupts whatever it waits for, and it closes its socket.
+    fn dialWithin(self: *StdTransport, dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.ConnectTcpError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
+        const io = dialer.io;
+        const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
+            .raw = .fromMilliseconds(std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64)),
+            .clock = .awake,
+        });
+        var done: std.Io.Event = .unset;
+        var dialing = try self.dial_threads.io().concurrent(dial, .{ dialer, host, port, &done });
+        const waited = done.waitTimeout(io, .{ .deadline = deadline });
+        // Once done, there is nothing left to cancel.
+        const result = dialing.cancel(self.dial_threads.io());
+        errdefer if (result) |conn| {
+            dialer.connection_pool.used.remove(&conn.pool_node);
+            conn.destroy(io);
+        } else |_| {};
+        try waited;
+        // The wait also succeeds when the dial was done only after the deadline.
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+        return result;
+    }
+
+    fn dial(dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, done: *std.Io.Event) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
+        defer done.set(dialer.io);
+        return dialer.connectTcp(host, port, .tls);
     }
 
     /// Without configured CA files, loads the system's certificates first,
@@ -1489,13 +1515,28 @@ test "a stalled handshake takes nothing from other requests when the Io has few 
 }
 
 /// An Io whose next connection the test can clog: fill until the socket takes
-/// no more, as when the server has stopped reading.
+/// no more, as when the server has stopped reading. Or, with `last_write`,
+/// the socket stays writable and the handshake's last write itself is late.
 const Clog = struct {
+    const LastWrite = enum {
+        /// Waits for `release`, unless canceled.
+        held,
+        /// Waits for `release` even if canceled, then succeeds.
+        held_uncancelable,
+        /// Succeeds at once, but a minute goes by meanwhile.
+        slow,
+    };
+
     var inner: std.Io.VTable = undefined;
     var vtable: std.Io.VTable = undefined;
     var at_connect: bool = undefined;
     var socket: std.Io.net.Socket.Handle = undefined;
     var closed: std.Io.Event = undefined;
+    var last_write: ?LastWrite = undefined;
+    var writes: usize = undefined;
+    var writing: std.Io.Event = undefined;
+    var release: std.Io.Event = undefined;
+    var skipped: std.atomic.Value(i64) = undefined;
 
     /// With `clog_at_connect` not even the client's hello can be sent.
     fn start(io: std.Io, clog_at_connect: bool) std.Io {
@@ -1503,8 +1544,15 @@ const Clog = struct {
         vtable = inner;
         vtable.netConnectIp = connect;
         vtable.netClose = close;
+        vtable.operate = operate;
+        vtable.now = skippedNow;
         at_connect = clog_at_connect;
         closed = .unset;
+        last_write = null;
+        writes = 0;
+        writing = .unset;
+        release = .unset;
+        skipped = .init(0);
         return .{ .userdata = io.userdata, .vtable = &vtable };
     }
 
@@ -1512,6 +1560,29 @@ const Clog = struct {
     fn stop() void {
         vtable.netConnectIp = inner.netConnectIp;
         vtable.netClose = inner.netClose;
+        vtable.operate = inner.operate;
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (last_write) |how| if (operation == .net_write) {
+            writes += 1;
+            // The first is the client's hello.
+            if (writes == 2) {
+                writing.set(t.io);
+                switch (how) {
+                    .held => try release.wait(t.io),
+                    .held_uncancelable => release.waitUncancelable(t.io),
+                    .slow => skipped.store(std.time.ns_per_min, .monotonic),
+                }
+            }
+        };
+        return inner.operate(userdata, operation);
+    }
+
+    fn skippedNow(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        var at = inner.now(userdata, clock);
+        if (clock == .awake) at.nanoseconds += skipped.load(.monotonic);
+        return at;
     }
 
     fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
@@ -1527,22 +1598,28 @@ const Clog = struct {
     }
 
     fn fill() !void {
-        var sent: std.atomic.Value(usize) = .init(0);
-        var pumping = try t.io.concurrent(pump, .{&sent});
-        defer pumping.cancel(t.io);
-        var before: usize = 0;
-        while (true) {
-            try t.io.sleep(.fromMilliseconds(100), .awake);
-            const now = sent.load(.monotonic);
-            if (now != 0 and now == before) return;
-            before = now;
+        const zeroes: [16 << 10]u8 = @splat(0);
+        // Where a large write has to wait, a small one may still fit.
+        for ([_][]const u8{ &zeroes, zeroes[0..1] }) |bytes| {
+            var sent: std.atomic.Value(usize) = .init(0);
+            var started: std.Io.Event = .unset;
+            var pumping = try t.io.concurrent(pump, .{ bytes, &sent, &started });
+            defer pumping.cancel(t.io);
+            try started.wait(t.io);
+            var before: usize = 0;
+            while (true) {
+                try t.io.sleep(.fromMilliseconds(100), .awake);
+                const now = sent.load(.monotonic);
+                if (now == before) break;
+                before = now;
+            }
         }
     }
 
-    fn pump(sent: *std.atomic.Value(usize)) void {
-        const zeroes: [16 << 10]u8 = @splat(0);
+    fn pump(bytes: []const u8, sent: *std.atomic.Value(usize), started: *std.Io.Event) void {
+        started.set(t.io);
         while (true) {
-            const result = t.io.operate(.{ .net_write = .{ .socket_handle = socket, .data = &.{&zeroes} } }) catch return;
+            const result = t.io.operate(.{ .net_write = .{ .socket_handle = socket, .data = &.{bytes} } }) catch return;
             _ = sent.fetchAdd(result.net_write catch return, .monotonic);
         }
     }
@@ -1606,6 +1683,44 @@ test "a handshake whose last message can't be sent fails at the request's timeou
 
     Clog.stop();
     try expectOkOverTls(&tp, up.port, arena.allocator());
+}
+
+test "a handshake whose last write ends after the timeout, or never, fails and closes its connection" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var up: tls_test.Server = undefined;
+    try up.start(t.io);
+    defer up.stop();
+
+    for ([_]Clog.LastWrite{ .held, .held_uncancelable, .slow }) |last_write| {
+        var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+        defer threaded.deinit();
+        var tp = try initPinned(Clog.start(TestClock.startOn(threaded.io(), tls_test.within_validity), false), 4);
+        defer tp.deinit();
+        Clog.last_write = last_write;
+
+        var attempt: TlsAttempt = .{};
+        const timeout_ms: u64 = if (last_write == .slow) 30_000 else 1_000;
+        const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, up.port, timeout_ms });
+        {
+            defer thread.join();
+            // Ends the attempt if its timeout doesn't.
+            defer Clog.release.set(t.io);
+            try Clog.writing.waitTimeout(t.io, milliseconds(5_000));
+            if (last_write == .held_uncancelable) {
+                try t.expectError(error.Timeout, attempt.done.waitTimeout(t.io, milliseconds(1_500)));
+                Clog.release.set(t.io);
+            }
+            try attempt.done.waitTimeout(t.io, milliseconds(5_000));
+        }
+        try t.expectEqual(error.Timeout, attempt.result.?);
+        try t.expect(Clog.closed.isSet());
+        try t.expect(tp.client.connection_pool.used.first == null);
+        try t.expect(tp.client.connection_pool.free.first == null);
+
+        Clog.stop();
+        try expectOkOverTls(&tp, up.port, arena.allocator());
+    }
 }
 
 test "the largest timeout is accepted" {
