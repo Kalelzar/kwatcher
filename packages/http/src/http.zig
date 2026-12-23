@@ -1580,12 +1580,12 @@ test "a stop before the listener is up keeps it from starting" {
     const io = std.testing.io;
     const D = comptime core.DriverRegistry.new().client(.{ .name = "stop-test" })
         .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).jobs(1).listen(true).routes(&.{}).build());
-    var handler = D.Handlers(D.EventList(), D.EventValues())[1].init(io);
-    defer handler.deinit(a);
-
+    // The handler's memory is of `persistent`, so it goes first.
     var persistent = mem.PersistentAllocator.init(io, a);
     defer persistent.deinit();
     const root = try persistent.suballocator("test");
+    var handler = D.Handlers(D.EventList(), D.EventValues())[1].init(io);
+    defer handler.deinit(a);
     const di = try root.suballocator("di");
     var statics: struct { config: Config } = .{ .config = .{ .port = 0 } };
     var deps = dep.DependencyContainer(struct {}).newBlank(io, D, di).static(.all, &statics);
