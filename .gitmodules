@@ -88,3 +88,6 @@
 [submodule "packages/stream"]
 	path = packages/stream
 	url = https://git.kalelzar.xyz/kalelzar/kw-stream.git
+[submodule "packages/kwspec"]
+	path = packages/kwspec
+	url = https://git.kalelzar.xyz/kalelzar/kw-spec.git
