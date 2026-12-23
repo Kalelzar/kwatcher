@@ -74,4 +74,6 @@ even the recording's header.
 | `KW_TEST_CONTROL` | the control channel: `inject cron tick:heartbeat` |
 
 `POST /orders` is real HTTP on `driver.public`. The app has no shutdown
-route or signal handler: a harness ends it by killing the process.
+route or signal handler: a harness ends it by killing the process, or by
+ending its control stream, on which the app shuts down (so a harness that is
+killed leaves none running).

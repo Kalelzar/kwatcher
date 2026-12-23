@@ -282,9 +282,20 @@ pub fn build(b: *std.Build) !void {
     if (build_kwspec_sut) {
         b.installArtifact(kwspec_sut);
     }
+    const kwspec_sut_test_module = kwspecSutModule(b, "app_test.zig", target, optimize, include_metrics, true);
+    // Some of the tests spawn the app, and read its KWEV log.
+    const kwspec_sut_spawned = b.addExecutable(.{
+        .name = "kwspec-sut-test-client",
+        .root_module = kwspecSutModule(b, "main.zig", target, optimize, include_metrics, true),
+        .use_llvm = sut_use_llvm,
+    });
+    const kwspec_sut_options = b.addOptions();
+    kwspec_sut_options.addOptionPath("exe", kwspec_sut_spawned.getEmittedBin());
+    kwspec_sut_test_module.addOptions("sut_options", kwspec_sut_options);
+    kwspec_sut_test_module.addImport("kw-kwev", b.dependency("kw_kwev", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-kwev"));
     const kwspec_sut_tests = b.addTest(.{
         .name = "kwspec-sut-test",
-        .root_module = kwspecSutModule(b, "app_test.zig", target, optimize, include_metrics, true),
+        .root_module = kwspec_sut_test_module,
         .use_llvm = sut_use_llvm,
     });
     const kwspec_sut_test_step = b.step("kwspec-sut-test", "Run the app tests of examples/kwspec-sut (test-client build).");

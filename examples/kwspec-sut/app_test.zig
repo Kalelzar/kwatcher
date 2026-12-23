@@ -19,11 +19,15 @@
 //! fd pairs, sends HTTP over loopback and fires cron through the control
 //! channel.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("kw-core");
 const kwatcher = @import("kwatcher");
 const amqp = @import("kw-amqp");
 const client = @import("kw-http-client");
+const kwev = @import("kw-kwev");
+/// `exe`: the test-client build of the app, for the tests that spawn it.
+const sut_options = @import("sut_options");
 const sut = @import("main.zig");
 
 const tc = core.test_client;
@@ -400,4 +404,142 @@ test "an injected heartbeat tick publishes one heartbeat in the injected trace" 
             try testing.expectEqual(0, h.count(.requests));
         }
     }.play);
+}
+
+/// How the stream of control calls of a spawned app ends.
+const Ending = enum {
+    /// The harness's process is killed while the app runs.
+    harness_killed,
+    /// It is closed before the app starts: no header, no call.
+    closed_at_start,
+};
+
+/// Spawns the app as a process of its own, ends its control stream by
+/// `ending`, and expects it to exit 0 within 5 s with the `.shutdown` record
+/// closing its KWEV log.
+fn spawned(ending: Ending) !void {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, sut_options.exe, a);
+    defer a.free(exe);
+
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var environ = try testing.environ.createMap(a);
+    defer environ.deinit();
+    try h.environ(&environ);
+
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const sample = try std.json.parseFromSlice(sut.Config, a, sut.sample_config, .{});
+        defer sample.deinit();
+        var config = sample.value;
+        config.server.kwev.base_dir = dir;
+        config.driver.amqp.config.recording_dir = dir;
+        config.driver.public.port = h.port;
+        // One consumer: the log is one file, in order.
+        config.workers = 1;
+        const text = try std.fmt.allocPrint(arena.allocator(), "{f}", .{std.json.fmt(config, .{})});
+        try tmp.dir.writeFile(io, .{ .sub_path = "kwspec-sut.json", .data = text });
+    }
+
+    // The app's ends are its own: once it has them, this process's are
+    // closed, so the pipes end with their holder.
+    const theirs = [_]std.Io.File{
+        h.control.sut_input,  h.control.sut_output,
+        h.upstream.sut_input, h.upstream.sut_output,
+        h.broker.sut_input,   h.broker.sut_output,
+        h.cron_in[0],         h.cron_out[1],
+    };
+    if (ending == .closed_at_start) h.control.close();
+    const spawn = std.process.spawn(io, .{
+        .argv = &.{exe},
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &environ,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .inherit_files = &theirs,
+    });
+    for (theirs) |f| f.close(io);
+    var child = try spawn;
+
+    const Exit = struct {
+        term: ?std.process.Child.Term = null,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn wait(self: *@This(), c: *std.process.Child) void {
+            self.term = c.wait(io) catch null;
+            self.done.store(true, .release);
+        }
+    };
+    var exit: Exit = .{};
+
+    if (ending == .harness_killed) {
+        errdefer child.kill(io);
+        // It runs: it answers over HTTP.
+        try h.order(newTrace("spawned"), "", .bad_request, "{\"error\":\"body\"}");
+        // Another process, the only holder of the calls' write end from
+        // here on, stands in for the harness.
+        var holder = try std.process.spawn(io, .{
+            .argv = if (builtin.os.tag == .windows) &.{ "ping", "-n", "60", "127.0.0.1" } else &.{ "sleep", "60" },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .inherit_files = &.{h.control.to_sut.?},
+        });
+        defer holder.kill(io);
+        h.control.close();
+        try h.order(newTrace("held"), "", .bad_request, "{\"error\":\"body\"}");
+        if (builtin.os.tag != .windows) try std.posix.kill(holder.id.?, .KILL);
+        // `TerminateProcess` on Windows.
+        holder.kill(io);
+    }
+
+    var waiting = try io.concurrent(Exit.wait, .{ &exit, &child });
+    for (0..500) |_| {
+        if (exit.done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else {
+        // `wait` owns `child`, so it is canceled before the kill.
+        waiting.cancel(io);
+        child.kill(io);
+        return error.AppStillRunning;
+    }
+    waiting.await(io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, exit.term.?);
+    try testing.expectEqual(@as(u16, @backingInt(core.event.Base.shutdown)), try lastRecorded(tmp.dir));
+}
+
+/// The event id of the last record of the one consumer's KWEV file in `dir`.
+fn lastRecorded(dir: std.Io.Dir) !u16 {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var last: ?u16 = null;
+    var files = dir.iterate();
+    while (try files.next(io)) |entry| {
+        if (std.mem.indexOf(u8, entry.name, "-thread-") == null) continue;
+        const file = try dir.openFile(io, entry.name, .{});
+        defer file.close(io);
+        var tail: kwev.Tail = .init(a, io, file);
+        defer tail.deinit();
+        while (try tail.next(arena.allocator(), .final)) |item| switch (item) {
+            .record => |r| last = r.event_id,
+            else => {},
+        };
+    }
+    return last orelse error.NothingRecorded;
+}
+
+test "an app whose harness is killed shuts down" {
+    try spawned(.harness_killed);
+}
+
+test "an app whose control stream is closed before it starts shuts down" {
+    try spawned(.closed_at_start);
 }
