@@ -24,11 +24,10 @@ jobs:
       - name: Get dfl
         # kw-core and kw-protocol compile their schemas with dfl: the one
         # their Zettel pins (packages/core/README.md, "Getting dfl"), built
-        # from the dataflow-lisp archive in packages/core/vendor/zettel/deps.
+        # from Zettel's vendor/dataflow-lisp submodule.
         run: |
-          mkdir -p "$HOME/dfl-src"
-          tar -xzf packages/core/vendor/zettel/deps/dataflow-lisp-*.tar.gz -C "$HOME/dfl-src"
-          cd "$HOME/dfl-src" && zig build install -p "$HOME/.local/dfl"
+          git -C packages/zettel submodule update --init vendor/dataflow-lisp
+          cd packages/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl"
       - name: Check
         run: zig build check --summary all --search-prefix "$HOME/.local/dfl"
       - name: Test
