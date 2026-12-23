@@ -27,7 +27,7 @@
         name = "kw-docgen-http";
         dirName = "docgen-http";
         deps = [ inputs.kw-docindex inputs.kw-docgen inputs.kw-core inputs.kw-http inputs.kw-http-template ];
-        depsHash = "sha256-VM7wSpc/vOxauVWXAiGPUod7EKpirB7hrzl3whDbjrg=";
+        depsHash = "sha256-4kE9I3GMf2sAHRf5izYpgg8iSUGRM0kukvdqrl2m7kQ=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
