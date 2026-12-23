@@ -62,4 +62,16 @@ schema version."
      :name (.name down)
      :version (.version down))))
 
-(export user client client-info user-info)
+(defstruct metrics-info
+  "A client's metrics, forwarded to the client registry."
+  (timestamp i64 "The time at the time of publishing.")
+  (client client:v1 "The client the metrics are of.")
+  (user user:v1 "The user the client runs as.")
+  (metrics string "The metrics in plain-text Prometheus format."))
+
+(defschema metrics metrics-info "metrics"
+  "The Metrics schema namespace: what kwatcher v1 clients forward their
+metrics in."
+  (1 "Version 1 of the Metrics schema." timestamp client user metrics))
+
+(export user client metrics client-info user-info metrics-info)

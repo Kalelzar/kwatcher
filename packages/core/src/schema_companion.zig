@@ -42,6 +42,9 @@ pub const User = core.User;
 /// The Client schema namespace.
 pub const Client = core.Client;
 
+/// The Metrics schema namespace.
+pub const Metrics = core.Metrics;
+
 /// A client-side model for the Client-schema namespace, with generated
 /// `v1`/`v2`/`fromV1`/`fromV2` conversion helpers.
 pub const ClientInfo = core.ClientInfo;
@@ -251,4 +254,20 @@ comptime {
     const S = Schema(1, "ref", struct { value: u64 });
     metac.refAllDeclsRecursive(S);
     metac.refAllDeclsRecursive(Message(S));
+}
+
+test "metrics as kwatcher v1 clients send them" {
+    // The handwritten Metrics.V1 of kwatcher v1, field by field.
+    const sent =
+        \\{"timestamp":1798008208,
+        \\"client":{"version":"0.1.0","name":"daemon","schema_version":1,"schema_name":"client"},
+        \\"user":{"hostname":"pi-pursuit","username":"kwatcher","id":"","schema_version":1,"schema_name":"user"},
+        \\"metrics":"kwatcher_total_memory_bytes 1\n","schema_version":1,"schema_name":"metrics"}
+    ;
+    const parsed = try std.json.parseFromSlice(Metrics.V1, std.testing.allocator, sent, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(1798008208, parsed.value.timestamp);
+    try std.testing.expectEqualStrings("daemon", parsed.value.client.name);
+    try std.testing.expectEqualStrings("pi-pursuit", parsed.value.user.hostname);
+    try std.testing.expectEqualStrings("kwatcher_total_memory_bytes 1\n", parsed.value.metrics);
 }
