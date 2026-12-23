@@ -34,18 +34,21 @@ a program has one package of each name), and `build.zig` runs that package's
 builds and names) to write the domain modules, with kw-core's schemas as a
 foreign import, and to verify `zettel.lock`.
 
-The `dfl` to use is the one Zettel pins (below for the vendored Zettel; in
-the workspace, read `../zettel`): `vendor/core/vendor/zettel/build.zig.zon`
-pins dataflow-lisp as an archive of one commit,
-`vendor/core/vendor/zettel/deps/dataflow-lisp-<commit>.tar.gz` (the comment
-above `.dataflow_lisp` names the full commit; for the Zettel this checkout
-pins, `cf73253951137f2682dafe8b3ff26a12e2db856b`). Build and install it from
-that archive:
+The `dfl` to use is the one Zettel pins: Zettel's submodule
+`vendor/dataflow-lisp`, at the commit the Zettel in use points at. Build and
+install it from there, in a standalone checkout (with the submodules above):
 
 ```sh
-mkdir dfl-src
-tar --force-local -xzf vendor/core/vendor/zettel/deps/dataflow-lisp-*.tar.gz -C dfl-src   # --force-local: Windows git-bash only
-cd dfl-src && zig build install -p "$HOME/.local/dfl"
+git -C vendor/core/vendor/zettel submodule update --init vendor/dataflow-lisp
+(cd vendor/core/vendor/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl")
+```
+
+In the kwatcher workspace the Zettel in use is `packages/zettel`; from the
+umbrella's top:
+
+```sh
+git -C packages/zettel submodule update --init vendor/dataflow-lisp
+(cd packages/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl")
 ```
 
 That gives `bin/dfl` beside `lib/std/` and `lib/dfl/` (the compiler's Zig
@@ -54,14 +57,15 @@ copy `dfl` out of it. Then either put `$HOME/.local/dfl/bin` on `PATH` or
 pass the prefix to every build, `zig build test --search-prefix "$HOME/.local/dfl"`.
 The build finds `dfl` when it runs; without it the step
 `find program dfl` fails and lists where it looked. When the Zettel moves to
-one that pins another dataflow-lisp, rebuild `dfl` from its archive.
+one whose `vendor/dataflow-lisp` points at another commit, update that
+submodule and rebuild `dfl`.
 
 The first build (or `dfl lock`) builds the project compiler, about half a
 minute, and keeps it in dfl's global cache; later builds reuse it.
 
 The nix builds (`flake.nix`) get this same `dfl` from kw-core's flake, which
-builds it from the archive of the Zettel in the `vendor/core` graft, and put
-it on the build's `PATH`; `nix develop` has it too.
+builds it from its `dataflow-lisp` input, and put it on the build's `PATH`;
+`nix develop` has it too.
 
 ### Locks
 
