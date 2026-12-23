@@ -38,8 +38,6 @@ pub fn Reader(comptime Ops: type) type {
     return struct {
         const Self = @This();
         const OpTag = @typeInfo(Ops).@"enum".tag_type;
-        /// A v1-v3 op is the enum's tag in its native size.
-        const LegacyOpLength = @sizeOf(OpTag);
 
         buffer: []const u8,
         allocator: std.mem.Allocator,
@@ -108,8 +106,13 @@ pub fn Reader(comptime Ops: type) type {
             return std.mem.readInt(T, bytes[0..comptime @divExact(@bitSizeOf(T), 8)], .little);
         }
 
+        /// An integer in its native size. One of fewer bits than its bytes
+        /// hold (an op's tag, a presence flag) is read as the bytes and
+        /// checked: loading it as `T` is undefined for any other value.
         fn readNative(self: *Self, comptime T: type) ReadError!T {
-            return std.mem.bytesToValue(T, try self.readBytes(@sizeOf(T)));
+            const Bytes = @Int(@typeInfo(T).int.signedness, @sizeOf(T) * 8);
+            const value = std.mem.bytesToValue(Bytes, try self.readBytes(@sizeOf(T)));
+            return std.math.cast(T, value) orelse error.InvalidRecording;
         }
 
         fn framed(self: *const Self) bool {
@@ -147,7 +150,7 @@ pub fn Reader(comptime Ops: type) type {
 
         fn nextLegacy(self: *Self) ReadError!?Record {
             if (self.point >= self.buffer.len) return null;
-            const value = std.mem.bytesToValue(OpTag, try self.readBytes(LegacyOpLength));
+            const value = try self.readNative(OpTag);
             const op = std.enums.fromInt(Ops, value) orelse return error.InvalidRecording;
             return .{ .op = op, .correlation = "" };
         }
@@ -440,6 +443,11 @@ test "reader rejects bad magic, unknown versions and bad v1-v3 op tags" {
     var r2 = testReader("KWRC" ++ [_]u8{ 3, 0, 0, 0, 0, 0, 0, 0, 0, 0xff });
     _ = try r2.header();
     try std.testing.expectError(error.InvalidRecording, r2.next());
+
+    // A presence flag that is neither 0 nor 1.
+    var r3 = testReader("KWRC" ++ [_]u8{ 3, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe });
+    _ = try r3.header();
+    try std.testing.expectError(error.InvalidRecording, r3.intOpt(u8));
 }
 
 comptime {
