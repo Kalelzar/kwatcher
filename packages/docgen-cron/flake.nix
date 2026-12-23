@@ -27,7 +27,7 @@
         name = "kw-docgen-cron";
         dirName = "docgen-cron";
         deps = [ inputs.kw-docindex inputs.kw-core inputs.kw-http inputs.kw-http-template inputs.kw-cron ];
-        depsHash = "sha256-Zw5HnE7oYvHpNg4sq4i1wKDnP7xlqok/tU5XZ+0uBtw=";
+        depsHash = "sha256-4kE9I3GMf2sAHRf5izYpgg8iSUGRM0kukvdqrl2m7kQ=";
       };
       lib = inputs.kw-nix.inputs.nixpkgs.lib;
       # kw-core's dfl, built from the Zettel of the kw-core input.
