@@ -214,8 +214,12 @@ pub fn DriverBuilder(
                         /// stopped once this reaches zero, since stopping frees
                         /// the connections those requests still point at.
                         in_flight: std.atomic.Value(u32) = .init(0),
-                        /// Set by `stop()`: new requests are refused.
+                        /// Set by `stop()`: new requests are refused, and a
+                        /// listener not yet up never starts.
                         stopping: std.atomic.Value(bool) = .init(false),
+                        /// Held by the listener while it starts, and by
+                        /// `stop()`, which therefore runs before or after.
+                        listener_mutex: std.Io.Mutex = .init,
                         /// Guards `server.stop()` so it runs exactly once.
                         server_stopped: std.atomic.Value(bool) = .init(false),
                         /// Request memory when `Config.request_memory` is set. Outlives
@@ -359,46 +363,77 @@ pub fn DriverBuilder(
                                 }
                             }
                             var handler = Handler{ .self = self };
-                            const _server = httpz.Server(*Handler).init(
-                                self.io,
-                                alloc,
-                                .{
-                                    .address = address,
-                                    .request = .{
-                                        .max_pipeline = conf.max_pipeline,
-                                        .block_source = if (self.request_blocks) |rb| rb.source() else null,
-                                    },
-                                    .thread_pool = .{
-                                        .count = conf.poolThreads(),
-                                        // No per-thread buffer: Request/Response
-                                        // then live in the connection arena,
-                                        // which is what lets them be parked.
-                                        .buffer_size = if (parks_requests) 0 else null,
-                                    },
-                                    .workers = .{
-                                        .count = conf.io_workers,
-                                        .large_buffer_count = conf.large_buffer_count,
-                                        .large_buffer_size = conf.large_buffer_size,
-                                    },
-                                },
-                                &handler,
-                            ) catch |e| {
-                                std.log.err("[{s}] Could not create the http server: {t}; http driver not started.", .{ @tagName(key), e });
-                                return;
-                            };
-                            self.server = alloc.create(httpz.Server(*Handler)) catch @panic("panic");
-                            self.server_allocator = alloc;
-                            self.server.?.* = _server;
+                            const listener = listening: {
+                                self.listener_mutex.lockUncancelable(self.io);
+                                defer self.listener_mutex.unlock(self.io);
+                                // `stop` came first, with no listener to stop.
+                                if (self.stopping.load(.seq_cst)) return;
 
-                            // Bind/listen failures (port in use, bad socket
-                            // dir) are not worth the process.
-                            self.server.?.listen() catch |e| {
-                                std.log.err("[{s}] Could not listen: {t}; http driver not started.", .{ @tagName(key), e });
-                                return;
+                                const _server = httpz.Server(*Handler).init(
+                                    self.io,
+                                    alloc,
+                                    .{
+                                        .address = address,
+                                        .request = .{
+                                            .max_pipeline = conf.max_pipeline,
+                                            .block_source = if (self.request_blocks) |rb| rb.source() else null,
+                                        },
+                                        .thread_pool = .{
+                                            .count = conf.poolThreads(),
+                                            // No per-thread buffer: Request/Response
+                                            // then live in the connection arena,
+                                            // which is what lets them be parked.
+                                            .buffer_size = if (parks_requests) 0 else null,
+                                        },
+                                        .workers = .{
+                                            .count = conf.io_workers,
+                                            .large_buffer_count = conf.large_buffer_count,
+                                            .large_buffer_size = conf.large_buffer_size,
+                                        },
+                                    },
+                                    &handler,
+                                ) catch |e| {
+                                    std.log.err("[{s}] Could not create the http server: {t}; http driver not started.", .{ @tagName(key), e });
+                                    return;
+                                };
+                                self.server = alloc.create(httpz.Server(*Handler)) catch @panic("panic");
+                                self.server_allocator = alloc;
+                                self.server.?.* = _server;
+
+                                break :listening startListener(self.server.?) catch |e| {
+                                    std.log.err("[{s}] Could not start the listener thread: {t}; http driver not started.", .{ @tagName(key), e });
+                                    return;
+                                };
                             };
+                            listener.join();
+                        }
+
+                        /// `httpz.Server.listenInNewThread`, with a listen
+                        /// failure logged: returns once `srv` is up or its
+                        /// `listen` has failed.
+                        fn startListener(srv: *httpz.Server(*Handler)) !std.Thread {
+                            const Listener = struct {
+                                fn run(s: *httpz.Server(*Handler)) void {
+                                    // Bind/listen failures (port in use, bad
+                                    // socket dir) are not worth the process.
+                                    s.listen() catch |e| {
+                                        std.log.err("[{s}] Could not listen: {t}; http driver not started.", .{ @tagName(key), e });
+                                    };
+                                }
+                            };
+                            // `listen` locks `_mut` first and signals `_cond`
+                            // once it is up, or on its way out.
+                            srv._mut.lockUncancelable(srv.io);
+                            defer srv._mut.unlock(srv.io);
+                            const thread = try std.Thread.spawn(.{}, Listener.run, .{srv});
+                            srv._cond.waitUncancelable(srv.io, &srv._mut);
+                            return thread;
                         }
 
                         pub fn stop(self: *@This()) void {
+                            self.listener_mutex.lockUncancelable(self.io);
+                            defer self.listener_mutex.unlock(self.io);
+                            self.stopping.store(true, .seq_cst);
                             if (comptime !parks_requests) {
                                 // FIXME: This invalidates in-flight requests an causes segfaults during drainage if we still had http events queued.
                                 if (self.server) |s| s.stop();
@@ -406,7 +441,6 @@ pub fn DriverBuilder(
                             }
                             // Queued requests still own their connections; the
                             // last one to finish stops the server.
-                            self.stopping.store(true, .seq_cst);
                             if (self.in_flight.load(.seq_cst) == 0) self.stopServer();
                         }
 
@@ -1539,6 +1573,43 @@ test "wildcard routes reach their handler with the rest of the path" {
     var capture_buf: [3][]const u8 = undefined;
     const match = Router.route(preflight, 0, &capture_buf, 0, "files/7/a/b", 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("[CORS] files", match.key);
+}
+
+test "a stop before the listener is up keeps it from starting" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "stop-test" })
+        .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).jobs(1).listen(true).routes(&.{}).build());
+    var handler = D.Handlers(D.EventList(), D.EventValues())[1].init(io);
+    defer handler.deinit(a);
+
+    var persistent = mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test");
+    const di = try root.suballocator("di");
+    var statics: struct { config: Config } = .{ .config = .{ .port = 0 } };
+    var deps = dep.DependencyContainer(struct {}).newBlank(io, D, di).static(.all, &statics);
+    defer deps.deinit(di);
+
+    const Watch = struct {
+        fn run(h: @TypeOf(&handler), d: @TypeOf(&deps), alloc: TaggedAllocator, done: *std.atomic.Value(bool)) void {
+            h.watch_inner(d, alloc);
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    handler.stop();
+    var task = try io.concurrent(Watch.run, .{ &handler, &deps, root, &done });
+    for (0..500) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else {
+        handler.server.?.stop();
+        task.await(io);
+        return error.ListenerStarted;
+    }
+    task.await(io);
+    try std.testing.expectEqual(null, handler.server);
 }
 
 test "HTTP route metrics distinguish mounted drivers and observe failed handlers" {
