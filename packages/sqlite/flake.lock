@@ -1,7 +1,46 @@
 {
   "nodes": {
+    "dataflow-lisp": {
+      "flake": false,
+      "locked": {
+        "exportIgnore": true,
+        "lastModified": 1797968987,
+        "narHash": "sha256-XmXkNI7Is6K9cHUda6npW8albCgGf7QFvRsvwNlwsG4=",
+        "ref": "refs/heads/master",
+        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
+        "revCount": 2081,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
+      },
+      "original": {
+        "exportIgnore": true,
+        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
+      }
+    },
+    "dataflow-lisp_2": {
+      "flake": false,
+      "locked": {
+        "exportIgnore": true,
+        "lastModified": 1797968987,
+        "narHash": "sha256-XmXkNI7Is6K9cHUda6npW8albCgGf7QFvRsvwNlwsG4=",
+        "ref": "refs/heads/master",
+        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
+        "revCount": 2081,
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
+      },
+      "original": {
+        "exportIgnore": true,
+        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
+        "type": "git",
+        "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
+      }
+    },
     "kw-core": {
       "inputs": {
+        "dataflow-lisp": "dataflow-lisp",
         "kw-nix": [
           "kw-nix"
         ],
@@ -9,11 +48,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1797952377,
-        "narHash": "sha256-zrKulP+ieaZvBUjGBFBpgF/eeKGJXUg9MpWelo4ndPQ=",
+        "lastModified": 1798011403,
+        "narHash": "sha256-5kA0w3hQ2vQJMh+bqF6KPnWEY8KUdHUAo5H8t8Fso0Q=",
         "ref": "refs/heads/master",
-        "rev": "cd6b176788646eab2f02d50a414df4453b27b3de",
-        "revCount": 155,
+        "rev": "a40ed1fc5255ca28b0e40ce45bcbd45c9b45068c",
+        "revCount": 163,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -29,11 +68,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1792864330,
-        "narHash": "sha256-i6tvM0U8grNgonSYRXYRoCTbCuVx0Z5vk67TdjlvjaM=",
+        "lastModified": 1797926955,
+        "narHash": "sha256-h6ZVX48fUdoVA+AJS/Jf2NKpxO6jKIqv7YUDv2TKLW0=",
         "ref": "refs/heads/master",
-        "rev": "04a499e9507d7080fcb35390f9764a78566b4f54",
-        "revCount": 16,
+        "rev": "85bf6bfbdda800b51fec863fa10fb153009a5c22",
+        "revCount": 17,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-nix.git"
       },
@@ -52,11 +91,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1792864502,
-        "narHash": "sha256-3CEvb9CoEor5mek7Z25Q6gnC1GBeDQmJFxT5OdjAKm0=",
+        "lastModified": 1798008866,
+        "narHash": "sha256-xQGlHEidlg/FD4YdekZ1mOgw/zzXkZHjatX44DPD5mI=",
         "ref": "refs/heads/master",
-        "rev": "27db858bc289c729c03af444994aed8cf1c5c807",
-        "revCount": 25,
+        "rev": "3e45c8270887b05e01cb09c2dd9dd47d6026e45c",
+        "revCount": 27,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-orm-sqlite.git"
       },
@@ -68,6 +107,7 @@
     },
     "kw-zettel": {
       "inputs": {
+        "dataflow-lisp": "dataflow-lisp_2",
         "kw-nix": [
           "kw-core",
           "kw-nix"
@@ -75,11 +115,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1797938579,
-        "narHash": "sha256-DxQFafW0TOjTqYYC8SKYBU19C4B3/PRhVyLHRnBf7mM=",
+        "lastModified": 1798009682,
+        "narHash": "sha256-qg8HZSzb7AB53bRXQJmhQhZla9sGDsOdl6GWt8n65wc=",
         "ref": "refs/heads/master",
-        "rev": "e454ea746cda88e8dfc17e7e4588ccf454b89ebc",
-        "revCount": 1221,
+        "rev": "413e4355f43b8094d6356d051fc22637027c39ad",
+        "revCount": 1227,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
       },
