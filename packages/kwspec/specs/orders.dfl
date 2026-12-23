@@ -23,6 +23,7 @@
 (require kwspec:cron)
 (require kwspec:http)
 (require kwspec:http-client)
+(require kwspec:specs:upstream)
 
 (defstruct priced-order
   "What the SUT answers an order with, and publishes."
@@ -92,13 +93,25 @@
   (kwspec:body
     (kwspec:send cron (kwspec:cron:tick "heartbeat"))
     (kwspec:await (some amqp (kwspec:amqp:publish-p raw "amq.direct" "sut.heartbeat"))
-      (kwspec:on http-client (price-p raw)
+      (kwspec:specs:upstream:upstream-answers (price-p raw)
         (respond 200 "{\"price\":100}"))
       (kwspec:send public (order "mug" 1)
         (kwspec:check (= (kwspec:http:status raw) 201))))
     (kwspec:send public (order "mug" 2)
       (kwspec:check (= (kwspec:http:status raw) 502)))))
 
+(defun a-handler-ends-with-its-let ((ex kwspec:executor))
+  "A let that binds an executor of its own ends the handlers in it; without the binding they would outlive it (docs/spike-findings.md, §6.4)."
+  (kwspec:body
+    (let ((ex kwspec:executor ex)
+          (quantity u32 1))
+      (kwspec:on http-client (price-p raw)
+        (respond 200 "{\"price\":100}"))
+      (kwspec:send public (order "mug" quantity)
+        (kwspec:check (= (kwspec:http:status raw) 201))))
+    (kwspec:send public (order "mug" 2)
+      (kwspec:check (= (kwspec:http:status raw) 502)))))
+
 (export priced-order price-p priced-p order
         order-is-priced upstream-failure-is-502 upstream-recovers each-await-has-its-window
-        a-handler-ends-with-its-body)
+        a-handler-ends-with-its-body a-handler-ends-with-its-let)

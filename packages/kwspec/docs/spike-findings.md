@@ -16,6 +16,9 @@ where and why. The design has to change in four places before 2b:
    missing.
 4. §12.1: a failure kind is missing, for more matches than wanted.
 
+One rule the macros do not meet: a handler installed in an ordinary `let`
+outlives it, unless the `let` binds `ex` again (§6.4 below).
+
 ## The semantics, item by item
 
 ### §6.2 The window rule: holds, once "completed" is defined
@@ -63,13 +66,23 @@ after…", "an on reaches…".
 Tested: `upstream-failure-is-502` (`none`), `tick-publishes-one-heartbeat`;
 unit tests "exactly-once and count refuse one more…", "none holds once…".
 
-### §6.4 Handlers: hold
+### §6.4 Handlers: hold, but not in the body of an ordinary `let`
 
 - First installed, first tried; a sequence advances per match, and its last
   response repeats (`upstream-recovers`).
-- A handler ends with its body (`a-handler-ends-with-its-body`). In the spike
-  this is plain lexical scoping: each body has its own `executor` value, with
-  the handlers in force.
+- **A handler ends with the innermost `kwspec:body`, `send` or `await` around
+  it** (`a-handler-ends-with-its-body`). The macros give each of these bodies
+  its own `ex`, with the handlers in force; `on` sets the nearest `ex`.
+- **DFL's own forms do not end a handler.** An `on` in the body of a plain
+  `let` stays active after it, until the kwspec body around the `let` ends:
+  the next order is still answered. `when` and `foreach` do the same (all
+  three tried). §6.4 says "enclosing body" and §4.4 lists `let` as a body
+  form, so this falls short of the design. The macros cannot fix it: `let` is
+  DFL's, and `on` does not see what is around it.
+- **Workaround:** bind `ex` again in the `let`,
+  `(let ((ex kwspec:executor ex) ...) ...)`
+  (`a-handler-ends-with-its-let`). A `(kwspec:body ...)` around the forms
+  works too (tried).
 - An `on` reaches what is already buffered in its window (unit test
   "handlers: the first installed…").
 - **An `on` sees records of every trace**, unlike `await` and `closed`. A
@@ -145,7 +158,7 @@ Each has a workaround here. None blocked the spike.
 |---|---|---|
 | A macro cannot ask where its call is | the step `stamped-specs` writes `"FILE:LINE"` into a copy of the specs, which is compiled (its lines are the same, so compile errors are at the right one) | `(dfull:location FORM)`; the extension has spans |
 | pkgdfl asks a `zig` dependency for its module with `b.dependency(NAME, .{})`. kw-kwev asks for kw-core with arguments, so naming both gives kw-core twice: `file exists in modules 'kw-core' and 'kw-core0'` | the package `zig/` asks for both with the same arguments, and chooses between sibling and `vendor/` itself. So `package.dfl` does **not** have the lazy pairs the card describes | arguments on a `zig` dependency; at least target and optimize, which are not passed on today, so a cross build cannot work |
-| A step may open only paths that are literals in it: not through a function, nor from a directory's listing | four copies of the same six lines in `stamped-specs` | an effect that names a parameter, or a directory's fd that carries its path |
+| A step may open only paths that are literals in it: not through a function, nor from a directory's listing | four copies of the same six lines in `stamped-specs`, a fifth for each new file | an effect that names a parameter, or a directory's fd that carries its path |
 | On Windows a step may compile a directory that is no artifact; on Linux, sandboxed, it is refused | the output is declared an artifact | the same check on both |
 | `concat` of strings has no run-time code: a function using it is a warning at its definition and a `@compileError` where it is called | `format` | an error where it is written, or support |
 | No `ignorable`. §4.7 wants an unused `raw` or `it` to be no error, and a macro cannot tell use from a nested form's own binding | the expansion passes each to a function that does nothing | `(declare (ignorable x))` |
@@ -165,8 +178,10 @@ lambda's effect and as its error.
 1. **Settle the four points at the top in the design** first; they change what
    specs mean.
 2. **The extension sees the whole spec.** Use it for: places, the note about a
-   later `on`, `raw` and `it` bound only where used, handlers that outlive a
-   `use`, the registry and `main` (half of `specs/main.dfl` is bookkeeping).
+   later `on`, `raw` and `it` bound only where used, handlers that end with
+   every enclosing body, `let` included (§6.4 should say which forms count),
+   and that outlive a `use`, the registry and `main` (half of
+   `specs/main.dfl` is bookkeeping).
 3. **Keep the split between DFL and host.** Matching, handlers and `check` in
    DFL, everything with a clock or a file descriptor in Zig: 13 unit tests
    cover the semantics with no SUT, in under a second.

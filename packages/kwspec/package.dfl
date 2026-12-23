@@ -101,7 +101,11 @@
     (with f std:fs:fd (std:fs:file:open "specs/orders.dfl" std:fs:mode:read) :all (std:fs:close f)
       (setf text (std:fs:file:read-all f)))
     (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/orders.dfl" std:fs:mode:create) :all (std:fs:close f)
-      (std:fs:file:write-all f (stamped "specs/orders.dfl" text))))
+      (std:fs:file:write-all f (stamped "specs/orders.dfl" text)))
+    (with f std:fs:fd (std:fs:file:open "specs/upstream.dfl" std:fs:mode:read) :all (std:fs:close f)
+      (setf text (std:fs:file:read-all f)))
+    (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/upstream.dfl" std:fs:mode:create) :all (std:fs:close f)
+      (std:fs:file:write-all f (stamped "specs/upstream.dfl" text))))
   (stamped-sources))
 
 (defstep harness ()

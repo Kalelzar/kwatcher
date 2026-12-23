@@ -58,8 +58,10 @@
 ;;; the host never holds a closure: the handlers in force are in the
 ;;; `executor` of the body they are in, and each call that waits is given
 ;;; `dispatcher`'s function, which runs the one the host names, for as long
-;;; as the call lasts. So a handler ends with the body that installed it by
-;;; plain scoping.
+;;; as the call lasts. `on` sets the nearest `ex`, so a handler ends where
+;;; that binding does: with the innermost `kwspec:body`, `send` or `await`
+;;; around it. A form of DFL's own, such as `let`, ends one only when it binds
+;;; `ex` again: `(let ((ex kwspec:executor ex)) ...)`.
 
 (defalias handler (fn (u32 kwspec:host:record) (or kwspec:host:response nil))
   "An `on` form: the response to its Nth match (from 0) when the record is one, else nil.")
@@ -140,7 +142,7 @@
     (.value decoded)))
 
 (defun used [[t type]] ((value t))
-  "Nothing: a form's expansion gives it the `raw` and `it` of its body, as a binding nothing uses is an error, and §4.7 says these never are."
+  "Nothing: a form's expansion gives it the `raw`, `it` and `ex` of its body, as a binding nothing uses is an error, and §4.7 says `raw` and `it` never are."
   (declare (ignore value))
   nil)
 
@@ -255,12 +257,8 @@
   "FORMS without the place they start with."
   (if (stamped-p forms) (from forms 1) forms))
 
-;;; Bodies. A template (`(...)) may only be written in a macro, so what the
-;;; functions here say, the macros write.
-
-(defun installs-p ((forms (list dfull:form)))
-  "Whether an `on` is written anywhere in FORMS: then the body they are gets an `ex` of its own, so that the handlers end with it (§6.4)."
-  (any-names-p forms "kwspec:on"))
+;;; Bodies. The body of a `kwspec:body`, a `send` and an `await` gets an `ex`
+;;; of its own, so that the handlers installed in it end with it (§6.4).
 
 (defmacro body (&body forms)
   "The body of a spec: FORMS, in order, with the value of the last; then the end of the spec, with its handlers still in force."
@@ -278,9 +276,7 @@
         (ex dfull:form (symbol-form "ex"))
         (raw dfull:form (symbol-form "raw"))
         (call dfull:form `(send-message ,ex ,site ,channel ,(item args 1)))
-        (inner dfull:form (if (installs-p rest)
-                              `(let ((,ex executor ,ex)) ,@rest)
-                              `(progn ,@rest))))
+        (inner dfull:form `(let ((,ex executor ,ex)) (kwspec:used [executor] ,ex) ,@rest)))
     (if (= (length rest) 0)
         `(progn ,call nil)
         `(let ((,raw record ,call)) (kwspec:used [record] ,raw) ,inner))))
@@ -326,9 +322,7 @@
                             `(lambda ((,raw record)) (with-effects (alloc) ,test)))
                            (#t
                             `(lambda ((,raw record)) (declare (ignore ,raw)) (with-effects (alloc) ,test)))))
-          (inner dfull:form (if (installs-p rest)
-                                `(let ((,ex executor ,ex)) ,@rest)
-                                `(progn ,@rest))))
+          (inner dfull:form `(let ((,ex executor ,ex)) (kwspec:used [executor] ,ex) ,@rest)))
       (when typed
         (setf inner `(let ((,it-name ,type (or (kwspec:json-or-nil [,type] ,raw) (raise :spec-failed))))
                        (kwspec:used [,type] ,it-name)

@@ -31,6 +31,7 @@ const passing = [_][]const u8{
     "upstream-recovers",
     "each-await-has-its-window",
     "a-handler-ends-with-its-body",
+    "a-handler-ends-with-its-let",
     "tick-publishes-one-heartbeat",
 };
 const rounds = 3;
