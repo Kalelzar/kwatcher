@@ -3,13 +3,13 @@
 # project compiler, which `dfl compiler` builds, and kw-nix's builders have
 # Zig but not dfl.
 #
-# `dfl` is built from the dataflow-lisp archive vendor/zettel pins
-# (vendor/zettel/deps/dataflow-lisp-*.tar.gz), as README.md says to, so it
-# moves with the Zettel that srcFlat grafts. `withDfl drv` puts it on the
+# `dfl` is built from `src`, flake.nix's dataflow-lisp input: the commit the
+# vendor/dataflow-lisp submodule of the pinned Zettel points at, so move the
+# two together. `withDfl drv` puts it on the
 # PATH of a kw-nix zig derivation (mkZigBuild, mkZigCheck, mkDevShell) and
 # gives dfl a global cache in the sandbox: dfl builds the project compiler
 # there, with the same Zig.
-{ pkgs, srcFlat }:
+{ pkgs, src }:
 let
   zig = pkgs.zig_0_17; # kw-nix lib/zig-build.nix's
 in
@@ -19,13 +19,8 @@ rec {
     version = "zettel-pin";
     nativeBuildInputs = [ zig ];
     buildCommand = ''
-      archives=(${srcFlat}/vendor/zettel/deps/dataflow-lisp-*.tar.gz)
-      if [ "''${#archives[@]}" -ne 1 ] || [ ! -f "''${archives[0]}" ]; then
-        echo "expected one dataflow-lisp archive in vendor/zettel/deps, found: ''${archives[*]}" >&2
-        exit 1
-      fi
-      mkdir src
-      tar -xzf "''${archives[0]}" -C src
+      cp -r ${src} src
+      chmod -R u+w src
       cd src
       export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
       export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
