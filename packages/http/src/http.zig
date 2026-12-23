@@ -1630,6 +1630,7 @@ fn expectStopEndsWatch(comptime when: enum { before, starting }) !void {
     var statics: struct { config: Config } = .{ .config = .{ .port = 0 } };
     var deps = dep.DependencyContainer(struct {}).newBlank(io, D, di).static(.all, &statics);
     defer deps.deinit(di);
+    // The handler's memory is of `persistent`, so it goes first.
     defer handler.deinit(a);
 
     const Watch = struct {
