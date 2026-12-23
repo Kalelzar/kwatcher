@@ -1575,41 +1575,92 @@ test "wildcard routes reach their handler with the rest of the path" {
     try std.testing.expectEqualStrings("[CORS] files", match.key);
 }
 
-test "a stop before the listener is up keeps it from starting" {
+/// Runs a mount's `watch_inner` with a `stop()` before it or, forced through
+/// the allocator, while it starts the listener, and expects it to return.
+fn expectStopEndsWatch(comptime when: enum { before, starting }) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const D = comptime core.DriverRegistry.new().client(.{ .name = "stop-test" })
         .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).jobs(1).listen(true).routes(&.{}).build());
-    var handler = D.Handlers(D.EventList(), D.EventValues())[1].init(io);
-    defer handler.deinit(a);
+    const H = D.Handlers(D.EventList(), D.EventValues())[1];
 
-    var persistent = mem.PersistentAllocator.init(io, a);
+    // Calls `stop()` from another thread at the first allocation made while
+    // the listener starts, and goes on once that call waits or is over.
+    const Stopper = struct {
+        handler: H,
+        stopper: ?std.Thread = null,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn stop(self: *@This()) void {
+            self.handler.stop();
+            self.returned.store(true, .release);
+        }
+
+        fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const mutex = &self.handler.listener_mutex.state;
+            if (self.stopper == null and mutex.load(.acquire) != .unlocked) {
+                self.stopper = std.Thread.spawn(.{}, stop, .{self}) catch return null;
+                while (mutex.load(.acquire) != .contended and !self.returned.load(.acquire)) std.Thread.yield() catch {};
+            }
+            return a.rawAlloc(len, alignment, ra);
+        }
+
+        fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            return a.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            return a.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            a.rawFree(memory, alignment, ra);
+        }
+
+        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+    };
+    var stopper: Stopper = .{ .handler = .init(io) };
+    const handler = &stopper.handler;
+
+    var persistent = mem.PersistentAllocator.init(io, if (when == .starting) .{ .ptr = &stopper, .vtable = &Stopper.vtable } else a);
     defer persistent.deinit();
     const root = try persistent.suballocator("test");
     const di = try root.suballocator("di");
     var statics: struct { config: Config } = .{ .config = .{ .port = 0 } };
     var deps = dep.DependencyContainer(struct {}).newBlank(io, D, di).static(.all, &statics);
     defer deps.deinit(di);
+    defer handler.deinit(a);
 
     const Watch = struct {
-        fn run(h: @TypeOf(&handler), d: @TypeOf(&deps), alloc: TaggedAllocator, done: *std.atomic.Value(bool)) void {
+        fn run(h: *H, d: @TypeOf(&deps), alloc: TaggedAllocator, done: *std.atomic.Value(bool)) void {
             h.watch_inner(d, alloc);
             done.store(true, .release);
         }
     };
     var done: std.atomic.Value(bool) = .init(false);
-    handler.stop();
-    var task = try io.concurrent(Watch.run, .{ &handler, &deps, root, &done });
-    for (0..500) |_| {
-        if (done.load(.acquire)) break;
+    if (when == .before) handler.stop();
+    var task = try io.concurrent(Watch.run, .{ handler, &deps, root, &done });
+    const ended = for (0..500) |_| {
+        if (done.load(.acquire)) break true;
         try io.sleep(.fromMilliseconds(10), .awake);
-    } else {
-        handler.server.?.stop();
-        task.await(io);
-        return error.ListenerStarted;
-    }
+    } else false;
+    if (!ended) handler.server.?.stop();
     task.await(io);
-    try std.testing.expectEqual(null, handler.server);
+    if (stopper.stopper) |t| t.join();
+    if (!ended) return error.ListenerStarted;
+    switch (when) {
+        .before => try std.testing.expectEqual(null, handler.server),
+        .starting => try std.testing.expect(stopper.stopper != null),
+    }
+}
+
+test "a stop before the listener is up keeps it from starting" {
+    try expectStopEndsWatch(.before);
+}
+
+test "a stop while the listener starts ends it" {
+    try expectStopEndsWatch(.starting);
 }
 
 test "HTTP route metrics distinguish mounted drivers and observe failed handlers" {
