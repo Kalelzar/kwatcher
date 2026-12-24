@@ -183,6 +183,8 @@ pub const ValidateOptions = struct {
     now: i64,
     issuer: []const u8,
     audience: []const u8,
+    /// Accepted `azp` values; see `Settings.authorized_parties`.
+    authorized_parties: ?[]const []const u8 = null,
     /// Clock-skew allowance in seconds, applied to both iat and exp.
     leeway: u64 = 5,
 };
@@ -193,6 +195,15 @@ pub fn validate(claims: *const Claims, opts: ValidateOptions) ValidationError!vo
     if (claims.exp + opts.leeway < now) return error.TokenExpired;
     if (!std.mem.eql(u8, claims.iss, opts.issuer)) return error.IssuerMismatch;
     if (!claims.aud.contains(opts.audience)) return error.AudienceMismatch;
+    if (opts.authorized_parties) |parties| {
+        // Who sent it is the point of the list, so a token that doesn't say
+        // is refused.
+        const azp = claims.azp orelse return error.AuthorizedPartyMismatch;
+        for (parties) |party| {
+            if (std.mem.eql(u8, azp, party)) return;
+        }
+        return error.AuthorizedPartyMismatch;
+    }
     if (claims.azp) |azp| {
         if (!std.mem.eql(u8, azp, opts.audience)) return error.AuthorizedPartyMismatch;
     }
@@ -351,4 +362,34 @@ test "validate claims table" {
     c = base;
     c.azp = null;
     try validate(&c, opts);
+}
+
+test "validate: authorized parties replace the audience as the accepted azp" {
+    var c = Claims{
+        .exp = 2000,
+        .iat = 1000,
+        .iss = "https://idp.test/realms/kw",
+        .aud = .{ .entries = &.{"kw-kwev-ingest"} },
+        .azp = "kwev-pursuit",
+    };
+    var opts = ValidateOptions{
+        .now = 1500,
+        .issuer = "https://idp.test/realms/kw",
+        .audience = "kw-kwev-ingest",
+        .authorized_parties = &.{ "kwev-envelop", "kwev-pursuit" },
+    };
+    try validate(&c, opts);
+
+    // The audience is still checked, and is not itself an accepted party.
+    opts.audience = "other";
+    try std.testing.expectError(error.AudienceMismatch, validate(&c, opts));
+    opts.audience = "kw-kwev-ingest";
+    for ([_]?[]const u8{ "kwev-unknown", "kw-kwev-ingest", "", null }) |azp| {
+        c.azp = azp;
+        try std.testing.expectError(error.AuthorizedPartyMismatch, validate(&c, opts));
+    }
+
+    c.azp = "kwev-pursuit";
+    opts.authorized_parties = &.{};
+    try std.testing.expectError(error.AuthorizedPartyMismatch, validate(&c, opts));
 }

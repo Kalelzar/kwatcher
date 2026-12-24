@@ -162,6 +162,7 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                                 .now = std.Io.Clock.real.now(try inj.require(std.Io)).toSeconds(),
                                 .issuer = wk.issuer,
                                 .audience = settings.audience,
+                                .authorized_parties = settings.authorized_parties,
                             }) catch return fail(res, "invalid_token");
 
                             const roles = try identity_mod.resourceRoles(

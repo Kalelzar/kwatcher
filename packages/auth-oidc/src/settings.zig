@@ -25,8 +25,14 @@ pub const Settings = struct {
     /// OIDC discovery document URL
     /// (`https://idp/.../.well-known/openid-configuration`).
     well_known: []const u8,
-    /// Expected `aud` claim; also matched against `azp` when present.
+    /// Expected `aud` claim; also matched against `azp` when present, unless
+    /// `authorized_parties` is set.
     audience: []const u8,
+    /// The clients whose tokens are accepted, by their `azp` claim, for a
+    /// service that other clients call with tokens of their own (client
+    /// credentials). Such a token must carry an `azp`. Null accepts only
+    /// tokens issued to `audience` itself.
+    authorized_parties: ?[]const []const u8 = null,
 };
 
 // Ref all decls
