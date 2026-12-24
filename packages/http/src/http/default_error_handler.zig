@@ -103,6 +103,13 @@ pub const DefaultErrorHandler = struct {
                 res,
                 io,
             ),
+            error.BodyTooBig => |fe| makeResult(
+                fe,
+                "Request body is too large",
+                413,
+                res,
+                io,
+            ),
             else => |fe| {
                 makeResult(
                     fe,

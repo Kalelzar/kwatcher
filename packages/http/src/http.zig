@@ -113,6 +113,18 @@ pub const Config = struct {
     /// connection arena. Null keeps httpz's defaults (16 x 64KiB per worker).
     large_buffer_count: ?u16 = null,
     large_buffer_size: ?u32 = null,
+    /// Bodies with a `Content-Length` of at least this many bytes are not
+    /// collected before the request is routed: the route reads them from the
+    /// connection with `request.reader(timeout_ms)`, whose `read` gives 0 at
+    /// the end of the body, or before it when the sender is gone
+    /// (`request.unread_body` is then not 0). The consumer is busy until the
+    /// route returns, so run more consumers than uploads the app admits.
+    ///
+    /// httpz's limit on the body size (1 MiB) does not apply once this is
+    /// set: a streaming route checks the length itself, and a route with a
+    /// `body` answers 413 to a body that wasn't collected. Null collects
+    /// every body, as do chunked bodies always.
+    lazy_read_size: ?usize = null,
     /// Spin iterations an httpz thread polls for its request to finish
     /// before sleeping on a futex. 0 sleeps straight away. Only used when
     /// requests can't be parked (Windows).
@@ -376,6 +388,7 @@ pub fn DriverBuilder(
                                         .address = address,
                                         .request = .{
                                             .max_pipeline = conf.max_pipeline,
+                                            .lazy_read_size = conf.lazy_read_size,
                                             .block_source = if (self.request_blocks) |rb| rb.source() else null,
                                         },
                                         .thread_pool = .{
@@ -713,6 +726,13 @@ pub fn DriverBuilder(
 
                                     if (comptime @hasField(RCtx, "body")) {
                                         const Body = @FieldType(RCtx, "body");
+                                        // Left on the connection (`Config.lazy_read_size`):
+                                        // what is in memory is only its beginning.
+                                        if (event.req.unread_body > 0) {
+                                            // Or finishing the request would read the rest.
+                                            event.res.keepalive = false;
+                                            return error.BodyTooBig;
+                                        }
                                         if (comptime @hasDecl(Body, "read")) {
                                             rctx.body = try Body.read(allocator, event.req.reader(5000));
                                         } else {
@@ -1518,6 +1538,56 @@ test "parseAs builds routes from comptimePrint-computed templates" {
         _ = Event(ET, EV);
         _ = Ds.Handlers(ET, EV)[0];
         _ = Ds.SchedulerMap()(.http);
+    }
+}
+
+test "a route with a body refuses one that was left on the connection" {
+    const Routes = comptime From(struct {
+        pub fn @"POST /typed @typed"(ctx: struct {
+            request: *Request,
+            response: *Response,
+            body: struct { n: u32 },
+        }) !u32 {
+            return ctx.body.n;
+        }
+    }, void);
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "lazy-test" })
+        .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).routes(Routes).build());
+    const ET = D.EventList();
+    var handler = D.Handlers(ET, D.EventValues())[1].init(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var props: core.event.Properties = .{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var scoped: mem.ScopedAllocator = .{ .value = arena.allocator() };
+    var io = std.testing.io;
+    var binders = [_]dep.StaticBinder{
+        .{ .ptr = &props, .tag = "all" },
+        .{ .ptr = &scoped, .tag = "all" },
+        .{ .ptr = &io, .tag = "all" },
+    };
+    var inj: dep.DepCtx = .{ .cache = .empty, .static = &binders, .value = &.{} };
+    defer inj.cache.deinit(std.testing.allocator);
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*core.event.Properties), .{ .static_ctx = 0 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 2 });
+
+    for ([_]usize{ 0, 1 }) |unread| {
+        var fixture = httpz.testing.init(.{});
+        defer fixture.deinit();
+        fixture.req.method = .POST;
+        fixture.url("/typed");
+        fixture.body("{\"n\": 7}");
+        // The body in memory is complete either way, so only the count of
+        // what is still on the connection tells the two apart.
+        fixture.req.unread_body = unread;
+        var ready: State = .waiting;
+        const event = try handler.routeEvent(fixture.req, fixture.res, &ready);
+        try handler.handle(.http_recv, event, &inj);
+        try std.testing.expectEqual(@as(u16, if (unread == 0) 200 else 413), fixture.res.status);
+        try std.testing.expectEqual(unread == 0, fixture.res.keepalive);
+        // Not on a real connection: nothing is left to drain.
+        fixture.req.unread_body = 0;
     }
 }
 
