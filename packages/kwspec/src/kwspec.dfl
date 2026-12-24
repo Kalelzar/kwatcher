@@ -298,12 +298,17 @@
   (or (= name "some") (= name "exactly-once") (= name "count") (= name "none")))
 
 (defmacro verdict-of (test &optional type)
-  "(verdict-of PREDICATE [TYPE]): the `kwspec:host:verdict` of PREDICATE on the record `raw`, whose payload is `it` when TYPE is given."
+  "(verdict-of PREDICATE [TYPE]): the `kwspec:host:verdict` of PREDICATE on the record `raw`, whose payload is `it` when TYPE is given; `it` is nil without one."
   (declare (transparent))
   (let ((raw dfull:form (symbol-form "raw"))
         (it-name dfull:form (symbol-form "it")))
     (typecase type
-      (nil `(kwspec:verdict ,test))
+      ;; Without a TYPE `it` is nil (§4.7), whatever it is around the form.
+      ;; `used%`: Zig refuses a variable that only `(= it nil)` uses, which
+      ;; dfl compiles to true.
+      (nil `(let ((,it-name nil nil) (used% nil ,it-name))
+              (declare (ignorable ,it-name used%))
+              (kwspec:verdict ,test)))
       (`(let ((decoded% (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
               (value% (or ,type nil) (.value decoded%)))
           (typecase value%
@@ -438,7 +443,6 @@
         (rest (list dfull:form) (from forms (if timed 3 1)))
         (ex dfull:form (symbol-form "ex"))
         (raw dfull:form (symbol-form "raw"))
-        (it-name dfull:form (symbol-form "it"))
         (refusals (list dfull:form) nil)
         (made (list dfull:form) nil)
         (verdicts (list dfull:form) nil)
@@ -491,12 +495,7 @@
                           ;; §3.2: a predicate may only allocate.
                           (lambda ((clause% u32) (,raw record))
                             (declare (ignorable ,raw))
-                            ;; Without a TYPE `it` is nil (§4.7), whatever it is around the form.
-                            ;; `used%`: Zig refuses a variable that only `(= it nil)` uses, which
-                            ;; dfl compiles to true.
-                            (let ((,it-name nil nil) (used% nil ,it-name))
-                              (declare (ignorable ,it-name used%))
-                              (with-effects (alloc) (cond ,@verdicts (#t (kwspec:verdict #f))))))))
+                            (with-effects (alloc) (cond ,@verdicts (#t (kwspec:verdict #f)))))))
                  ,@bindings)
              (declare (ignorable held% ,@names))
              (let ((,ex executor ,ex))
