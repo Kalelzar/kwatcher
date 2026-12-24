@@ -1,0 +1,36 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Clauses of an `await-all` written wrong, which must not compile, each
+;;; with its error on its line. zig/specs_test.zig checks them.
+
+(module kwspec:fixtures:await-all-clauses)
+(require kwspec)
+
+(defun wrong-clauses ((ex kwspec:executor))
+  "Awaits what is no clause."
+  (kwspec:body
+    (kwspec:await-all
+        ((some http-client #t)
+         (named-none (none amqp #t))
+         ((named-count r)
+          ((count 2) amqp #t))
+         (most amqp #t)
+         (named-most (at-most amqp #t))
+         (count amqp #t)
+         (exactly-once amqp)))))
+
+(export wrong-clauses)

@@ -57,7 +57,8 @@ pub const Options = struct {
     buffer_limit: usize = 64 << 20,
 };
 
-pub const Arrival = struct { record: *Record, at_ms: i64 };
+/// `logged_ms` is the inbox's when the record arrived.
+pub const Arrival = struct { record: *Record, at_ms: i64, logged_ms: i64 };
 
 /// What the reading tasks tell the spec's thread, under `mutex`.
 pub const Inbox = struct {
@@ -114,7 +115,7 @@ pub const Inbox = struct {
         if (record.driver == .control) {
             inbox.reply = record;
         } else {
-            try inbox.arrivals.append(gpa, .{ .record = record, .at_ms = nowMs(io) });
+            try inbox.arrivals.append(gpa, .{ .record = record, .at_ms = nowMs(io), .logged_ms = inbox.logged_ms });
         }
         return true;
     }

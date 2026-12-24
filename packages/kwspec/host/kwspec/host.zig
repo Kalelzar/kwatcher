@@ -100,21 +100,41 @@ pub fn send(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, m: an
 
 pub fn await_(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, quantifier: anytype, count: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
     _ = ctx;
-    const q: run_.Quantifier = switch (quantifier) {
+    const Predicate = struct {
+        of: @TypeOf(predicate),
+        pub fn call(p: @This(), r: Record) !run_.Verdict {
+            return verdictOf(try p.of.call(r));
+        }
+    };
+    return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate{ .of = predicate }, ids, dispatch);
+}
+
+pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, clauses: anytype, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) ![]const Record {
+    const wanted = try ctx.allocator.alloc(run_.Clause, clauses.len);
+    for (wanted, clauses) |*to, from| to.* = .{ .text = from.text, .channel = from.channel, .quantifier = quantifierOf(from.quantifier), .n = from.count };
+    const Predicate = struct {
+        of: @TypeOf(predicate),
+        pub fn call(p: @This(), clause: u32, r: Record) !run_.Verdict {
+            return verdictOf(try p.of.call(clause, r));
+        }
+    };
+    const held = try ctx.allocator.alloc(Record, clauses.len);
+    try sut.run.awaitAll(site, wanted, timeout, Predicate{ .of = predicate }, ids, dispatch, held);
+    return held;
+}
+
+fn quantifierOf(quantifier: anytype) run_.Quantifier {
+    return switch (quantifier) {
         .some => .some,
         .exactly_once => .exactly_once,
         .count => .count,
         .none => .none,
     };
-    const Predicate = struct {
-        of: @TypeOf(predicate),
-        pub fn call(p: @This(), r: Record) !run_.Verdict {
-            const v = try p.of.call(r);
-            const failure = v.undecodable orelse return if (v.matches) .match else .other;
-            return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
-        }
-    };
-    return sut.run.awaitRecords(site, channel, q, count, timeout, Predicate{ .of = predicate }, ids, dispatch);
+}
+
+fn verdictOf(v: anytype) run_.Verdict {
+    const failure = v.undecodable orelse return if (v.matches) .match else .other;
+    return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
 }
 
 pub fn checkFailed(sut: Sut, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {

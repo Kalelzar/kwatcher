@@ -82,6 +82,25 @@
     (kwspec:send public (kwspec:specs:orders:order "mug" 3))
     (kwspec:await (none amqp (kwspec:specs:orders:priced-p raw)))))
 
+(defun one-clause-unmet ((ex kwspec:executor))
+  "Awaits a priced order, which comes, and a heartbeat, which does not."
+  (kwspec:body
+    (kwspec:on http-client (kwspec:specs:orders:price-p raw)
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (kwspec:specs:orders:order "mug" 3))
+    (kwspec:await-all ((exactly-once amqp kwspec:specs:orders:priced-order (kwspec:specs:orders:priced-p raw))
+                       (some amqp (kwspec:amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+      :timeout (kwspec:seconds 2))))
+
+(defun one-clause-violated ((ex kwspec:executor))
+  "Says the upstream is asked for a price, and a priced order is not published."
+  (kwspec:body
+    (kwspec:on http-client (kwspec:specs:orders:price-p raw)
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (kwspec:specs:orders:order "mug" 3))
+    (kwspec:await-all ((some http-client (kwspec:specs:orders:price-p raw))
+                       (none amqp (kwspec:specs:orders:priced-p raw))))))
+
 (defun crash ((ex kwspec:executor))
   "The SUT ends while an await waits."
   (kwspec:body
@@ -96,4 +115,4 @@
   (kwspec:body
     (kwspec:send public (kwspec:specs:orders:order "mug" 3))))
 
-(export undecodable refused-as-decoded wrong-total unmatched-request blocked never-published published-after-all crash crash-at-startup)
+(export undecodable refused-as-decoded wrong-total unmatched-request blocked never-published published-after-all one-clause-unmet one-clause-violated crash crash-at-startup)
