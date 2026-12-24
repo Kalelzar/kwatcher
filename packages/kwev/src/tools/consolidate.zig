@@ -665,6 +665,67 @@ pub fn expectSameDefs(
     }
 }
 
+/// A hash of everything `expectSameDefs` compares: files with equal hashes
+/// can be consolidated together. For grouping files without comparing each
+/// with each.
+pub fn definitionsHash(insp: *const Inspection) [32]u8 {
+    const H = struct {
+        hasher: std.crypto.hash.Blake3 = .init(.{}),
+
+        fn int(self: *@This(), v: anytype) void {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, v, .big);
+            self.hasher.update(&buf);
+        }
+
+        fn bytes(self: *@This(), v: []const u8) void {
+            self.int(v.len);
+            self.hasher.update(v);
+        }
+    };
+    var h = H{};
+    const head = insp.header.?;
+    h.int(head.version);
+    h.int(head.min_version);
+    h.bytes(&head.conf_by);
+    h.bytes(head.client_name);
+    h.int(head.client_version);
+    h.int(head.min_client_version);
+    h.int(insp.drivers.len);
+    for (insp.drivers) |d| {
+        h.bytes(d.name);
+        h.bytes(d.type);
+    }
+    h.int(insp.etyps.items.len);
+    for (insp.etyps.items) |e| {
+        h.int(e.driver_id);
+        h.int(e.mappings.len);
+        for (e.mappings) |m| {
+            h.int(m.value);
+            h.bytes(m.identifier);
+        }
+    }
+    h.int(insp.dicts.items.len);
+    for (insp.dicts.items) |d| {
+        h.int(d.id);
+        h.int(d.version);
+        h.int(@backingInt(d.algorithm));
+        h.bytes(d.dictionary);
+    }
+    h.int(insp.rophs.items.len);
+    for (insp.rophs.items) |r| {
+        h.int(r.driver_id);
+        h.int(r.mappings.len);
+        for (r.mappings) |m| {
+            h.int(m.hash);
+            h.bytes(m.identifier);
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.hasher.final(&out);
+    return out;
+}
+
 /// Load a standalone dictionary file (produced by `kwev train`): exactly one
 /// dictionary id must be present; the highest version of it wins.
 fn loadDictFile(ctx: tools.Ctx, path: []const u8) !kwev.structures.Dict {
@@ -1792,6 +1853,45 @@ test "seal: refused without zstd, and a tampered or foreign envelope is named" {
     try testing.expectError(error.AuthenticationFailed, run(f.ctx(), "out.kwev", &.{"bad.kwev"}, .{ .open = &.{key}, .failed_input = &failed }));
     try testing.expectEqualStrings("bad.kwev", failed.path);
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "out.kwev", .{}));
+}
+
+test "definitionsHash changes with every definition and not with events or keys" {
+    var f: SealFixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const key = try Key.generate(testing.io);
+    const defs = [_]S.ChunkData{ test_header, test_drivers, test_etyps[0], test_etyps[1], test_roph };
+    const Hash = struct {
+        fn of(fx: *SealFixture, chunks: []const S.ChunkData) ![32]u8 {
+            try writeInput(fx.tmp.dir, fx.arena.allocator(), "h.kwev", chunks);
+            const insp = try inspection.loadDefs(fx.ctx(), "h.kwev");
+            return definitionsHash(&insp);
+        }
+    };
+    const base = try Hash.of(&f, &defs);
+    try testing.expectEqual(base, try Hash.of(&f, &(defs ++ [_]S.ChunkData{
+        .{ .crpt = key.crpt() },
+        .{ .event = .{ .events = &.{.{ .event_id = 1, .data = "d", .properties = "p" }} } },
+    })));
+
+    var header = test_header;
+    header.header_a.client_version += 1;
+    var drivers = try a.dupe(S.Drivers.Driver, test_drivers.drivers.drivers);
+    drivers[0].type = "Other";
+    var types = try a.dupe(S.EventType.Mapping, test_etyps[1].event_type.mappings);
+    types[types.len - 1].identifier = "other";
+    var ops = try a.dupe(S.RouteOpHash.Mapping, test_roph.route_op_hash.mappings);
+    ops[0].hash ^= 1;
+    for ([_][5]S.ChunkData{
+        .{ header, test_drivers, test_etyps[0], test_etyps[1], test_roph },
+        .{ test_header, .{ .drivers = .{ .drivers = drivers } }, test_etyps[0], test_etyps[1], test_roph },
+        .{ test_header, test_drivers, test_etyps[0], .{ .event_type = .{ .driver_id = test_etyps[1].event_type.driver_id, .mappings = types } }, test_roph },
+        .{ test_header, test_drivers, test_etyps[0], test_etyps[1], .{ .route_op_hash = .{ .driver_id = test_roph.route_op_hash.driver_id, .mappings = ops } } },
+    }) |changed| {
+        const other = try Hash.of(&f, &changed);
+        try testing.expect(!std.mem.eql(u8, &base, &other));
+    }
 }
 
 test "encrypt in place: same records, no second time, untouched on failure" {

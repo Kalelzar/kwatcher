@@ -36,6 +36,34 @@ pub const query = @import("tools/query.zig");
 pub const graph = @import("tools/graph.zig");
 pub const render = @import("tools/render.zig");
 
+/// Errors that mean a file's bytes are bad, as opposed to its environment
+/// (I/O, permissions, memory, a missing key or link target): reading such a
+/// file again can never succeed.
+pub fn isContentError(err: anyerror) bool {
+    return switch (err) {
+        error.NotKWEV,
+        error.UnknownChunk,
+        error.CRCMismatch,
+        error.FileCorrupt,
+        error.EndOfStream,
+        error.MissingHeader,
+        error.UnknownDriver,
+        error.UnknownEventType,
+        error.UnknownDictionary,
+        error.UnknownKey,
+        error.UnpairedPayloads,
+        error.PayloadCountMismatch,
+        error.AuthenticationFailed,
+        error.TooManyLinks,
+        error.DecompressionFailed,
+        error.LengthMismatch,
+        error.UnsupportedCompression,
+        error.UnexpectedStreamedChunk,
+        => true,
+        else => false,
+    };
+}
+
 /// Shared call context for the tools.
 ///
 /// Allocator contract (load-bearing for headless callers): `arena` is NOT
