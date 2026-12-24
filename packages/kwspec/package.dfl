@@ -32,6 +32,9 @@
 ;; else the submodule in vendor/: both are lazy, so the one not selected need
 ;; not be there and pkgdfl.lock is the same in either layout. kw-core has the
 ;; arguments kw-kwev asks for it with, so that both use one instance of it.
+;; kw-workspace is the marker of such a workspace, no package: a step may only
+;; look at paths of artifacts and lazy dependencies, and none compiles it.
+(defdependency kw-workspace local "../../.kw-workspace" :lazy)
 (defdependency sibling-core zig "../core" :lazy :module "kw-core" :args (:metrics #f))
 (defdependency kw-core zig "vendor/core" :lazy :module "kw-core" :args (:metrics #f))
 (defdependency sibling-kwev zig "../kwev" :lazy :module "kw-kwev")
@@ -43,10 +46,13 @@
 (defstep harness ()
   "The harness: harness --spec NAME [--seed S] --sut PATH."
   (let ((all (list pkgdfl:artifact) nil)
-        ;; One choice for both, as kw-kwev takes the kw-core beside it. The
+        ;; One choice for both, as kw-kwev takes the kw-core beside it, and
+        ;; only in a marked workspace, as it does (kwDependency in its
+        ;; build.zig; for vendor/kwev the mark is this package's own). The
         ;; tests are of files, as an uninitialised submodule is an empty
         ;; directory.
-        (siblings bool (and (std:fs:exists-p "../core/build.zig.zon")
+        (siblings bool (and (std:fs:exists-p "../../.kw-workspace")
+                            (std:fs:exists-p "../core/build.zig.zon")
                             (std:fs:exists-p "../kwev/build.zig.zon"))))
     (push-back all (sources))
     (push-back all (specs))

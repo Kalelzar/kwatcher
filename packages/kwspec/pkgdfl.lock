@@ -8,6 +8,7 @@
 (package std:json :registry builtin :version "0.1.0" :hash "315ca541603df565f313c2aea26b4a55")
 (lazy kw-core :registry zig :path "vendor/core")
 (lazy kw-kwev :registry zig :path "vendor/kwev")
+(lazy kw-workspace :registry local :path "../../.kw-workspace")
 (lazy sibling-core :registry zig :path "../core")
 (lazy sibling-kwev :registry zig :path "../kwev")
 (expander dfull :packages (kwspec std:args))
