@@ -22,6 +22,7 @@
 (require kwspec:cron :as cron)
 (require kwspec:host :as host)
 (require kwspec:http :as http)
+(require kwspec:http-client :as http-client)
 (require kwspec-sut-specs:orders :use)
 
 (defstruct shipped-order
@@ -74,6 +75,42 @@
 (defspec blocked () ((driver.upstream.timeout_ms 60000))
   "Leaves the upstream's request unanswered, and the SUT waits for it longer than the send does (its config)."
   (send public (order "mug" 3)))
+
+(defspec late-handler () ((driver.upstream.timeout_ms 60000))
+  "Answers the upstream's request only after the send that waits for it."
+  ;; Before the send, though it answers nothing: the report does not name it.
+  (on http-client (http-client:get-p raw "/stock")
+    (respond 200 "{}"))
+  (send public (order "mug" 3))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec late-handler-await () ((driver.upstream.timeout_ms 300))
+  "The SUT gives up on the upstream (its config); its request is still waiting when an await times out, and only after that is it answered."
+  ;; As in late-handler: not named.
+  (on http-client (http-client:get-p raw "/stock")
+    (respond 200 "{}"))
+  (send public (order "mug" 3))
+  (await (some amqp (priced-p raw) :timeout (ms 700)))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec late-handler-await-all () ((driver.upstream.timeout_ms 300))
+  "As late-handler-await, with an await-all."
+  (send public (order "mug" 3))
+  (await-all ((some amqp (priced-p raw))) :timeout (ms 700))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec other-branch-handler () ((driver.upstream.timeout_ms 300))
+  "The upstream is answered only in the branch that does not run."
+  (if #t
+      (progn (send public (order "mug" 3))
+             (await (some amqp (priced-p raw) :timeout (ms 700)))
+             nil)
+      (progn (on http-client (price-p raw)
+               (respond 200 "{\"price\":1250}"))
+             nil)))
 
 (defspec never-published () ()
   "Awaits a priced order where there is only a heartbeat."

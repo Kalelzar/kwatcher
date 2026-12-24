@@ -1,0 +1,55 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A body form names a channel the suite binds, and an `on` one whose driver
+;;; takes an answer (design §4.3, §9.2).
+
+(module kwspec-fixtures:channels)
+(require kwspec)
+(require kwspec:http)
+
+(defspec unbound () ()
+  "Names channels the suite does not bind."
+  (kwspec:closed amqp)
+  (kwspec:send nowhere (kwspec:http:get "/")) ;! the suite has no channel 'nowhere' — the suite 'suite' binds public, amqp and idp
+  (kwspec:await (some elsewhere #t)) ;! the suite has no channel 'elsewhere'
+  (kwspec:await-all ((some amqp #t) (some neither #t))) ;! the suite has no channel 'neither'
+  (let ((n u32 1))
+    (kwspec:on idx (= n 1) (respond 200 "{}"))) ;! the suite has no channel 'idx'
+  (kwspec:closed amqp nothing)) ;! the suite has no channel 'nothing'
+
+(defspec answers-amqp () ()
+  "Answers a channel whose driver is the broker."
+  (kwspec:on amqp #t (respond 200 "{}"))) ;! no `on` may answer the channel 'amqp' — its driver is amqp
+
+(defspec answers-public () ()
+  "Answers the channel it sends on."
+  (kwspec:send public (kwspec:http:get "/")
+    (kwspec:on public #t (respond 200 "{}")))) ;! no `on` may answer the channel 'public' — its driver is http
+
+(defspec answers-by-driver () ()
+  "Answers a channel by its driver, whatever its name: no error."
+  (kwspec:on idp #t (respond 200 "{}")))
+
+(defsuite suite
+    ((public :real :driver http)
+     (amqp :inverted)
+     (idp :inverted :driver http-client))
+  "Binds three channels.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

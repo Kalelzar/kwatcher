@@ -1,0 +1,188 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! What the extension reads in the expanded body of a spec (KWSPEC design
+//! §4.3, §6.5): the body forms by what their macros expand to
+//! (src/kwspec.dfl), which is a contract between the two.
+//!
+//! - Each channel a form names must be bound by the suite, and that of an
+//!   `on` by a driver that takes an answer.
+//! - Each `send`, `await` and `await-all` is given the `on`s that come after
+//!   it in its body or in one around it, for the report of a request that
+//!   waits. A body is what binds `ex`, which is what ends a handler (§6.4).
+//!   One in another branch of an `if`, a `cond`, a `typecase` or a `catch`
+//!   does not come after it: only one of the two runs.
+
+const std = @import("std");
+const dfl = @import("dfl");
+const form = @import("form.zig");
+const Parser = dfl.Parser;
+const Node = Parser.Node;
+const Module = dfl.Resolver.PreparedModule;
+
+/// The calls that wait, and where each takes the `on`s after it.
+const waiting_calls = [_][]const u8{ "send-message", "await-records", "await-all-records" };
+const later_param = 2;
+
+/// A form that waits, and the `on`s found after it, a line each:
+/// `CHANNEL FILE:LINE`.
+const Waiting = struct { call: *Parser.FunctionCallNode, later: std.ArrayList(u8) = .empty };
+
+const unknown_channel: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "unknown_channel", .description = "the suite has no channel" } };
+const no_answer: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_answer", .description = "no `on` may answer the channel" } };
+
+const Walk = struct {
+    a: std.mem.Allocator,
+    module: *Module,
+    suite: *const form.Payload,
+    refused: std.ArrayList(form.Refused) = .empty,
+    /// Those an `on` the walk comes to may come after.
+    waiting: std.ArrayList(Waiting) = .empty,
+    /// The first of `waiting` in the body the walk is in.
+    body_start: usize = 0,
+
+    const Error = error{OutOfMemory};
+
+    fn all(w: *Walk, nodes: []Node) Error!void {
+        for (nodes) |*node| try w.walk(node);
+    }
+
+    /// One of the branches of a form, of which one runs: its forms that wait
+    /// are set aside in `done`, out of reach of the `on`s of the others, for
+    /// the form to put back after the last.
+    fn branch(w: *Walk, nodes: []Node, done: *std.ArrayList(Waiting)) Error!void {
+        const start = w.waiting.items.len;
+        try w.all(nodes);
+        try done.appendSlice(w.a, w.waiting.items[start..]);
+        w.waiting.shrinkRetainingCapacity(start);
+    }
+
+    /// `node` and what it holds, in the order it runs.
+    fn walk(w: *Walk, node: *Node) Error!void {
+        switch (node.*) {
+            .function_call => |*call| {
+                try w.all(call.params);
+                try w.read(call);
+            },
+            .let => |*let| {
+                var binds_ex = false;
+                for (let.bindings) |binding| {
+                    try w.walk(binding.value);
+                    const symbol = w.module.symbol_table.get(binding.name);
+                    binds_ex = binds_ex or std.mem.eql(u8, symbol, "ex") or std.mem.endsWith(u8, symbol, ":ex");
+                }
+                const outer = w.body_start;
+                if (binds_ex) w.body_start = w.waiting.items.len;
+                try w.all(let.body);
+                w.body_start = outer;
+                for (let.cleanups) |cleanup| try w.walk(cleanup.value);
+            },
+            .lambda => |*lambda| try w.all(lambda.body),
+            .progn => |*progn| try w.all(progn.body),
+            .cond => |*cond| {
+                var done: std.ArrayList(Waiting) = .empty;
+                for (cond.conditions) |clause| {
+                    try w.walk(clause.left);
+                    try w.branch(clause.right[0..1], &done);
+                }
+                try w.waiting.appendSlice(w.a, done.items);
+            },
+            .cons => |*cons| {
+                try w.walk(cons.left);
+                try w.walk(cons.right);
+            },
+            .typecase => |*typecase| {
+                try w.walk(typecase.subject);
+                var done: std.ArrayList(Waiting) = .empty;
+                for (typecase.clauses) |clause| try w.branch(clause.body, &done);
+                try w.branch(typecase.default[0..1], &done);
+                try w.waiting.appendSlice(w.a, done.items);
+            },
+            .catch_form => |*c| {
+                try w.walk(c.expr);
+                var done: std.ArrayList(Waiting) = .empty;
+                for (c.clauses) |clause| try w.branch(clause.value[0..1], &done);
+                try w.waiting.appendSlice(w.a, done.items);
+            },
+            .keyword_ref => |*keyword| try w.walk(keyword.value),
+            else => {},
+        }
+    }
+
+    /// What `call` says of a channel, when it is what a body form expands
+    /// to.
+    fn read(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
+        const written = w.module.function_table.get(call.name);
+        const colon = std.mem.findScalarLast(u8, written, ':') orelse return;
+        // The module kwspec's own, exported (`:`) or not (`::`).
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, written[0..colon], ":"), "kwspec")) return;
+        const name = written[colon + 1 ..];
+        for (waiting_calls) |waits| if (std.mem.eql(u8, name, waits)) try w.waiting.append(w.a, .{ .call = call });
+        const at: usize = if (std.mem.eql(u8, name, "with-handler") or std.mem.eql(u8, name, "closed-channel"))
+            2
+        else if (std.mem.eql(u8, name, "send-message") or std.mem.eql(u8, name, "await-records"))
+            3
+        else if (std.mem.eql(u8, name, "clause-of"))
+            1
+        else
+            return;
+        if (at >= call.params.len or call.params[at] != .string) return;
+        const channel = call.params[at].string.value;
+
+        const bound = for (w.suite.what.suite.channels) |c| {
+            if (std.mem.eql(u8, c.name, channel)) break c;
+        } else return w.refuse(call.loc, unknown_channel, channel, try w.a.print("the suite '{s}' binds {s}", .{ w.suite.name, try w.channelNames() }));
+        if (!std.mem.eql(u8, name, "with-handler")) return;
+        if (bound.driver != .@"http-client") return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {s}, which takes no answer: an `on` is for a channel of the driver http-client", .{@tagName(bound.driver)}));
+
+        // The place of the `on`, as its site has it: `FILE:LINE: (on ...)`.
+        if (call.params[1] != .string) return;
+        const site = call.params[1].string.value;
+        const place = site[0 .. std.mem.find(u8, site, ": (on ") orelse site.len];
+        for (w.waiting.items[w.body_start..]) |*waits| try waits.later.print(w.a, "{s} {s}\n", .{ channel, place });
+    }
+
+    fn refuse(w: *Walk, loc: Parser.SrcLoc, kind: dfl.Resolver.Diagnostic.Kind, channel: []const u8, detail: []const u8) Error!void {
+        try w.refused.append(w.a, .{ .loc = loc, .problem = .{ .kind = kind, .name = channel, .detail = detail } });
+    }
+
+    /// "public, http-client and amqp".
+    fn channelNames(w: *Walk) Error![]const u8 {
+        const channels = w.suite.what.suite.channels;
+        if (channels.len == 0) return "no channel";
+        var out: std.ArrayList(u8) = .empty;
+        for (channels, 0..) |c, i| {
+            if (i > 0) try out.appendSlice(w.a, if (i + 1 == channels.len) " and " else ", ");
+            try out.appendSlice(w.a, c.name);
+        }
+        return out.items;
+    }
+};
+
+/// Check the channels `spec` names against those of `suite`, and give each
+/// of its forms that wait the `on`s after it. What is refused.
+pub fn check(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, spec: *form.Payload) ![]const form.Refused {
+    var w: Walk = .{ .a = a, .module = module, .suite = suite };
+    try w.all(spec.function.function_definition.body);
+    // After the walk: it reads the calls it points at.
+    for (w.waiting.items) |waits| {
+        if (waits.later.items.len == 0 or later_param >= waits.call.params.len) continue;
+        const given = &waits.call.params[later_param];
+        if (given.* != .string) continue;
+        given.string.value = waits.later.items;
+    }
+    return w.refused.items;
+}

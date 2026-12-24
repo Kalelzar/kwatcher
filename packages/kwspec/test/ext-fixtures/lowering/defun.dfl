@@ -56,6 +56,11 @@
   "Has no form: the SUT starts, and nothing more." (kwspec:body nil))
 
 ;; Last, as the functions the extension makes come after the module's own.
-(defsuite suite () "Binds nothing: a program with a defspec has a defsuite.")
+(defsuite suite
+    ((public :real :driver http)
+     (http-client :inverted)
+     (amqp :inverted)
+     (cron :injected))
+  "Binds what the specs name.")
 
 (export every-form runs-another no-form suite)

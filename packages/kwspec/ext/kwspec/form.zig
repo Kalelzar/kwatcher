@@ -56,6 +56,9 @@ pub const Payload = struct {
     what: union(enum) { spec: Spec, suite: Suite },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
+    /// What its body forms may not say of the suite's channels
+    /// (channels.zig).
+    refused: []const Refused = &.{},
     defined: bool = false,
 
     pub fn config(p: *Payload) []Setting {
@@ -71,6 +74,9 @@ pub const Problem = struct {
     detail: []const u8,
 };
 
+/// A problem of a form inside a spec, at its place.
+pub const Refused = struct { loc: dfl.Parser.SrcLoc, problem: Problem };
+
 pub const Spec = struct { config: []Setting, args: []const Arg };
 
 /// An argument of a spec, `(NAME TYPE)`; its type is that of the parameter
@@ -78,6 +84,7 @@ pub const Spec = struct { config: []Setting, args: []const Arg };
 pub const Arg = struct { name: []const u8, loc: dfl.Parser.SrcLoc };
 
 pub const Suite = struct {
+    channels: []const Channel = &.{},
     config: []Setting = &.{},
     holdout: bool = false,
     integration: bool = false,
@@ -101,10 +108,13 @@ pub const Setting = struct {
     loc: dfl.Parser.SrcLoc,
 };
 
+/// A channel a suite binds (§4.3).
+pub const Channel = struct { name: []const u8, driver: Driver, mount: []const u8 };
+
 const Binding = enum { real, inverted, injected };
 
 /// The drivers, each with the one binding it takes (§5.2).
-const Driver = enum {
+pub const Driver = enum {
     http,
     @"http-client",
     amqp,
@@ -481,19 +491,22 @@ const Reading = struct {
             b.symbol("let"),
             try b.list(&.{try b.list(&.{ out, try b.list(&.{ b.symbol("list"), b.symbol("kwspec:channel") }), .{ .span = b.at, .data = .nil } })}),
         });
+        var channels: std.ArrayList(Channel) = .empty;
         for (bindings, 0..) |*binding, i| {
             const bound = r.channel(binding, bindings[0..i]) catch |err| switch (err) {
                 // The next binding can be read all the same.
                 error.Refused => continue,
                 error.OutOfMemory => |e| return e,
             };
+            try channels.append(b.a, bound);
             try body.append(b.a, try b.list(&.{ b.symbol("push-back"), out, try b.list(&.{
                 b.symbol("kwspec:make-channel"), try b.string(bound.name), try b.string(@tagName(bound.driver)), try b.string(bound.mount),
             }) }));
         }
         try body.append(b.a, out);
         const doc = try r.docstring(3);
-        const chosen = try r.options();
+        var chosen = try r.options();
+        chosen.channels = channels.items;
         const args = b.symbol("args");
         const params = try b.list(&.{try b.list(&.{ args, try b.list(&.{ b.symbol("list"), b.symbol("string") }) })});
         return .{
@@ -558,7 +571,6 @@ const Reading = struct {
         return out;
     }
 
-    const Channel = struct { name: []const u8, driver: Driver, mount: []const u8 };
     const binding_text = "(CHANNEL :real | :inverted | :injected [:driver D] [:mount \"M\"])";
 
     /// The channel `binding` binds (§4.3); `before`, the bindings before it.
