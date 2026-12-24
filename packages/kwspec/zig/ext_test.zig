@@ -171,7 +171,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
     var seeds: [2][]const u8 = undefined;
     for (&seeds) |*seed| {
         const got = try r.run(&.{ harness, "--spec", "numbers", "--sut", sut }, ".");
-        const said = "spec numbers: passed\n  cases 5, seed ";
+        const said = "spec numbers: passed\n  cases 4, seed ";
         const at = std.mem.find(u8, got.stderr, said) orelse return r.wrong("numbers: no \"{s}\" in\n{s}", .{ said, got.stderr });
         seed.* = got.stderr[at + said.len ..];
     }
