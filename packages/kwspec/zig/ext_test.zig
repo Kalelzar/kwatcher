@@ -164,8 +164,8 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
     if (!std.mem.eql(u8, all.items, try r.read(fixtures ++ "/generated.txt")))
         r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, fixtures });
 
-    // Without --seed each run has its own, and as many cases as an
-    // :integration suite says.
+    // Without --seed each run has its own, and as many cases as the
+    // suite's :cases says.
     var seeds: [2][]const u8 = undefined;
     for (&seeds) |*seed| {
         const got = try r.run(&.{ harness, "--spec", "numbers", "--sut", sut }, ".");

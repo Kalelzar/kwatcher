@@ -323,8 +323,8 @@ fn generate(pipeline: *Extension.Pipeline, module: *Resolver.PreparedModule, res
 }
 
 /// The numbers that the functions of the spec `p` take as its argument
-/// `name`, where the checker inferred that they do not take all of its type:
-/// `(* qty 100)` of a u32 takes no qty whose product is none.
+/// `name`, where the checker inferred that they do not take all of its type,
+/// as they give it to a function whose parameter's type is narrower.
 fn takenOf(a: std.mem.Allocator, module: *Resolver.PreparedModule, resolver: *Resolver.Resolver, checker: *dfl.Typecheck.Checker, p: *form.Payload, name_id: u64) !?dfl.IntervalSet.IntervalSet {
     const of = module.function_table.get(p.function.function_definition.name);
     var out: ?dfl.IntervalSet.IntervalSet = null;
