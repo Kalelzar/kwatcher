@@ -49,8 +49,9 @@ Each stands for a function a `main` written by hand still has to call:
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
+| `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
-| `ext/kwspec/` | the compiler extension: `defspec` and `defsuite` |
+| `ext/kwspec/` | the compiler extension: `defspec` and `defsuite`, and what `kwspec:diff` compares each struct, enum and union by |
 | `specs/` | the specs of the umbrella's `examples/kwspec-sut`, those that must fail (`failing.dfl`), and the harness's `main` |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
 | `zig/` | the tests that run the specs and the fixtures |

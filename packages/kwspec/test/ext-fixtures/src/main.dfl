@@ -57,13 +57,14 @@
   (cond ((= spec "order-is-priced") (kwspec-fixtures:orders:order-is-priced ex))
         ((= spec "a-spec-in-a-spec") (kwspec-fixtures:orders:a-spec-in-a-spec ex))
         ((= spec "closed-at-the-end") (kwspec-fixtures:orders:closed-at-the-end ex))
+        ((= spec "payloads-differ") (kwspec-fixtures:orders:payloads-differ ex))
         ((= spec "functions-named-as-forms") (kwspec-fixtures:names:functions-named-as-forms ex)))
   nil)
 
 (defun known-p ((spec string))
   "Whether `run` runs a spec of this name."
   (or (= spec "order-is-priced") (= spec "a-spec-in-a-spec") (= spec "closed-at-the-end")
-      (= spec "functions-named-as-forms")))
+      (= spec "payloads-differ") (= spec "functions-named-as-forms")))
 
 (defun main ((args (list string)))
   "Runs the spec the arguments name."

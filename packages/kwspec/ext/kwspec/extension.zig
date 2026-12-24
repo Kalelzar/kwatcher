@@ -20,6 +20,8 @@
 //!
 //! - `form.zig` reads the forms (§4.2, §4.3, §4.8) and what they lower to,
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
+//! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
+//!   program by (§12.2).
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec may have (§3.2).
 //!
@@ -35,6 +37,7 @@
 
 const std = @import("std");
 const dfl = @import("dfl");
+const diff = @import("diff.zig");
 const form = @import("form.zig");
 const Expansion = dfl.Expansion;
 const Extension = dfl.Extension;
@@ -180,9 +183,11 @@ const kinds = struct {
 const Verdict = struct { problem: ?form.Problem = null, define: bool = true };
 
 /// Judge the forms of the program (D4: one suite, and every spec is in it),
-/// and define the function of each.
+/// define the function of each, and what `kwspec:diff` compares the types of
+/// the program by.
 fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
+    module.methods = try diff.withMethods(pipeline.allocator, module);
     // Defining a function makes `module.functions` anew, not this list.
     const nodes = module.extension_forms;
     for (nodes, 0..) |node, i| {

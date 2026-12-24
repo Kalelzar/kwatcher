@@ -22,6 +22,8 @@
 //!   build makes no project compiler; its specs pass and fail against the
 //!   SUT as the defuns they stand for would;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
+//! - `diff/`: a program that prints values as a report does and compares them
+//!   with `kwspec:diff` writes what its expected.txt has;
 //! - `refused/`: each program, a file or a directory of them, has the errors
 //!   its `;! TEXT` comments say, each on its line, and no other; and the
 //!   same diagnostics with the analysis cache off, empty and filled.
@@ -88,13 +90,14 @@ pub fn main(init: std.process.Init) !u8 {
     r.compiler = command.items;
 
     try lowering(&r);
+    try differences(&r);
     const refusals = try refused(&r);
 
     if (r.failures > 0) {
         std.debug.print("ext_test: {d} failures\n", .{r.failures});
         return 1;
     }
-    std.debug.print("ext_test: the fixtures' specs ran as they must, a defspec is its defun, and {d} programs were refused\n", .{refusals});
+    std.debug.print("ext_test: the fixtures' specs ran as they must, a defspec is its defun, kwspec:diff says where values differ, and {d} programs were refused\n", .{refusals});
     return 0;
 }
 
@@ -116,7 +119,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
     }
 
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "functions-named-as-forms" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -149,6 +152,26 @@ fn lowering(r: *Runner) !void {
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
+}
+
+/// What `~S`, `kwspec:cut` and `kwspec:diff` make of values.
+fn differences(r: *Runner) !void {
+    const dir = fixtures ++ "/diff";
+    const exe = try r.arena.print("{s}/diff{s}", .{ work, @import("builtin").target.exeFileExt() });
+    const made = try r.run(try std.mem.concat(r.arena, []const u8, &.{ r.compiler, &.{ "--exe", exe, "src", dir } }), ".");
+    if (!made.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ dir, made.stdout, made.stderr });
+    const got = try r.run(&.{exe}, ".");
+    if (!got.term.success()) r.wrong("{s}: {f}\n{s}", .{ dir, got.term, got.stderr });
+    var lines = std.mem.splitScalar(u8, got.stdout, '\n');
+    var wanted = std.mem.splitScalar(u8, try r.read(dir ++ "/expected.txt"), '\n');
+    var number: usize = 1;
+    while (true) : (number += 1) {
+        const line = lines.next();
+        const want = wanted.next();
+        if (line == null and want == null) return;
+        if (line == null or want == null or !std.mem.eql(u8, line.?, want.?))
+            return r.wrong("{s}: line {d} is\n{s}\nnot, as expected.txt has it,\n{s}", .{ dir, number, line orelse "missing", want orelse "missing" });
+    }
 }
 
 /// An error a comment `;! TEXT` says its line has.

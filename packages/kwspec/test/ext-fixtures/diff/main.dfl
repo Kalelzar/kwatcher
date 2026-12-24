@@ -1,0 +1,174 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What values are printed as in a report, and where `kwspec:diff` says two
+;;; differ. expected.txt is what it writes; zig/ext_test.zig runs it.
+
+(module kwspec-fixtures:diff)
+(require kwspec)
+(require shop)
+(require std:io)
+
+(defstruct client "Has the name of one of shop's." (id u8 "Its number."))
+(defstruct pair [t type] "Has the name of a type of DFL's." (left t "One.") (right t "The other."))
+
+(defun says ((what string) (lines (list string)))
+  "Writes WHAT, and LINES below it."
+  (std:io:format-line std:io:out "~A" what)
+  (foreach lines (std:io:format-line std:io:out "  ~A" it)))
+
+(defun prints ((what string) (printed string))
+  "Writes PRINTED, of WHAT, as a report has it."
+  (std:io:format-line std:io:out "~A~%  ~A" what (kwspec:cut printed)))
+
+(defun repeated ((s string) (n u32))
+  "S, N times."
+  (let ((out string ""))
+    (foreach (range 0 n) (declare (ignore it)) (setf out (concat out s)))
+    out))
+
+(defun buyer ((name string) (age (or u8 nil)))
+  "The client NAME."
+  (shop:make-client :name name :age age))
+
+(defun items ((n u32) (qty shop:dozen-p))
+  "N items, each QTY times."
+  (let ((out (list shop:item) nil))
+    (foreach (range 0 n) (push-back out (shop:make-item :name (format "item ~D" it) :qty qty :size shop:size:small :packed nil)))
+    out))
+
+(defun tags ((tag string))
+  "TAG, alone."
+  (let ((out (list string) nil))
+    (push-back out tag)
+    out))
+
+(defun buyers ((name string))
+  "The client NAME, alone."
+  (let ((out (list shop:client) nil))
+    (push-back out (buyer name 30))
+    out))
+
+(defun labels ((n (or u8 nil)))
+  "The label a, of N."
+  (let ((out (alist string (or u8 nil)) nil))
+    (alist-put "a" n out)
+    out))
+
+(defun order ((name string) (items (list shop:item)))
+  "An order of ITEMS by NAME."
+  (shop:make-order
+    :client (buyer name 30) :items items :paid (shop:shop:card "1234") :gift nil :tags nil
+    :labels (labels 1) :place (cons 1.5 2.5)
+    :wrapped (shop:make-box [(list shop:client) (nonempty string)] :it (buyers "c") :note "fragile")
+    :after nil :rush #f))
+
+(defun other-order ((after (list shop:order)))
+  "An order that differs from `order`'s in each slot, with AFTER behind it."
+  (shop:make-order
+    :client (buyer "b" nil) :items (items 1 3) :paid (shop:shop:voucher "1234") :gift (buyer "g" 1)
+    :tags (tags "t") :labels (labels nil) :place (cons 1.5 3.5)
+    :wrapped (shop:make-box [(list shop:client) (nonempty string)] :it (buyers "d") :note "heavy")
+    :after after :rush #t))
+
+(defun payments ()
+  "Compares payments."
+  (let ((five shop:shop (shop:shop:cash (shop:make-cash :cents 5)))
+        (six shop:shop (shop:shop:cash (shop:make-cash :cents 6)))
+        (card shop:shop (shop:shop:card "1"))
+        (voucher shop:shop (shop:shop:voucher "1"))
+        (owed shop:shop (shop:shop:later (shop:make-owed)))
+        (free shop:shop (shop:shop:free nil)))
+    (says "one variant, one payload" (kwspec:diff five five))
+    (says "one variant, two payloads" (kwspec:diff five six))
+    (says "two variants whose payloads print the same" (kwspec:diff card voucher))
+    (says "no slot" (kwspec:diff owed owed))
+    (says "nil" (kwspec:diff free free))
+    (says "no slot and nil" (kwspec:diff owed free))
+    (says "nil and a variant that holds it" (kwspec:diff [(or shop:shop nil)] nil free))))
+
+(defun edges ((long string))
+  "Compares what is at the edge of a rule, LONG a string of 500 bytes."
+  (let ((none (or (list string) nil) nil)
+        (empty (list string) nil)
+        (no-list (or (list string) nil) empty)
+        (known shop:adult (buyer "k" 1))
+        (unknown shop:client (buyer "k" nil))
+        (maybe (or shop:client nil) known)
+        (holes (list (or u8 nil)) nil)
+        (more-holes (list (or u8 nil)) nil)
+        (one (alist string u8) nil)
+        (two (alist string u8) nil)
+        (here client (make-client :id 1))
+        (there client (make-client :id 2))
+        (left (pair u8) (make-pair [u8] :left 1 :right 2))
+        (right (pair u8) (make-pair [u8] :left 1 :right 3))
+        (some-here (list client) nil)
+        (some-there (list client) nil))
+    (push-back some-here here)
+    (push-back some-there there)
+    (push-back holes nil)
+    (push-back more-holes nil)
+    (push-back more-holes nil)
+    (alist-put "a" 1 one)
+    (alist-put "b" 2 one)
+    (alist-put "b" 3 two)
+    (alist-put "c" 4 two)
+    (says "nil and an empty list" (kwspec:diff none no-list))
+    (says "a refinement of a struct" (kwspec:diff [shop:client] known unknown))
+    (says "a client that may be nil" (kwspec:diff [(or shop:client nil)] maybe unknown))
+    (says "nil in lists" (kwspec:diff holes more-holes))
+    (says "alists" (kwspec:diff one two))
+    (says "a struct named as another module's" (kwspec:diff some-here some-there))
+    (says "a struct named as a type of DFL's" (kwspec:diff left right))
+    (says "numbers" (kwspec:diff [u8] 1 2))
+    (says "a long string" (kwspec:diff (concat "a" long) (concat "b" long)))))
+
+(defun main ((args (list string)))
+  "Prints and compares values."
+  (declare (ignore args))
+  (let ((long string (repeated "0123456789" 50))
+        (one shop:order (order "a" (items 1 2)))
+        (two shop:order (order "b" (items 1 2)))
+        (three shop:order (order "a" (items 3 2)))
+        (after (list shop:order) nil)
+        (none (or u8 nil) nil)
+        (some (or u8 nil) 7)
+        (item shop:item (shop:make-item :name "i" :qty 1 :size shop:size:large :packed nil))
+        (packed shop:item (shop:make-item :name "i" :qty 1 :size shop:size:small :packed shop:size:small))
+        (gifted shop:client (buyer long none)))
+    (push-back after one)
+    (prints "a nested struct" (format "~S" one))
+    (prints "a list of structs" (format "~S" (items 2 1)))
+    (prints "nil" (format "~S" none))
+    (prints "a value that may be nil" (format "~S" some))
+    (prints "an enum" (format "~S" (.size item)))
+    (prints "a string with quotes and a newline" (format "~S" "say \"hi\"\nor \\ not\x07"))
+    (prints "a string of 500 bytes" (format "~S" long))
+    (prints "one in a struct, and what follows it" (format "~S" gifted))
+    (prints "120 bytes" (format "~S" (repeated "0123456789" 12)))
+    (prints "121 bytes, escaped" (format "~S" (concat "\n\x07\"\\" (repeated "0123456789" 11) "1234567")))
+    (prints "121 bytes, whose last character is of 2" (format "~S" (concat (repeated "0123456789" 11) "123456789" "é")))
+    (says "equal orders" (kwspec:diff one one))
+    (says "one nested slot" (kwspec:diff one two))
+    (says "lists of two lengths" (kwspec:diff one three))
+    (says "every slot" (kwspec:diff one (other-order after)))
+    (says "enums" (kwspec:diff item packed))
+    (payments)
+    (edges long))
+  0)
+
+(export main)

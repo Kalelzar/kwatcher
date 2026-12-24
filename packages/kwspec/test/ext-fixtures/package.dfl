@@ -20,6 +20,7 @@
 ;;;
 ;;;   src/       a defsuite and defspecs, with a main written by hand
 ;;;   lowering/  one spec written twice: a defspec, and the defun it stands for
+;;;   diff/      a program that prints and compares values, and what it writes
 ;;;   refused/   programs that must not compile, each with its errors
 
 (module kwspec-fixtures:package)
