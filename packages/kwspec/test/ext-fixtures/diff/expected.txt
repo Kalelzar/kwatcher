@@ -64,6 +64,8 @@ a client that may be nil
 nil in lists
   length 1 ≠ 2
   [1]: nothing ≠ nil
+nil in a slot of what may be nil
+  .it: nil ≠ 3
 alists
   ["a"]: 1 ≠ nothing
   ["b"]: 2 ≠ 3
@@ -76,3 +78,34 @@ numbers
   1 ≠ 2
 a long string
   "a01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"... (501 bytes) ≠ "b01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"... (501 bytes)
+refined lists, equal
+refined lists
+  .items: length 1 ≠ 2
+  .items[0]: 1 ≠ 2
+  .items[1]: nothing ≠ 3
+  .few: length 1 ≠ 2
+  .few[0]: 1 ≠ 2
+  .few[1]: nothing ≠ 3
+  .both: length 1 ≠ 2
+  .both[0]: 1 ≠ 2
+  .both[1]: nothing ≠ 3
+  .gift: length 1 ≠ 2
+  .gift[0]: 1 ≠ 2
+  .gift[1]: nothing ≠ 3
+  .rows[0]: length 1 ≠ 2
+  .rows[0][0]: 1 ≠ 2
+  .rows[0][1]: nothing ≠ 3
+  .buyers[0].name: "a" ≠ "b"
+  .held.value: length 1 ≠ 2
+  .held.value[0]: 1 ≠ 2
+  .held.value[1]: nothing ≠ 3
+a refined list by itself
+  length 1 ≠ 2
+  [0]: 1 ≠ 2
+  [1]: nothing ≠ 3
+a struct named as a variable
+  .value: 1 ≠ 2
+another
+  .value: 1 ≠ 2
+a struct with a variable named as a type
+  .name: "a" ≠ "b"

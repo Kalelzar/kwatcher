@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; `kwspec:diff` of values nothing compares: a function, alone and in a slot.
-;;; The errors are at the call; the struct is none by itself.
+;;; The errors are at the call; the struct is none by itself. The functions are
+;;; of two types: DFL reports what is wrong with one at the first call it is in.
 
 (module kwspec-fixtures:no-diff)
 (require kwspec)
@@ -25,15 +26,15 @@
 (defstruct job
   "Something to run."
   (name string "Its name.")
-  (run counter "What it does."))
+  (run (fn (u16) u16) "What it does."))
 
 (defun functions ((a counter) (b counter))
   "Compares functions."
-  (kwspec:diff a b)) ;! no method applies to a call of 'kwspec:diff-at' — no method for the instantiation [(fn (u8) u8)]
+  (kwspec:diff a b)) ;! in kwspec:diff-at [(fn (u8) u8) string], instantiated here from diff.dfl:
 
 (defun jobs ((a job) (b job))
   "Compares structs that hold one."
-  (kwspec:diff a b)) ;! no method applies to a call of 'kwspec:diff-at' — no method for the instantiation [(fn (u8) u8)] ;! argument type mismatch for 'format' — expected a value with a printed form, got a function ;! argument type mismatch for 'format' — expected a value with a printed form, got a function
+  (kwspec:diff a b)) ;! in kwspec:diff-at [(fn (u16) u16) string], instantiated here from diff.dfl:
 
 (defun names ((a job) (b job))
   "Compares what else they hold."

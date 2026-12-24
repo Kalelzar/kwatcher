@@ -19,11 +19,26 @@
 
 (module kwspec-fixtures:diff)
 (require kwspec)
+(require names)
 (require shop)
 (require std:io)
 
 (defstruct client "Has the name of one of shop's." (id u8 "Its number."))
 (defstruct pair [t type] "Has the name of a type of DFL's." (left t "One.") (right t "The other."))
+
+(deftrait few (l (list u16)) "At most three." (<= (length l) 3))
+(defalias some-numbers (max 10 (list u16)) "At most ten.")
+(defstruct bag
+  "Lists that are refined."
+  (items (max 10 (list u16)) "By a length.")
+  (few few "By a trait of the program's.")
+  (both (max 10 (min 1 (list u16))) "By two lengths.")
+  (gift (or some-numbers nil) "One that may be nil.")
+  (rows (max 3 (list (max 4 (list u16)))) "One of refined lists.")
+  (buyers (nonempty (list shop:client)) "One of structs.")
+  (held (names:holder (max 3 (list u16)) string) "One in a generic struct."))
+
+(defstruct maybe [t type] "Something that may be nil." (it (or t nil) "What."))
 
 (defun says ((what string) (lines (list string)))
   "Writes WHAT, and LINES below it."
@@ -100,6 +115,35 @@
     (says "no slot and nil" (kwspec:diff owed free))
     (says "nil and a variant that holds it" (kwspec:diff [(or shop:shop nil)] nil free))))
 
+(defun bag ((numbers (list u16)) (buyer string))
+  "NUMBERS as each list of a bag, and BUYER."
+  (let ((rows (list (max 4 (list u16))) nil))
+    (push-back rows numbers)
+    (make-bag :items numbers :few numbers :both numbers :gift numbers :rows rows :buyers (buyers buyer)
+              :held (names:make-holder [(max 3 (list u16)) string] :value numbers :name "h"))))
+
+(defun refinements ()
+  "Compares lists whose types say more than their elements."
+  (let ((one (list u16) nil)
+        (two (list u16) nil))
+    (push-back one 1)
+    (push-back two 2)
+    (push-back two 3)
+    (let ((here bag (bag one "a"))
+          (there bag (bag two "b"))
+          (short some-numbers one)
+          (long some-numbers two))
+      (says "refined lists, equal" (kwspec:diff here here))
+      (says "refined lists" (kwspec:diff here there))
+      (says "a refined list by itself" (kwspec:diff short long)))))
+
+(defun named ()
+  "Compares values of the types of names.dfl."
+  (says "a struct named as a variable" (kwspec:diff (names:make-diff--t :value 1) (names:make-diff--t :value 2)))
+  (says "another" (kwspec:diff (names:make-diff--t-x :value 1) (names:make-diff--t-x :value 2)))
+  (says "a struct with a variable named as a type"
+        (kwspec:diff (names:make-holder [u8 string] :value 1 :name "a") (names:make-holder [u8 string] :value 1 :name "b"))))
+
 (defun edges ((long string))
   "Compares what is at the edge of a rule, LONG a string of 500 bytes."
   (let ((none (or (list string) nil) nil)
@@ -116,6 +160,10 @@
         (there client (make-client :id 2))
         (left (pair u8) (make-pair [u8] :left 1 :right 2))
         (right (pair u8) (make-pair [u8] :left 1 :right 3))
+        (no-age (or u8 nil) nil)
+        (age (or u8 nil) 3)
+        (nothing (maybe (or u8 nil)) (make-maybe [(or u8 nil)] :it no-age))
+        (something (maybe (or u8 nil)) (make-maybe [(or u8 nil)] :it age))
         (some-here (list client) nil)
         (some-there (list client) nil))
     (push-back some-here here)
@@ -131,6 +179,7 @@
     (says "a refinement of a struct" (kwspec:diff [shop:client] known unknown))
     (says "a client that may be nil" (kwspec:diff [(or shop:client nil)] maybe unknown))
     (says "nil in lists" (kwspec:diff holes more-holes))
+    (says "nil in a slot of what may be nil" (kwspec:diff nothing something))
     (says "alists" (kwspec:diff one two))
     (says "a struct named as another module's" (kwspec:diff some-here some-there))
     (says "a struct named as a type of DFL's" (kwspec:diff left right))
@@ -168,7 +217,9 @@
     (says "every slot" (kwspec:diff one (other-order after)))
     (says "enums" (kwspec:diff item packed))
     (payments)
-    (edges long))
+    (edges long)
+    (refinements)
+    (named))
   0)
 
 (export main)

@@ -23,7 +23,8 @@
 //!   SUT as the defuns they stand for would;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
 //! - `diff/`: a program that prints values as a report does and compares them
-//!   with `kwspec:diff` writes what its expected.txt has;
+//!   with `kwspec:diff` writes what its expected.txt has; `names/`, whose
+//!   types it compares too, compiles without it;
 //! - `refused/`: each program, a file or a directory of them, has the errors
 //!   its `;! TEXT` comments say, each on its line, and no other; and the
 //!   same diagnostics with the analysis cache off, empty and filled.
@@ -157,8 +158,11 @@ fn lowering(r: *Runner) !void {
 /// What `~S`, `kwspec:cut` and `kwspec:diff` make of values.
 fn differences(r: *Runner) !void {
     const dir = fixtures ++ "/diff";
+    const names = fixtures ++ "/names";
+    const alone = try r.compile(&.{"--check"}, names);
+    if (!alone.term.success()) r.wrong("{s} does not compile:\n{s}{s}", .{ names, alone.stdout, alone.stderr });
     const exe = try r.arena.print("{s}/diff{s}", .{ work, @import("builtin").target.exeFileExt() });
-    const made = try r.run(try std.mem.concat(r.arena, []const u8, &.{ r.compiler, &.{ "--exe", exe, "src", dir } }), ".");
+    const made = try r.run(try std.mem.concat(r.arena, []const u8, &.{ r.compiler, &.{ "--exe", exe, "src", names, dir } }), ".");
     if (!made.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ dir, made.stdout, made.stderr });
     const got = try r.run(&.{exe}, ".");
     if (!got.term.success()) r.wrong("{s}: {f}\n{s}", .{ dir, got.term, got.stderr });
