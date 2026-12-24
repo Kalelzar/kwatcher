@@ -80,6 +80,13 @@
   (expected string "The `await`'s TYPE as written; \"\" when it has none.")
   (undecodable (or std:json:failure nil) "Why the record's body writes no TYPE, and then it does not match; nil when it writes one, or there is no TYPE."))
 
+(defstruct clause
+  "A clause of an `await-all`."
+  (text string "The clause as written, for the reports.")
+  (channel string "The channel whose records it counts.")
+  (quantifier quantifier "How many of them it wants.")
+  (count u32 "The N of `(count N)`; 0 for another quantifier."))
+
 (extern :function start ((path string) (name string) (doc string) (seed u64) (channels (list channel)) (config (list setting))) sut
   "Starts the SUT binary PATH for the spec NAME (docstring DOC): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
   :effects (alloc io fs-read fs-write fs-create net proc random time))
@@ -97,6 +104,12 @@
                          (predicate (fn (record) verdict)) (ids (list u32))
                          (dispatch (fn (u32 u32 record) (or response nil)))) record
   "Waits until the records of CHANNEL in the window that PREDICATE says match are as many as QUANTIFIER says, for TIMEOUT milliseconds (the default when nil) at most. The record that matched, for `some` and `exactly-once`."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function await-all ((s sut) (site string) (clauses (list clause)) (timeout (or u64 nil))
+                             (predicate (fn (u32 record) verdict)) (ids (list u32))
+                             (dispatch (fn (u32 u32 record) (or response nil)))) (list record)
+  "Waits until each of CLAUSES holds in the window, as `await` does for one, for TIMEOUT milliseconds (the default when nil) at most. PREDICATE says what the clause of a number (from 0) makes of a record. For each clause the first record that matched it, an empty one when none did."
   :effects (alloc io time) :context :raises (:spec-failed))
 
 (extern :function check-failed ((s sut) (site string) (expression string) (values string)) nil
@@ -133,6 +146,6 @@
 (extern :function body ((r record)) string
   "The body of R.")
 
-(export spec-error sut record channel setting header message-kind message response quantifier verdict
-        start install send await check-failed closed end kill finish
+(export spec-error sut record channel setting header message-kind message response quantifier verdict clause
+        start install send await await-all check-failed closed end kill finish
         field record-header status body)

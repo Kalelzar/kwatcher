@@ -14,9 +14,9 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; A spec whose predicate reaches `io`, which must not compile (KWSPEC design
+;;; Specs whose predicate reaches `io`, which must not compile (KWSPEC design
 ;;; §3.2): `dfl --check` says effect_outside_bound. zig/specs_test.zig checks
-;;; it. impure-predicate.dfl has it as a defspec.
+;;; them. impure-predicate.dfl has the first as a defspec.
 
 (module kwspec:fixtures:impure-predicate)
 (require kwspec)
@@ -32,4 +32,9 @@
   (kwspec:body
     (kwspec:await (some amqp (loud-p raw))))) ;! effect not allowed in ;! error not allowed in ;! effect outside its with-effects bound in
 
-(export impure)
+(defun impure-clause ((ex kwspec:executor))
+  "Awaits a clause with a predicate that writes."
+  (kwspec:body
+    (kwspec:await-all ((some amqp (loud-p raw)))))) ;! effect not allowed in ;! error not allowed in ;! effect outside its with-effects bound in
+
+(export impure impure-clause)

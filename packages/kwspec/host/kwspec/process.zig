@@ -82,8 +82,9 @@ pub const Inbox = struct {
     stderr: std.ArrayList(u8) = .empty,
     /// The traces the spec started.
     roots: std.ArrayList(CorrelationID) = .empty,
-    /// When the last in-scope event reached the KWEV log.
-    logged_ms: i64 = 0,
+    /// When in-scope events were read from the KWEV log, in order: one time
+    /// for all that a poll found.
+    logged: std.ArrayList(i64) = .empty,
 
     const stderr_kept = 4096;
 
@@ -290,6 +291,7 @@ pub const Process = struct {
         for (self.channels) |ch| ch.arena.deinit();
         self.log.deinit();
         self.inbox.arrivals.deinit(self.gpa);
+        self.inbox.logged.deinit(self.gpa);
         self.inbox.stderr.deinit(self.gpa);
         self.inbox.roots.deinit(self.gpa);
         self.http_arena.deinit();
@@ -502,7 +504,12 @@ pub const Process = struct {
                 self.inbox.mutex.lockUncancelable(self.io);
                 defer self.inbox.mutex.unlock(self.io);
                 for (self.log.fresh.items) |id| {
-                    if (Inbox.inScope(self.inbox.roots.items, id)) self.inbox.logged_ms = nowMs(self.io);
+                    if (!Inbox.inScope(self.inbox.roots.items, id)) continue;
+                    self.inbox.logged.append(self.gpa, nowMs(self.io)) catch |err| {
+                        std.log.warn("kwspec: reading the SUT's KWEV log: {t}", .{err});
+                        return;
+                    };
+                    break;
                 }
                 self.log.fresh.clearRetainingCapacity();
             }

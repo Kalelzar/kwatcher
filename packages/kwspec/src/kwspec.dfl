@@ -54,6 +54,7 @@
   (*| u64 n 1000))
 
 (defalias record kwspec:host:record "A record of a channel (`raw`), which the driver modules read.")
+(defalias clause kwspec:host:clause "A clause of an `await-all`.")
 
 ;;; What the extension (ext/kwspec/) lowers a `defsuite` to: a function that
 ;;; returns the list of its channels, each made by `make-channel`.
@@ -69,9 +70,9 @@
 ;;; `executor` of the body they are in, and each call that waits is given
 ;;; `dispatcher`'s function, which runs the one the host names, for as long
 ;;; as the call lasts. `on` sets the nearest `ex`, so a handler ends where
-;;; that binding does: with the innermost `kwspec:body`, `send` or `await`
-;;; around it. A form of DFL's own, such as `let`, ends one only when it binds
-;;; `ex` again: `(let ((ex kwspec:executor ex)) ...)`.
+;;; that binding does: with the innermost `kwspec:body`, `send`, `await` or
+;;; `await-all` around it. A form of DFL's own, such as `let`, ends one only
+;;; when it binds `ex` again: `(let ((ex kwspec:executor ex)) ...)`.
 
 (defalias handler (fn (u32 kwspec:host:record) (or kwspec:host:response nil))
   "An `on` form: the response to its Nth match (from 0) when the record is one, else nil.")
@@ -127,6 +128,11 @@
   "`await` in the body of EX."
   (kwspec:host:await (.sut ex) site channel q n timeout predicate (.ids ex) (dispatcher ex)))
 
+(defun await-all-records ((ex executor) (site string) (clauses (list kwspec:host:clause)) (timeout (or u64 nil))
+                          (predicate (fn (u32 record) kwspec:host:verdict)))
+  "`await-all` in the body of EX."
+  (kwspec:host:await-all (.sut ex) site clauses timeout predicate (.ids ex) (dispatcher ex)))
+
 (defun leave ((ex executor))
   "The end of the body of EX: the end of the spec when it is the outermost."
   (when (= (.depth ex) 1)
@@ -163,6 +169,15 @@
   "What a typed predicate makes of a record whose body writes no EXPECTED, for FAILURE: no match."
   (kwspec:host:make-verdict :matches #f :expected expected :undecodable failure))
 
+(defun clause-of ((text string) (channel string) (quantifier kwspec:host:quantifier) (n u32))
+  "The clause of an `await-all` written TEXT."
+  (kwspec:host:make-clause :text text :channel channel :quantifier quantifier :count n))
+
+(defun held ((records (list record)) (i u64))
+  "The record the clause I of an `await-all` matched, of RECORDS."
+  (declare (raises :spec-failed))
+  (or (nth i records) (raise :spec-failed)))
+
 ;;; Reading forms.
 
 (defun name-of ((f dfull:form))
@@ -189,6 +204,12 @@
     (foreach (range i (length forms))
       (let ((f (or dfull:form nil) (nth it forms)))
         (typecase f (nil nil) ((push-back out f)))))
+    out))
+
+(defun if-any ((f (or dfull:form nil)))
+  "F in a list, which is empty when F is nil."
+  (let ((out (list dfull:form) nil))
+    (typecase f (nil nil) ((push-back out f)))
     out))
 
 (defun symbol-form ((name string))
@@ -244,8 +265,9 @@
         (text string (format "(~A ~A)" name (texts-of forms))))
     (string-form (typecase at (nil text) ((format "~A:~D: ~A" (.file at) (.line at) text))))))
 
-;;; Bodies. The body of a `kwspec:body`, a `send` and an `await` gets an `ex`
-;;; of its own, so that the handlers installed in it end with it (§6.4).
+;;; Bodies. The body of a `kwspec:body`, a `send`, an `await` and an
+;;; `await-all` gets an `ex` of its own, so that the handlers installed in it
+;;; end with it (§6.4).
 ;;; A `defspec` has no `body` in it: the extension writes out what `body`
 ;;; expands to (ext/kwspec/form.zig, `spec`), so the two change together.
 
@@ -275,6 +297,19 @@
   "Whether NAME is a quantifier: a member of `kwspec:host:quantifier`."
   (or (= name "some") (= name "exactly-once") (= name "count") (= name "none")))
 
+(defmacro verdict-of (test &optional type)
+  "(verdict-of PREDICATE [TYPE]): the `kwspec:host:verdict` of PREDICATE on the record `raw`, whose payload is `it` when TYPE is given."
+  (declare (transparent))
+  (let ((raw dfull:form (symbol-form "raw"))
+        (it-name dfull:form (symbol-form "it")))
+    (typecase type
+      (nil `(kwspec:verdict ,test))
+      (`(let ((decoded% (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
+              (value% (or ,type nil) (.value decoded%)))
+          (typecase value%
+            (nil (kwspec:unread ,(string-form (text-of type)) (.failure decoded%)))
+            ((let ((,it-name ,type value%)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
+
 (defmacro await (&whole form &rest forms)
   "(await (QUANTIFIER CHANNEL [TYPE] PREDICATE [:timeout D]) BODY...): waits until QUANTIFIER holds in the window; BODY sees the record that matched as `raw`, and as `it` when TYPE is given."
   (declare (transparent))
@@ -300,15 +335,9 @@
     (unless (or typed (= positional 3)) (raise :malformed-form))
     (let ((predicate dfull:form
                      ;; §3.2: a predicate may only allocate.
-                     (if typed
-                         `(lambda ((,raw record))
-                            (with-effects (alloc)
-                              (let ((decoded% (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
-                                    (value% (or ,type nil) (.value decoded%)))
-                                (typecase value%
-                                  (nil (kwspec:unread ,(string-form (text-of type)) (.failure decoded%)))
-                                  ((let ((,it-name ,type value%)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))
-                         `(lambda ((,raw record)) (declare (ignorable ,raw)) (with-effects (alloc) (kwspec:verdict ,test)))))
+                     `(lambda ((,raw record))
+                        (declare (ignorable ,raw))
+                        (with-effects (alloc) (verdict-of ,test ,@(if-any (if typed type nil))))))
           (inner dfull:form `(let ((,ex executor ,ex)) (declare (ignorable ,ex)) ,@rest)))
       (when typed
         (setf inner `(let ((,it-name ,type (or (kwspec:json-or-nil [,type] ,raw) (raise :spec-failed))))
@@ -318,6 +347,161 @@
         (if (= (length rest) 0)
             `(progn ,call nil)
             `(let ((,raw record ,call)) (declare (ignorable ,raw)) ,inner))))))
+
+;;; `await-all`. A macro's own error is at its call; a clause written wrong is
+;;; to be found at the clause. So the expansion then gives a form of the clause,
+;;; which keeps its place, to `refused` as what it is not, and the checker's
+;;; error is there: "expected kwspec:some-or-exactly-once-clause".
+
+(defstruct some-or-exactly-once-clause
+  "What a clause with a NAME is: `none` and `(count N)` have no one record to bind it to."
+  (none nil "Nothing: no value is made."))
+
+(defstruct await-all-clause
+  "What a clause is, `(QUANTIFIER CHANNEL [TYPE] PREDICATE)`, or has after its NAME."
+  (none nil "Nothing: no value is made."))
+
+(defun refused [[t type]] ((clause t))
+  "Of a CLAUSE that is no T, which does not compile."
+  (declare (ignore clause))
+  nil)
+
+(defun first-word ((clause dfull:form))
+  "What CLAUSE starts with, that is no list with something in it."
+  (let ((out dfull:form clause)
+        (first (or dfull:form nil) (nth 0 (dfull:items clause))))
+    (typecase first (nil nil) ((setf out (first-word first))))
+    out))
+
+(defun symbol-of ((name string) (home string))
+  "The symbol NAME of the module HOME."
+  (dfull:form:sym (dfull:intern name home)))
+
+(defun part ((forms (list dfull:form)) (i u64) (whole dfull:form))
+  "The form at I of FORMS, which are of WHOLE; WHOLE when there is none."
+  (or (nth i forms) whole))
+
+(defstruct clause-forms
+  "A clause of an `await-all`, read."
+  (name (or dfull:form nil) "The NAME of its record's payload.")
+  (raw (or dfull:form nil) "The RAW of its record.")
+  (quantifier dfull:form "Its quantifier, a member of `kwspec:host:quantifier`.")
+  (count dfull:form "The N of `(count N)`, 0 for another.")
+  (channel string "Its channel.")
+  (type (or dfull:form nil) "Its TYPE.")
+  (test dfull:form "Its PREDICATE.")
+  (expected (or dfull:form nil) "The type that says what it should be, when it is written wrong.")
+  (wrong dfull:form "Which form of it is wrong then."))
+
+(defun read-clause ((clause dfull:form))
+  "CLAUSE, `(QUANTIFIER CHANNEL [TYPE] PREDICATE)`, `(NAME CLAUSE)` or `((NAME RAW) CLAUSE)`, read."
+  (let ((parts (list dfull:form) (dfull:items clause))
+        ;; The one with two parts has a name.
+        (named bool (= (length parts) 2))
+        (names dfull:form (part parts 0 clause))
+        (pair (list dfull:form) (dfull:items names))
+        (paired bool (and (= (length pair) 2) (dfull:symbolp (part pair 0 clause)) (dfull:symbolp (part pair 1 clause))))
+        (want (list dfull:form) (if named (dfull:items (part parts 1 clause)) parts))
+        (typed bool (= (length want) 4))
+        (quantifier dfull:form (part want 0 clause))
+        (counted bool (= (head-of quantifier) "count"))
+        (word string (if counted "count" (name-of quantifier)))
+        (expected (or dfull:form nil)
+                  (cond ((not (and (or typed (= (length want) 3))
+                                   (or (not named) (dfull:symbolp names) paired)))
+                         (symbol-of "await-all-clause" "kwspec"))
+                        ((not (and (quantifier-p word)
+                                   (= counted (= word "count"))
+                                   (or (not counted) (= (length (dfull:items quantifier)) 2))))
+                         (symbol-of "quantifier" "kwspec:host"))
+                        ((and named (or counted (= word "none")))
+                         (symbol-of "some-or-exactly-once-clause" "kwspec"))
+                        (#t nil))))
+    (make-clause-forms
+      :name (cond ((not named) nil) (paired (nth 0 pair)) (#t names))
+      :raw (if (and named paired) (nth 1 pair) nil)
+      :quantifier (symbol-of word "kwspec:host")
+      :count (if counted (part (dfull:items quantifier) 1 clause) (dfull:form:literal (dfull:literal:integer "0")))
+      :channel (name-of (part want 1 clause))
+      :type (if typed (nth 2 want) nil)
+      :test (part want (if typed 3 2) clause)
+      :expected expected
+      :wrong (first-word (if (quantifier-p word) clause quantifier)))))
+
+(defmacro await-all (&whole form &rest forms)
+  "(await-all (CLAUSE...) [:timeout D] BODY...): waits until each CLAUSE holds in the window, in any order. A CLAUSE is (QUANTIFIER CHANNEL [TYPE] PREDICATE), or (NAME CLAUSE) or ((NAME RAW) CLAUSE) for `some` and `exactly-once`: BODY sees the record that matched as RAW, and its payload, of TYPE, as NAME."
+  (declare (transparent))
+  (let ((site dfull:form (site-of "await-all" form forms))
+        (clauses dfull:form (item forms 0))
+        (timed bool (and (> (length forms) 1) (keyword-p (item forms 1) "timeout")))
+        (timeout dfull:form (if timed (item forms 2) 'nil))
+        (rest (list dfull:form) (from forms (if timed 3 1)))
+        (ex dfull:form (symbol-form "ex"))
+        (raw dfull:form (symbol-form "raw"))
+        (it-name dfull:form (symbol-form "it"))
+        (refusals (list dfull:form) nil)
+        (made (list dfull:form) nil)
+        (verdicts (list dfull:form) nil)
+        (bindings (list dfull:form) nil)
+        (names (list dfull:form) nil))
+    (when (= (length rest) 0) (push-back rest 'nil))
+    (when (= (length (dfull:items clauses)) 0)
+      (push-back refusals `(kwspec:refused [kwspec:await-all-clause] ,clauses)))
+    (foreach (dfull:items clauses)
+      (let ((c clause-forms (read-clause it))
+            (number dfull:form (dfull:form:literal (dfull:literal:integer (format "~D" (length made)))))
+            (expected (or dfull:form nil) (.expected c))
+            (wrong dfull:form (.wrong c))
+            (name (or dfull:form nil) (.name c))
+            (own (or dfull:form nil) (.raw c))
+            (type (or dfull:form nil) (.type c)))
+        (typecase expected
+          (nil nil)
+          ((push-back refusals
+                      (if (dfull:symbolp wrong)
+                          ;; Bound, or that it is not would be the error.
+                          `(let ((,wrong string "")) (kwspec:refused [,expected] ,wrong))
+                          `(kwspec:refused [,expected] ,wrong)))))
+        (push-back made
+                   `(push-back clauses%
+                               (clause-of ,(string-form (text-of it)) ,(string-form (.channel c)) ,(.quantifier c) ,(.count c))))
+        (push-back verdicts `((= clause% ,number) (verdict-of ,(.test c) ,@(if-any type))))
+        (typecase name
+          (nil nil)
+          ((let ((record dfull:form `(kwspec:held held% ,number)))
+             (push-back names name)
+             (typecase type
+               ;; As `it` is without a type (§4.7); `used` as `used%` below.
+               (nil (let ((used dfull:form (dfull:form:sym (dfull:gensym "used"))))
+                      (push-back names used)
+                      (push-back bindings `(,name nil nil))
+                      (push-back bindings `(,used nil ,name))))
+               ((push-back bindings `(,name ,type (or (kwspec:json-or-nil [,type] ,record) (raise :spec-failed))))))
+             (typecase own
+               (nil nil)
+               ((progn (push-back names own)
+                       (push-back bindings `(,own record ,record))))))))))
+    (if (> (length refusals) 0)
+        `(progn ,@refusals nil)
+        `(let ((clauses% (list clause) nil))
+           ,@made
+           (let ((held% (list record)
+                        (await-all-records
+                          ,ex ,site clauses% ,timeout
+                          ;; §3.2: a predicate may only allocate.
+                          (lambda ((clause% u32) (,raw record))
+                            (declare (ignorable ,raw))
+                            ;; Without a TYPE `it` is nil (§4.7), whatever it is around the form.
+                            ;; `used%`: Zig refuses a variable that only `(= it nil)` uses, which
+                            ;; dfl compiles to true.
+                            (let ((,it-name nil nil) (used% nil ,it-name))
+                              (declare (ignorable ,it-name used%))
+                              (with-effects (alloc) (cond ,@verdicts (#t (kwspec:verdict #f))))))))
+                 ,@bindings)
+             (declare (ignorable held% ,@names))
+             (let ((,ex executor ,ex))
+               (declare (ignorable ,ex))
+               ,@rest))))))
 
 (defun comparison-p ((f dfull:form))
   "Whether F compares two values."
@@ -393,5 +577,7 @@
   (declare (ignore forms))
   (raise :comes-with-phase-2d))
 
-(export form-error ms seconds record channel make-channel executor make decode-body json-or-nil
-        verdict unread body send await check on closed verify)
+(export form-error ms seconds record clause channel make-channel executor make decode-body json-or-nil
+        verdict verdict-of unread clause-of held
+        some-or-exactly-once-clause await-all-clause refused
+        body send await await-all check on closed verify)

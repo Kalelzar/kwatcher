@@ -88,6 +88,29 @@
     (kwspec:await (exactly-once amqp priced-order (priced-p raw))
       (kwspec:check (= (.qty it) 2)))))
 
+(defun order-effects-in-any-order ((ex kwspec:executor))
+  "An order asks the upstream for a price and is published once, in either order."
+  (kwspec:body
+    (kwspec:closed http-client amqp)
+    (kwspec:on http-client (price-p raw)
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (order "mug" 3))
+    (kwspec:await-all ((some http-client (price-p raw))
+                       ((p r) (exactly-once amqp priced-order (priced-p raw))))
+      (kwspec:check (= (.total p) 3750)))))
+
+(defun a-clause-has-its-own-it ((ex kwspec:executor))
+  "In the predicate of a clause without a type `it` is nil, whatever it is around the await-all; in its body it is still that."
+  (kwspec:body
+    (kwspec:on http-client (price-p raw)
+      (respond 200 "{\"price\":100}"))
+    (kwspec:send public (order "mug" 1))
+    (kwspec:await (some amqp priced-order (priced-p raw))
+      (kwspec:send public (order "mug" 2))
+      (kwspec:await-all ((untyped (some amqp (and (priced-p raw) (= it nil))))
+                         (exactly-once amqp priced-order (= (.qty it) 2)))
+        (kwspec:check (= untyped nil) (= (.qty it) 1))))))
+
 (defun a-handler-ends-with-its-body ((ex kwspec:executor))
   "The upstream answers only while the body its handler is in runs; after it the SUT gives up on it (its config)."
   (kwspec:body
@@ -113,5 +136,5 @@
       (kwspec:check (= (kwspec:http:status raw) 502)))))
 
 (export priced-order price-p priced-p order
-        order-is-priced upstream-failure-is-502 upstream-recovers each-await-has-its-window
-        a-handler-ends-with-its-body a-handler-ends-with-its-let)
+        order-is-priced upstream-failure-is-502 upstream-recovers each-await-has-its-window order-effects-in-any-order
+        a-clause-has-its-own-it a-handler-ends-with-its-body a-handler-ends-with-its-let)

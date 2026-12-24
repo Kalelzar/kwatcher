@@ -21,7 +21,8 @@
 //! - every spec of `passing` passes, three times over;
 //! - every spec of `failing` exits with 1, and its report names the spec, the
 //!   kind of failure, the form with its place, and the values involved;
-//! - a predicate that reaches `io` does not compile (KWSPEC design §3.2).
+//! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
+//!   written wrong do not compile, and the errors are where the mistakes are.
 
 const std = @import("std");
 
@@ -30,6 +31,8 @@ const passing = [_][]const u8{
     "upstream-failure-is-502",
     "upstream-recovers",
     "each-await-has-its-window",
+    "order-effects-in-any-order",
+    "a-clause-has-its-own-it",
     "a-handler-ends-with-its-body",
     "a-handler-ends-with-its-let",
     "tick-publishes-one-heartbeat",
@@ -81,6 +84,19 @@ const failing = [_]Failing{
         "1 records match, and 0 may",
         "amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}",
     } },
+    .{ .spec = "one-clause-unmet", .kind = "await-timeout", .form = "(kwspec:await-all ", .says = &.{
+        "after 2000 ms 1 of 2 clauses are met\n" ++
+            "  met: (exactly-once amqp kwspec:specs:orders:priced-order (kwspec:specs:orders:priced-p raw)): 1 of 1 records match on amqp\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" ++
+            "  0 other records on amqp in the window\n" ++
+            "  unmet: (some amqp (kwspec:amqp:publish-p raw \"amq.direct\" \"sut.heartbeat\")): 0 of 1 records match on amqp\n" ++
+            "  1 other records on amqp in the window:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
+    } },
+    .{ .spec = "one-clause-violated", .kind = "await-violation", .form = "(kwspec:await-all ", .says = &.{
+        "  (none amqp (kwspec:specs:orders:priced-p raw)): 1 records match, and 0 may:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
+    } },
     .{ .spec = "crash", .kind = "crash", .form = "(kwspec:await (some ", .says = &.{
         "the SUT ended while this form ran",
         "its last KWEV record: event ",
@@ -90,6 +106,39 @@ const failing = [_]Failing{
     .{ .spec = "crash-at-startup", .kind = "crash", .form = "(kwspec:send ", .says = &.{
         "the SUT ended while this form ran: exit status 1",
         "error: InvalidCharacter",
+    } },
+};
+
+/// A file of test/ext-fixtures/refused that must not compile, here without
+/// kwspec's extension; ext_test.zig compiles it with it.
+const Fixture = struct {
+    name: []const u8,
+    errors: []const struct {
+        /// The first text of the file on the error's line; null: any line.
+        at: ?[]const u8 = null,
+        says: []const u8,
+    },
+};
+
+const refused = "argument type mismatch for 'clause of kwspec:refused' — expected ";
+
+const fixtures = [_]Fixture{
+    // `effect_outside_bound`, as `dfl --check` words it.
+    .{ .name = "impure-predicate-defun", .errors = &.{
+        .{ .says = "effect outside its with-effects bound in 'kwspec:fixtures:impure-predicate:impure'" },
+        .{ .says = "effect outside its with-effects bound in 'kwspec:fixtures:impure-predicate:impure-clause'" },
+        .{ .says = "loud-p has io, but the with-effects around it allows alloc" },
+    } },
+    .{ .name = "await-all-clauses", .errors = &.{
+        .{ .at = "(named-none ", .says = refused ++ "kwspec:some-or-exactly-once-clause" },
+        .{ .at = "((named-count ", .says = refused ++ "kwspec:some-or-exactly-once-clause" },
+        .{ .at = "(most ", .says = refused ++ "kwspec:host:quantifier" },
+        .{ .at = "(named-most ", .says = refused ++ "kwspec:host:quantifier" },
+        .{ .at = "(count amqp", .says = refused ++ "kwspec:host:quantifier" },
+        .{ .at = "(exactly-once amqp)", .says = refused ++ "kwspec:await-all-clause" },
+    } },
+    .{ .name = "await-all-empty", .errors = &.{
+        .{ .at = "() ;!", .says = "expected a form, found the empty list" },
     } },
 };
 
@@ -158,24 +207,32 @@ pub fn main(init: std.process.Init) !u8 {
         for (f.says) |text| r.expect(f.spec, got.stderr, text);
     }
 
-    {
-        const name = "impure-predicate";
+    for (fixtures) |f| {
+        const path = try arena.print("test/ext-fixtures/refused/{s}.dfl", .{f.name});
         const got = try r.run(&.{
-            dfl,                          "--check",                                              "--library",           "src/kwspec.dfl",
-            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl",                                  "src/kwspec/host.dfl", "src/kwspec/http.dfl",
-            "src/kwspec/http-client.dfl", "test/ext-fixtures/refused/impure-predicate-defun.dfl",
+            dfl,                          "--check",             "--library",           "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl", "src/kwspec/host.dfl", "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", path,
         });
-        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ name, got.term, got.stderr });
-        const text = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });
-        // `effect_outside_bound`, as `dfl --check` words it.
-        r.expect(name, text, "effect outside its with-effects bound in 'kwspec:fixtures:impure-predicate:impure'");
-        r.expect(name, text, "loud-p has io, but the with-effects around it allows alloc");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.name, got.term, got.stderr });
+        const output = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited);
+        for (f.errors) |e| {
+            const at_line = e.at orelse {
+                r.expect(f.name, output, e.says);
+                continue;
+            };
+            const line = std.mem.countScalar(u8, text[0..std.mem.find(u8, text, at_line).?], '\n') + 1;
+            r.expect(f.name, output, try arena.print("{s}.dfl:{d}: error: ", .{ f.name, line }));
+            const said_at = std.mem.find(u8, output, try arena.print("{s}.dfl:{d}: error: ", .{ f.name, line })) orelse continue;
+            r.expect(f.name, output[said_at .. std.mem.findScalarPos(u8, output, said_at, '\n') orelse output.len], e.says);
+        }
     }
 
     if (r.failures > 0) {
         std.debug.print("specs_test: {d} failures\n", .{r.failures});
         return 1;
     }
-    std.debug.print("specs_test: {d} specs passed {d} times, {d} failed as they must, and the fixture did not compile\n", .{ passing.len, rounds, failing.len });
+    std.debug.print("specs_test: {d} specs passed {d} times, {d} failed as they must, and {d} fixtures did not compile\n", .{ passing.len, rounds, failing.len, fixtures.len });
     return 0;
 }
