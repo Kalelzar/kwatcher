@@ -22,6 +22,8 @@
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
+//! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
+//!   program by (§12.2).
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec may have (§3.2).
 //!
@@ -38,6 +40,7 @@
 
 const std = @import("std");
 const dfl = @import("dfl");
+const diff = @import("diff.zig");
 const form = @import("form.zig");
 const registry = @import("registry.zig");
 const Expansion = dfl.Expansion;
@@ -188,11 +191,13 @@ const kinds = struct {
 const Verdict = struct { problem: ?form.Problem = null, define: bool = true };
 
 /// Judge the forms of the program (D4: one suite, and every spec is in it),
-/// and define the functions of each: the registry is the suite's `main`
-/// (registry.zig).
+/// define the functions of each (the registry is the suite's `main`,
+/// registry.zig), and what `kwspec:diff` compares the types of the program
+/// by.
 fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
+    module.methods = try diff.withMethods(a, module);
     // Defining a function makes `module.functions` anew, not this list.
     const nodes = module.extension_forms;
     var specs: std.ArrayList(registry.Spec) = .empty;

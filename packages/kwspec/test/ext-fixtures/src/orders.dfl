@@ -68,6 +68,15 @@
     (respond 200 "{\"price\":1250}"))
   (kwspec:send public (order "mug" 3)))
 
+(defspec payloads-differ () ()
+  "What is published differs from another order in one slot."
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (kwspec:send public (order "mug" 3))
+  (kwspec:await (exactly-once amqp priced-order (priced-p raw))
+    (let ((lines (list string) (kwspec:diff it (make-priced-order :item "mug" :qty 3 :total 3751))))
+      (kwspec:check (= (length lines) 1) (= (nth 0 lines) ".total: 3750 ≠ 3751")))))
+
 ;;; CONFIG (design §4.2, D5, D6): each spec here sees what its upstream was
 ;;; asked at.
 
@@ -166,4 +175,4 @@
   "Has a CONFIG that raises: the SUT is not started."
   (kwspec:send public (order "mug" 1)))
 
-(export order-is-priced a-spec-in-a-spec closed-at-the-end)
+(export order-is-priced a-spec-in-a-spec closed-at-the-end payloads-differ)
