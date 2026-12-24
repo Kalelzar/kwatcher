@@ -21,6 +21,7 @@
 //! - its package, which depends on kwspec by path, builds, and a second
 //!   build makes no project compiler; its specs pass and fail against the
 //!   SUT as the defuns they stand for would;
+//! - `checks/`: a `kwspec:check` calls each function in it once;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
 //! - `diff/`: a program that prints values as a report does and compares them
 //!   with `kwspec:diff` writes what its expected.txt has; `names/`, whose
@@ -91,6 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
     r.compiler = command.items;
 
     try lowering(&r);
+    try once(&r);
     try differences(&r);
     const refusals = try refused(&r);
 
@@ -120,7 +122,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
     }
 
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "checks-hold" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -145,7 +147,68 @@ fn specs(r: *Runner, sut: []const u8) !bool {
         const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
         r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
     }
+    // The end of each report of src/checks.dfl, after the form's line.
+    for ([_]struct { spec: []const u8, says: []const u8 }{
+        .{ .spec = "check-shows-arguments", .says = "  (= (concat (.name (.client order)) \"é\" (format \"~D\" (+% u8 1 (length (.tags order))))) (.item order))\n" ++
+            "     |       |      |        |           |            |        |       |      |          |      |\n" ++
+            "     |       |      |        |           |            |        |       |      |          |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      |        |           |            |        |       |      |          \"mug\"\n" ++
+            "     |       |      |        |           |            |        |       |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      |        |           |            |        |       (\"é\")\n" ++
+            "     |       |      |        |           |            |        1\n" ++
+            "     |       |      |        |           |            2\n" ++
+            "     |       |      |        |           \"2\"\n" ++
+            "     |       |      |        #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      #S(kwspec-fixtures:checks:client :name \"ann\" :age nil)\n" ++
+            "     |       \"ann\"\n" ++
+            "     \"anné2\"\n" },
+        .{ .spec = "check-shows-a-form-whole", .says = "  (= (if (= (length none) 0) 1 2) (length none))\n" ++
+            "     |                            |       |\n" ++
+            "     |                            |       nil\n" ++
+            "     |                            0\n" ++
+            "     1\n" },
+        .{ .spec = "check-shows-what-is-printed", .says = "  (= (funcall (.f h) (.n h)) (* 2 3))\n" ++
+            "     |               |       |\n" ++
+            "     |               |       6\n" ++
+            "     |               3\n" ++
+            "     4\n" },
+        .{ .spec = "check-shows-a-difference", .says = "  (= order (purchase-of \"bob\" (.tags order)))\n" ++
+            "     |     |                  |      |\n" ++
+            "     |     |                  |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-what-is-not-nil", .says = "  (= (purchase-of \"ann\" (no-parts)) nil)\n" ++
+            "     |                  |\n" ++
+            "     |                  nil\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags nil)\n" },
+        .{ .spec = "check-shows-an-expression", .says = "  (or (= n 1) (small-p n))\n" },
+    }) |case| {
+        const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ case.spec, got.term, got.stderr });
+        r.expect(case.spec, got.stderr, try r.arena.print("spec {s}: failed: check\n", .{case.spec}));
+        if (!std.mem.endsWith(u8, got.stderr, try r.arena.print(")\n{s}", .{case.says})))
+            r.wrong("{s}: the report does not end in\n{s}but is\n{s}", .{ case.spec, case.says, got.stderr });
+    }
     return true;
+}
+
+/// The calls of the program's functions in the Zig of `checks/once.dfl`'s
+/// spec are those it writes: a `check` repeats none for its report.
+fn once(r: *Runner) !void {
+    const out = work ++ "/once.zig";
+    const file = fixtures ++ "/checks/once.dfl";
+    const got = try r.compile(&.{ "-o", out }, file);
+    if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+    const all = try r.read(out);
+    const start = std.mem.find(u8, all, "fn calledOnce(") orelse return r.wrong("{s} has no calledOnce", .{out});
+    const body = all[start .. std.mem.findPos(u8, all, start, "\n        }\n") orelse all.len];
+    for ([_]struct { call: []const u8, times: usize }{ .{ .call = ".fOf(", .times = 1 }, .{ .call = ".gOf(", .times = 2 } }) |want| {
+        const times = std.mem.count(u8, body, want.call);
+        if (times != want.times) r.wrong("{s}: {d} calls {s}...), not {d}, in\n{s}", .{ file, times, want.call, want.times, body });
+    }
 }
 
 /// A defspec adds nothing to the defun a spec was before there was one: the

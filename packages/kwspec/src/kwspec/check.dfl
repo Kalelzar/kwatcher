@@ -1,0 +1,334 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; `check`, whose report has the values of the subexpressions (KWSPEC design
+;;; §12.2, power-assert):
+;;;
+;;;     (= (.total it) 9999)
+;;;        |       |
+;;;        |       #S(order :item "mug" :total 3750)
+;;;        3750
+;;;
+;;; An EXPR is evaluated once, as it is written: each argument in it is noted
+;;; where it stands, as it is computed, so that a form that evaluates only
+;;; some of its parts still does. `(f (g x) 1)` becomes
+;;;
+;;;   (f (let ((value (progn NOTE-X (g x)))) NOTE-VALUE value) 1)
+;;;
+;;; A name keeps its place, noted before the call it is an argument of, as DFL
+;;; proves some things of names alone (that `(nth i xs)` is there).
+;;;
+;;; Which arguments: those of a function's call, and of the calls in them. A
+;;; form that is no function's call (`and`, `if`, `let`, a macro's) is noted
+;;; as a whole, and nothing in it. A literal is not noted.
+;;;
+;;; To be noted, a value has a name, whose type DFL must tell. For some it does
+;;; not: `kept-p` and `kind-of` say what is done instead, and the extension
+;;; gives the types of functions' values DFL does not tell
+;;; (ext/kwspec/check.zig).
+
+(module kwspec)
+(require dfull)
+(require kwspec:host)
+
+(defalias subexpression kwspec:host:subexpression "A subexpression of a `check` that was evaluated.")
+
+(defun check-failed ((ex executor) (site string) (expression string) (values (list subexpression)) (differences (list string)))
+  "The failure of a `check` in the body of EX: EXPRESSION is false."
+  (kwspec:host:check-failed (.sut ex) site expression values differences))
+
+(defun note ((values (list subexpression)) (at u32) (printed (or string nil)))
+  "VALUES, then the subexpression at AT of the text, whose value is PRINTED; VALUES when it has no printed form."
+  (let ((out (list subexpression) nil))
+    (foreach values (push-back out it))
+    (typecase printed
+      (nil nil)
+      ((push-back out (kwspec:host:make-subexpression :at at :value (cut printed)))))
+    out))
+
+;;; What is done by the type of a value. The extension adds the methods that
+;;; do something, for the types it finds it possible for (ext/kwspec/check.zig).
+;;; Only the ones here leave M open, so that those are narrower. M is first, as
+;;; DFL emits a method as a member of the struct its first argument is, which a
+;;; host's struct, a record, has not.
+
+(defgeneric printed-at [[m type] [t type]] ((m m) (x t)) :returns (or string nil)
+  "X as `~S` prints it; nil when it has no printed form: a function, a record, what holds one. M is a string.")
+
+(defmethod printed-at [[m type] [t type]] ((m m) (x t))
+  "Of a type the extension has no method for."
+  (declare (ignore x m))
+  nil)
+
+(defgeneric differences-at [[m type] [a type] [b type]] ((m m) (x a) (y b)) :returns (list string)
+  "The lines of `diff` for X and Y, two structs of one type; none for others. M is a string.")
+
+(defmethod differences-at [[m type] [a type] [b type]] ((m m) (x a) (y b))
+  "Of types the extension has no method for."
+  (declare (ignore x y m))
+  (joined))
+
+;;; The forms of DFL, for which no macro can ask: it sees names.
+
+(defun one-of ((name string) (names string))
+  "Whether NAME is one of NAMES, which has a space on each side of each."
+  (let ((found bool #f))
+    (foreach (split " " names) (when (= it name) (setf found #t)))
+    (and found (not (= name "")))))
+
+(defun no-value-p ((head string))
+  "Whether a form that starts with HEAD gives no value to print: a function, or nothing, as it leaves the expression."
+  (one-of head " lambda function quote quasiquote raise return panic "))
+
+(defun evaluates-its-own-way-p ((head string))
+  "Whether a form that starts with HEAD is no call: it evaluates some of its parts, or some more than once, or binds names in them."
+  (one-of head " and or if when unless cond typecase catch let var with progn foreach while until map filter reduce fold-left --> thread-first ->> thread-last -|> thread-with -some-> thread-first-if -some>> thread-last-if -some|> thread-with-if setf inc dec push-back alist-put nothrow with-effects narrow-effects macrolet symbol-macrolet range "))
+
+(defun first-is-no-value-p ((head string))
+  "Whether the first argument of HEAD is a type, or a string DFL wants to read as it compiles."
+  (one-of head " wrap clamp +% -% *% +| -| *| format string:match "))
+
+(defun operator-p ((head string))
+  "Whether HEAD is DFL's own, calls nothing of the program's, and gives a number, a string or a boolean."
+  (or (unbound-p head)
+      (one-of head " id + - * / /< +% -% *% +| -| *| wrap clamp = < > <= >= not length format concat string->u128 string:match alist-has-key bytes-ref ")))
+
+(defun unbound-p ((head string))
+  "Whether HEAD is an operator whose value DFL cannot bind to a name of no written type."
+  (one-of head " logand logior logxor lognot shl shr logcount sum "))
+
+(defun typed-by-arguments-p ((head string))
+  "Whether a call of HEAD has the type of its arguments, so none when those are literals."
+  (one-of head " id cons acons car cdr pair-key pair-value "))
+
+(defun call-p ((f dfull:form))
+  "Whether F is a list that calls a function."
+  (let ((head string (head-of f)))
+    (cond ((not (dfull:listp f)) #f)
+          ((= head "") #f)
+          ((or (no-value-p head) (evaluates-its-own-way-p head)) #f)
+          ;; Not a macro's: what it evaluates of its arguments only it knows.
+          (#t (= (text-of (dfull:macroexpand-1 f)) (text-of f))))))
+
+(defun last-of ((forms (list dfull:form)) (whole dfull:form))
+  "The last of FORMS, which are of WHOLE; WHOLE when there is none."
+  (part forms (-| u64 (length forms) 1) whole))
+
+(defun results ((f dfull:form))
+  "The forms in F, no call, one of which gives its value; none when it is not known which."
+  (let ((head string (head-of f))
+        (items (list dfull:form) (dfull:items f))
+        (out (list dfull:form) nil))
+    (cond ((= head "if") (setf out (from items 2)))
+          ((or (= head "cond") (= head "typecase") (= head "catch"))
+           (foreach (from items (if (= head "cond") 1 2))
+             (push-back out (last-of (dfull:items it) it)))
+           (when (= head "catch") (push-back out (part items 1 f))))
+          ((one-of head " when unless let var with progn --> thread-first ->> thread-last -|> thread-with -some-> thread-first-if -some>> thread-last-if -some|> thread-with-if ")
+           (push-back out (last-of items f)))
+          ((= head "fold-left") (push-back out (part items 2 f)))
+          (#t nil))
+    out))
+
+(defenum kind u8
+  "What a `check`, which compiles whatever its expression does, can do with the value of a form: `none`, nothing, as DFL cannot bind it to a name, or it may have no printed form and no type to tell by; `plain`, bind it and print it, a number, a string, a boolean or nil; `typed`, bind it and call `printed-at`."
+  none plain typed)
+
+(defun kind-of ((f dfull:form) (depth u32))
+  "The kind of F's value. Looks DEPTH forms deep."
+  (let ((head string (head-of f)))
+    (cond ((dfull:symbolp f) kind:typed)
+          ((dfull:literalp f) kind:plain)
+          ((or (not (dfull:listp f)) (= head "") (= depth 0) (no-value-p head) (unbound-p head)) kind:none)
+          ((typed-by-arguments-p head)
+           (let ((every kind kind:typed))
+             (foreach (from (dfull:items f) 1)
+               (unless (= (kind-of it (-| u32 depth 1)) kind:typed) (setf every kind:none)))
+             every))
+          ((operator-p head) kind:plain)
+          ((one-of head " map filter ") kind:typed)
+          ((evaluates-its-own-way-p head)
+           (let ((all kind (if (= (length (results f)) 0) kind:none kind:plain)))
+             (foreach (results f)
+               (let ((one kind (kind-of it (-| u32 depth 1))))
+                 (cond ((= one kind:none) (setf all kind:none))
+                       ((= one kind:plain) nil)
+                       ((= all kind:plain) (setf all kind:typed))
+                       (#t nil))))
+             all))
+          ((call-p f) kind:typed)
+          ;; A macro's.
+          (#t (kind-of (dfull:macroexpand-1 f) (-| u32 depth 1))))))
+
+(defun operators-p ((f dfull:form) (names bool) (depth u32))
+  "Whether F is DFL's operators, `or` and `and` over literals, over names too when NAMES. Looks DEPTH forms deep."
+  (let ((every bool (and (dfull:listp f) (> depth 0) (or (operator-p (head-of f)) (one-of (head-of f) " or and ")))))
+    (foreach (from (dfull:items f) (if (first-is-no-value-p (head-of f)) 2 1))
+      (unless (or (dfull:literalp it)
+                  (and names (dfull:symbolp it))
+                  (and (> depth 0) (operators-p it names (-| u32 depth 1))))
+        (setf every #f)))
+    every))
+
+(defun kept-p ((f dfull:form))
+  "Whether F, an argument, stays in its call and is noted before it, as it is: arithmetic over literals has no type to bind it by, and of an operator over names that DFL cannot bind the value is printed. Neither calls a function."
+  (or (operators-p f #f 8)
+      (and (operators-p f #t 8)
+           (or (unbound-p (head-of f))
+               ;; Something in it says that it has a printed form.
+               (and (one-of (head-of f) " or and ") (plain-part-p f))))))
+
+(defun plain-part-p ((f dfull:form))
+  "Whether an argument of F is a literal or an operator's."
+  (let ((some bool #f))
+    (foreach (from (dfull:items f) 1)
+      (when (or (dfull:literalp it) (operator-p (head-of it))) (setf some #t)))
+    some))
+
+(defun place-of ((at dfull:form))
+  "The number the literal AT is."
+  (typecase at
+    (dfull:form:literal
+     (typecase at
+       (dfull:literal:integer (clamp u64 (or (string->u128 at) 0)))
+       (0)))
+    (0)))
+
+;;; The macros. `noted` gives the forms of one level and leaves those below to
+;;; its next expansion. `values%` and `differences%` are the `check`'s around
+;;; them.
+
+(defun number-form ((n u64))
+  "The integer literal N."
+  (dfull:form:literal (dfull:literal:integer (format "~D" n))))
+
+(defun call-form ((macro string) (at dfull:form) (form dfull:form))
+  "(MACRO AT FORM), of a MACRO of this module."
+  (let ((out (list dfull:form) nil))
+    (push-back out (dfull:form:sym (dfull:intern macro "kwspec")))
+    (push-back out at)
+    (push-back out form)
+    (dfull:form:list out)))
+
+(defun after ((at u64) (item dfull:form))
+  "Where the item after ITEM of a list starts in the text, ITEM at AT."
+  (+| u64 at (length (text-of item)) 1))
+
+(defun noted-p ((call dfull:form) (index u64))
+  "Whether the item at INDEX of CALL is an argument to note."
+  (let ((items (list dfull:form) (dfull:items call))
+        (first u64 (if (first-is-no-value-p (head-of call)) 2 1)))
+    (and (>= index first)
+         (not (= (name-of (part items index call)) "function"))
+         ;; `function NAME` is one argument of two forms.
+         (not (= (name-of (part items (-| u64 index 1) call)) "function")))))
+
+(defun name-notes ((at u64) (call dfull:form))
+  "The forms that note the arguments of CALL, at AT of the text, that stay in it: the names, and those `kept-p`. None for a form that is no call."
+  (let ((place u64 (+| u64 at 1))
+        (index u64 0)
+        (out (list dfull:form) nil))
+    (when (call-p call)
+      (foreach (dfull:items call)
+        (when (noted-p call index)
+          (cond ((dfull:symbolp it) (push-back out (call-form "note-name" (number-form place) it)))
+                ((kept-p it) (push-back out (call-form "note-kept" (number-form place) it)))
+                (#t nil)))
+        (setf place (after place it))
+        (setf index (+| u64 index 1))))
+    out))
+
+(defun with-noted-arguments ((at u64) (call dfull:form))
+  "CALL, at AT of the text, where its arguments that do not stay (`name-notes`) note themselves; a form that is no call as it is."
+  (let ((place u64 (+| u64 at 1))
+        (index u64 0)
+        (out (list dfull:form) nil))
+    (foreach (dfull:items call)
+      (if (and (dfull:listp it) (noted-p call index) (not (kept-p it)))
+          (push-back out (call-form "noted" (number-form place) it))
+          (push-back out it))
+      (setf place (after place it))
+      (setf index (+| u64 index 1)))
+    (if (call-p call) (dfull:form:list out) call)))
+
+(defmacro note-name (at name)
+  "(note-name AT NAME): notes NAME, an argument at AT of the text."
+  (declare (transparent))
+  ;; Of the names of this module a template finds the functions, but not the
+  ;; generics.
+  `(setf values% (note values% ,at (kwspec:printed-at "" ,name))))
+
+(defmacro note-kept (at form)
+  "(note-kept AT FORM): notes FORM, a `kept-p` at AT of the text, and the arguments in it."
+  (declare (transparent))
+  `(progn
+     ,@(name-notes (place-of at) form)
+     (setf values% (note values% ,at (format "~S" ,form)))))
+
+(defmacro noted (at form &rest compared)
+  "(noted AT FORM): the value of FORM, an argument that starts at AT of the text, which it notes, and before it those of the arguments in it. (noted AT FORM nil): whether that value is nil, compared where it has a name: of a comparison with nil whose answer DFL knows it computes neither side, and Zig refuses what then has no use."
+  (declare (transparent))
+  (let ((value dfull:form (dfull:form:sym (dfull:gensym "kwspec-value")))
+        (kind kind (kind-of form 8))
+        (place u64 (place-of at))
+        (nil-p bool (> (length compared) 0)))
+    (cond ((dfull:symbolp form)
+           `(progn (note-name ,at ,form) ,form))
+          ((and nil-p (or (kept-p form) (= kind kind:none)))
+           `(= (noted ,at ,form) nil))
+          ((or (not (dfull:listp form)) (= (head-of form) "") (no-value-p (head-of form))) form)
+          ((kept-p form) `(progn (note-kept ,at ,form) ,form))
+          ((= kind kind:typed)
+           `(progn
+              ,@(name-notes place form)
+              (let ((,value ,(with-noted-arguments place form)))
+                (note-name ,at ,value)
+                ,(if nil-p `(= ,value nil) value))))
+          ((= kind kind:plain)
+           `(progn
+              ,@(name-notes place form)
+              ;; `-|>` binds a value of no type too, `(if x 1 2)`.
+              (-|> ,(with-noted-arguments place form)
+                   (progn (setf values% (note values% ,at (format "~S" it))) ,(if nil-p `(= it nil) `it)))))
+          (#t `(progn ,@(name-notes place form) ,(with-noted-arguments place form))))))
+
+(defmacro check (&whole form &rest forms)
+  "(check EXPR...): each EXPR, which has no effect but `alloc`, must be true. For one that is not, the report has the values of the arguments in it, and where two structs that are not `=` differ."
+  (declare (transparent))
+  (let ((site dfull:form (site-of "check" form forms))
+        (out (list dfull:form) nil))
+    (foreach forms
+      (let ((parts (list dfull:form) (dfull:items it))
+            (x dfull:form (part parts 1 it))
+            (y dfull:form (part parts 2 it))
+            (expression dfull:form
+              (cond ((not (call-p it)) it)
+                    ((and (= (head-of it) "=") (= (length parts) 3) (= (kind-of x 8) kind:typed) (= (kind-of y 8) kind:typed))
+                     `(let ((x% (noted 3 ,x))
+                            (y% (noted ,(number-form (after 3 x)) ,y)))
+                        (or (= x% y%)
+                            (progn (setf differences% (kwspec:differences-at "" x% y%)) #f))))
+                    ((and (= (head-of it) "=") (= (length parts) 3) (= (text-of y) "nil") (dfull:listp x)) `(noted 3 ,x nil))
+                    ((and (= (head-of it) "=") (= (length parts) 3) (= (text-of x) "nil") (dfull:listp y)) `(noted 7 ,y nil))
+                    (#t `(progn ,@(name-notes 0 it) ,(with-noted-arguments 0 it))))))
+        (push-back out
+                   `(let ((values% (list subexpression) nil)
+                          (differences% (list string) nil))
+                      (unless (with-effects (alloc) ,expression)
+                        (check-failed ,(symbol-form "ex") ,site ,(string-form (text-of it)) values% differences%))))))
+    `(progn ,@out nil)))
+
+(export check check-failed subexpression noted note-name note-kept note printed-at differences-at)

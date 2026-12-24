@@ -138,10 +138,6 @@
   (when (= (.depth ex) 1)
     (kwspec:host:end (.sut ex) (.ids ex) (dispatcher ex))))
 
-(defun check-failed ((ex executor) (site string) (expression string) (values string))
-  "The failure of a `check` in the body of EX."
-  (kwspec:host:check-failed (.sut ex) site expression values))
-
 (defun closed-channel ((ex executor) (site string) (channel string))
   "`closed` in the body of EX."
   (kwspec:host:closed (.sut ex) site channel))
@@ -502,31 +498,6 @@
                (declare (ignorable ,ex))
                ,@rest))))))
 
-(defun comparison-p ((f dfull:form))
-  "Whether F compares two values."
-  (let ((head string (head-of f)))
-    (and (= (length (dfull:items f)) 3)
-         (or (= head "=") (= head "<") (= head ">") (= head "<=") (= head ">=")))))
-
-(defmacro check (&whole form &rest forms)
-  "(check EXPR...): each EXPR, which has no effect but `alloc`, must be true. For one that is not, the report has the values of the operands of a comparison that are not written out."
-  (declare (transparent))
-  (let ((site dfull:form (site-of "check" form forms))
-        (out (list dfull:form) nil))
-    (foreach forms
-      (let ((expression dfull:form it)
-            (values dfull:form (string-form "")))
-        (when (comparison-p expression)
-          (foreach (from (dfull:items expression) 1)
-            ;; An operand has no effect, so computing it again shows what it was.
-            (unless (dfull:literalp it)
-              (setf values `(format "~A  ~A = ~A~%" ,values ,(string-form (text-of it)) ,it)))))
-        (push-back out
-                   `(unless (with-effects (alloc) ,expression)
-                      (check-failed ,(symbol-form "ex") ,site ,(string-form (text-of expression))
-                                    (with-effects (alloc) ,values))))))
-    `(progn ,@out nil)))
-
 (defun later-response-p ((name string))
   "Whether NAME is a response of the design's phase 2d."
   (or (= name "contract") (= name "passthrough") (= name "respond-recorded")))
@@ -579,4 +550,4 @@
 (export form-error ms seconds record clause channel make-channel executor make decode-body json-or-nil
         verdict verdict-of unread clause-of held
         some-or-exactly-once-clause await-all-clause refused
-        body send await await-all check on closed verify)
+        body send await await-all on closed verify)

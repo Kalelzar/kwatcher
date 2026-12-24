@@ -35,7 +35,7 @@ const Reader = dfl.Reader;
 const Resolver = dfl.Resolver;
 
 /// The generic, as the program names it.
-const generic = "kwspec:diff-at";
+pub const generic = "kwspec:diff-at";
 
 /// The program's methods, and one for each of its types that has slots,
 /// members or variants to compare; the program's alone in one without kwspec.
@@ -172,35 +172,51 @@ const Writer = struct {
             name,
             body,
         }, 0);
-        const owner = w.module.symbol_table.owner(id);
-        const read = try Reader.read(w.a, 0, text);
-        // A macro may make a name no file can have: its type has no method,
-        // and comparing two values of it is an error.
-        if (read.errors.len > 0) return;
-        var parser: Parser = .init(w.a, text);
-        parser.source_name = loc.file;
-        // In kwspec itself its functions have their bare names.
-        const span: Reader.Span = .{ .start = loc.start_byte, .end = loc.end_byte, .line = loc.line, .expansion = loc.expansion };
-        parser.read_forms = try placed(w.a, read.forms, span, if (std.mem.eql(u8, owner, "kwspec")) "kwspec:" else "");
-        // Not by `Resolver.parseFile`, which takes what it reads for a file
-        // of its own: DFL tells the module of a method by its file.
-        var file: Resolver.ParsedFile = .{ .module_name = owner };
-        while (try parser.parseNext()) |node| switch (node) {
-            .method_definition => |m| try file.methods.append(w.a, m),
-            else => return,
-        };
         // A generic struct named as a type constructor of DFL's is the one its
         // module means.
         const shadowed: []const []const u8 = if (of.len > 0 and dfl.Builtins.type_constructors.has(name)) &.{name} else &.{};
-        var made = try Resolver.finishFile(w.a, &parser, &file, try w.a.dupe([]const u8, &.{"kwspec"}), shadowed);
-        const into = w.module;
-        for (made.methods) |m| {
-            var node: Parser.Node = .{ .method_definition = m };
-            try Resolver.translate(&into.symbol_table, &into.function_table, &made.symbol_table, &made.function_table, &node);
-            try w.methods.append(w.a, node.method_definition);
-        }
+        try appendMethods(w.a, w.module, &w.methods, text, w.module.symbol_table.owner(id), loc, shadowed, null);
     }
 };
+
+/// Append the methods `text` defines to `out`, those of a file of the module
+/// `owner` whose definition at `loc` they are reported at. `shadowed` are the
+/// type constructors `owner` has a type of its own for; `forms` the kinds
+/// `text` names.
+pub fn appendMethods(
+    a: std.mem.Allocator,
+    module: *Resolver.PreparedModule,
+    out: *std.ArrayList(Parser.MethodDefinitionNode),
+    text: [:0]const u8,
+    owner: []const u8,
+    loc: Parser.SrcLoc,
+    shadowed: []const []const u8,
+    forms: ?*const dfl.Extension.FormRegistry,
+) !void {
+    const read = try Reader.read(a, 0, text);
+    // A macro may make a name no file can have: its type has no method,
+    // and comparing two values of it is an error.
+    if (read.errors.len > 0) return;
+    var parser: Parser = .init(a, text);
+    parser.source_name = loc.file;
+    parser.forms = forms;
+    // In kwspec itself its functions have their bare names.
+    const span: Reader.Span = .{ .start = loc.start_byte, .end = loc.end_byte, .line = loc.line, .expansion = loc.expansion };
+    parser.read_forms = try placed(a, read.forms, span, if (std.mem.eql(u8, owner, "kwspec")) "kwspec:" else "");
+    // Not by `Resolver.parseFile`, which takes what it reads for a file
+    // of its own: DFL tells the module of a method by its file.
+    var file: Resolver.ParsedFile = .{ .module_name = owner };
+    while (try parser.parseNext()) |node| switch (node) {
+        .method_definition => |m| try file.methods.append(a, m),
+        else => return,
+    };
+    var made = try Resolver.finishFile(a, &parser, &file, try a.dupe([]const u8, &.{"kwspec"}), shadowed);
+    for (made.methods) |m| {
+        var node: Parser.Node = .{ .method_definition = m };
+        try Resolver.translate(&module.symbol_table, &module.function_table, &made.symbol_table, &made.function_table, &node);
+        try out.append(a, node.method_definition);
+    }
+}
 
 /// `forms`, each form in them at `span`, and each symbol without `prefix`.
 fn placed(a: std.mem.Allocator, forms: []const Reader.Form, span: Reader.Span, prefix: []const u8) error{OutOfMemory}![]Reader.Form {

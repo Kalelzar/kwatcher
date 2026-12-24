@@ -55,6 +55,17 @@ pub const Verdict = union(enum) {
     undecodable: struct { expected: []const u8, kind: []const u8, path: []const u8 },
 };
 
+/// A subexpression of a `check`'s expression, with its value.
+pub const Subexpression = struct {
+    /// Where it starts in the expression's text, a byte.
+    at: u32,
+    value: []const u8,
+
+    fn before(_: void, a: Subexpression, b: Subexpression) bool {
+        return a.at < b.at;
+    }
+};
+
 const Undecodable = struct { at: usize, expected: []const u8, why: []const u8 };
 
 /// A clause of an `await-all`.
@@ -608,6 +619,60 @@ pub const Run = struct {
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
         }
         return out.written();
+    }
+
+    // -- check ------------------------------------------------------------
+
+    /// The failure of the check of `expression` (§12.2). `values` is put in
+    /// order.
+    pub fn checkFailed(run: *Run, site: []const u8, expression: []const u8, values: []Subexpression, differences: []const []const u8) Error!void {
+        try run.begin();
+        // Not `take`: the check is false, whatever became of the SUT.
+        _ = try run.snapshot();
+        var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        drawValues(&out.writer, expression, values) catch return error.OutOfMemory;
+        if (differences.len > 0) out.writer.writeAll("  the two differ:\n") catch return error.OutOfMemory;
+        for (differences) |line| out.writer.print("    {s}\n", .{line}) catch return error.OutOfMemory;
+        return run.fail(.check, site, "{s}{s}", .{ out.written(), try run.waiting() });
+    }
+
+    /// `expression`, and under it each of `values` where it starts:
+    ///
+    ///     (= (.total it) 9999)
+    ///        |       |
+    ///        |       #S(order :total 3750)
+    ///        3750
+    fn drawValues(w: *std.Io.Writer, expression: []const u8, values: []Subexpression) std.Io.Writer.Error!void {
+        std.mem.sortUnstable(Subexpression, values, {}, Subexpression.before);
+        try w.print("  {s}\n", .{expression});
+        if (values.len == 0) return;
+        try drawBars(w, expression, values);
+        try w.writeByte('\n');
+        var left = values.len;
+        while (left > 0) {
+            left -= 1;
+            try drawBars(w, expression, values[0..left]);
+            const from = if (left > 0) values[left - 1].at + 1 else 0;
+            try indent(w, expression[from..values[left].at], left == 0);
+            try w.print("{s}\n", .{values[left].value});
+        }
+    }
+
+    /// A line up to the last of `values`, a bar where each starts.
+    fn drawBars(w: *std.Io.Writer, expression: []const u8, values: []const Subexpression) std.Io.Writer.Error!void {
+        var from: usize = 0;
+        for (values, 0..) |v, i| {
+            try indent(w, expression[from..v.at], i == 0);
+            try w.writeByte('|');
+            from = v.at + 1;
+        }
+    }
+
+    /// As many spaces as `text` has characters, after the report's own when
+    /// it is the start of a line.
+    fn indent(w: *std.Io.Writer, text: []const u8, starts: bool) std.Io.Writer.Error!void {
+        if (starts) try w.writeAll("  ");
+        for (text) |c| if (c & 0xc0 != 0x80) try w.writeByte(' ');
     }
 
     // -- The end ----------------------------------------------------------
@@ -1211,4 +1276,43 @@ test "more than the harness holds is harness-backpressure" {
     f.run.proc.inbox.overflowed = true;
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
     try f.expectFailure(.@"harness-backpressure", "more than 1048576 bytes");
+}
+
+test "a failed check draws each value under its subexpression, the first below the others" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    // As they are noted: a call after its arguments. The é is one column.
+    var values = [_]Subexpression{
+        .{ .at = 11, .value = "2" },
+        .{ .at = 3, .value = "\"é2\"" },
+        .{ .at = 14, .value = "\"x\"" },
+    };
+    try testing.expectError(error.SpecFailed, f.run.checkFailed("s", "(= (f \"é\" n) b)", &values, &.{".a: 1 ≠ 2"}));
+    try testing.expectEqualStrings(
+        \\  (= (f "é" n) b)
+        \\     |      |  |
+        \\     |      |  "x"
+        \\     |      2
+        \\     "é2"
+        \\  the two differ:
+        \\    .a: 1 ≠ 2
+        \\
+    , f.run.failure.?.text);
+    // What follows a failure is not its cause.
+    try testing.expectError(error.SpecFailed, f.run.checkFailed("t", "#f", &.{}, &.{}));
+    try testing.expectEqualStrings("s", f.run.failure.?.site);
+}
+
+test "a failed check names a request that waits, also one no form has taken yet, and draws no line without values" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.publish("a");
+    try f.put(.http_client, "request", "", null);
+    try testing.expectError(error.SpecFailed, f.run.checkFailed("s", "(or a b)", &.{}, &.{}));
+    const text = f.run.failure.?.text;
+    try testing.expect(std.mem.startsWith(u8, text, "  (or a b)\n  http-client request"));
+    try testing.expect(std.mem.endsWith(u8, text, " ms with no handler\n"));
+    try testing.expectEqual(2, std.mem.countScalar(u8, text, '\n'));
 }

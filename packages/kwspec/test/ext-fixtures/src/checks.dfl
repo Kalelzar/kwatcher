@@ -1,0 +1,161 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What `kwspec:check` computes, and what its report has of it (design
+;;; §12.2). zig/ext_test.zig has the reports.
+
+(module kwspec-fixtures:checks)
+(require kwspec)
+
+(defstruct client
+  "Who orders."
+  (name string "The name.")
+  (age (or u8 nil) "The age, when it is known."))
+
+(defstruct purchase
+  "An order."
+  (item string "The item.")
+  (client client "Who ordered it.")
+  (tags (list string) "What is said of it."))
+
+(defstruct holder
+  "Holds what has no printed form."
+  (n u8 "A number.")
+  (f (fn (u8) u8) "A function."))
+
+(defun purchase-of ((name string) (tags (list string)))
+  "The purchase of a mug by NAME."
+  (make-purchase :item "mug" :client (make-client :name name :age nil) :tags tags))
+
+(defun no-parts ()
+  "An empty list."
+  (let ((out (list string) nil)) out))
+
+(defun parts-of ((s string))
+  "The parts of S."
+  (split "," s))
+
+(defun numbered ()
+  "An alist."
+  (let ((out (alist string u32) nil))
+    (alist-put "a" 1 out)
+    out))
+
+(defun more ((n u8))
+  "N and one more."
+  (+% u8 n 1))
+
+(defun holder-of ((n u8))
+  "A holder of N."
+  (make-holder :n n :f function more))
+
+;;; Functions whose values DFL types no binding of on its own.
+
+(defun small-p ((n u32))
+  "An `or` of comparisons."
+  (or (= n 1) (= n 2)))
+
+(defun low-bits ((n u32))
+  "Bits."
+  (logand n 3))
+
+(defun number-in ((s string))
+  "A number, or nil."
+  (string->u128 s))
+
+(defun number-of ((name string))
+  "What an alist has, or nil."
+  (alist-get name (numbered)))
+
+(defun first-of ((parts (list string)))
+  "A list's first, or a string."
+  (or (nth 0 parts) "none"))
+
+(defun half ()
+  "A float literal."
+  0.5)
+
+(defun nothing-of ((n u32))
+  "Nil, whatever N is."
+  (if (> n 3) nil nil))
+
+(defspec checks-hold () ()
+  "Each of these is true, evaluates nothing the plain expression does not, and compiles."
+  (let ((none (list string) (no-parts))
+        (two (list string) (parts-of "a,b"))
+        (n u32 6)
+        (yes bool #t)
+        (order purchase (purchase-of "ann" (parts-of "x")))
+        (nobody (or purchase nil) nil))
+    ;; A trap, were the `nth` evaluated and needed.
+    (kwspec:check (or (= (length none) 0) (= (nth 0 none) "x")))
+    (kwspec:check (not (and (> (length none) 0) (= (nth 0 none) "x"))))
+    (kwspec:check (= (if (= (length none) 0) "empty" (concat (first-of none) "!")) "empty"))
+    (kwspec:check (= (when (> (length none) 0) (first-of none)) nil))
+    ;; Names, literals and constants.
+    (kwspec:check yes #t (= yes #t))
+    (kwspec:check (= n (* 2 3)) (= (+ 1 2) 3) (= (half) (* 0.25 2)))
+    (kwspec:check (= nobody nil))
+    ;; DFL knows the answer.
+    (kwspec:check (= (nothing-of n) nil) (= nil (nothing-of n)) (= (nothing-of n) (nothing-of 1)))
+    ;; What a macro cannot tell the type of.
+    (kwspec:check (small-p 2) (= (small-p 3) #f) (not (or (small-p 3) (small-p 4))))
+    (kwspec:check (= (low-bits n) 2) (= (logand n 3) (low-bits n)) (= (shl 1 3) 8))
+    (kwspec:check (= (number-in "12") 12) (= (number-in "x") nil))
+    (kwspec:check (= (number-of "a") 1) (= (number-of "b") nil) (= (alist-get "a" (numbered)) 1))
+    (kwspec:check (= (first-of none) "none") (= (first-of two) (first-of (parts-of "a"))))
+    (kwspec:check (= (or (nth 1 two) "z") "b"))
+    (kwspec:check (= (cons 1 n) (cons 1 6)) (= (car (cons n "x")) 6))
+    ;; What has no printed form.
+    (kwspec:check (= (.n (holder-of 3)) 3) (= (.n (if yes (holder-of 4) (holder-of 5))) 4))
+    (kwspec:check (= (funcall (.f (holder-of 3)) 4) 5))
+    ;; Functions, and forms that bind names.
+    (kwspec:check (= (map! two function length) (map two (length it))))
+    (kwspec:check (= (length (filter two (= it "a"))) 1))
+    (kwspec:check (= (--> n (low-bits)) 2) (= (let ((m n)) (+% u32 m 1)) 7))
+    (kwspec:check (string:match "[a-z]+" (.item order)) (= (format "~D ~A" n (.item order)) "6 mug"))
+    (kwspec:check (= order (purchase-of "ann" (parts-of "x"))))))
+
+(defspec check-shows-arguments () ()
+  "The arguments of each call, in the order they are written."
+  (let ((order purchase (purchase-of "ann" (parts-of "é"))))
+    (kwspec:check (= (concat (.name (.client order)) "é" (format "~D" (+% u8 1 (length (.tags order))))) (.item order)))))
+
+(defspec check-shows-a-form-whole () ()
+  "Of a form that is no call, its value only."
+  (let ((none (list string) (no-parts)))
+    (kwspec:check (= (if (= (length none) 0) 1 2) (length none)))))
+
+(defspec check-shows-what-is-printed () ()
+  "Nothing of a function or of a struct that holds one."
+  (let ((h holder (holder-of 3)))
+    (kwspec:check (= (funcall (.f h) (.n h)) (* 2 3)))))
+
+(defspec check-shows-a-difference () ()
+  "Where two structs differ."
+  (let ((order purchase (purchase-of "ann" (parts-of "x"))))
+    (kwspec:check (= order (purchase-of "bob" (.tags order))))))
+
+(defspec check-shows-an-expression () ()
+  "Nothing but the expression, when it is no call."
+  (let ((n u32 6))
+    (kwspec:check (or (= n 1) (small-p n)))))
+
+(defspec check-shows-what-is-not-nil () ()
+  "A call that never gives nil."
+  (kwspec:check (= (purchase-of "ann" (no-parts)) nil)))
+
+(export purchase-of)

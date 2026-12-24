@@ -23,7 +23,8 @@
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
-//!   program by (§12.2).
+//!   program by (§12.2), `check.zig` those that say what the report of a
+//!   `kwspec:check` has of a value.
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec may have (§3.2).
 //!
@@ -40,6 +41,7 @@
 
 const std = @import("std");
 const dfl = @import("dfl");
+const check = @import("check.zig");
 const diff = @import("diff.zig");
 const form = @import("form.zig");
 const registry = @import("registry.zig");
@@ -78,6 +80,7 @@ fn registerForms(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         .top_level = true,
         .syntax = head.syntax,
     });
+    try check.registerKinds(pipeline, name);
 }
 
 fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
@@ -198,6 +201,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
     module.methods = try diff.withMethods(a, module);
+    module.methods = try check.withMethods(a, module, &pipeline.forms);
     // Defining a function makes `module.functions` anew, not this list.
     const nodes = module.extension_forms;
     var specs: std.ArrayList(registry.Spec) = .empty;
@@ -407,6 +411,7 @@ const hooks: Extension.ResolveHooks = .{
     .defines = definesNothing,
     .reportDuplicates = noDuplicates,
     .explainUnresolved = explainNothing,
+    .afterLink = check.typeBindings,
 };
 
 /// Report what `lower` found wrong: there is no one to report to before.

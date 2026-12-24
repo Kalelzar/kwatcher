@@ -71,13 +71,25 @@ const failing = [_]Failing{
             "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
     } },
     .{ .spec = "wrong-total", .kind = "check", .form = "(check ", .says = &.{
-        "false: (= (.total it) 9999)",
-        "(.total it) = 3750",
+        "  (= (.total it) 9999)\n" ++
+            "     |       |\n" ++
+            "     |       #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
+            "     3750\n",
     } },
-    // A string operand is reported as its bytes, without quotes.
     .{ .spec = "wrong-item", .kind = "check", .form = "(check ", .says = &.{
-        "false: (= (.item it) \"cup\")",
-        "(.item it) = mug",
+        "  (= (.item it) \"cup\")\n" ++
+            "     |      |\n" ++
+            "     |      #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
+            "     \"mug\"\n",
+    } },
+    // It names the request no handler answered (§6.5), which is why. A
+    // record has no printed form.
+    .{ .spec = "wrong-status", .kind = "check", .form = "(check ", .says = &.{
+        "  (= (kwspec:http:status raw) 201)\n" ++
+            "     |\n" ++
+            "     502\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler\n",
     } },
     // Its timeout_ms is (* 3 100): the SUT gives up after 300 ms, as with "300".
     .{ .spec = "unmatched-request", .kind = "closed-violation", .form = "(closed ", .says = &.{

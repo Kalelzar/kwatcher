@@ -139,8 +139,10 @@ fn verdictOf(v: anytype) run_.Verdict {
     return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
 }
 
-pub fn checkFailed(sut: Sut, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {
-    return sut.run.fail(.check, site, "  false: {s}\n{s}", .{ expression, values });
+pub fn checkFailed(ctx: anytype, sut: Sut, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {
+    const subexpressions = try ctx.allocator.alloc(run_.Subexpression, values.len);
+    for (subexpressions, values) |*to, from| to.* = .{ .at = from.at, .value = from.value };
+    return sut.run.checkFailed(site, expression, subexpressions, differences);
 }
 
 pub fn closed(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!void {

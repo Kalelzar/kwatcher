@@ -41,10 +41,11 @@ config takes the suite's `:config`, then the spec's, each VALUE as
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
+| `src/kwspec/check.dfl` | `check`, whose report has the values of the subexpressions |
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs and the arguments |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, and what `kwspec:diff` compares each struct, enum and union by |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
 | `zig/` | the tests that run the specs and the fixtures |
