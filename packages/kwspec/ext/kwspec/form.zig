@@ -120,10 +120,10 @@ pub const heads = [_]Head{
 /// none.
 const config_syntax: Extension.Syntax = .{ .list = &.{ .rest = .{ .list = &.{ .items = &.{.raw}, .rest = .code } } } };
 
-/// The forms in `top`, a top-level form, where macros expand, when it is a
-/// `defspec` or a `defsuite`; else null. They are the code positions of
-/// `heads`, told one by one, as a `Syntax` cannot say that a list with code
-/// in it is no call.
+/// The forms in `top`, a top-level form, where macros expand, when it is one
+/// of `heads`; else null. They are the code positions of `heads`, told one by
+/// one, as a `Syntax` cannot say that a list with code in it is no call. A
+/// form of a later phase has none.
 pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const *const Form {
     const items = FormParser.plainList(top) orelse return null;
     var out: std.ArrayList(*const Form) = .empty;
@@ -134,7 +134,7 @@ pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const 
         if (items.len > 4) for (items[4 .. items.len - 1], items[5..]) |*option, *value| {
             if (option.data == .keyword and std.mem.eql(u8, option.data.keyword, "config")) try appendValues(a, value, &out);
         };
-    } else return null;
+    } else if (!isHead(items, "defcontract") and !isHead(items, "defstate")) return null;
     return out.items;
 }
 
@@ -150,47 +150,63 @@ fn appendValues(a: std.mem.Allocator, config: *const Form, out: *std.ArrayList(*
     }
 }
 
-/// `form`, a `defspec` or a `defsuite` in a `progn` a macro made, with its
-/// raw positions wrapped (`wrap`); null when they are, or when it is a call
-/// of a function of that name. There DFL walks the whole form as code, as it
-/// asks for the raw positions of a top-level form alone; `Reading` takes the
-/// wrapping off.
-pub fn wrapRaw(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}!?Form {
+/// `form`, one of `heads` in a `progn` a macro made, with all of it that is
+/// no code (`code`) wrapped, whatever is wrong with it: the parser tells
+/// that. Null when it is wrapped, or a call of a function of that name,
+/// `may_call` saying whether its module has one. There DFL walks the whole
+/// form as code, as it asks for the raw positions of a top-level form alone;
+/// `Reading` takes the wrapping off.
+pub fn wrapRaw(a: std.mem.Allocator, form: *const Form, may_call: bool) error{OutOfMemory}!?Form {
     const items = FormParser.plainList(form) orelse return null;
-    // The arglist or the bindings: `()` or a list of lists, no expression.
-    const third = FormParser.plainList(if (items.len > 2) &items[2] else return null) orelse return null;
-    if (third.len > 0 and FormParser.plainList(&third[0]) == null) return null;
-    for (heads) |head| if (isHead(items, head.name)) {
-        var raw: std.ArrayList(*const Form) = .empty;
-        try Extension.rawForms(a, head.syntax, form, &raw);
-        // The first is the head.
-        return try wrapped(a, form, raw.items[1..]);
-    };
-    return null;
-}
-
-fn wrapped(a: std.mem.Allocator, form: *const Form, raw: []const *const Form) error{OutOfMemory}!Form {
-    for (raw) |r| if (r == form) return wrap(a, form);
-    const items = FormParser.plainList(form) orelse return form.*;
-    const out = try a.alloc(Form, items.len);
-    for (items, out) |*item, *to| to.* = try wrapped(a, item, raw);
+    if (items.len < 2 or isWrapped(&items[1])) return null;
+    if (may_call) {
+        // `()` or a list of lists, an arglist or bindings, is no expression.
+        const third = FormParser.plainList(if (items.len > 2) &items[2] else return null) orelse return null;
+        if (third.len > 0 and FormParser.plainList(&third[0]) == null) return null;
+    }
+    const parts = (try code(a, form)) orelse return null;
+    const out = try a.dupe(Form, items);
+    for (items[1..], out[1..]) |*item, *to| to.* = try wrapped(a, item, parts);
     var copy = form.*;
     copy.data.list.items = out;
     return copy;
 }
 
-/// A symbol no file can have: it has a space.
+/// `form` with each largest form in it that holds none of `parts` wrapped.
+fn wrapped(a: std.mem.Allocator, form: *const Form, parts: []const *const Form) error{OutOfMemory}!Form {
+    for (parts) |part| if (part == form) return form.*;
+    const items = FormParser.plainList(form) orelse return wrap(a, form);
+    const out = try a.alloc(Form, items.len);
+    var raw = true;
+    for (items, out) |*item, *to| {
+        to.* = try wrapped(a, item, parts);
+        raw = raw and isWrapped(to);
+    }
+    if (raw) return wrap(a, form);
+    var copy = form.*;
+    copy.data.list.items = out;
+    return copy;
+}
+
+/// A keyword no file can have: it has a space. Behind it brackets are no
+/// type's either, so what is wrapped never reads as a call's.
 const wrapping = "raw syntax";
 
-/// `form` in brackets, which hold no code, behind the symbol `wrapping`.
+/// `form` in brackets, which hold no code, behind the keyword `wrapping`.
 fn wrap(a: std.mem.Allocator, form: *const Form) !Form {
-    const mark: Form = .{ .span = form.span, .data = .{ .symbol = wrapping } };
+    const mark: Form = .{ .span = form.span, .data = .{ .keyword = wrapping } };
     return .{ .span = form.span, .data = .{ .bracket = try a.dupe(Form, &.{ mark, form.* }) } };
+}
+
+fn isWrapped(form: *const Form) bool {
+    if (form.data != .bracket or form.data.bracket.len == 0) return false;
+    const mark = form.data.bracket[0];
+    return mark.data == .keyword and std.mem.eql(u8, mark.data.keyword, wrapping);
 }
 
 /// `form` without the wrappings in it.
 fn unwrapped(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}!Form {
-    if (form.data == .bracket and isHead(form.data.bracket, wrapping)) return form.data.bracket[1];
+    if (isWrapped(form)) return form.data.bracket[1];
     const items = FormParser.plainList(form) orelse return form.*;
     const out = try a.alloc(Form, items.len);
     for (items, out) |*item, *to| to.* = try unwrapped(a, item);
@@ -211,13 +227,25 @@ fn pathLength(parts: []const Form) usize {
 
 /// A top-level form of a later phase (§13).
 fn parseLater(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
-    return .{ .err = try p.report(FormParser.headSpan(form), "`{s}` comes with KWSPEC's phase 2d", .{headOf(form)}) };
+    return .{ .err = try report(p, FormParser.headSpan(form), "`{s}` comes with KWSPEC's phase 2d", .{headOf(form)}) };
+}
+
+/// Report an error at `span`; its node. `FormParser.report` leaves out a
+/// second error at one span, and all that a macro made has its call's.
+fn report(p: *FormParser, span: Span, comptime fmt: []const u8, args: anytype) !Node {
+    try p.errors.append(p.allocator, .{ .span = span, .message = try p.allocator.print(fmt, args) });
+    return lastError(p);
+}
+
+fn lastError(p: *const FormParser) Node {
+    const last = p.errors.items[p.errors.items.len - 1];
+    return .{ .err = .{ .msg = last.message, .start = last.span.start, .end = last.span.end } };
 }
 
 fn parseSpec(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
     var r: Reading = try .init(p, form);
     const spec = r.spec() catch |err| switch (err) {
-        error.Refused => return .{ .err = r.lastError() },
+        error.Refused => return .{ .err = lastError(r.p) },
         error.OutOfMemory => |e| return e,
     };
     return r.payload(spec);
@@ -226,7 +254,7 @@ fn parseSpec(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemor
 fn parseSuite(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
     var r: Reading = try .init(p, form);
     const suite = r.suite() catch |err| switch (err) {
-        error.Refused => return .{ .err = r.lastError() },
+        error.Refused => return .{ .err = lastError(r.p) },
         error.OutOfMemory => |e| return e,
     };
     return r.payload(suite);
@@ -256,14 +284,8 @@ const Reading = struct {
         return .{ .p = p, .form = plain, .items = FormParser.plainList(plain).?, .errors_before = p.errors.items.len };
     }
 
-    fn lastError(r: *const Reading) Node {
-        const errors = r.p.errors.items;
-        const last = errors[errors.len - 1];
-        return .{ .err = .{ .msg = last.message, .start = last.span.start, .end = last.span.end } };
-    }
-
     fn payload(r: *Reading, read: Payload) !Extension.ParsedForm {
-        if (r.p.errors.items.len > r.errors_before) return .{ .err = r.lastError() };
+        if (r.p.errors.items.len > r.errors_before) return .{ .err = lastError(r.p) };
         const out = try r.p.allocator.create(Payload);
         out.* = read;
         return .{ .payload = out };
@@ -273,7 +295,7 @@ const Reading = struct {
     fn wrong(r: *Reading, span: Span, comptime fmt: []const u8, args: anytype) !void {
         const text = try r.p.allocator.print(fmt, args);
         const space = if (r.name.len > 0) " " else "";
-        _ = try r.p.report(span, "in {s}{s}{s}: {s}", .{ headOf(r.form), space, r.name, text });
+        _ = try report(r.p, span, "in {s}{s}{s}: {s}", .{ headOf(r.form), space, r.name, text });
     }
 
     /// Report that `what` was expected at the item `i` of `list`.

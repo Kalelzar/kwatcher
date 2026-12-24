@@ -76,19 +76,26 @@ fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void 
     try pipeline.declareGeneratedContext(name, generated_context, .{ .alloc = true }, &.{});
 }
 
-/// An expander that owns no macro: it is here to say which parts of a
-/// `defspec` and a `defsuite` are code (`form.code`), so that a CONFIG's
-/// PATH is none even when it names a macro. The expanding is dfull's.
+/// An expander that owns no macro: it is here to say which parts of the
+/// forms are code (`form.code`), so that a CONFIG's PATH is none even when it
+/// names a macro. The expanding is dfull's.
 /// A form in a `progn` a macro made is no top-level form while macros
 /// expand, and is reached as a scope's (`form.wrapRaw`).
 const expanders: Expansion.Expanders = .{ .may_own = mayHaveForms, .begin = beginExpansion };
 
+const head_names = names: {
+    var out: [form.heads.len][]const u8 = undefined;
+    for (form.heads, &out) |head, *to| to.* = head.name;
+    break :names out;
+};
+
 fn mayHaveForms(_: ?*anyopaque, text: []const u8) bool {
-    return std.mem.find(u8, text, "defspec") != null or std.mem.find(u8, text, "defsuite") != null;
+    for (head_names) |head| if (std.mem.find(u8, text, head) != null) return true;
+    return false;
 }
 
 fn beginExpansion(_: ?*anyopaque, expansion: *Expansion) anyerror!?Expansion.Expander {
-    return .{ .ctx = expansion, .macros = &.{}, .code = codeOf, .define = defineNothing, .expand1 = expandNothing, .scopes = &.{ "defspec", "defsuite" }, .scope = scopeOf };
+    return .{ .ctx = expansion, .macros = &.{}, .code = codeOf, .define = defineNothing, .expand1 = expandNothing, .scopes = &head_names, .scope = scopeOf };
 }
 
 fn codeOf(_: *anyopaque, allocator: std.mem.Allocator, top: *const dfl.Reader.Form) error{OutOfMemory}!?[]const *const dfl.Reader.Form {
@@ -96,8 +103,24 @@ fn codeOf(_: *anyopaque, allocator: std.mem.Allocator, top: *const dfl.Reader.Fo
 }
 
 fn scopeOf(ctx: *anyopaque, call: *const Expansion.ScopeCall) anyerror!Expansion.Scoped {
-    const wrapped = (try form.wrapRaw(call.allocator, call.form)) orelse return .not_mine;
+    const may_call = definesFunction(call.expansion, call.module, call.form.data.list.items[0].data.symbol);
+    const wrapped = (try form.wrapRaw(call.allocator, call.form, may_call)) orelse return .not_mine;
     return .{ .scope = .{ .handle = ctx, .body = try call.allocator.dupe(dfl.Reader.Form, &.{wrapped}) } };
+}
+
+/// Whether a file of `module` defines a function `function`, as dfull tells it
+/// for its own scoping forms (dfull's `definesName`): one a macro defines is
+/// not known, and a call of it is refused as a misplaced form.
+fn definesFunction(expansion: *const Expansion, module: []const u8, function: []const u8) bool {
+    const info = expansion.moduleInfo(module) orelse return false;
+    for (info.files.items) |file| for (file.forms) |*top| {
+        const items = dfl.FormParser.plainList(top) orelse continue;
+        if (items.len < 2 or items[0].data != .symbol or items[1].data != .symbol) continue;
+        const head = items[0].data.symbol;
+        if (!std.mem.startsWith(u8, head, "def") and !std.mem.eql(u8, head, "extern")) continue;
+        if (std.mem.eql(u8, items[1].data.symbol, function)) return true;
+    };
+    return false;
 }
 
 fn defineNothing(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: *const dfl.Reader.Form) error{OutOfMemory}!?Extension.Lowered {

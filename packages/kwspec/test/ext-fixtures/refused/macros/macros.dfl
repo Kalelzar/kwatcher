@@ -67,8 +67,12 @@
             "Calls a macro in its body."
             (kwspec-fixtures:macros:macros:refused))))
 
+(defmacro forms (&rest forms)
+  "FORMS, in a `progn`."
+  `(progn ,@forms))
+
 (defmacro no-doc (name)
   "A defspec without a docstring."
   `(defspec ,name () () (kwspec:closed amqp)))
 
-(export refusal refused five a-spec a-suite several several-values several-bodies no-doc)
+(export refusal refused five a-spec a-suite several several-values several-bodies forms no-doc)

@@ -60,6 +60,51 @@
 (kwspec-fixtures:macros:macros:several-values) ;! its body raises :expanded
 (kwspec-fixtures:macros:macros:several-bodies) ;! its body raises :expanded
 
+;; What is wrong with a form of a `progn` is told as of one written alone, and
+;; nothing in its raw positions expands before that.
+(kwspec-fixtures:macros:macros:forms ;! in defspec optional: a spec takes no arguments yet
+ (defspec optional (&optional (kwspec-fixtures:macros:macros:refused u32 0))
+     ((kwspec-fixtures:macros:macros:refused 5))
+   "Has an argument that is no list."
+   (kwspec:closed amqp)))
+(kwspec-fixtures:macros:macros:forms ;! in defspec no-arglist: expected the arglist, (), found the symbol
+ (defspec no-arglist kwspec-fixtures:macros:macros:refused
+     ((kwspec-fixtures:macros:macros:refused 5))
+   "Has a symbol for an arglist."
+   (kwspec:closed amqp)))
+(kwspec-fixtures:macros:macros:forms ;! in defspec: expected the spec's name, a symbol without a module's path, found the list
+ (defspec (kwspec-fixtures:macros:macros:refused) () ()
+   "Has a list for a name."
+   (kwspec:closed amqp)))
+(kwspec-fixtures:macros:macros:forms ;! in defspec no-config: expected a CONFIG, a list of (PATH VALUE), found the string
+ (defspec no-config () "Has no CONFIG." (kwspec-fixtures:macros:macros:five)))
+(kwspec-fixtures:macros:macros:forms ;! in defspec listed-doc: expected the docstring, found the list
+ (defspec listed-doc () () (kwspec-fixtures:macros:macros:refused)))
+(kwspec-fixtures:macros:macros:forms ;! in defsuite unbound: expected a binding, (CHANNEL ;! a second defsuite in the program: 'bound'
+ (defsuite unbound (oops (kwspec-fixtures:macros:macros:refused :real :driver http))
+   "Has a binding that is no list."
+   :config ((kwspec-fixtures:macros:macros:refused 5)))
+ (defsuite bound ((amqp :inverted)) "Is read all the same."))
+(kwspec-fixtures:macros:macros:forms ;! in defsuite wrong-option: expected an option,
+ (defsuite wrong-option ((amqp :inverted))
+   "Has a list for an option."
+   (kwspec-fixtures:macros:macros:refused)))
+(kwspec-fixtures:macros:macros:forms ;! in defspec first-of-two: a spec takes no arguments yet ;! in defspec second-of-two: a spec takes no arguments yet
+ (defspec first-of-two ((n u32)) () "Has an argument." (kwspec:closed amqp))
+ (defspec second-of-two ((n u32)) () "Has one too." (kwspec:closed amqp)))
+
+;; A form of a later phase is refused before anything in it expands.
+(kwspec-fixtures:macros:macros:forms ;! `defcontract` comes with KWSPEC's phase 2d ;! `defstate` comes with KWSPEC's phase 2d
+ (defcontract announce ()
+   "Is a contract."
+   (request amqp (kwspec-fixtures:macros:macros:refused)))
+ (defstate (a-device-exists name)
+   "Is a state."
+   (kwspec-fixtures:macros:macros:refused name)))
+(defcontract written () ;! `defcontract` comes with KWSPEC's phase 2d
+  "Is a contract no macro made."
+  (request amqp (kwspec-fixtures:macros:macros:refused)))
+
 (defun nothing () "A module exports something." nil)
 
 (export nothing)
