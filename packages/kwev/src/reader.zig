@@ -109,6 +109,7 @@ pub const Reader = struct {
             .event_type => try self.readEventTypes(chunk, allocator),
             .route_op_hash => try self.readRouteOpHashes(chunk, allocator),
             .dict => try self.readDict(chunk),
+            .crpt => try self.readCrpt(chunk),
             .link => try self.readLink(chunk),
             .evnc => try self.readEvnc(chunk, size),
             .ecpt => try self.readEcpt(chunk, size),
@@ -329,6 +330,16 @@ pub const Reader = struct {
         } };
     }
 
+    pub fn readCrpt(self: *Reader, chunk: *kwev.ChunkData) Error!void {
+        const key_id = (try self.reader.takeArray(16)).*;
+        const algorithm = try self.reader.takeInt(u8, .big);
+        chunk.* = .{ .crpt = .{
+            .key_id = key_id,
+            .algorithm = std.enums.fromInt(kwev.CryptAlgorithm, algorithm) orelse
+                return error.FileCorrupt,
+        } };
+    }
+
     /// The compressed data runs to the end of the chunk, so this is the one
     /// payload reader that needs the chunk size.
     pub fn readEvnc(self: *Reader, chunk: *kwev.ChunkData, size: u64) Error!void {
@@ -539,6 +550,7 @@ fn expectChunkEql(expected: kwev.ChunkData, actual: kwev.ChunkData) !void {
             try t.expectEqualSlices(u8, e.encrypted_data, a.encrypted_data);
             try t.expectEqualSlices(u8, &e.auth_tag, &a.auth_tag);
         },
+        .crpt => |e| try t.expectEqual(e, actual.crpt),
         .link => |e| {
             const a = actual.link;
             try t.expectEqual(std.meta.activeTag(e), std.meta.activeTag(a));

@@ -109,6 +109,7 @@ pub const StreamingWriter = struct {
             .event_type => |e| try payload.writeEventTypes(e),
             .route_op_hash => |r| try payload.writeRouteOpHashes(r),
             .dict => |d| try payload.writeDict(d),
+            .crpt => |c| try payload.writeCrpt(c),
             .link => |l| try payload.writeLink(l),
             .event => |e| try payload.writeEvent(e),
             .event_meta => |e| try payload.writeEventMeta(e),
@@ -179,6 +180,7 @@ pub const StreamingWriter = struct {
                 for (r.mappings) |m| n += 6 + m.identifier.len;
             },
             .dict => |d| n = 9 + d.dictionary.len,
+            .crpt => n = 17,
             .link => |l| n = switch (l) {
                 .rel, .abs, .http => |s| 4 + s.len,
                 .jump => 14,

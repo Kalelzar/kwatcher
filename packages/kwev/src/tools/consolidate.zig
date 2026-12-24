@@ -18,8 +18,11 @@
 //! inlined, a single definition set (which must match across ALL inputs),
 //! SEV2/SEVT, old EVNT and EMT2/EMTA + EDA2/EDAT pairs re-encoded as EVN2
 //! chunks (an old file comes out in the wide format; events recorded
-//! without payloads stay EMT2), torn chunks salvaged with a warning. ECPT
-//! (encrypted payloads) is refused rather than dropped.
+//! without payloads stay EMT2), torn chunks salvaged with a warning.
+//!
+//! Encrypted payloads (an EMT2 and its ECPT) are carried over as they are,
+//! which needs no key; `Options.open` decrypts them and `Options.seal`
+//! encrypts every payload that is readable.
 
 const std = @import("std");
 const metac = @import("kw-core").meta;
@@ -43,6 +46,12 @@ pub const Options = struct {
     /// to 4 MiB of serialized events plus its compressed copy, so this
     /// bounds the compression memory. null = the CPU count, at most 8.
     parallel_groups: ?usize = null,
+    /// Encrypt every readable payload with this key. Needs zstd. Payloads
+    /// that are already encrypted stay as they are, whatever their key.
+    seal: ?*const kwev.crypt.Key = null,
+    /// Decrypt encrypted payloads with these keys. An input using another
+    /// key fails with error.MissingKey. null leaves them encrypted.
+    open: ?[]const kwev.crypt.Key = null,
     /// When `run` fails because of one input (unreadable, corrupt, its
     /// definitions differ, an unknown event type, an EVNC that does not
     /// expand), this receives that input's path and the error. Untouched
@@ -71,6 +80,11 @@ pub const Result = struct {
 /// Most uncompressed bytes per EVNC group: a chunk has framing and buffers
 /// cap out, so a single unbounded EVNC is only reasonable while it fits.
 const max_evnc_uncompressed = 4 * 1024 * 1024;
+
+/// An encrypted group this big is copied instead of recompressed. Appending
+/// to an archive thus rewrites only its small groups, and those grow into
+/// bigger, better compressed ones.
+const full_group = max_evnc_uncompressed / 4;
 
 /// Consolidate `inputs` into `output`.
 ///
@@ -102,6 +116,13 @@ pub fn run(
         return error.DictionaryRequiresCompression;
     }
 
+    if (opts.seal != null and opts.compression != .zstd) {
+        // Payloads are compressed before they are encrypted, and an EMT2 and
+        // its ECPT are only small together in one EVNC.
+        try ctx.diag.err("encrypting requires zstd compression", .{});
+        return error.EncryptionRequiresCompression;
+    }
+
     const dict: ?kwev.structures.Dict = if (opts.dict_path) |p| try loadDictFile(ctx, p) else null;
     const files = try archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs, ctx.diag);
 
@@ -126,6 +147,13 @@ pub fn run(
         if (dict != null and d.id == dict.?.id) continue;
         try head.append(ctx.arena, .{ .dict = d });
     }
+
+    // Every key the output's payloads use: the inputs' (unless those are
+    // decrypted) and the one readable payloads are encrypted with.
+    var crpts = std.ArrayList(kwev.structures.Crpt).empty;
+    if (opts.open == null) for (defs) |*d| for (d.crpts.items) |k| try addCrpt(ctx.arena, &crpts, k);
+    if (opts.seal) |k| try addCrpt(ctx.arena, &crpts, k.crpt());
+    for (crpts.items) |k| try head.append(ctx.arena, .{ .crpt = k });
 
     if (opts.dict_path) |p| {
         // The dictionary is shared via LINK, never embedded — rel links
@@ -157,6 +185,8 @@ pub fn run(
         .out = &out.writer,
         .compression = opts.compression,
         .dict = dict,
+        .seal = opts.seal,
+        .open = opts.open,
         .width = opts.parallel_groups orelse @min(8, std.Thread.getCpuCount() catch 1),
         .group = .init(ctx.gpa),
     };
@@ -164,7 +194,8 @@ pub fn run(
 
     var stats = Stats{};
     for (files, defs) |path, *insp| {
-        streamEvents(ctx, path, insp, &sink, &stats) catch |e| {
+        var adder = Adder{ .ctx = ctx, .sink = &sink, .stats = &stats };
+        streamEvents(ctx, path, insp, &adder) catch |e| {
             if (sink.output_failed) return e;
             return failInput(opts, path, e);
         };
@@ -182,6 +213,11 @@ pub fn run(
     };
 }
 
+fn addCrpt(a: std.mem.Allocator, list: *std.ArrayList(kwev.structures.Crpt), k: kwev.structures.Crpt) !void {
+    for (list.items) |have| if (std.mem.eql(u8, &have.key_id, &k.key_id)) return;
+    try list.append(a, k);
+}
+
 fn failInput(opts: Options, path: []const u8, e: anyerror) anyerror {
     if (opts.failed_input) |f| f.* = .{ .path = path, .err = e };
     return e;
@@ -192,15 +228,34 @@ const Stats = struct {
     salvaged: usize = 0,
 };
 
-/// One input's events, chunk by chunk, into the sink. Every chunk is read
-/// into (and an EVNC expanded into) a scratch arena reset per chunk; an
-/// EMT2 waiting for its payloads keeps its own arena for one more chunk.
-fn streamEvents(
+/// Records of one source chunk (or of an EMT2 and the chunk paired with it).
+pub const Batch = struct {
+    records: []const kwev.structures.Event.EventData,
+    /// False for the valid prefix of a torn chunk.
+    sealed: bool = true,
+    payloads: kwev.structures.Payloads = .present,
+    /// The chunks themselves when `payloads` is `.encrypted`.
+    pair: ?kwev.structures.SealedPair = null,
+
+    fn paired(b: kwev.structures.PairedBatch) Batch {
+        return .{ .records = b.records, .payloads = b.payloads, .pair = b.sealed };
+    }
+};
+
+/// One file's events, batch by batch and in order, into `sink`:
+/// `sink.batch(scratch, path, insp, batch) !void`. A sink may declare
+/// `evnc(path, insp, evnc, batches) !bool` to take a whole EVNC at once;
+/// false leaves its batches to `batch`. What a batch points to is only valid
+/// during the call.
+///
+/// Every chunk is read into (and an EVNC expanded into) a scratch arena reset
+/// per chunk; an EMT2 waiting for its payloads keeps its own arena for one
+/// more chunk.
+pub fn streamEvents(
     ctx: tools.Ctx,
     path: []const u8,
     insp: *const Inspection,
-    sink: *EventSink,
-    stats: *Stats,
+    sink: anytype,
 ) !void {
     const file = ctx.dir.openFile(ctx.io, path, .{}) catch |e| {
         try ctx.diag.err("failed to read {s}: {t}", .{ path, e });
@@ -226,18 +281,18 @@ fn streamEvents(
         // `arenas[cur]` holds nothing live; a pending EMT2 is in the other.
         if (pairing.pending == null) _ = arenas[cur ^ 1].reset(.{ .retain_with_limit = 2 * max_evnc_uncompressed });
         _ = arenas[cur].reset(.{ .retain_with_limit = 2 * max_evnc_uncompressed });
-        const scratch = &arenas[cur];
-        const next = reader.next(scratch.allocator()) catch |e| {
+        const scratch = arenas[cur].allocator();
+        const next = reader.next(scratch) catch |e| {
             const err = if (e == error.ReadFailed) fr.err orelse e else e;
             try ctx.diag.err("failed to read {s}: {t}", .{ path, err });
             return err;
         };
-        const paired = pairing.feed(scratch.allocator(), next) catch |e| return inspection.pairingError(ctx, path, e);
-        if (paired) |b| try addBatch(ctx, path, insp, sink, stats, scratch.allocator(), b.records, true, b.payloads);
+        const paired = pairing.feed(scratch, next) catch |e| return inspection.pairingError(ctx, path, e);
+        if (paired) |b| try sink.batch(scratch, path, insp, Batch.paired(b));
         const chunk = next orelse break;
         switch (chunk) {
-            .event => |e| try addBatch(ctx, path, insp, sink, stats, scratch.allocator(), e.events, true, .present),
-            .streamed_event => |s| try addBatch(ctx, path, insp, sink, stats, scratch.allocator(), s.records, s.sealed, .present),
+            .event => |e| try sink.batch(scratch, path, insp, .{ .records = e.events }),
+            .streamed_event => |s| try sink.batch(scratch, path, insp, .{ .records = s.records, .sealed = s.sealed }),
             .evnc => |e| {
                 const d: ?[]const u8 = if (e.dictionary_id == 0)
                     null
@@ -248,19 +303,26 @@ fn streamEvents(
                         });
                         return error.UnknownDictionary;
                     };
-                const inner = kwev.compress.expandEvnc(scratch.allocator(), e, d) catch |err| {
+                const inner = kwev.compress.expandEvnc(scratch, e, d) catch |err| {
                     try ctx.diag.err("{s}: EVNC chunk does not expand: {t}", .{ path, err });
                     return err;
                 };
                 // The EVNC's chunks pair among themselves.
+                var batches = std.ArrayList(Batch).empty;
                 var inner_pairing = kwev.structures.Pairing{};
                 for (inner) |ic| {
-                    const p = inner_pairing.feed(scratch.allocator(), ic) catch |err| return inspection.pairingError(ctx, path, err);
-                    if (p) |b| try addBatch(ctx, path, insp, sink, stats, scratch.allocator(), b.records, true, b.payloads);
-                    if (ic == .event) try addBatch(ctx, path, insp, sink, stats, scratch.allocator(), ic.event.events, true, .present);
+                    const p = inner_pairing.feed(scratch, ic) catch |err| return inspection.pairingError(ctx, path, err);
+                    if (p) |b| try batches.append(scratch, Batch.paired(b));
+                    if (ic == .event) try batches.append(scratch, .{ .records = ic.event.events });
                 }
-                const p = inner_pairing.feed(scratch.allocator(), null) catch |err| return inspection.pairingError(ctx, path, err);
-                if (p) |b| try addBatch(ctx, path, insp, sink, stats, scratch.allocator(), b.records, true, b.payloads);
+                const p = inner_pairing.feed(scratch, null) catch |err| return inspection.pairingError(ctx, path, err);
+                if (p) |b| try batches.append(scratch, Batch.paired(b));
+
+                const taken = if (comptime std.meta.hasMethod(@TypeOf(sink), "evnc"))
+                    try sink.evnc(path, insp, e, batches.items)
+                else
+                    false;
+                if (!taken) for (batches.items) |b| try sink.batch(scratch, path, insp, b);
             },
             else => {},
         }
@@ -270,46 +332,126 @@ fn streamEvents(
     }
 }
 
-/// One source chunk's records: checked against the event types, then one
-/// EVN2 chunk per source chunk, split at the u16 count limit (kept from
-/// EVNT, so the output grouping does not change). Records recorded without
-/// payloads (`.absent`: a lone EMT2) stay EMT2 chunks. Encrypted payloads
-/// (an ECPT) are refused: consolidate does not decrypt them, and dropping
-/// them would lose them.
-fn addBatch(
+/// Checks a batch's records against the file's definitions.
+pub fn checkRecords(
     ctx: tools.Ctx,
     path: []const u8,
     insp: *const Inspection,
-    sink: *EventSink,
-    stats: *Stats,
-    scratch: std.mem.Allocator,
-    records: []const kwev.structures.Event.EventData,
-    sealed: bool,
-    payloads: kwev.structures.Payloads,
+    b: Batch,
 ) !void {
-    if (payloads == .encrypted) {
-        try ctx.diag.err("{s}: an ECPT chunk (encrypted payloads) cannot be repacked; consolidate would lose it", .{path});
-        return error.UnsupportedChunk;
-    }
-    if (records.len == 0) return;
-    for (records) |r| {
+    for (b.records) |r| {
         if (insp.resolveEvent(r.event_id) == null) {
             try ctx.diag.err("{s}: event references unknown event type {d}", .{ path, r.event_id });
             return error.UnknownEventType;
         }
     }
-    if (!sealed) {
-        stats.salvaged += records.len;
-        try ctx.diag.warn("{s}: torn chunk, salvaged {d} record(s)", .{ path, records.len });
-    }
-    var rest = records;
-    while (rest.len > 0) {
-        const n = @min(rest.len, std.math.maxInt(u16));
-        try sink.add(try repacked(scratch, rest[0..n], payloads));
-        stats.records += n;
-        rest = rest[n..];
-    }
+    if (b.pair) |p| if (insp.findCrpt(p.ecpt.key_id) == null) {
+        try ctx.diag.err("{s}: ECPT references key {x}, which no CRPT chunk declares", .{ path, &p.ecpt.key_id });
+        return error.UnknownKey;
+    };
 }
+
+/// `b` with its payloads decrypted by one of `keys`.
+pub fn openBatch(
+    ctx: tools.Ctx,
+    scratch: std.mem.Allocator,
+    path: []const u8,
+    insp: *const Inspection,
+    b: Batch,
+    keys: []const kwev.crypt.Key,
+) !Batch {
+    const p = b.pair.?;
+    const algorithm = insp.findCrpt(p.ecpt.key_id).?.algorithm;
+    if (algorithm != kwev.crypt.algorithm) {
+        try ctx.diag.err("{s}: payloads encrypted with {t} are not supported", .{ path, algorithm });
+        return error.UnsupportedEncryption;
+    }
+    const key = kwev.crypt.findKey(keys, p.ecpt.key_id) orelse {
+        try ctx.diag.err("{s}: no key {x} to decrypt payloads with", .{ path, &p.ecpt.key_id });
+        return error.MissingKey;
+    };
+    const payloads = kwev.crypt.open(scratch, key, p.meta, p.ecpt) catch |e| {
+        try ctx.diag.err("{s}: payloads under key {x} do not decrypt: {t}", .{ path, &p.ecpt.key_id, e });
+        return e;
+    };
+    const records = try scratch.alloc(kwev.structures.Event.EventData, b.records.len);
+    for (records, b.records, payloads.payloads) |*r, m, d| r.* = .{
+        .event_id = m.event_id,
+        .data = d.data,
+        .properties = m.properties,
+    };
+    return .{ .records = records };
+}
+
+/// Consolidate's end of `streamEvents`: records checked against the event
+/// types, then one EVN2 chunk per source chunk, split at the u16 count limit
+/// (kept from EVNT, so the output grouping does not change). Records
+/// recorded without payloads (`.absent`: a lone EMT2) stay EMT2 chunks. An
+/// EMT2 and its ECPT are kept together and unchanged.
+const Adder = struct {
+    ctx: tools.Ctx,
+    sink: *EventSink,
+    stats: *Stats,
+
+    pub fn batch(
+        self: *Adder,
+        scratch: std.mem.Allocator,
+        path: []const u8,
+        insp: *const Inspection,
+        b: Batch,
+    ) !void {
+        if (b.records.len == 0) return;
+        try checkRecords(self.ctx, path, insp, b);
+        if (!b.sealed) {
+            self.stats.salvaged += b.records.len;
+            try self.ctx.diag.warn("{s}: torn chunk, salvaged {d} record(s)", .{ path, b.records.len });
+        }
+        var in = b;
+        if (b.payloads == .encrypted) {
+            const keys = self.sink.open orelse {
+                try self.sink.addPair(b.pair.?);
+                self.stats.records += b.records.len;
+                return;
+            };
+            in = try openBatch(self.ctx, scratch, path, insp, b, keys);
+        }
+        var rest = in.records;
+        while (rest.len > 0) {
+            const n = @min(rest.len, std.math.maxInt(u16));
+            try self.sink.add(try repacked(scratch, rest[0..n], in.payloads));
+            self.stats.records += n;
+            rest = rest[n..];
+        }
+    }
+
+    /// An EVNC of nothing but encrypted (or payload-less) events is copied
+    /// as it is, once it is big enough not to be worth recompressing with
+    /// its neighbours.
+    pub fn evnc(
+        self: *Adder,
+        path: []const u8,
+        insp: *const Inspection,
+        e: kwev.structures.Evnc,
+        batches: []const Batch,
+    ) !bool {
+        if (self.sink.open != null or self.sink.compression != .zstd) return false;
+        if (e.compression != .zstd or e.dictionary_id != 0) return false;
+        if (e.uncompressed_size < full_group) return false;
+        var encrypted = false;
+        for (batches) |b| switch (b.payloads) {
+            .present => return false,
+            .absent => {},
+            .encrypted => encrypted = true,
+        };
+        if (!encrypted) return false;
+        for (batches) |b| {
+            try checkRecords(self.ctx, path, insp, b);
+            self.stats.records += b.records.len;
+        }
+        try self.sink.addEvnc(e);
+        return true;
+    }
+};
 
 /// The output chunk for records: EVN2, or EMT2 for records without payloads.
 pub fn repacked(
@@ -324,6 +466,7 @@ pub fn repacked(
             for (events, records) |*e, r| e.* = .{ .event_id = r.event_id, .properties = r.properties };
             return .{ .event_meta = .{ .events = events } };
         },
+        // Its two chunks are written as they are (`EventSink.addPair`).
         .encrypted => unreachable,
     }
 }
@@ -339,6 +482,8 @@ const EventSink = struct {
     out: *kwev.StreamingWriter,
     compression: ?kwev.structures.CompressionType,
     dict: ?kwev.structures.Dict,
+    seal: ?*const kwev.crypt.Key = null,
+    open: ?[]const kwev.crypt.Key = null,
     width: usize,
     /// The group being filled (serialized EVN2 chunks).
     group: std.Io.Writer.Allocating,
@@ -353,12 +498,34 @@ const EventSink = struct {
             self.out.writeChunk(chunk) catch |e| return self.outputError(e);
             return;
         }
-        const len = self.group.written().len;
-        if (len != 0 and len + kwev.StreamingWriter.encodedLen(chunk) > max_evnc_uncompressed) {
-            try self.sealGroup();
+        try self.addGrouped(&.{chunk});
+    }
+
+    /// An EMT2 and its ECPT, which must stay neighbours.
+    fn addPair(self: *EventSink, pair: kwev.structures.SealedPair) !void {
+        const chunks = [_]kwev.structures.ChunkData{ .{ .event_meta = pair.meta }, .{ .ecpt = pair.ecpt } };
+        if (self.compression == null) {
+            for (chunks) |c| self.out.writeChunk(c) catch |e| return self.outputError(e);
+            return;
         }
+        try self.addGrouped(&chunks);
+    }
+
+    /// Into the current group, all of `chunks` into the same one.
+    fn addGrouped(self: *EventSink, chunks: []const kwev.structures.ChunkData) !void {
+        const len = self.group.written().len;
+        var more: u64 = 0;
+        for (chunks) |c| more += kwev.StreamingWriter.encodedLen(c);
+        if (len != 0 and len + more > max_evnc_uncompressed) try self.sealGroup();
         var w = kwev.StreamingWriter{ .writer = &self.group.writer };
-        w.writeChunk(chunk) catch return self.outputError(error.OutOfMemory);
+        for (chunks) |c| w.writeChunk(c) catch return self.outputError(error.OutOfMemory);
+    }
+
+    /// A finished EVNC, after everything added before it.
+    fn addEvnc(self: *EventSink, evnc: kwev.structures.Evnc) !void {
+        if (self.group.written().len != 0) try self.sealGroup();
+        try self.flushReady();
+        self.out.writeChunk(.{ .evnc = evnc }) catch |e| return self.outputError(e);
     }
 
     fn sealGroup(self: *EventSink) !void {
@@ -381,6 +548,8 @@ const EventSink = struct {
             .raw = r,
             .algo = self.compression.?,
             .dict = self.dict,
+            .seal = self.seal,
+            .io = self.io,
             .gpa = self.gpa,
         };
         defer for (tasks) |t| {
@@ -530,18 +699,83 @@ const CompressTask = struct {
     /// Thread-safe allocator for the compressed group — the shared arena is
     /// not thread-safe and must never cross into a worker.
     gpa: std.mem.Allocator,
+    /// Encrypts the group's readable payloads first.
+    seal: ?*const kwev.crypt.Key = null,
+    io: std.Io,
     out: anyerror!kwev.structures.Evnc = error.Unresolved,
 };
 
 fn compressTask(t: *CompressTask) void {
-    t.out = kwev.compress.compressRaw(
+    t.out = compressGroupTask(t);
+}
+
+fn compressGroupTask(t: *const CompressTask) !kwev.structures.Evnc {
+    var arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer arena.deinit();
+    const raw = if (t.seal) |key| try sealGroupRaw(arena.allocator(), t.io, key, t.raw) else t.raw;
+    return kwev.compress.compressRaw(
         t.gpa,
-        t.raw,
+        raw,
         t.algo,
         if (t.dict) |d| d.id else 0,
         if (t.dict) |d| d.version else 0,
         if (t.dict) |d| d.dictionary else null,
     );
+}
+
+/// A group's serialized chunks with every readable payload encrypted. Events
+/// with payloads that follow each other share one EMT2 and ECPT, so a group
+/// of recordings becomes one pair. Existing pairs are copied unchanged.
+fn sealGroupRaw(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    key: *const kwev.crypt.Key,
+    raw: []const u8,
+) ![]const u8 {
+    var out = std.Io.Writer.Allocating.init(arena);
+    var w = kwev.StreamingWriter{ .writer = &out.writer };
+    var metas = std.ArrayList(kwev.structures.EventMeta.MetadataEvent).empty;
+    var datas = std.ArrayList(kwev.structures.EventPayloads.Payload).empty;
+
+    const Pending = struct {
+        fn end(
+            a: std.mem.Allocator,
+            io_: std.Io,
+            key_: *const kwev.crypt.Key,
+            w_: *kwev.StreamingWriter,
+            m: *std.ArrayList(kwev.structures.EventMeta.MetadataEvent),
+            d: *std.ArrayList(kwev.structures.EventPayloads.Payload),
+        ) !void {
+            if (m.items.len == 0) return;
+            const meta = kwev.structures.EventMeta{ .events = m.items };
+            const ecpt = try kwev.crypt.seal(a, io_, key_, meta, .{ .payloads = d.items });
+            try w_.writeChunk(.{ .event_meta = meta });
+            try w_.writeChunk(.{ .ecpt = ecpt });
+            m.clearRetainingCapacity();
+            d.clearRetainingCapacity();
+        }
+    };
+
+    var fixed = std.Io.Reader.fixed(raw);
+    var reader = kwev.Reader{ .reader = &fixed };
+    while (fixed.bufferedLen() != 0) {
+        var chunk: kwev.structures.ChunkData = undefined;
+        // The sink wrote this buffer: only event chunks, all known.
+        std.debug.assert(try reader.readChunk(&chunk, arena));
+        switch (chunk) {
+            .event => |e| for (e.events) |r| {
+                try metas.append(arena, .{ .event_id = r.event_id, .properties = r.properties });
+                try datas.append(arena, .{ .data = r.data });
+            },
+            .event_meta, .ecpt => {
+                try Pending.end(arena, io, key, &w, &metas, &datas);
+                try w.writeChunk(chunk);
+            },
+            else => unreachable,
+        }
+    }
+    try Pending.end(arena, io, key, &w, &metas, &datas);
+    return out.written();
 }
 
 // === Tests ===
@@ -1273,7 +1507,7 @@ test "split recordings (EMT2 + EDA2, EMTA + EDAT, inside EVNC too) graph, render
     }
 }
 
-test "consolidate keeps payload-less EMT2 events as EMT2 and refuses ECPT rather than drop it" {
+test "consolidate keeps payload-less EMT2 events as EMT2 and refuses an ECPT under an undeclared key" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1297,7 +1531,8 @@ test "consolidate keeps payload-less EMT2 events as EMT2 and refuses ECPT rather
     }
     try testing.expectEqual(@as(usize, 1), emt2);
 
-    // EMT2 + ECPT: the tools read the properties; consolidate refuses.
+    // EMT2 + ECPT without a CRPT: the tools read the properties; consolidate
+    // refuses, since nobody could tell how to decrypt it.
     try writeInput(tmp.dir, a, "ecpt.kwev", &(defs ++ [_]S.ChunkData{
         meta,
         .{ .ecpt = .{ .key_id = @splat(1), .nonce = @splat(2), .encrypted_data = "sealed", .auth_tag = @splat(3) } },
@@ -1306,7 +1541,7 @@ test "consolidate keeps payload-less EMT2 events as EMT2 and refuses ECPT rather
     const ctx = tools.Ctx{ .arena = a, .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .diag = &diag };
     var failed: FailedInput = undefined;
     for ([_]?S.CompressionType{ null, .zstd }) |compression| {
-        try testing.expectError(error.UnsupportedChunk, run(ctx, "out2.kwev", &.{"ecpt.kwev"}, .{ .compression = compression, .failed_input = &failed }));
+        try testing.expectError(error.UnknownKey, run(ctx, "out2.kwev", &.{"ecpt.kwev"}, .{ .compression = compression, .failed_input = &failed }));
         try testing.expectEqualStrings("ecpt.kwev", failed.path);
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out2.kwev", .{}));
     }
@@ -1334,4 +1569,257 @@ test "consolidate keeps payload-less EMT2 events as EMT2 and refuses ECPT rather
     }));
     try testing.expectError(error.UnpairedPayloads, inspection.inspect(actx, "orphan.kwev"));
     try testing.expectError(error.UnpairedPayloads, run(ctx, "out3.kwev", &.{"orphan.kwev"}, .{}));
+}
+
+const digest = @import("digest.zig");
+const encrypt = @import("encrypt.zig");
+const Key = kwev.crypt.Key;
+
+/// Every chunk of a file, EVNCs replaced by what they hold.
+fn flatChunks(a: std.mem.Allocator, bytes: []const u8) ![]const S.ChunkData {
+    var fixed = std.Io.Reader.fixed(bytes);
+    var reader = kwev.StreamingReader{ .reader = &fixed };
+    var out = std.ArrayList(S.ChunkData).empty;
+    while (try reader.next(a)) |c| switch (c) {
+        .evnc => |e| try out.appendSlice(a, try kwev.compress.expandEvnc(a, e, null)),
+        else => try out.append(a, c),
+    };
+    return out.items;
+}
+
+fn countChunks(chunks: []const S.ChunkData, tag: S.ChunkType) usize {
+    var n: usize = 0;
+    for (chunks) |c| n += @intFromBool(c == tag);
+    return n;
+}
+
+const SealFixture = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    prng: std.Random.DefaultPrng = .init(99),
+    diag: tools.Diagnostics = undefined,
+
+    fn init(self: *SealFixture) void {
+        self.* = .{
+            .tmp = testing.tmpDir(.{ .iterate = true }),
+            .arena = .init(testing.allocator),
+        };
+        self.diag = .init(self.arena.allocator());
+    }
+
+    fn deinit(self: *SealFixture) void {
+        self.tmp.cleanup();
+        self.arena.deinit();
+    }
+
+    /// gpa is leak-checked: whatever the tools take from it must go back.
+    fn ctx(self: *SealFixture) tools.Ctx {
+        return .{ .arena = self.arena.allocator(), .gpa = testing.allocator, .io = testing.io, .dir = self.tmp.dir, .diag = &self.diag };
+    }
+
+    fn input(self: *SealFixture, name: []const u8, records: usize, size: usize) !void {
+        try writeTypicalInput(self.tmp.dir, self.arena.allocator(), name, self.prng.random(), records, size);
+    }
+
+    fn bytes(self: *SealFixture, name: []const u8) ![]const u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, name, self.arena.allocator(), .unlimited);
+    }
+};
+
+test "seal: every payload is encrypted, every record comes back, nothing readable is left" {
+    var f: SealFixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const key = try Key.generate(testing.io);
+
+    try f.input("a.kwev", 40, 200);
+    try writeInput(f.tmp.dir, a, "b.kwev", &.{
+        test_header,                                                                                        test_drivers, test_etyps[0], test_etyps[1], test_roph,
+        .{ .event = .{ .events = &.{.{ .event_id = 1, .data = "MARKER-payload", .properties = ".{}" }} } },
+    });
+    const in = [_][]const u8{ "a.kwev", "b.kwev" };
+    const plain = try digest.run(f.ctx(), &in, .{});
+    try testing.expect(plain.readable > 0 and plain.without_payload == 4 and plain.encrypted == 0);
+
+    const res = try run(f.ctx(), "sealed.kwev", &in, .{ .compression = .zstd, .seal = &key });
+    try testing.expectEqual(plain.records(), res.records);
+    const chunks = try flatChunks(a, try f.bytes("sealed.kwev"));
+    try testing.expectEqual(0, countChunks(chunks, .event));
+    try testing.expectEqual(0, countChunks(chunks, .event_payloads));
+    try testing.expectEqual(1, countChunks(chunks, .crpt));
+    for (chunks) |c| if (c == .ecpt) try testing.expect(std.mem.find(u8, c.ecpt.encrypted_data, "MARKER") == null);
+
+    // Without the key: counted, not readable. With it: the same records.
+    const blind = try digest.run(f.ctx(), &.{"sealed.kwev"}, .{});
+    try testing.expectEqual(0, blind.readable);
+    try testing.expectEqual(plain.readable, blind.encrypted);
+    try testing.expect(!blind.sameRecords(plain));
+    const seen = try digest.run(f.ctx(), &.{"sealed.kwev"}, .{ .keys = &.{key} });
+    try testing.expect(seen.sameRecords(plain));
+
+    // Decrypting gives them back, readable, and the key is gone from the file.
+    _ = try run(f.ctx(), "opened.kwev", &.{"sealed.kwev"}, .{ .compression = .zstd, .open = &.{key} });
+    const opened = try digest.run(f.ctx(), &.{"opened.kwev"}, .{});
+    try testing.expectEqual(plain, opened);
+    try testing.expectEqual(0, countChunks(try flatChunks(a, try f.bytes("opened.kwev")), .crpt));
+
+    // The other tools read the sealed file without the key.
+    var arena2 = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena2.deinit();
+    var ictx = f.ctx();
+    ictx.arena = arena2.allocator();
+    ictx.gpa = arena2.allocator();
+    const insp = try inspection.inspect(ictx, "sealed.kwev");
+    try testing.expectEqual(1, insp.crpts.items.len);
+    var text = std.Io.Writer.Allocating.init(a);
+    try tools.render.inspection(&text.writer, &insp, "f");
+    try testing.expect(std.mem.find(u8, text.written(), "payloads encrypted") != null);
+    _ = try tools.graph.run(ictx, &.{"sealed.kwev"});
+}
+
+test "seal: appending keeps old pairs unchanged and needs only the new key" {
+    var f: SealFixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const key = try Key.generate(testing.io);
+    const newer = try Key.generate(testing.io);
+
+    var names: [6][]const u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        n.* = try a.print("in-{d}.kwev", .{i});
+        try f.input(n.*, 60, 6000);
+    }
+    const all = try digest.run(f.ctx(), &names, .{});
+
+    var pairs: usize = 0;
+    var before: []const S.ChunkData = &.{};
+    for (names, 0..) |n, i| {
+        // The last sweep runs after a rotation: the old key isn't there.
+        const k = if (i == names.len - 1) &newer else &key;
+        const inputs: []const []const u8 = if (i == 0) &.{n} else &.{ "blob.kwev", n };
+        _ = try run(f.ctx(), "blob.kwev", inputs, .{ .compression = .zstd, .seal = k });
+        const chunks = try flatChunks(a, try f.bytes("blob.kwev"));
+        // Every pair of the previous blob is still there, in order.
+        var at: usize = 0;
+        for (before) |c| if (c == .ecpt) {
+            while (chunks[at] != .ecpt) at += 1;
+            try testing.expectEqualDeep(c.ecpt, chunks[at].ecpt);
+            at += 1;
+        };
+        pairs = countChunks(chunks, .ecpt);
+        before = chunks;
+    }
+    try testing.expect(pairs >= names.len);
+    try testing.expectEqual(2, countChunks(before, .crpt));
+
+    const both = try digest.run(f.ctx(), &.{"blob.kwev"}, .{ .keys = &.{ key, newer } });
+    try testing.expect(both.sameRecords(all));
+    try testing.expectError(error.MissingKey, digest.run(f.ctx(), &.{"blob.kwev"}, .{ .keys = &.{key} }));
+
+    // A merge without any key (the ingest server's) changes no pair either.
+    try f.input("later.kwev", 30, 500);
+    _ = try run(f.ctx(), "later-sealed.kwev", &.{"later.kwev"}, .{ .compression = .zstd, .seal = &key });
+    const parts = [_][]const u8{ "blob.kwev", "later-sealed.kwev" };
+    const separate = try digest.run(f.ctx(), &parts, .{});
+    _ = try run(f.ctx(), "merged.kwev", &parts, .{ .compression = .zstd });
+    try testing.expectEqual(separate, try digest.run(f.ctx(), &.{"merged.kwev"}, .{}));
+    _ = try run(f.ctx(), "merged-plain.kwev", &parts, .{});
+    try testing.expectEqual(separate, try digest.run(f.ctx(), &.{"merged-plain.kwev"}, .{}));
+}
+
+test "seal: small groups grow together, full ones are copied" {
+    var f: SealFixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const key = try Key.generate(testing.io);
+
+    // Random properties keep a group big after its payloads are gone.
+    const rand = f.prng.random();
+    const recs = try a.alloc(S.Event.EventData, 3000);
+    for (recs, 0..) |*r, i| {
+        const props = try a.alloc(u8, 1000);
+        for (props) |*b| b.* = 'a' + rand.uintLessThan(u8, 26);
+        r.* = .{ .event_id = @intCast(i % 3), .data = "x", .properties = props };
+    }
+    const defs = [_]S.ChunkData{ test_header, test_drivers, test_etyps[0], test_etyps[1], test_roph };
+    try writeInput(f.tmp.dir, a, "big.kwev", &(defs ++ [_]S.ChunkData{.{ .event = .{ .events = recs } }}));
+    _ = try run(f.ctx(), "blob.kwev", &.{"big.kwev"}, .{ .compression = .zstd, .seal = &key });
+
+    const Groups = struct {
+        fn of(al: std.mem.Allocator, bytes: []const u8) ![]const S.Evnc {
+            var fixed = std.Io.Reader.fixed(bytes);
+            var reader = kwev.StreamingReader{ .reader = &fixed };
+            var out = std.ArrayList(S.Evnc).empty;
+            while (try reader.next(al)) |c| if (c == .evnc) try out.append(al, c.evnc);
+            return out.items;
+        }
+    };
+    const first = (try Groups.of(a, try f.bytes("blob.kwev")))[0];
+    try testing.expect(first.uncompressed_size >= full_group);
+    for (0..4) |i| {
+        try writeInput(f.tmp.dir, a, "small.kwev", &(defs ++ [_]S.ChunkData{.{ .event = .{ .events = recs[i * 10 ..][0..10] } }}));
+        _ = try run(f.ctx(), "blob.kwev", &.{ "blob.kwev", "small.kwev" }, .{ .compression = .zstd, .seal = &key });
+        const groups = try Groups.of(a, try f.bytes("blob.kwev"));
+        try testing.expectEqual(2, groups.len);
+        try testing.expectEqualDeep(first, groups[0]);
+    }
+}
+
+test "seal: refused without zstd, and a tampered or foreign envelope is named" {
+    var f: SealFixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const key = try Key.generate(testing.io);
+    try f.input("a.kwev", 10, 50);
+    for ([_]?S.CompressionType{ null, .none }) |c| {
+        try testing.expectError(error.EncryptionRequiresCompression, run(f.ctx(), "out.kwev", &.{"a.kwev"}, .{ .compression = c, .seal = &key }));
+    }
+
+    _ = try run(f.ctx(), "sealed.kwev", &.{"a.kwev"}, .{ .compression = .zstd, .seal = &key });
+    const chunks = try a.dupe(S.ChunkData, try flatChunks(a, try f.bytes("sealed.kwev")));
+    for (chunks) |*c| if (c.* == .ecpt) {
+        c.ecpt.auth_tag[0] ^= 1;
+        break;
+    };
+    // Every CRC is right: only the key tells.
+    try writeInput(f.tmp.dir, a, "bad.kwev", chunks[0 .. chunks.len - 1]);
+    _ = try digest.run(f.ctx(), &.{"bad.kwev"}, .{});
+    var failed: FailedInput = undefined;
+    try testing.expectError(error.AuthenticationFailed, run(f.ctx(), "out.kwev", &.{"bad.kwev"}, .{ .open = &.{key}, .failed_input = &failed }));
+    try testing.expectEqualStrings("bad.kwev", failed.path);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "out.kwev", .{}));
+}
+
+test "encrypt in place: same records, no second time, untouched on failure" {
+    var f: SealFixture = undefined;
+    f.init();
+    defer f.deinit();
+    const key = try Key.generate(testing.io);
+    const other = try Key.generate(testing.io);
+
+    try f.input("a.kwev", 50, 300);
+    const before = try digest.run(f.ctx(), &.{"a.kwev"}, .{});
+    const out = try encrypt.inPlace(f.ctx(), &key, "a.kwev");
+    try testing.expectEqual(before.records(), out.encrypted.records);
+    const after = try digest.run(f.ctx(), &.{"a.kwev"}, .{ .keys = &.{key} });
+    try testing.expectEqual(0, after.readable);
+    try testing.expect(after.sameRecords(before));
+    try testing.expectEqual(.unchanged, try encrypt.inPlace(f.ctx(), &key, "a.kwev"));
+
+    const sealed = try f.bytes("a.kwev");
+    try testing.expectError(error.MissingKey, encrypt.inPlace(f.ctx(), &other, "a.kwev"));
+    try testing.expectEqualSlices(u8, sealed, try f.bytes("a.kwev"));
+
+    var bad = try f.arena.allocator().dupe(u8, sealed);
+    bad[bad.len / 2] ^= 0x10;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.kwev", .data = bad });
+    try testing.expectError(error.CRCMismatch, encrypt.inPlace(f.ctx(), &key, "bad.kwev"));
+    try testing.expectEqualSlices(u8, bad, try f.bytes("bad.kwev"));
+
+    var it = f.tmp.dir.iterate();
+    while (try it.next(testing.io)) |e| try testing.expect(!std.mem.endsWith(u8, e.name, ".encrypting"));
 }

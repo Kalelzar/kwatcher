@@ -540,17 +540,29 @@ Contains encrypted event data, paired with a preceding EMT2 (or, in old files, E
 
 | Field              | Type      | Description                      |
 |--------------------|-----------|----------------------------------|
-| Key ID             | 16 bytes  | UUID of encryption key           |
+| Key ID             | 16 bytes  | Id of the encryption key; a CRPT chunk (§4.11) MUST declare it |
 | Nonce              | 12 bytes  | Unique nonce for this chunk      |
 | Encrypted Data Len | u64       | Length of ciphertext             |
-| Encrypted Data     | len bytes | Encrypted EDA2 chunk (EDAT in old files) |
+| Encrypted Data     | len bytes | The encrypted payload chunk (below) |
 | Auth Tag           | 16 bytes  | AEAD authentication tag          |
 
 The Encrypted Data Len MUST account for the whole payload (chunk size = 52 + len); anything else is corruption.
 
 **Behavior:**
 
-When decrypted, the Encrypted Data field contains a valid EDA2 chunk structure (EDAT in old files): ECPT wraps whichever payload chunk it is given. Pairing with the EMT2 before it is §4.16.6. Readers that do not decrypt carry the envelope as it is.
+The plaintext is one whole chunk (name, size, payload, CRC): an EVNC (zstd, no dictionary) that holds exactly one EDA2, since ciphertext does not compress. Readers MUST also take a plain EDA2 there. Its payload count MUST equal the EMT2's event count.
+
+The additional authenticated data is
+
+```
+"kwev.ecpt.v1" || 0x00 || key id (16 bytes) || BLAKE3-256(the EMT2 chunk: name, size, payload, CRC)
+```
+
+so an ECPT opens only behind the exact EMT2 it was made for. Tools without the key MUST therefore copy an EMT2 and its ECPT unchanged and together; they may put the pair into another EVNC, but may not merge or split pairs. Writers MUST use a fresh random nonce for every ECPT.
+
+Pairing with the EMT2 before it is §4.16.6. Readers that do not decrypt carry the envelope as it is.
+
+`kwev encrypt` seals the payloads of existing files in place, `kwev decrypt` writes a readable copy, and `kwev keygen` prints a new key as `<key id, 32 hex digits>:<key, base64>`.
 
 **Structure (Zig):**
 
@@ -567,13 +579,13 @@ const ECPT = struct {
 
 ### 4.11 CRPT - Cryptography Metadata (Optional)
 
-Defines encryption keys used by ECPT chunks. Typically loaded via LINK from a centralized secret store.
+Names a key that ECPT chunks of this file use, and its algorithm; one chunk per key. The key itself is never in a file.
 
 **On-disk format:**
 
 | Field     | Type     | Description              |
 |-----------|----------|--------------------------|
-| Key ID    | 16 bytes | UUID of this key         |
+| Key ID    | 16 bytes | Random id of this key    |
 | Algorithm | u8       | Encryption algorithm     |
 
 **Algorithm values:**
@@ -582,6 +594,8 @@ Defines encryption keys used by ECPT chunks. Typically loaded via LINK from a ce
 |-------|---------------------|
 | 0     | AES-256-GCM         |
 | 1     | ChaCha20-Poly1305   |
+
+Writers use ChaCha20-Poly1305. AES-256-GCM is reserved: nothing implements it, and a reader asked to decrypt it reports an error.
 
 **Structure (Zig):**
 
@@ -843,7 +857,7 @@ The old event chunks limit data and properties to 65535 bytes each (u16 lengths)
 | `EDA2` | `EDAT`   | u16 format version = 1, u32 count, then u32 data length, data; pairs with `EMT2` |
 | `SEV2` | `SEVT`   | name, u16 format version = 1, 32-byte salt, then SEVT's record chain and end marker; a record body is an `EVN2` event, so its size is `10 + data_len + properties_len` |
 
-- Writers write only the wide chunks. Readers read both forms: old files stay readable, and `kwev consolidate` repacks old chunks into wide ones (its output holds EVN2 chunks, inside EVNC when compressed; EMT2/EMTA + EDA2/EDAT pairs become EVN2, and events recorded without payloads stay EMT2). `kwev consolidate` refuses an input holding ECPT: it does not decrypt the payloads and will not drop them.
+- Writers write only the wide chunks. Readers read both forms: old files stay readable, and `kwev consolidate` repacks old chunks into wide ones (its output holds EVN2 chunks, inside EVNC when compressed; EMT2/EMTA + EDA2/EDAT pairs become EVN2, and events recorded without payloads stay EMT2). `kwev consolidate` carries an EMT2 and its ECPT over unchanged, with the CRPT chunks of all inputs; it refuses an ECPT whose key no CRPT declares.
 - EVNC (§4.13) holds EVN2, EMT2, EDA2 and ECPT chunks (old files: EVNT, EMTA, EDAT), and ECPT (§4.10) wraps an EDA2 (EDAT in old files): wrappers hold whichever event chunks they are given.
 - The meaning of Data and Properties is EVNT's (§4.7).
 - A writer given a count or length that does not fit its u32 field (or a SEV2 record whose size does not fit its u32 size field) MUST fail with an error; it MUST NOT truncate the value.
@@ -1317,9 +1331,9 @@ EOF!
 ```
 KWEV magic
 HDRA
-LINK → definitions.kwev (includes CRPT)
-EMT2 (1000 events, plaintext)
-ECPT (1000 encrypted payloads)
+DRVS, ETYP, ROPH
+CRPT (key id and algorithm)
+EVNC (EMT2 with 1000 events, readable + ECPT with their 1000 payloads, encrypted)
 EOF!
 ```
 

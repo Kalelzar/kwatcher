@@ -74,6 +74,7 @@ fn expectChunkEql(e: ChunkData, a: ChunkData) !void {
                 try t.expectEqualSlices(u8, p.identifier, q.identifier);
             }
         },
+        .crpt => |x| try t.expectEqual(x, a.crpt),
         .dict => |x| {
             const y = a.dict;
             try t.expectEqual(x.id, y.id);
@@ -473,6 +474,10 @@ const corpus = [_][]const ChunkData{
         .{ .ecpt = .{ .key_id = @splat(1), .nonce = @splat(2), .encrypted_data = "", .auth_tag = @splat(3) } },
     },
     &.{
+        .{ .crpt = .{ .key_id = "0123456789abcdef".*, .algorithm = .chacha20_poly1305 } },
+        .{ .crpt = .{ .key_id = @splat(0xFF), .algorithm = .aes256_gcm } },
+    },
+    &.{
         .{ .link = .{ .rel = "defs.kwev" } },
         .{ .link = .{ .abs = "/var/defs.kwev" } },
         .{ .link = .{ .http = "https://example.com/defs.kwev" } },
@@ -539,7 +544,7 @@ fn randomSalt(rand: std.Random) [32]u8 {
 fn randomCase(a: std.mem.Allocator, rand: std.Random) ![]const ChunkData {
     var chunks = std.ArrayList(ChunkData).empty;
     for (0..rand.uintAtMost(usize, 8)) |_| {
-        const c: ChunkData = switch (rand.uintLessThan(u8, 11)) {
+        const c: ChunkData = switch (rand.uintLessThan(u8, 12)) {
             0 => .{ .header_a = .{
                 .version = rand.int(u16),
                 .min_version = rand.int(u16),
@@ -601,6 +606,10 @@ fn randomCase(a: std.mem.Allocator, rand: std.Random) ![]const ChunkData {
                 .nonce = @bitCast(rand.int(u96)),
                 .encrypted_data = try randomBytes(a, rand, 64),
                 .auth_tag = @bitCast(rand.int(u128)),
+            } },
+            11 => .{ .crpt = .{
+                .key_id = @bitCast(rand.int(u128)),
+                .algorithm = rand.enumValue(kwev.CryptAlgorithm),
             } },
             else => unreachable,
         };

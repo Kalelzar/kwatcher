@@ -95,10 +95,12 @@ pub const ArchiveWriter = struct {
         self.writer = .{ .writer = &self.file_writer.interface };
     }
 
-    /// Flush, close and rename into place. Returns the archive size.
+    /// Flush to the disk, close and rename into place. Returns the archive size.
     pub fn finish(self: *ArchiveWriter) !u64 {
         self.file_writer.interface.flush() catch |e| return self.file_writer.err orelse e;
         const file = self.file.?;
+        // A caller may delete its inputs once this returns.
+        try file.sync(self.io);
         self.file = null;
         file.close(self.io);
         try self.dir.rename(self.part, self.dir, self.output, self.io);

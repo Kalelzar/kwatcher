@@ -29,7 +29,7 @@ const render = tools.render;
 pub fn main(init: std.process.Init) void {
     // `init.gpa` is leak-checked in Debug; `init.io` is the default threaded
     // Io the fan-out helpers and every file operation go through.
-    juicyMain(init.gpa, init.io, init.minimal.args) catch |e| {
+    juicyMain(init.gpa, init.io, init.minimal.args, init.environ_map) catch |e| {
         // usage() already printed its own diagnostic.
         if (e != error.BadArguments) std.log.err("Application error: {}", .{e});
         std.process.exit(1);
@@ -43,6 +43,9 @@ const Cmd = enum {
     train,
     graph,
     query,
+    keygen,
+    encrypt,
+    decrypt,
 };
 
 const commands = std.StaticStringMap(Cmd).initComptime(&.{
@@ -52,9 +55,12 @@ const commands = std.StaticStringMap(Cmd).initComptime(&.{
     .{ "train", .train },
     .{ "graph", .graph },
     .{ "query", .query },
+    .{ "keygen", .keygen },
+    .{ "encrypt", .encrypt },
+    .{ "decrypt", .decrypt },
 });
 
-pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args) !void {
+pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args, environ: *const std.process.Environ.Map) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
@@ -75,8 +81,12 @@ pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.pro
     _ = arg_it.skip();
 
     const command = arg_it.next() orelse return usage(stderr);
-    const file = arg_it.next() orelse return usage(stderr);
     const cmd = commands.get(command) orelse return usage(stderr);
+    if (cmd == .keygen) {
+        const key = try kwev.crypt.Key.generate(io);
+        return stdout.print("{s}\n", .{&key.toText()});
+    }
+    const file = arg_it.next() orelse return usage(stderr);
 
     var diag = tools.Diagnostics.init(arena.allocator());
     const ctx = tools.Ctx{
@@ -99,6 +109,9 @@ pub fn juicyMain(allocator: std.mem.Allocator, io: std.Io, process_args: std.pro
         .train => cmdTrain(ctx, stdout, stderr, args),
         .graph => cmdGraph(ctx, stdout, stderr, args),
         .query => cmdQuery(ctx, stdout, stderr, args),
+        .encrypt => cmdEncrypt(ctx, stdout, stderr, environ, args),
+        .decrypt => cmdDecrypt(ctx, stdout, stderr, environ, args),
+        .keygen => unreachable,
     };
     render.diagnostics(stderr, &diag) catch {};
     return result;
@@ -217,6 +230,63 @@ fn cmdQuery(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, args
     }
 }
 
+/// `--key=<file>` or `--key-env=<variable>`; null for any other argument.
+/// The key itself is never an argument, where other users could read it.
+fn keyFlag(ctx: tools.Ctx, stderr: *std.Io.Writer, environ: *const std.process.Environ.Map, arg: []const u8) !?kwev.crypt.Key {
+    const text = if (flagValue(arg, "--key")) |path|
+        try ctx.dir.readFileAlloc(ctx.io, path, ctx.arena, .limited(4096))
+    else if (flagValue(arg, "--key-env")) |name|
+        environ.get(name) orelse {
+            try stderr.print("{s} is not set\n", .{name});
+            return error.BadArguments;
+        }
+    else
+        return null;
+    return kwev.crypt.Key.parse(text) catch {
+        try stderr.writeAll("not a payload key (expected the output of `kwev keygen`)\n");
+        return error.BadArguments;
+    };
+}
+
+fn cmdEncrypt(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
+    var key: ?kwev.crypt.Key = null;
+    var inputs = std.ArrayList([]const u8).empty;
+    for (args) |arg| {
+        if (try keyFlag(ctx, stderr, environ, arg)) |k| key = k else try inputs.append(ctx.arena, arg);
+    }
+    if (key == null or inputs.items.len == 0) return usage(stderr);
+    for (try tools.archive.collectInputs(ctx.arena, ctx.io, ctx.dir, inputs.items, ctx.diag)) |path| {
+        if (std.mem.endsWith(u8, path, ".part")) {
+            try ctx.diag.warn("{s}: unfinished file skipped", .{path});
+            continue;
+        }
+        // One file at a time, and its memory with it.
+        var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+        defer arena.deinit();
+        var one = ctx;
+        one.arena = arena.allocator();
+        switch (try tools.encrypt.inPlace(one, &key.?, path)) {
+            .unchanged => try stdout.print("{s}: nothing to encrypt\n", .{path}),
+            .encrypted => |r| try stdout.print("{s}: {d} record(s), {d} -> {d} bytes\n", .{
+                path, r.records, r.bytes_before, r.bytes_after,
+            }),
+        }
+        try stdout.flush();
+    }
+}
+
+fn cmdDecrypt(ctx: tools.Ctx, stdout: *std.Io.Writer, stderr: *std.Io.Writer, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
+    var keys = std.ArrayList(kwev.crypt.Key).empty;
+    var rest = std.ArrayList([]const u8).empty;
+    for (args) |arg| {
+        if (try keyFlag(ctx, stderr, environ, arg)) |k| try keys.append(ctx.arena, k) else try rest.append(ctx.arena, arg);
+    }
+    if (keys.items.len == 0 or rest.items.len < 2) return usage(stderr);
+    const opts = tools.consolidate.Options{ .compression = .zstd, .open = keys.items };
+    const result = try tools.consolidate.run(ctx, rest.items[0], rest.items[1..], opts);
+    try render.consolidateSummary(stdout, rest.items[0], result, opts);
+}
+
 fn usage(stderr: *std.Io.Writer) error{BadArguments} {
     stderr.print(
         \\Usage: kwev <dump|inspect> <filepath>
@@ -224,6 +294,9 @@ fn usage(stderr: *std.Io.Writer) error{BadArguments} {
         \\       kwev train [--dict-id=N] [--dict-version=N] [--max-size=N] <output.kwev> <input...>
         \\       kwev graph <output.dot> <input...>
         \\       kwev query [--out=<file.kwev>] <correlation-id> <input...>
+        \\       kwev keygen
+        \\       kwev encrypt --key=<file>|--key-env=<NAME> <file|dir...>      (in place)
+        \\       kwev decrypt --key=<file>|--key-env=<NAME> [--key...] <output> <input...>
         \\
     , .{}) catch {};
     return error.BadArguments;

@@ -308,6 +308,7 @@ pub const StreamingReader = struct {
             .event_type => r.readEventTypes(chunk, allocator),
             .route_op_hash => r.readRouteOpHashes(chunk, allocator),
             .dict => r.readDict(chunk),
+            .crpt => r.readCrpt(chunk),
             .link => r.readLink(chunk),
             .evnc => r.readEvnc(chunk, payload.len),
             .ecpt => r.readEcpt(chunk, payload.len),

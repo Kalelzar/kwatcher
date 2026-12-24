@@ -36,6 +36,9 @@ pub const Inspection = struct {
     etyps: std.ArrayList(kwev.structures.EventType) = .empty,
     rophs: std.ArrayList(kwev.structures.RouteOpHash) = .empty,
     dicts: std.ArrayList(kwev.structures.Dict) = .empty,
+    /// Keys the encrypted payloads use. Not part of what makes two files'
+    /// definitions equal: a key says nothing about the events.
+    crpts: std.ArrayList(kwev.structures.Crpt) = .empty,
     /// Events from the primary file only; linked files contribute
     /// definitions, not payloads.
     batches: std.ArrayList(Batch) = .empty,
@@ -87,6 +90,11 @@ pub const Inspection = struct {
             if (best == null or d.version > best.?.version) best = d;
         }
         return if (best) |b| b.dictionary else null;
+    }
+
+    pub fn findCrpt(self: *const Inspection, key_id: [16]u8) ?kwev.structures.Crpt {
+        for (self.crpts.items) |k| if (std.mem.eql(u8, &k.key_id, &key_id)) return k;
+        return null;
     }
 
     /// Route operation hash (as carried in correlation ids) -> route id.
@@ -156,6 +164,7 @@ pub fn load(
             .event_type => |e| try insp.etyps.append(ctx.arena, e),
             .route_op_hash => |r| try insp.rophs.append(ctx.arena, r),
             .dict => |d| try insp.dicts.append(ctx.arena, d),
+            .crpt => |k| try insp.crpts.append(ctx.arena, k),
             .evnc => |e| if (primary) {
                 const dict: ?[]const u8 = if (e.dictionary_id == 0)
                     null

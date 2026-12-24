@@ -77,6 +77,7 @@ pub fn dump(w: *std.Io.Writer, r: @import("dump.zig").Result) !void {
                     d.id, d.version, d.algorithm, d.dictionary.len,
                 });
             },
+            .crpt => |k| try w.print("key {x}: {t}\n", .{ &k.key_id, k.algorithm }),
             .evnc => |e| {
                 try w.print("{t}, dictionary {d} version {d}, {d} -> {d} byte(s)\n", .{
                     e.compression,
@@ -181,6 +182,9 @@ pub fn inspection(w: *std.Io.Writer, insp: *const Inspection, file: []const u8) 
         try w.print("[DICT] {d} version {d}: {t}, {d} byte(s)\n", .{
             d.id, d.version, d.algorithm, d.dictionary.len,
         });
+    }
+    for (insp.crpts.items) |k| {
+        try w.print("[CRPT] key {x}: {t}\n", .{ &k.key_id, k.algorithm });
     }
     try w.print("[DRVS] {d} driver(s)\n", .{insp.drivers.len});
     for (0..insp.drivers.len) |id| {

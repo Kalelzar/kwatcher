@@ -22,6 +22,7 @@ pub const ChunkType = enum {
     event_type,
     route_op_hash,
     dict,
+    crpt,
     link,
     event,
     event_meta,
@@ -56,6 +57,19 @@ pub const Dict = struct {
     version: u16,
     algorithm: DictAlgorithm,
     dictionary: []const u8,
+};
+
+/// How the payloads under a key are encrypted.
+pub const CryptAlgorithm = enum(u8) {
+    aes256_gcm = 0,
+    chacha20_poly1305 = 1,
+};
+
+/// A key that ECPT chunks of this file use, and its algorithm (definition
+/// chunk, one per key). The key itself is never in a file.
+pub const Crpt = struct {
+    key_id: [16]u8,
+    algorithm: CryptAlgorithm,
 };
 
 /// Compressed event chunks for archival storage. The compressed data, when
@@ -160,8 +174,8 @@ pub const EventPayloads = struct {
 };
 
 /// Encrypted payloads (ECPT): the payload chunk (EDA2, or EDAT in old files)
-/// paired with the preceding EMT2, encrypted whole. KWEV carries the
-/// envelope as it is; nothing in this package decrypts it.
+/// paired with the preceding EMT2, encrypted whole. `crypt.zig` seals and
+/// opens it; everything else carries the envelope as it is.
 pub const Ecpt = struct {
     key_id: [16]u8,
     nonce: [12]u8,
@@ -188,6 +202,15 @@ pub const Payloads = enum {
 pub const PairedBatch = struct {
     records: []const Event.EventData,
     payloads: Payloads,
+    /// The two chunks as they were read, when `payloads` is `.encrypted`:
+    /// the envelope is bound to its EMT2, so they only move together.
+    sealed: ?SealedPair = null,
+};
+
+/// An EMT2 and the ECPT holding its payloads.
+pub const SealedPair = struct {
+    meta: EventMeta,
+    ecpt: Ecpt,
 };
 
 /// Pairs each EMT2 (EMTA) chunk with the EDA2 (EDAT) or ECPT chunk right
@@ -231,10 +254,12 @@ pub const Pairing = struct {
                 };
                 return .{ .records = records, .payloads = .present };
             },
-            .ecpt => {
+            .ecpt => |e| {
                 const m = self.pending orelse return error.UnpairedPayloads;
                 self.pending = null;
-                return try withoutData(allocator, m, .encrypted);
+                var batch = try withoutData(allocator, m, .encrypted);
+                batch.sealed = .{ .meta = m, .ecpt = e };
+                return batch;
             },
             else => return self.flush(allocator),
         }
@@ -307,6 +332,7 @@ pub const ChunkData = union(ChunkType) {
     event_type: EventType,
     route_op_hash: RouteOpHash,
     dict: Dict,
+    crpt: Crpt,
     link: Link,
     event: Event,
     event_meta: EventMeta,
@@ -325,6 +351,7 @@ pub const ChunkNames = std.EnumArray(ChunkType, []const u8).init(.{
     .event_type = "ETYP",
     .route_op_hash = "ROPH",
     .dict = "DICT",
+    .crpt = "CRPT",
     .link = "LINK",
     .event = "EVN2",
     .event_meta = "EMT2",
@@ -352,6 +379,7 @@ pub const ChunkTypes = std.StaticStringMap(NamedChunk).initComptime(&.{
     .{ "ETYP", NamedChunk{ .type = .event_type } },
     .{ "ROPH", NamedChunk{ .type = .route_op_hash } },
     .{ "DICT", NamedChunk{ .type = .dict } },
+    .{ "CRPT", NamedChunk{ .type = .crpt } },
     .{ "LINK", NamedChunk{ .type = .link } },
     .{ "EVNT", NamedChunk{ .type = .event } },
     .{ "EVN2", NamedChunk{ .type = .event, .wide = true } },

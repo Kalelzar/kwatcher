@@ -73,6 +73,7 @@ pub const Writer = struct {
             .event_type => |e| try self.writeEventTypes(e),
             .route_op_hash => |r| try self.writeRouteOpHashes(r),
             .dict => |d| try self.writeDict(d),
+            .crpt => |c| try self.writeCrpt(c),
             .link => |l| try self.writeLink(l),
             .event => |e| try self.writeEvent(e),
             .event_meta => |e| try self.writeEventMeta(e),
@@ -194,6 +195,12 @@ pub const Writer = struct {
         try self.writer.writeInt(u8, @backingInt(d.algorithm), .big);
         try self.writer.writeInt(u32, len, .big);
         try self.writer.writeAll(d.dictionary);
+    }
+
+    /// CRPT: key id, u8 algorithm.
+    pub fn writeCrpt(self: *Writer, c: kwev.Crpt) !void {
+        try self.writer.writeAll(&c.key_id);
+        try self.writer.writeInt(u8, @backingInt(c.algorithm), .big);
     }
 
     /// The compressed data has no inner length field: it runs to the end of
@@ -429,6 +436,21 @@ test "writeChunk: DICT golden bytes" {
         "dictionary" ++ // dictionary bytes
         "\x55\x99\xA7\x81"; // CRC32-iSCSI(name ++ size ++ payload)
     try std.testing.expectEqualSlices(u8, expected, actual);
+}
+
+test "writeChunk: CRPT golden bytes" {
+    var buf: [64]u8 = undefined;
+    const actual = try writeChunkToBuf(&buf, .{ .crpt = .{
+        .key_id = "0123456789abcdef".*,
+        .algorithm = .chacha20_poly1305,
+    } });
+    const body = "CRPT" ++ // chunk name
+        "\x00\x00\x00\x00\x00\x00\x00\x11" ++ // payload size = 17
+        "0123456789abcdef" ++ // key id
+        "\x01"; // algorithm = ChaCha20-Poly1305
+    try std.testing.expectEqualSlices(u8, body, actual[0..body.len]);
+    try std.testing.expectEqual(Crc32c.hash(body), std.mem.readInt(u32, actual[body.len..][0..4], .big));
+    try std.testing.expectEqual(body.len + 4, actual.len);
 }
 
 test "writeChunk: EVNC golden bytes" {
