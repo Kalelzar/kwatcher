@@ -19,15 +19,16 @@ const std = @import("std");
 /// Strict-then-lenient JSON decode: parse strictly first; on failure, warn
 /// and retry ignoring unknown fields (last duplicate wins). This is the
 /// schema-drift convention the AMQP consumer established — a peer adding a
-/// field must not break us, but we want to hear about it in the logs.
+/// field must not break us, but we want to hear about it in the logs. The body
+/// stays out of them: it may hold a token or a secret.
 ///
 /// Parses leaky: `allocator` is expected to be an arena/scoped allocator
 /// whose reset frees the result wholesale.
 pub fn parseLenient(comptime T: type, allocator: std.mem.Allocator, slice: []const u8) !T {
     return std.json.parseFromSliceLeaky(T, allocator, slice, .{}) catch |e| blk: {
         std.log.warn(
-            "Error encountered while parsing schema {s}: {} (body: {s})",
-            .{ @typeName(T), e, slice },
+            "Error encountered while parsing schema {s}: {} ({d} bytes)",
+            .{ @typeName(T), e, slice.len },
         );
         break :blk try std.json.parseFromSliceLeaky(T, allocator, slice, .{
             .duplicate_field_behavior = .use_last,
