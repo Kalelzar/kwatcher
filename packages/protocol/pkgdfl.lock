@@ -1,7 +1,7 @@
 ;;; pkgdfl.lock: the packages the package kw-protocol depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
 ;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
 (lockfile 4 :package kw-protocol)
-(package std:fs :registry builtin :version "0.1.0" :hash "48ce59dc050a9c1aa6ff66c3742655f0")
+(package std:fs :registry builtin :version "0.1.0" :hash "91de1acf25a6ad5993dc0937d10793b1")
 (package std:string :registry builtin :version "0.1.0" :hash "95c87051f1cb005a5ab6ce65ee0cdc4c")
 (package std:traits :registry builtin :version "0.1.0" :hash "a35067a6e16ca0c4d4d512f48a82ad36")
 (package std:units :registry builtin :version "0.1.0" :hash "b4e85bc6dc51a9d5a0b03505f7eee869")
