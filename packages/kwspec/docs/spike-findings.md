@@ -152,20 +152,21 @@ Tested also: unit test "once the spec has a trace…".
 
 ## Friction with DFL and pkgdfl
 
-Each has a workaround here. None blocked the spike.
+None blocked the spike. DFL has closed most of them since; the card named is
+dataflow-lisp's, and the workaround is gone from this package.
 
-| Gap | Workaround | Better |
+| Gap | The spike's workaround | Now |
 |---|---|---|
-| A macro cannot ask where its call is | the step `stamped-specs` writes `"FILE:LINE"` into a copy of the specs, which is compiled (its lines are the same, so compile errors are at the right one) | `(dfull:location FORM)`; the extension has spans |
-| pkgdfl asks a `zig` dependency for its module with `b.dependency(NAME, .{})`. kw-kwev asks for kw-core with arguments, so naming both gives kw-core twice: `file exists in modules 'kw-core' and 'kw-core0'` | the package `zig/` asks for both with the same arguments, and chooses between sibling and `vendor/` itself. So `package.dfl` does **not** have the lazy pairs the card describes | arguments on a `zig` dependency; at least target and optimize, which are not passed on today, so a cross build cannot work |
-| A step may open only paths that are literals in it: not through a function, nor from a directory's listing | four copies of the same six lines in `stamped-specs`, a fifth for each new file | an effect that names a parameter, or a directory's fd that carries its path |
-| On Windows a step may compile a directory that is no artifact; on Linux, sandboxed, it is refused | the output is declared an artifact | the same check on both |
-| `concat` of strings has no run-time code: a function using it is a warning at its definition and a `@compileError` where it is called | `format` | an error where it is written, or support |
-| No `ignorable`. §4.7 wants an unused `raw` or `it` to be no error, and a macro cannot tell use from a nested form's own binding | the expansion passes each to a function that does nothing | `(declare (ignorable x))` |
-| A `cond` with no `#t` clause traps when none is taken, with only a warning | `(#t nil)` | |
-| An extern keeps nothing it is given, so the host cannot hold a handler | handlers live in DFL; each call that waits is given a function that runs them | fine as it is; the design should say so |
-| A docstring cannot be read by the program | `specs/main.dfl` repeats each | the extension's registry |
-| The host file's structs and closures come as `anytype` | conversions in `host.zig` | |
+| A macro cannot ask where its call is | a step wrote `"FILE:LINE"` into a copy of the specs, which was compiled | resolved (t_b0a26c5c): `(dfull:location FORM)`. The macros are `(declare (transparent))`, or a form in the body of another would be placed at the outer one |
+| pkgdfl asks a `zig` dependency for its module with `b.dependency(NAME, .{})`. kw-kwev asks for kw-core with arguments, so naming both gives kw-core twice: `file exists in modules 'kw-core' and 'kw-core0'` | the package `zig/` asked for both with the same arguments, chose between sibling and `vendor/`, and gave their modules on | resolved (t_027072e2): `:args` on a `zig` dependency, and the build's target and optimize always. `package.dfl` has the lazy pairs |
+| A step may open only paths that are literals in it: not through a function, nor from a directory's listing | the same six lines for each spec file | resolved (t_85e1957e): `(std:fs:within ROOT string)`. No step here needs it any more |
+| On Windows a step may compile a directory that is no artifact; on Linux, sandboxed, it is refused | the step's output was declared an artifact | resolved (t_def42268): refused on both |
+| `concat` of strings has no run-time code: a function using it is a warning at its definition and a `@compileError` where it is called | `format` | resolved (t_eef95c2e): `concat` has run-time code |
+| No `ignorable`. §4.7 wants an unused `raw` or `it` to be no error, and a macro cannot tell use from a nested form's own binding | the expansion passed each to a function that does nothing | resolved (t_3fa4e25d): `(declare (ignorable x))` |
+| A `cond` with no `#t` clause traps when none is taken, with only a warning | `(#t nil)` | resolved (t_8e76e716): it is nil |
+| An extern keeps nothing it is given, so the host cannot hold a handler | handlers live in DFL; each call that waits is given a function that runs them | still applies, and is fine as it is; the design should say so |
+| A docstring cannot be read by the program | `specs/main.dfl` repeats each | still applies: the extension's registry (2b) replaces it |
+| The host file's structs and closures come as `anytype` | conversions in `host.zig` | still applies: no card |
 
 What worked without friction: host files with several Zig files, `json:decode`
 of plain structs, generic functions, purity. A predicate that reaches `io` is

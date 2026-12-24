@@ -28,93 +28,32 @@
   (extensions dfull)
   (contents (harness)))
 
-;; Both are the Zig package in zig/, which chooses the sibling checkouts
-;; ../core and ../kwev or the submodules in vendor/ (zig/build.zig says why
-;; this file does not).
-(defdependency kw-core zig "zig" :module "kw-core")
-(defdependency kw-kwev zig "zig" :module "kw-kwev")
+;; Each is the sibling checkout in a kw workspace (the umbrella's packages/),
+;; else the submodule in vendor/: both are lazy, so the one not selected need
+;; not be there and pkgdfl.lock is the same in either layout. kw-core has the
+;; arguments kw-kwev asks for it with, so that both use one instance of it.
+(defdependency sibling-core zig "../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-core zig "vendor/core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency sibling-kwev zig "../kwev" :lazy :module "kw-kwev")
+(defdependency kw-kwev zig "vendor/kwev" :lazy :module "kw-kwev")
 
 (defartifact sources "src" "The module kwspec and its driver modules.")
 (defartifact specs "specs" "The specs of examples/kwspec-sut, and the harness's main.")
-;; An artifact, as a sandboxed step may compile nothing else.
-(defartifact stamped-sources ".dfl-cache/out/specs" "What the step stamped-specs writes.")
-
-(defun stamped-form-p ((text string) (at u64))
-  "Whether one of the body forms that take their place starts at AT of TEXT."
-  (let ((found bool #f))
-    (foreach (split " " "(kwspec:send (kwspec:await (kwspec:check (kwspec:on (kwspec:closed")
-      (when (= (subseq text at (+| u64 at (length it))) it) (setf found #t)))
-    found))
-
-(defun stamped ((path string) (text string))
-  "TEXT, the source PATH, with \"PATH:LINE\" as the first operand of each body form: a macro cannot ask where its call is, and a report names the place (docs/spike-findings.md)."
-  (let ((out string "")
-        (line u64 1)
-        (at u64 0)
-        (quoted bool #f)
-        (comment bool #f)
-        (escaped bool #f)
-        (due bool #f))
-    (foreach text
-      (cond (escaped (setf escaped #f))
-            (quoted (cond ((= it 92) (setf escaped #t))
-                          ((= it 34) (setf quoted #f))
-                          (#t nil)))
-            (comment nil)
-            ((= it 34) (setf quoted #t))
-            ((= it 59) (setf comment #t))
-            ((= it 40) (when (stamped-form-p text at) (setf due #t)))
-            (#t nil))
-      (when (and due (or (= it 32) (= it 10)))
-        (setf out (format "~A \"~A:~D\"" out path line))
-        (setf due #f))
-      (when (= it 10)
-        (setf comment #f)
-        (setf line (+| u64 line 1)))
-      (push-back out it)
-      (setf at (+| u64 at 1)))
-    out))
-
-(defstep stamped-specs ()
-  "The specs with their places written in, in the build cache."
-  (catch (std:fs:dir:create ".dfl-cache/out/specs")
-    (:already-exists nil)
-    (:access-denied (raise :access-denied))
-    (:not-found (raise :not-found))
-    (:write-failed (raise :write-failed))
-    (:out-of-memory (raise :out-of-memory))
-    (:refinement-violated (raise :refinement-violated)))
-  ;; Written out for each: a step opens only paths that are literals in it.
-  (let ((text string ""))
-    (with f std:fs:fd (std:fs:file:open "specs/failing.dfl" std:fs:mode:read) :all (std:fs:close f)
-      (setf text (std:fs:file:read-all f)))
-    (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/failing.dfl" std:fs:mode:create) :all (std:fs:close f)
-      (std:fs:file:write-all f (stamped "specs/failing.dfl" text)))
-    (with f std:fs:fd (std:fs:file:open "specs/heartbeat.dfl" std:fs:mode:read) :all (std:fs:close f)
-      (setf text (std:fs:file:read-all f)))
-    (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/heartbeat.dfl" std:fs:mode:create) :all (std:fs:close f)
-      (std:fs:file:write-all f (stamped "specs/heartbeat.dfl" text)))
-    (with f std:fs:fd (std:fs:file:open "specs/main.dfl" std:fs:mode:read) :all (std:fs:close f)
-      (setf text (std:fs:file:read-all f)))
-    (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/main.dfl" std:fs:mode:create) :all (std:fs:close f)
-      (std:fs:file:write-all f (stamped "specs/main.dfl" text)))
-    (with f std:fs:fd (std:fs:file:open "specs/orders.dfl" std:fs:mode:read) :all (std:fs:close f)
-      (setf text (std:fs:file:read-all f)))
-    (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/orders.dfl" std:fs:mode:create) :all (std:fs:close f)
-      (std:fs:file:write-all f (stamped "specs/orders.dfl" text)))
-    (with f std:fs:fd (std:fs:file:open "specs/upstream.dfl" std:fs:mode:read) :all (std:fs:close f)
-      (setf text (std:fs:file:read-all f)))
-    (with f std:fs:fd (std:fs:file:open ".dfl-cache/out/specs/upstream.dfl" std:fs:mode:create) :all (std:fs:close f)
-      (std:fs:file:write-all f (stamped "specs/upstream.dfl" text))))
-  (stamped-sources))
 
 (defstep harness ()
   "The harness: harness --spec NAME [--seed S] --sut PATH."
-  (let ((all (list pkgdfl:artifact) nil))
+  (let ((all (list pkgdfl:artifact) nil)
+        ;; One choice for both, as kw-kwev takes the kw-core beside it. The
+        ;; tests are of files, as an uninitialised submodule is an empty
+        ;; directory.
+        (siblings bool (and (std:fs:exists-p "../core/build.zig.zon")
+                            (std:fs:exists-p "../kwev/build.zig.zon"))))
     (push-back all (sources))
-    (push-back all (stamped-specs))
-    (pkgdfl:executable (pkgdfl:compile all kw-core kw-kwev)
+    (push-back all (specs))
+    (pkgdfl:executable (pkgdfl:compile all
+                                       (if siblings sibling-core kw-core)
+                                       (if siblings sibling-kwev kw-kwev))
                        :main "kwspec:specs:main"
                        :name "harness")))
 
-(export kwspec stamped-specs harness)
+(export kwspec harness)

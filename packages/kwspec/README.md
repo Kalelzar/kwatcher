@@ -29,7 +29,7 @@ it does:
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
 | `specs/` | the specs of the umbrella's `examples/kwspec-sut`, those that must fail (`failing.dfl`), and the harness's `main` |
-| `zig/` | kw-core and kw-kwev for `host/`, and the test that runs the specs |
+| `zig/` | the test that runs the specs |
 
 ## Building and running
 
@@ -57,5 +57,4 @@ git -C vendor/kwev submodule update --init vendor/zstd
 dfl build
 ```
 
-A spec added to `specs/` in a new file needs its lines in the step
-`stamped-specs` of `package.dfl`, and every spec its lines in `specs/main.dfl`.
+A spec added to `specs/` needs its lines in `specs/main.dfl`.

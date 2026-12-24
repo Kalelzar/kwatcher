@@ -30,10 +30,9 @@
 ;;; (CL's capture): `ex` is the executor of the body the form is in, with the
 ;;; handlers in force there; `raw` and `it` are the record's (§4.7).
 ;;;
-;;; A form takes its place in the source, "specs/orders.dfl:42", as a string
-;;; before everything else, which the package's step `stamped-specs` writes
-;;; there: a macro cannot ask where its call is (docs/spike-findings.md).
-;;; Without one the report names the form's own text.
+;;; The report names a form by its place in the source, "specs/orders.dfl:42",
+;;; and its text. The macros are transparent (dfull): in the body of one that
+;;; is not, a form would be placed at the call around it.
 
 (module kwspec)
 (require dfull)
@@ -141,11 +140,6 @@
   (let ((decoded (std:json:decoded t) (std:json:decode [t] (kwspec:host:body r))))
     (.value decoded)))
 
-(defun used [[t type]] ((value t))
-  "Nothing: a form's expansion gives it the `raw`, `it` and `ex` of its body, as a binding nothing uses is an error, and §4.7 says `raw` and `it` never are."
-  (declare (ignore value))
-  nil)
-
 ;;; Reading forms.
 
 (defun name-of ((f dfull:form))
@@ -173,15 +167,6 @@
       (let ((f (or dfull:form nil) (nth it forms)))
         (typecase f (nil nil) ((push-back out f)))))
     out))
-
-(defun names-p ((f dfull:form) (name string))
-  "Whether the symbol NAME is written anywhere in F."
-  (or (= (name-of f) name) (any-names-p (dfull:items f) name)))
-
-(defun any-names-p ((forms (list dfull:form)) (name string))
-  "Whether the symbol NAME is written anywhere in FORMS."
-  (foreach forms (when (names-p it name) (return #t)))
-  #f)
 
 (defun symbol-form ((name string))
   "The symbol NAME of the code the macro is called in."
@@ -230,67 +215,47 @@
       (setf out (concat out (text-of it))))
     out))
 
-;;; The place a form is given, or its own text.
-
-(defun string-of ((f dfull:form))
-  "The text of F, a string literal; \"\" for any other form."
-  (typecase f
-    (dfull:form:literal (typecase f (dfull:literal:string f) ("")))
-    ("")))
-
-(defun stamped-p ((forms (list dfull:form)))
-  "Whether FORMS start with a place."
-  (let ((first (or dfull:form nil) (nth 0 forms)))
-    (typecase first (nil #f) ((dfull:stringp first)))))
-
-(defun place-of ((forms (list dfull:form)))
-  "The place FORMS start with."
-  (let ((first (or dfull:form nil) (nth 0 forms)))
-    (typecase first (nil "") ((string-of first)))))
-
-(defun site-of ((name string) (forms (list dfull:form)))
-  "The place of the form NAME of the operands FORMS and its text, as a string literal."
-  (let ((text string (format "(~A ~A)" name (texts-of (operands forms)))))
-    (string-form (if (stamped-p forms) (format "~A: ~A" (place-of forms) text) text))))
-
-(defun operands ((forms (list dfull:form)))
-  "FORMS without the place they start with."
-  (if (stamped-p forms) (from forms 1) forms))
+(defun site-of ((name string) (call dfull:form) (forms (list dfull:form)))
+  "The place of CALL, the form NAME of the operands FORMS, and its text, as a string literal."
+  (let ((at (or dfull:location nil) (dfull:location call))
+        (text string (format "(~A ~A)" name (texts-of forms))))
+    (string-form (typecase at (nil text) ((format "~A:~D: ~A" (.file at) (.line at) text))))))
 
 ;;; Bodies. The body of a `kwspec:body`, a `send` and an `await` gets an `ex`
 ;;; of its own, so that the handlers installed in it end with it (§6.4).
 
 (defmacro body (&body forms)
   "The body of a spec: FORMS, in order, with the value of the last; then the end of the spec, with its handlers still in force."
+  (declare (transparent))
   (let ((ex dfull:form (symbol-form "ex")))
     `(let ((,ex executor (enter ,ex)))
        (with depth% u32 (executor:depth ,ex) :all (nothrow (leave ,ex)) (declare (ignore depth%))
          ,@forms))))
 
-(defmacro send (&rest forms)
+(defmacro send (&whole form &rest forms)
   "(send CHANNEL MESSAGE BODY...): sends MESSAGE; BODY sees the response as `raw`."
-  (let ((site dfull:form (site-of "send" forms))
-        (args (list dfull:form) (operands forms))
-        (channel dfull:form (string-form (name-of (item args 0))))
-        (rest (list dfull:form) (from args 2))
+  (declare (transparent))
+  (let ((site dfull:form (site-of "send" form forms))
+        (channel dfull:form (string-form (name-of (item forms 0))))
+        (rest (list dfull:form) (from forms 2))
         (ex dfull:form (symbol-form "ex"))
         (raw dfull:form (symbol-form "raw"))
-        (call dfull:form `(send-message ,ex ,site ,channel ,(item args 1)))
-        (inner dfull:form `(let ((,ex executor ,ex)) (kwspec:used [executor] ,ex) ,@rest)))
+        (call dfull:form `(send-message ,ex ,site ,channel ,(item forms 1)))
+        (inner dfull:form `(let ((,ex executor ,ex)) (declare (ignorable ,ex)) ,@rest)))
     (if (= (length rest) 0)
         `(progn ,call nil)
-        `(let ((,raw record ,call)) (kwspec:used [record] ,raw) ,inner))))
+        `(let ((,raw record ,call)) (declare (ignorable ,raw)) ,inner))))
 
 (defun quantifier-p ((name string))
   "Whether NAME is a quantifier: a member of `kwspec:host:quantifier`."
   (or (= name "some") (= name "exactly-once") (= name "count") (= name "none")))
 
-(defmacro await (&rest forms)
+(defmacro await (&whole form &rest forms)
   "(await (QUANTIFIER CHANNEL [TYPE] PREDICATE [:timeout D]) BODY...): waits until QUANTIFIER holds in the window; BODY sees the record that matched as `raw`, and as `it` when TYPE is given."
-  (let ((site dfull:form (site-of "await" forms))
-        (args (list dfull:form) (operands forms))
-        (rest (list dfull:form) (from args 1))
-        (want (list dfull:form) (dfull:items (item args 0)))
+  (declare (transparent))
+  (let ((site dfull:form (site-of "await" form forms))
+        (rest (list dfull:form) (from forms 1))
+        (want (list dfull:form) (dfull:items (item forms 0)))
         (quantifier dfull:form (item want 0))
         (counted bool (= (head-of quantifier) "count"))
         (name string (if counted "count" (name-of quantifier)))
@@ -305,32 +270,28 @@
         (test dfull:form (item want (-| u64 positional 1)))
         (ex dfull:form (symbol-form "ex"))
         (raw dfull:form (symbol-form "raw"))
-        (it-name dfull:form (symbol-form "it"))
-        (decoded-test dfull:form (if (names-p test "it") `(let ((,it-name ,type decoded%)) ,test) test)))
+        (it-name dfull:form (symbol-form "it")))
     (unless (quantifier-p name) (raise :unknown-quantifier))
     (unless (or typed (= positional 3)) (raise :malformed-form))
     (let ((predicate dfull:form
                      ;; §3.2: a predicate may only allocate.
-                     (cond (typed
-                            `(lambda ((,raw record))
-                               (with-effects (alloc)
-                                 (let ((decoded% (or ,type nil) (kwspec:json-or-nil [,type] ,raw)))
-                                   (typecase decoded%
-                                     (nil #f)
-                                     (,decoded-test))))))
-                           ((names-p test "raw")
-                            `(lambda ((,raw record)) (with-effects (alloc) ,test)))
-                           (#t
-                            `(lambda ((,raw record)) (declare (ignore ,raw)) (with-effects (alloc) ,test)))))
-          (inner dfull:form `(let ((,ex executor ,ex)) (kwspec:used [executor] ,ex) ,@rest)))
+                     (if typed
+                         `(lambda ((,raw record))
+                            (with-effects (alloc)
+                              (let ((decoded% (or ,type nil) (kwspec:json-or-nil [,type] ,raw)))
+                                (typecase decoded%
+                                  (nil #f)
+                                  ((let ((,it-name ,type decoded%)) (declare (ignorable ,it-name)) ,test))))))
+                         `(lambda ((,raw record)) (declare (ignorable ,raw)) (with-effects (alloc) ,test))))
+          (inner dfull:form `(let ((,ex executor ,ex)) (declare (ignorable ,ex)) ,@rest)))
       (when typed
         (setf inner `(let ((,it-name ,type (or (kwspec:json-or-nil [,type] ,raw) (raise :spec-failed))))
-                       (kwspec:used [,type] ,it-name)
+                       (declare (ignorable ,it-name))
                        ,inner)))
       (let ((call dfull:form `(await-records ,ex ,site ,channel ,member ,count ,timeout ,predicate)))
         (if (= (length rest) 0)
             `(progn ,call nil)
-            `(let ((,raw record ,call)) (kwspec:used [record] ,raw) ,inner))))))
+            `(let ((,raw record ,call)) (declare (ignorable ,raw)) ,inner))))))
 
 (defun comparison-p ((f dfull:form))
   "Whether F compares two values."
@@ -338,11 +299,12 @@
     (and (= (length (dfull:items f)) 3)
          (or (= head "=") (= head "<") (= head ">") (= head "<=") (= head ">=")))))
 
-(defmacro check (&rest forms)
+(defmacro check (&whole form &rest forms)
   "(check EXPR...): each EXPR, which has no effect but `alloc`, must be true. For one that is not, the report has the values of the operands of a comparison that are not written out."
-  (let ((site dfull:form (site-of "check" forms))
+  (declare (transparent))
+  (let ((site dfull:form (site-of "check" form forms))
         (out (list dfull:form) nil))
-    (foreach (operands forms)
+    (foreach forms
       (let ((expression dfull:form it)
             (values dfull:form (string-form "")))
         (when (comparison-p expression)
@@ -356,17 +318,16 @@
                                     (with-effects (alloc) ,values))))))
     `(progn ,@out nil)))
 
-(defmacro on (&rest forms)
+(defmacro on (&whole form &rest forms)
   "(on CHANNEL MATCHER (respond STATUS BODY)...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth response, those after the last with the last."
-  (let ((site dfull:form (site-of "on" forms))
-        (args (list dfull:form) (operands forms))
-        (channel string (name-of (item args 0)))
-        (matcher dfull:form (item args 1))
-        (responses (list dfull:form) (from args 2))
+  (declare (transparent))
+  (let ((site dfull:form (site-of "on" form forms))
+        (channel string (name-of (item forms 0)))
+        (matcher dfull:form (item forms 1))
+        (responses (list dfull:form) (from forms 2))
         (clauses (list dfull:form) nil)
         (n dfull:form (dfull:form:sym (dfull:gensym "n")))
         (raw dfull:form (symbol-form "raw"))
-        (unused (list dfull:form) nil)
         (at u64 0))
     (when (= (length responses) 0) (raise :malformed-form))
     (unless (= channel "http-client") (raise :only-http-client-responds))
@@ -377,21 +338,20 @@
             (number dfull:form (dfull:form:literal (dfull:literal:integer (format "~D" at)))))
         (setf at (+| u64 at 1))
         (push-back clauses `(,(if (= at (length responses)) '#t `(= ,n ,number)) ,answer))))
-    (when (= (length responses) 1) (push-back unused n))
-    (unless (any-names-p args "raw") (push-back unused raw))
     `(setf ,(symbol-form "ex")
            (with-handler
              ,(symbol-form "ex") ,site ,(string-form channel)
              (lambda ((,n u32) (,raw record))
-               (declare (ignore ,@unused))
+               (declare (ignorable ,n ,raw))
                (with-effects (alloc) (if ,matcher (cond ,@clauses) nil)))))))
 
-(defmacro closed (&rest forms)
+(defmacro closed (&whole form &rest forms)
   "(closed CHANNEL...): when the spec ends, every record of its traces on each CHANNEL must have been matched, by an `on` or an `await`."
-  (let ((site dfull:form (site-of "closed" forms))
+  (declare (transparent))
+  (let ((site dfull:form (site-of "closed" form forms))
         (out (list dfull:form) nil))
-    (foreach (operands forms)
+    (foreach forms
       (push-back out `(closed-channel ,(symbol-form "ex") ,site ,(string-form (name-of it)))))
     `(progn ,@out nil)))
 
-(export form-error ms seconds record executor make json-or-nil used body send await check on closed)
+(export form-error ms seconds record executor make json-or-nil body send await check on closed)

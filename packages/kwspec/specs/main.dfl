@@ -59,8 +59,7 @@
           ((= spec "blocked")
            (push-back out (kwspec:host:make-setting :path "driver.upstream.timeout_ms" :json "60000")))
           ((= spec "crash-at-startup")
-           (push-back out (kwspec:host:make-setting :path "workers" :json "\"none\"")))
-          (#t nil))
+           (push-back out (kwspec:host:make-setting :path "workers" :json "\"none\""))))
     out))
 
 (defun doc ((spec string))
@@ -96,8 +95,7 @@
         ((= spec "never-published") (kwspec:specs:failing:never-published ex))
         ((= spec "published-after-all") (kwspec:specs:failing:published-after-all ex))
         ((= spec "crash") (kwspec:specs:failing:crash ex))
-        ((= spec "crash-at-startup") (kwspec:specs:failing:crash-at-startup ex))
-        (#t nil))
+        ((= spec "crash-at-startup") (kwspec:specs:failing:crash-at-startup ex)))
   nil)
 
 (defun main ((args (list string)))
