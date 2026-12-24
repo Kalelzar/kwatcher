@@ -4,17 +4,17 @@
       "flake": false,
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1797968987,
-        "narHash": "sha256-XmXkNI7Is6K9cHUda6npW8albCgGf7QFvRsvwNlwsG4=",
+        "lastModified": 1798043292,
+        "narHash": "sha256-drnW/GI305y6I9ii2OhWZFDJCnrn0lODclrGDWUDNE8=",
         "ref": "refs/heads/master",
-        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
-        "revCount": 2081,
+        "rev": "2587f0bd1912037dbd1d055fbe53b4e1fd43f193",
+        "revCount": 2108,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
       },
       "original": {
         "exportIgnore": true,
-        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
+        "rev": "2587f0bd1912037dbd1d055fbe53b4e1fd43f193",
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
       }
@@ -67,11 +67,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1798009682,
-        "narHash": "sha256-qg8HZSzb7AB53bRXQJmhQhZla9sGDsOdl6GWt8n65wc=",
+        "lastModified": 1798083552,
+        "narHash": "sha256-OKIjq7nfRUkq7EliWzm3x5RDp9Ed443o+i7/HPo1SOs=",
         "ref": "refs/heads/master",
-        "rev": "413e4355f43b8094d6356d051fc22637027c39ad",
-        "revCount": 1227,
+        "rev": "e8a10bfa0c10d2cd60e3f733a1ff0b433b2e5dcf",
+        "revCount": 1230,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
       },

@@ -13,7 +13,7 @@
     # DFL, for dfl: the commit of kw-zettel's vendor/dataflow-lisp submodule
     # (exportIgnore leaves vendor/ out of kw-zettel). Move `rev` with kw-zettel.
     dataflow-lisp = {
-      url = "git+ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git?exportIgnore=1&rev=9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22";
+      url = "git+ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git?exportIgnore=1&rev=2587f0bd1912037dbd1d055fbe53b4e1fd43f193";
       flake = false;
     };
   };
