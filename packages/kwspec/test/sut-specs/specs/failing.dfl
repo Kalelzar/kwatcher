@@ -1,0 +1,115 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that must fail: zig/specs_test.zig checks what each reports.
+
+(module kwspec-sut-specs:failing)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:cron :as cron)
+(require kwspec:host :as host)
+(require kwspec:http :as http)
+(require kwspec-sut-specs:orders :use)
+
+(defstruct shipped-order
+  "A priced order with a slot the SUT's publish lacks."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents.")
+  (carrier string "Who ships it."))
+
+(defspec undecodable () ()
+  "Awaits a priced order as a type with a slot the publish lacks."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp shipped-order (priced-p raw) :timeout (seconds 2))))
+
+(defspec refused-as-decoded () ()
+  "Awaits a total the priced order, which decodes, does not have."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (= (.total it) 9999) :timeout (seconds 2))))
+
+(defspec wrong-total () ()
+  "Checks a total the SUT does not give."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.qty it) 3) (= (.total it) 9999))))
+
+(defspec wrong-item () ()
+  "Checks an item the SUT does not give."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.item it) "cup"))))
+
+(defspec unmatched-request () ((driver.upstream.timeout_ms (* 3 100)))
+  "Leaves the upstream's request unanswered, on a closed channel. The SUT gives up on it (its config)."
+  (closed http-client)
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 502))))
+
+(defspec blocked () ((driver.upstream.timeout_ms 60000))
+  "Leaves the upstream's request unanswered, and the SUT waits for it longer than the send does (its config)."
+  (send public (order "mug" 3)))
+
+(defspec never-published () ()
+  "Awaits a priced order where there is only a heartbeat."
+  (send cron (cron:tick "heartbeat"))
+  (await (some amqp (priced-p raw) :timeout (ms 700))))
+
+(defspec published-after-all () ()
+  "Says a priced order is not published."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (none amqp (priced-p raw))))
+
+(defspec one-clause-unmet () ()
+  "Awaits a priced order, which comes, and a heartbeat, which does not."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await-all ((exactly-once amqp priced-order (priced-p raw))
+              (some amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+    :timeout (seconds 2)))
+
+(defspec one-clause-violated () ()
+  "Says the upstream is asked for a price, and a priced order is not published."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await-all ((some http-client (price-p raw))
+              (none amqp (priced-p raw)))))
+
+(defspec crash () ()
+  "The SUT ends while an await waits."
+  (send cron (cron:tick "heartbeat"))
+  ;; Settles, so its KWEV log is written.
+  (await (exactly-once amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+  (host:kill (.sut ex))
+  (await (some amqp (priced-p raw))))
+
+(defspec crash-at-startup () ((workers "none"))
+  "The SUT refuses its config."
+  (send public (order "mug" 3)))
+
+(export shipped-order)

@@ -14,19 +14,20 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; KWSPEC's phase 2a spike as a DFL package (README.md). `dfl build` makes
-;;; the harness: the module kwspec, its driver modules, the specs in specs/
-;;; and their main, linked with the host files in host/.
+;;; KWSPEC as a DFL package (README.md): the module kwspec, its driver
+;;; modules and the `main` of a suite's harness, with the host files in host/
+;;; and the compiler extension in ext/. `dfl build` compiles them; a suite is
+;;; a package of its own that depends on this one (test/sut-specs/).
 
 (module kwspec:package)
 (require pkgdfl)
 (require std:fs)
 
 (defpackage kwspec "kwspec"
-  "Specifications of kwatcher applications: the spike of KWSPEC's phase 2a."
+  "Specifications of kwatcher applications."
   (version "0.1.0")
   (extensions dfull)
-  (contents (harness)))
+  (contents (library)))
 
 ;; Each is the sibling checkout in a kw workspace (the umbrella's packages/),
 ;; else the submodule in vendor/: both are lazy, so the one not selected need
@@ -44,26 +45,19 @@
   "The compiler extension: the top-level forms defspec and defsuite. A package that uses them lists it, (extensions dfull kwspec)."
   (api 2))
 
-(defartifact sources "src" "The module kwspec and its driver modules.")
-(defartifact specs "specs" "The specs of examples/kwspec-sut, and the harness's main.")
+(defartifact sources "src" "The module kwspec, its driver modules and the harness's main.")
 
-(defstep harness ()
-  "The harness: harness --spec NAME [--seed S] --sut PATH."
-  (let ((all (list pkgdfl:artifact) nil)
-        ;; One choice for both, as kw-kwev takes the kw-core beside it, and
-        ;; only in a marked workspace, as it does (kwDependency in its
-        ;; build.zig; for vendor/kwev the mark is this package's own). The
-        ;; tests are of files, as an uninitialised submodule is an empty
-        ;; directory.
-        (siblings bool (and (std:fs:exists-p "../../.kw-workspace")
+(defstep library ()
+  "The module kwspec and its driver modules, with their host files."
+  ;; One choice for both, as kw-kwev takes the kw-core beside it, and only in
+  ;; a marked workspace, as it does (kwDependency in its build.zig; for
+  ;; vendor/kwev the mark is this package's own). The tests are of files, as
+  ;; an uninitialised submodule is an empty directory.
+  (let ((siblings bool (and (std:fs:exists-p "../../.kw-workspace")
                             (std:fs:exists-p "../core/build.zig.zon")
                             (std:fs:exists-p "../kwev/build.zig.zon"))))
-    (push-back all (sources))
-    (push-back all (specs))
-    (pkgdfl:executable (pkgdfl:compile all
-                                       (if siblings sibling-core kw-core)
-                                       (if siblings sibling-kwev kw-kwev))
-                       :main "kwspec:specs:main"
-                       :name "harness")))
+    (pkgdfl:compile (sources)
+                    (if siblings sibling-core kw-core)
+                    (if siblings sibling-kwev kw-kwev))))
 
-(export kwspec harness)
+(export kwspec library)

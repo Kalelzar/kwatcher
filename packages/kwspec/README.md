@@ -9,49 +9,42 @@ hand-written parts with a compiler extension, card by card
 
 A spec starts the application (the SUT) as a subprocess, talks to it over
 loopback HTTP, plays its upstream, its broker and its timers, and checks what
-it does:
-
-```lisp
-(defun order-is-priced ((ex kwspec:executor))
-  "An order is answered with its total, and published once with the same."
-  (kwspec:body
-    (kwspec:closed http-client amqp)
-    (kwspec:on http-client (price-p raw)
-      (respond 200 "{\"price\":1250}"))
-    (kwspec:send public (order "mug" 3)
-      (kwspec:check (= (kwspec:http:status raw) 201)))
-    (kwspec:await (exactly-once amqp priced-order (priced-p raw))
-      (kwspec:check (= (.total it) 3750)))))
-```
-
-With the extension, in a package whose `defpackage` lists
-`(extensions dfull kwspec)`, the same spec is a `defspec`, in a program with
-one `defsuite`:
+it does. It is a `defspec`, in a package whose `defpackage` lists
+`(extensions dfull kwspec)`, in a program with one `defsuite`:
 
 ```lisp
 (defsuite kwspec-sut
     ((public :real :driver http)
      (http-client :inverted :mount "upstream")
      (amqp :inverted))
-  "The mounts of examples/kwspec-sut.")
+  "The mounts of examples/kwspec-sut."
+  :config ((driver.upstream.base_uri "http://upstream.test")))
 
-(defspec order-is-priced () ()
+(defspec order-is-priced () ((driver.upstream.timeout_ms (* 3 100)))
   "An order is answered with its total, and published once with the same."
-  (kwspec:closed http-client amqp)
-  ...)
+  (closed http-client amqp)
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 3750))))
 ```
 
-Each stands for a function a `main` written by hand still has to call:
-`(kwspec-sut)` returns the channels, and `(order-is-priced ex)` runs the spec.
-`test/ext-fixtures/` is such a package. A CONFIG is parsed and not used yet.
+The program's `main` is made in the `defsuite`'s module, which
+`pkgdfl:executable :main` names. A CONFIG is `(PATH VALUE)...`: the SUT's
+config takes the suite's `:config`, then the spec's, each VALUE as
+`std:json:encode` writes it. The body forms are bare with
+`(require kwspec :use)`. `test/sut-specs/` is such a package.
 
 | Where | What |
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
-| `ext/kwspec/` | the compiler extension: `defspec` and `defsuite` |
-| `specs/` | the specs of the umbrella's `examples/kwspec-sut`, those that must fail (`failing.dfl`), and the harness's `main` |
+| `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs and the arguments |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main` |
+| `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
 | `zig/` | the tests that run the specs and the fixtures |
 
@@ -63,15 +56,15 @@ kwatcher workspace, from the umbrella's top, with `dfl` on `PATH`:
 ```sh
 zig build install -Dkwspec-sut -Dtest-client      # the SUT: zig-out/bin/kwspec-sut
 cd packages/kwspec
-dfl build                                         # the harness
+dfl build                                         # the library
 dfl test                                          # the executor's unit tests
-dfl run -- --spec order-is-priced --sut ../../zig-out/bin/kwspec-sut
+(cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
 On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S] --sut
 PATH` exits with 0 when the spec passed, 1 when it failed, with a report on
-the standard error, and 2 when there is no such spec.
+the standard error, and 2 when no spec is named or there is none of that name.
 
 A standalone checkout takes kw-core, kw-kwev and Zettel from `vendor/`:
 
@@ -81,4 +74,4 @@ git -C vendor/kwev submodule update --init vendor/zstd
 dfl build
 ```
 
-A spec added to `specs/` needs its lines in `specs/main.dfl`.
+A spec added to `test/sut-specs/specs/` is in the harness with no further line.

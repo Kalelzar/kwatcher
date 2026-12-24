@@ -116,10 +116,16 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
     }
 
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "functions-named-as-forms" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
+    }
+    {
+        const spec = "a-config-that-raises";
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, "harness: the CONFIG of the spec 'a-config-that-raises' raised an error\n");
     }
     {
         const spec = "closed-at-the-end";
@@ -127,16 +133,20 @@ fn specs(r: *Runner, sut: []const u8) !bool {
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, "spec closed-at-the-end: failed: closed-violation\n");
         r.expect(spec, got.stderr, "1 records on amqp were matched by no on and no await");
-        // The place of the form as written, not of the defspec.
+        // The place of the defspec, and that of the form as written.
         const source = try r.read(fixtures ++ "/src/orders.dfl");
-        const form = std.mem.findPos(u8, source, std.mem.find(u8, source, "(defspec " ++ spec).?, "(kwspec:closed ").?;
+        const defspec = std.mem.find(u8, source, "(defspec " ++ spec).?;
+        r.expect(spec, got.stderr, try r.arena.print("\n  defspec at src/orders.dfl:{d}\n", .{std.mem.countScalar(u8, source[0..defspec], '\n') + 1}));
+        const form = std.mem.findPos(u8, source, defspec, "(kwspec:closed ").?;
         const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
         r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
     }
     return true;
 }
 
-/// A defspec adds nothing to the defun a spec was before there was one.
+/// A defspec adds nothing to the defun a spec was before there was one: the
+/// Zig of the program's own module is the same. (Outside it, a CONFIG brings
+/// the encoders of its values.)
 fn lowering(r: *Runner) !void {
     var emitted: [2][]const u8 = undefined;
     for ([_][]const u8{ "defspec", "defun" }, &emitted) |name, *zig| {
@@ -144,8 +154,12 @@ fn lowering(r: *Runner) !void {
         const file = try r.arena.print("{s}/lowering/{s}.dfl", .{ fixtures, name });
         const got = try r.compile(&.{ "-o", out }, file);
         if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+        const all = try r.read(out);
+        const start = std.mem.find(u8, all, "\npub const kwspec_fixtures = struct {") orelse
+            return r.wrong("lowering: {s} has no module of the fixtures", .{out});
+        const end = std.mem.findPos(u8, all, start + 1, "\n};") orelse all.len;
         // The sites of the forms name the file.
-        zig.* = try std.mem.replaceOwned(u8, r.arena, try r.read(out), try r.arena.print("{s}.dfl:", .{name}), "FILE:");
+        zig.* = try std.mem.replaceOwned(u8, r.arena, all[start..end], try r.arena.print("{s}.dfl:", .{name}), "FILE:");
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});

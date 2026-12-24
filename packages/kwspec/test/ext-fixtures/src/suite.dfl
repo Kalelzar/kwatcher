@@ -14,15 +14,28 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; An `on` that a macro writes. It is here because a macro is not usable in
-;;; its own module (dfull's design, §7).
+;;; The suite of the fixtures. The extension makes the harness's `main` here,
+;;; with the registry of the specs in names.dfl and orders.dfl.
+;;;
+;;;   fixtures --spec NAME --sut PATH
 
-(module kwspec:specs:upstream)
-(require dfull)
+(module kwspec-fixtures)
 (require kwspec)
 
-(defmacro upstream-answers (&rest forms)
-  "(upstream-answers MATCHER (respond STATUS BODY)...): an `on` of the upstream."
-  `(kwspec:on http-client ,@forms))
+(defstruct credentials
+  "How the SUT's AMQP driver logs in."
+  (username string "The user.")
+  (password string "The password."))
 
-(export upstream-answers)
+(defsuite kwspec-sut
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :integration
+  :cases 5
+  :config ((driver.upstream.base_uri "http://suite.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(export credentials)

@@ -14,7 +14,7 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; order-is-priced of specs/orders.dfl as a defspec, and specs that show
+;;; order-is-priced of test/sut-specs as a defspec, and specs that show
 ;;; what a defspec shares with the defun it stands for.
 
 (module kwspec-fixtures:orders)
@@ -66,5 +66,46 @@
   (kwspec:on http-client (price-p raw)
     (respond 200 "{\"price\":1250}"))
   (kwspec:send public (order "mug" 3)))
+
+;;; CONFIG (design §4.2, D5, D6): each spec here sees what its upstream was
+;;; asked at.
+
+(defstruct upstream-config
+  "The SUT's config of its upstream."
+  (base-uri string "Its URI.")
+  (timeout-ms u32 "How long a request may take."))
+
+(deferrors config-error
+  "A CONFIG that cannot be computed."
+  :no-uri)
+
+(defun broken-uri ((give-up bool))
+  "Raises instead of giving a URI."
+  (if give-up (raise :no-uri) "http://unused.test"))
+
+(defspec the-suite-config () ()
+  "The SUT takes the suite's :config."
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":100}"))
+  (kwspec:send public (order "mug" 1))
+  (kwspec:await (some http-client (= (kwspec:http-client:url raw) "http://suite.test/price?item=mug"))))
+
+(defspec a-spec-config-wins () ((driver.upstream.base_uri "http://spec.test"))
+  "A path the suite's :config and the spec's CONFIG both set takes the spec's value."
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":100}"))
+  (kwspec:send public (order "mug" 1))
+  (kwspec:await (some http-client (= (kwspec:http-client:url raw) "http://spec.test/price?item=mug"))))
+
+(defspec a-struct-in-config () ((driver.upstream (make-upstream-config :base-uri "http://struct.test" :timeout-ms (* 3 1000))))
+  "A struct is written as its JSON object."
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":100}"))
+  (kwspec:send public (order "mug" 1))
+  (kwspec:await (some http-client (= (kwspec:http-client:url raw) "http://struct.test/price?item=mug"))))
+
+(defspec a-config-that-raises () ((driver.upstream.base_uri (broken-uri #t)))
+  "Has a CONFIG that raises: the SUT is not started."
+  (kwspec:send public (order "mug" 1)))
 
 (export order-is-priced a-spec-in-a-spec closed-at-the-end)

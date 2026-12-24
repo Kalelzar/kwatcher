@@ -47,7 +47,7 @@
    "Calls the functions in a VALUE and in its body."
    (kwspec:check (= (defspec (kwspec-fixtures:made:five)) 5) (= (given) 5))))
 
-(defspec functions-named-as-forms () ((kwspec-fixtures:made:refused (defspec 1)))
+(defspec functions-named-as-forms () ((workers (defspec 2)))
   "Each call is one, and each spec a spec."
   (kwspec:check (= (defspec 42) 42) (= (written) 42) (= (made) 5))
   (beside ex)

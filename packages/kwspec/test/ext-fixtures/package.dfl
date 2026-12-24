@@ -18,7 +18,7 @@
 ;;; that depends on kwspec by path, as a user's does. zig/ext_test.zig runs
 ;;; them.
 ;;;
-;;;   src/       a defsuite and defspecs, with a main written by hand
+;;;   src/       a defsuite and defspecs
 ;;;   lowering/  one spec written twice: a defspec, and the defun it stands for
 ;;;   refused/   programs that must not compile, each with its errors
 
@@ -42,7 +42,7 @@
 (defdependency sibling-kwev zig "../../../kwev" :lazy :module "kw-kwev")
 (defdependency kw-kwev zig "../../vendor/kwev" :lazy :module "kw-kwev")
 
-(defartifact sources "src" "The suite, its specs, and the harness's main.")
+(defartifact sources "src" "The suite and its specs.")
 
 (defstep harness ()
   "The harness: fixtures --spec NAME --sut PATH."

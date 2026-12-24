@@ -31,7 +31,7 @@ pub const Sut = struct { run: *Run };
 /// Thread-safe, as the reading tasks need.
 const gpa = std.heap.smp_allocator;
 
-pub fn start(path: []const u8, name: []const u8, doc: []const u8, seed: u64, channels: anytype, config: anytype) Sut {
+pub fn start(path: []const u8, name: []const u8, doc: []const u8, site: []const u8, seed: u64, channels: anytype, config: anytype) Sut {
     const run = gpa.create(Run) catch @panic("OOM");
     const threaded = gpa.create(std.Io.Threaded) catch @panic("OOM");
     threaded.* = .init(gpa, .{ .environ = std.Io.Threaded.global_single_threaded.environ.process_environ });
@@ -48,6 +48,7 @@ pub fn start(path: []const u8, name: []const u8, doc: []const u8, seed: u64, cha
         },
         .name = name,
         .doc = doc,
+        .site = site,
         .seed = seed,
     };
     startRun(run, path, channels, config) catch |err| {
@@ -61,6 +62,7 @@ fn startRun(run: *Run, path: []const u8, channels: anytype, config: anytype) !vo
     const arena = run.proc.arena.allocator();
     run.name = try arena.dupe(u8, run.name);
     run.doc = try arena.dupe(u8, run.doc);
+    run.site = try arena.dupe(u8, run.site);
     const specs = try arena.alloc(process.ChannelSpec, channels.len);
     for (specs, channels) |*to, from| to.* = .{
         .name = try arena.dupe(u8, from.name),

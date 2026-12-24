@@ -16,25 +16,24 @@
 
 ;;; The cron job of examples/kwspec-sut, whose timer never fires by itself.
 
-(module kwspec:specs:heartbeat)
-(require kwspec)
-(require kwspec:amqp)
-(require kwspec:cron)
+(module kwspec-sut-specs:heartbeat)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:cron :as cron)
 
 (defstruct beat
   "A heartbeat."
   (n u64 "How many there were since the SUT started, with this one."))
 
-(defun beat-p ((r kwspec:record))
+(defun beat-p ((r record))
   "Whether R publishes a heartbeat."
-  (kwspec:amqp:publish-p r "amq.direct" "sut.heartbeat"))
+  (amqp:publish-p r "amq.direct" "sut.heartbeat"))
 
-(defun tick-publishes-one-heartbeat ((ex kwspec:executor))
+(defspec tick-publishes-one-heartbeat () ()
   "A tick of the job heartbeat publishes one heartbeat."
-  (kwspec:body
-    (kwspec:closed amqp)
-    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
-    (kwspec:await (exactly-once amqp beat (beat-p raw))
-      (kwspec:check (= (.n it) 1)))))
+  (closed amqp)
+  (send cron (cron:tick "heartbeat"))
+  (await (exactly-once amqp beat (beat-p raw))
+    (check (= (.n it) 1))))
 
-(export beat tick-publishes-one-heartbeat)
+(export beat beat-p)

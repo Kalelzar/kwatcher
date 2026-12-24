@@ -1,0 +1,146 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! The code of the registry (KWSPEC design §3.5) and of each CONFIG (§4.2),
+//! built in the merged program: it names functions of modules the module it
+//! is in does not require, `std:json:encode` and those of src/kwspec/main.dfl,
+//! so each name is written here whole.
+//!
+//! A `NAME%settings` is a chain of
+//!
+//!   (kwspec:main:with-setting SETTINGS "PATH" (std:json:encode VALUE))
+//!
+//! over `(kwspec:main:no-settings)`, in the CONFIG's order, and a suite's
+//! `main` is
+//!
+//!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES)
+//!
+//! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
+//! "FILE:LINE" #'NAME%config #'NAME%run)` over `(kwspec:main:no-entries)`.
+
+const std = @import("std");
+const dfl = @import("dfl");
+const form = @import("form.zig");
+const Parser = dfl.Parser;
+const Node = Parser.Node;
+const SrcLoc = Parser.SrcLoc;
+const Module = dfl.Resolver.PreparedModule;
+
+/// The modules whose functions the code built here calls, which the module it
+/// is in may not require.
+pub const needed = [_][]const u8{ "kwspec:main", "std:json" };
+
+/// A spec of the registry, and where its defspec is.
+pub const Spec = struct { payload: *const form.Payload, loc: SrcLoc };
+
+const Code = struct {
+    a: std.mem.Allocator,
+    module: *Module,
+
+    fn call(c: Code, loc: SrcLoc, name: []const u8, params: []const Node) !Node {
+        return .{ .function_call = .{ .loc = loc, .name = try c.module.function_table.add(name), .params = try c.a.dupe(Node, params) } };
+    }
+
+    /// A string of the bytes `text`.
+    fn string(loc: SrcLoc, text: []const u8) Node {
+        return .{ .string = .{ .loc = loc, .value = text } };
+    }
+
+    fn symbol(c: Code, loc: SrcLoc, id: u64) Node {
+        _ = c;
+        return .{ .ref = .{ .loc = loc, .symbol_id = id } };
+    }
+
+    /// `#'NAME` of the function `of` defines, its name ending in `suffix`.
+    fn reference(c: Code, loc: SrcLoc, of: Node, suffix: []const u8) !Node {
+        return .{ .func_ref = .{ .loc = loc, .symbol_id = try c.module.function_table.add(try c.a.print("{s}{s}", .{ c.nameOf(of), suffix })) } };
+    }
+
+    /// The name of the function `of` defines, its module's path included.
+    fn nameOf(c: Code, of: Node) []const u8 {
+        return c.module.function_table.get(of.function_definition.name);
+    }
+
+    /// The JSON text of `setting`'s VALUE.
+    fn encoded(c: Code, module_name: []const u8, setting: form.Setting) !Node {
+        const loc = setting.loc;
+        const encode = "std:json:encode";
+        switch (setting.encoding) {
+            .direct => return c.call(loc, encode, &.{setting.value}),
+            .typed => |type_name| {
+                var out = try c.call(loc, encode, &.{setting.value});
+                const instantiation = try c.a.alloc(Node, 1);
+                instantiation[0] = c.symbol(loc, try c.module.symbol_table.add(type_name));
+                out.function_call.instantiation = instantiation;
+                return out;
+            },
+            .bound => {
+                const name = try c.module.symbol_table.add(try c.a.print("{s}:value%", .{module_name}));
+                const value = try c.a.create(Node);
+                value.* = setting.value;
+                const bindings = try c.a.alloc(Parser.LetBindingNode, 1);
+                bindings[0] = .{ .loc = loc, .at = loc, .name = name, .value = value };
+                const body = try c.a.alloc(Node, 1);
+                body[0] = try c.call(loc, encode, &.{c.symbol(loc, name)});
+                return .{ .let = .{ .loc = loc, .bindings = bindings, .body = body } };
+            },
+        }
+    }
+};
+
+/// `NAME%settings`, of the CONFIG of `payload`, whose form is at `loc`.
+pub fn settings(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, config: []const form.Setting, loc: SrcLoc) !Parser.FunctionDefinitionNode {
+    const c: Code = .{ .a = a, .module = module };
+    var chain = try c.call(loc, "kwspec:main:no-settings", &.{});
+    for (config) |setting| chain = try c.call(loc, "kwspec:main:with-setting", &.{
+        chain,
+        Code.string(setting.loc, setting.path),
+        try c.encoded(payload.module, setting),
+    });
+    var out = payload.configure.function_definition;
+    out.name = try module.function_table.add(try a.print("{s}%settings", .{c.nameOf(payload.function)}));
+    out.loc = loc;
+    out.body = try a.dupe(Node, &.{chain});
+    return out;
+}
+
+/// The `main` of the program whose suite is `suite` and whose specs are
+/// `specs`.
+pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, specs: []const Spec, loc: SrcLoc) !Parser.FunctionDefinitionNode {
+    const c: Code = .{ .a = a, .module = module };
+    var entries = try c.call(loc, "kwspec:main:no-entries", &.{});
+    for (specs) |spec| {
+        const p = spec.payload;
+        entries = try c.call(spec.loc, "kwspec:main:with-entry", &.{
+            entries,
+            Code.string(spec.loc, p.name),
+            Code.string(spec.loc, p.function.function_definition.docstring),
+            Code.string(spec.loc, try a.print("{s}:{d}", .{ p.file, spec.loc.line })),
+            try c.reference(spec.loc, p.function, "%config"),
+            try c.reference(spec.loc, p.function, "%run"),
+        });
+    }
+    var out = suite.entry.function_definition;
+    out.loc = loc;
+    // The body it was parsed with is its parameter alone.
+    out.body = try a.dupe(Node, &.{try c.call(loc, "kwspec:main:run", &.{
+        out.body[0],
+        try c.call(loc, c.nameOf(suite.function), &.{}),
+        try c.reference(loc, suite.function, "%config"),
+        entries,
+    })});
+    return out;
+}

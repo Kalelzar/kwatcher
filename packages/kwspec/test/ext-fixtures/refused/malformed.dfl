@@ -36,8 +36,8 @@
                         workers ;! in defspec bad-config: expected a (PATH VALUE), found the symbol `workers`
                         ("workers" 1) ;! in defspec bad-config: expected a (PATH VALUE), found the list
                         (workers 1 2) ;! in defspec bad-config: expected the end of the (PATH VALUE), found the number 2
-                        (workers function nothing 2) ;! in defspec bad-config: expected the end of the (PATH VALUE), found the number 2
-                        (workers function) ;! in a CONFIG: expected the name of a function after `function`, found the end of the form
+                        (server.workers function nothing 2) ;! in defspec bad-config: expected the end of the (PATH VALUE), found the number 2
+                        (client.workers function) ;! in a CONFIG: expected the name of a function after `function`, found the end of the form
                         (workers :size 2) ;! in defspec bad-config: expected a (PATH VALUE), found the list
                         (.workers 2) ;! in defspec bad-config: expected a (PATH VALUE), found the list
                         (driver.upstream.timeout_ms)) ;! in defspec bad-config: expected a (PATH VALUE), found the list

@@ -15,10 +15,16 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! The parsers of KWSPEC's top-level forms (KWSPEC design §4.1 to §4.3,
-//! §4.8), and the function each stands for:
+//! §4.8), and the functions each stands for:
 //!
 //!   (defspec NAME () ((PATH VALUE)...) "DOC" FORM...)
 //!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"])...) "DOC" OPTION...)
+//!
+//! A `defspec` is the function NAME, and for the registry NAME%run, which
+//! runs it, and NAME%config, its CONFIG. A `defsuite` is the function NAME
+//! (its channels), NAME%config and the program's `main`. The %settings
+//! functions NAME%config calls are made in registry.zig, as their names are
+//! those of no module's `require`.
 //!
 //! An error is reported at the item it is about, or at the `)` of the list
 //! an item is missing from. The forms and options of later phases are known
@@ -38,8 +44,14 @@ pub const Payload = struct {
     name: []const u8,
     /// The module of its file.
     module: []const u8,
+    /// Its file, as `dfull:location` names it in the body forms' places.
+    file: []const u8,
     /// The function it stands for, a `function_definition`.
     function: Node,
+    /// `NAME%config`, what NAME%settings gives, or nil when that raised.
+    configure: Node,
+    /// A spec's `NAME%run`; a suite's `main`, whose body registry.zig writes.
+    entry: Node,
     what: union(enum) { spec: Spec, suite: Suite },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
@@ -71,7 +83,25 @@ pub const Suite = struct {
 pub const ReportHoldout = enum { count, none };
 
 /// A `(PATH VALUE)` of a CONFIG, VALUE an expression of the form's module.
-pub const Setting = struct { path: []const u8, value: Node };
+pub const Setting = struct {
+    path: []const u8,
+    value: Node,
+    /// Where VALUE is written: an error about it is there.
+    loc: dfl.Parser.SrcLoc,
+    encoding: Encoding,
+};
+
+/// What `std:json:encode` needs to be told of a VALUE's type, which it takes
+/// from the static type of its argument, before the checker has any.
+pub const Encoding = union(enum) {
+    /// Nothing: a name, a string, a bool, `function NAME`.
+    direct,
+    /// Arithmetic over number literals has no type of its own: `i128` or
+    /// `f64`.
+    typed: []const u8,
+    /// A call: a `let` binding takes the type it gives.
+    bound,
+};
 
 const Binding = enum { real, inverted, injected };
 
@@ -375,12 +405,31 @@ const Reading = struct {
             try b.list(try std.mem.concat(b.a, Form, &.{ &with, forms })),
         });
         const params = try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor") })});
+        // What the registry calls: (catch (progn (NAME ex) #t) (#t #f)).
+        const run = try b.list(&.{
+            b.symbol("catch"),
+            try b.list(&.{ b.symbol("progn"), try b.list(&.{ r.items[1], ex }), b.boolean(true) }),
+            try b.list(&.{ b.boolean(true), b.boolean(false) }),
+        });
         return .{
             .name = r.name,
             .module = r.p.module_name,
+            .file = r.sourcePath(),
             .function = try r.function(params, doc, body),
+            .configure = try r.configure(b, doc),
+            .entry = try r.named(try b.a.print("{s}%run", .{r.name}), params, doc, run),
             .what = .{ .spec = .{ .config = settings } },
         };
+    }
+
+    /// `(defun NAME%config () (catch (NAME%settings) (#t nil)))`.
+    fn configure(r: *Reading, b: Builder, doc: *const Form) Error!Node {
+        const body = try b.list(&.{
+            b.symbol("catch"),
+            try b.list(&.{b.symbol(try b.a.print("{s}%settings", .{r.name}))}),
+            try b.list(&.{ b.boolean(true), .{ .span = b.at, .data = .nil } }),
+        });
+        return r.named(try b.a.print("{s}%config", .{r.name}), try b.list(&.{}), doc, body);
     }
 
     fn suite(r: *Reading) Error!Payload {
@@ -408,19 +457,36 @@ const Reading = struct {
         try body.append(b.a, out);
         const doc = try r.docstring(3);
         const chosen = try r.options();
+        const args = b.symbol("args");
+        const params = try b.list(&.{try b.list(&.{ args, try b.list(&.{ b.symbol("list"), b.symbol("string") }) })});
         return .{
             .name = r.name,
             .module = r.p.module_name,
+            .file = r.sourcePath(),
             .function = try r.function(try b.list(&.{}), doc, try b.list(body.items)),
+            .configure = try r.configure(b, doc),
+            .entry = try r.named("main", params, doc, args),
             .what = .{ .suite = chosen },
         };
+    }
+
+    /// The path of the file, relative to its package's sources.
+    fn sourcePath(r: *const Reading) []const u8 {
+        const expansion = r.p.expansion orelse return r.p.source_name;
+        return expansion.pathOf(r.p.module_name, r.p.source_name);
     }
 
     /// The `defun` of the form's name with `params`, `doc` and `body`; what
     /// is wrong in it is reported as in any function's, and refuses the form.
     fn function(r: *Reading, params: Form, doc: *const Form, body: Form) !Node {
+        return r.named(r.name, params, doc, body);
+    }
+
+    /// `function`, of the name `name`.
+    fn named(r: *Reading, name: []const u8, params: Form, doc: *const Form, body: Form) !Node {
         var defun = r.form.*;
-        defun.data.list.items = try r.p.allocator.dupe(Form, &.{ r.items[0], r.items[1], params, doc.*, body });
+        const written: Form = .{ .span = r.items[1].span, .data = .{ .symbol = name } };
+        defun.data.list.items = try r.p.allocator.dupe(Form, &.{ r.items[0], written, params, doc.*, body });
         return r.p.parseDefunShape(&defun);
     }
 
@@ -429,7 +495,8 @@ const Reading = struct {
         const item = &FormParser.plainList(list).?[i];
         const entries = FormParser.plainList(item) orelse return r.expected(list, i, "a CONFIG, a list of (PATH VALUE)");
         const out = try r.p.allocator.alloc(Setting, entries.len);
-        for (entries, out) |*entry, *setting| {
+        for (entries, out, 0..) |*entry, *setting, n| {
+            setting.path = "";
             const parts = FormParser.plainList(entry) orelse &.{};
             const segments = pathLength(parts);
             // A keyword is no VALUE: DFL reads it and the form after it as
@@ -440,10 +507,28 @@ const Reading = struct {
             }
             var path: std.ArrayList(u8) = .empty;
             for (parts[0..segments]) |*segment| try path.appendSlice(r.p.allocator, segment.data.symbol);
+            for (out[0..n], entries[0..n]) |other, *first| {
+                if (!std.mem.eql(u8, other.path, path.items)) continue;
+                try r.wrong(FormParser.headSpan(&parts[0]), "the PATH `{s}` is set twice, first at line {d}", .{ path.items, first.span.line });
+                break;
+            }
             // One expression, which may be two forms: `function NAME`.
             var at = segments;
             const errors_before = r.p.errors.items.len;
-            setting.* = .{ .path = path.items, .value = try r.p.parseExpression(entry, parts, &at, "a CONFIG") };
+            const value = try r.p.parseExpression(entry, parts, &at, "a CONFIG");
+            setting.* = .{
+                .path = path.items,
+                .value = value,
+                .loc = r.p.locOf(&parts[segments]),
+                .encoding = if (at - segments != 1)
+                    .direct
+                else if (literalNumber(&parts[segments])) |number|
+                    .{ .typed = @tagName(number) }
+                else if (FormParser.plainList(&parts[segments]) != null)
+                    .bound
+                else
+                    .direct,
+            };
             if (at < parts.len and r.p.errors.items.len == errors_before)
                 try r.wrong(FormParser.headSpan(&parts[at]), "expected the end of the (PATH VALUE), found {s}", .{try r.p.describe(&parts[at])});
         }
@@ -545,6 +630,24 @@ const Reading = struct {
     }
 };
 
+/// The type a number literal, or arithmetic over number literals, is given
+/// for `std:json:encode`; null for any other form.
+fn literalNumber(form: *const Form) ?enum { i128, f64 } {
+    switch (form.data) {
+        .integer => return .i128,
+        .float => return .f64,
+        else => {},
+    }
+    const items = FormParser.plainList(form) orelse return null;
+    if (items.len < 2 or items[0].data != .symbol) return null;
+    for ([_][]const u8{ "+", "-", "*", "/", "/<" }) |operator| {
+        if (std.mem.eql(u8, items[0].data.symbol, operator)) break;
+    } else return null;
+    var float = false;
+    for (items[1..]) |*item| float = (literalNumber(item) orelse return null) == .f64 or float;
+    return if (float) .f64 else .i128;
+}
+
 /// Makes the forms a lowering adds, each at `at`.
 const Builder = struct {
     a: std.mem.Allocator,
@@ -552,6 +655,10 @@ const Builder = struct {
 
     fn symbol(b: Builder, text: []const u8) Form {
         return .{ .span = b.at, .data = .{ .symbol = text } };
+    }
+
+    fn boolean(b: Builder, value: bool) Form {
+        return .{ .span = b.at, .data = .{ .boolean = value } };
     }
 
     fn string(b: Builder, value: []const u8) !Form {

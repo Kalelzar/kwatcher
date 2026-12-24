@@ -1,0 +1,120 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The harness of a suite (KWSPEC design §3.5, §5.1): the `main` the
+;;; extension makes in the defsuite's module calls `run` with the registry of
+;;; the program's specs (ext/kwspec/registry.zig).
+;;;
+;;;   harness --spec NAME [--seed S] --sut PATH
+;;;
+;;; Exit status: 0 when the spec passed, 1 when it failed, 2 when no spec is
+;;; named or there is none of that name.
+
+(module kwspec:main)
+(require kwspec)
+(require kwspec:host)
+(require std:args)
+(require std:io)
+
+(std:args:defparser cli
+  "The arguments of a suite's harness."
+  (spec string "" "The spec to run.")
+  (seed u64    0  "The seed of the generated inputs; none is generated yet, and it is reported.")
+  (sut  string "" "The SUT's executable, built with -Dtest-client."))
+
+;;; A spec and its CONFIG are the user's code, which may have any effect as
+;;; far as this module goes: the extension holds a spec to its effects
+;;; (design §3.2).
+
+(defalias configure
+  (fn nil (or (list kwspec:host:setting) nil)
+      :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
+  "A CONFIG: its settings, nil when computing them raised.")
+
+(defalias spec-run
+  (fn (kwspec:executor) bool
+      :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
+  "A spec: whether its body raised nothing.")
+
+(defstruct entry
+  "A spec of the registry."
+  (name string "Its name, which --spec takes.")
+  (doc string "Its docstring.")
+  (site string "The FILE:LINE of its defspec.")
+  (config configure "Its CONFIG.")
+  (run spec-run "Runs it."))
+
+(defun no-entries ()
+  "No spec."
+  (let ((out (list entry) nil))
+    out))
+
+(defun with-entry ((entries (list entry)) (name string) (doc string) (site string) (config configure) (run spec-run))
+  "ENTRIES, then the spec NAME."
+  (let ((out (list entry) nil))
+    (foreach entries (push-back out it))
+    (push-back out (make-entry :name name :doc doc :site site :config config :run run))
+    out))
+
+(defun no-settings ()
+  "No setting."
+  (let ((out (list kwspec:host:setting) nil))
+    out))
+
+(defun with-setting ((settings (list kwspec:host:setting)) (path string) (json string))
+  "SETTINGS, then PATH with the value JSON."
+  (let ((out (list kwspec:host:setting) nil))
+    (foreach settings (push-back out it))
+    (push-back out (kwspec:host:make-setting :path path :json json))
+    out))
+
+(defun joined ((shared (list kwspec:host:setting)) (own (list kwspec:host:setting)))
+  "SHARED, then OWN: the SUT's config takes the settings in order, the last one for a path winning."
+  (let ((out (list kwspec:host:setting) nil))
+    (foreach shared (push-back out it))
+    (foreach own (push-back out it))
+    out))
+
+(defun entry-named ((entries (list entry)) (name string))
+  "The spec of ENTRIES named NAME, nil when there is none."
+  (let ((out (or entry nil) nil))
+    (foreach entries
+      (when (= (.name it) name) (setf out it)))
+    out))
+
+(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)))
+  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own."
+  (let ((parsed cli (cli:parse args))
+        (name string (.spec parsed))
+        (found (or entry nil) (entry-named entries name)))
+    (typecase found
+      (nil (if (= name "")
+               (std:io:format-line std:io:err "usage: harness --spec NAME [--seed S] --sut PATH")
+               (std:io:format-line std:io:err "harness: no spec is named '~A'" name))
+        (clamp u8 2))
+      ((let ((shared (or (list kwspec:host:setting) nil) (funcall suite-config))
+             (own (or (list kwspec:host:setting) nil) (funcall (.config found))))
+         (typecase shared
+           (nil (std:io:format-line std:io:err "harness: the suite's :config raised an error")
+             (clamp u8 1))
+           ((typecase own
+              (nil (std:io:format-line std:io:err "harness: the CONFIG of the spec '~A' raised an error" name)
+                (clamp u8 1))
+              ((let ((sut kwspec:host:sut (kwspec:host:start (.sut parsed) name (.doc found) (.site found) (.seed parsed) channels (joined shared own)))
+                     (ended bool (funcall (.run found) (kwspec:make sut))))
+                 (kwspec:host:finish sut ended)))))))))))
+
+(export configure spec-run entry no-entries with-entry no-settings with-setting run)

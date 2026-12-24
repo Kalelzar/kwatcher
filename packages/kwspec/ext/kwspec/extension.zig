@@ -20,13 +20,16 @@
 //!
 //! - `form.zig` reads the forms (§4.2, §4.3, §4.8) and what they lower to,
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
+//! - `registry.zig` builds what needs the whole program: the registry and
+//!   `main` (§3.5), and the settings of each CONFIG.
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec may have (§3.2).
 //!
 //! A `defspec` is the `defun` a spec was before there was a `defspec`: it is
 //! given to DFL as one the user wrote, each of its forms at its own place,
-//! so whatever is wrong in it is reported as in any function. A
-//! `defsuite`'s function is generated code (`Pipeline.emit`).
+//! so whatever is wrong in it is reported as in any function. So are the
+//! functions of its CONFIG, which are the user's code too. A `defsuite`'s
+//! function is generated code (`Pipeline.emit`).
 //!
 //! The body forms (`kwspec:send`, `kwspec:await`, ...) are macros of
 //! src/kwspec.dfl, expanded before the parsers here see them. The analysis
@@ -36,6 +39,7 @@
 const std = @import("std");
 const dfl = @import("dfl");
 const form = @import("form.zig");
+const registry = @import("registry.zig");
 const Expansion = dfl.Expansion;
 const Extension = dfl.Extension;
 const Parser = dfl.Parser;
@@ -155,6 +159,8 @@ fn payloadOf(node: Parser.ExtensionNode) ?*form.Payload {
 fn translate(payload: *anyopaque, t: Extension.Translation) error{OutOfMemory}!void {
     const p: *form.Payload = @ptrCast(@alignCast(payload));
     try translateNode(&p.function, t);
+    try translateNode(&p.configure, t);
+    try translateNode(&p.entry, t);
     for (p.config()) |*setting| try translateNode(&setting.value, t);
 }
 
@@ -180,11 +186,15 @@ const kinds = struct {
 const Verdict = struct { problem: ?form.Problem = null, define: bool = true };
 
 /// Judge the forms of the program (D4: one suite, and every spec is in it),
-/// and define the function of each.
+/// and define the functions of each: the registry is the suite's `main`
+/// (registry.zig).
 fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
+    const a = pipeline.allocator;
     // Defining a function makes `module.functions` anew, not this list.
     const nodes = module.extension_forms;
+    var specs: std.ArrayList(registry.Spec) = .empty;
+    var suite: ?registry.Spec = null;
     for (nodes, 0..) |node, i| {
         const p = payloadOf(node) orelse continue;
         const verdict = try judge(pipeline, module, nodes, i, p);
@@ -192,20 +202,63 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         p.defined = verdict.define;
         if (!verdict.define) continue;
         switch (p.what) {
-            .suite => try pipeline.emit(node, p.name, p.function),
-            .spec => {
-                var function = p.function.function_definition;
-                const written = function.loc;
-                function.loc = node.loc;
-                function.loc.name_start_byte = written.name_start_byte;
-                function.loc.name_end_byte = written.name_end_byte;
-                const functions = try pipeline.allocator.alloc(Parser.FunctionDefinitionNode, module.functions.len + 1);
-                @memcpy(functions[0..module.functions.len], module.functions);
-                functions[module.functions.len] = function;
-                module.functions = functions;
+            .suite => {
+                try pipeline.emit(node, p.name, p.function);
+                if (verdict.problem == null) suite = .{ .payload = p, .loc = node.loc };
+            },
+            .spec => |spec| {
+                try require(a, module, p.module, &registry.needed);
+                try define(a, module, node.loc, p.function.function_definition);
+                try define(a, module, node.loc, try registry.settings(a, module, p, spec.config, node.loc));
+                try define(a, module, node.loc, p.configure.function_definition);
+                try define(a, module, node.loc, p.entry.function_definition);
+                if (verdict.problem == null) try specs.append(a, .{ .payload = p, .loc = node.loc });
             },
         }
     }
+    // After the specs, so that the registry has every one. They are the
+    // user's code, as the specs are: their effects are not those of what is
+    // generated (`emit`).
+    const s = suite orelse return;
+    try require(a, module, s.payload.module, &registry.needed);
+    for (specs.items) |spec| try require(a, module, s.payload.module, &.{spec.payload.module});
+    try define(a, module, s.loc, try registry.settings(a, module, s.payload, s.payload.what.suite.config, s.loc));
+    try define(a, module, s.loc, s.payload.configure.function_definition);
+    try define(a, module, s.loc, try registry.main(a, module, s.payload, specs.items, s.loc));
+}
+
+/// Let the module `module` see those of `needed`, as a `require` of each in
+/// its first file would: the checker reads no function of a module that a
+/// function's own does not require, and the code of registry.zig calls
+/// some.
+fn require(a: std.mem.Allocator, module: *Resolver.PreparedModule, of: []const u8, needed: []const []const u8) !void {
+    const all = try a.dupe(Resolver.ModuleRequires, module.module_requires);
+    for (all) |*entry| {
+        if (!std.mem.eql(u8, entry.module, of)) continue;
+        var list: std.ArrayList([]const u8) = .empty;
+        try list.appendSlice(a, entry.requires);
+        outer: for (needed) |wanted| {
+            if (std.mem.eql(u8, wanted, of)) continue;
+            for (list.items) |have| if (std.mem.eql(u8, have, wanted)) continue :outer;
+            try list.append(a, wanted);
+        }
+        entry.requires = list.items;
+        break;
+    }
+    module.module_requires = all;
+}
+
+/// Add `definition`, a function of the form at `at`, to the program.
+fn define(a: std.mem.Allocator, module: *Resolver.PreparedModule, at: dfl.Parser.SrcLoc, definition: Parser.FunctionDefinitionNode) !void {
+    var function = definition;
+    const written = function.loc;
+    function.loc = at;
+    function.loc.name_start_byte = written.name_start_byte;
+    function.loc.name_end_byte = written.name_end_byte;
+    const functions = try a.alloc(Parser.FunctionDefinitionNode, module.functions.len + 1);
+    @memcpy(functions[0..module.functions.len], module.functions);
+    functions[module.functions.len] = function;
+    module.functions = functions;
 }
 
 fn judge(pipeline: *const Extension.Pipeline, module: *const Resolver.PreparedModule, nodes: []const Parser.ExtensionNode, i: usize, p: *const form.Payload) !Verdict {

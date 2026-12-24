@@ -87,8 +87,8 @@
   (quantifier quantifier "How many of them it wants.")
   (count u32 "The N of `(count N)`; 0 for another quantifier."))
 
-(extern :function start ((path string) (name string) (doc string) (seed u64) (channels (list channel)) (config (list setting))) sut
-  "Starts the SUT binary PATH for the spec NAME (docstring DOC): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
+(extern :function start ((path string) (name string) (doc string) (site string) (seed u64) (channels (list channel)) (config (list setting))) sut
+  "Starts the SUT binary PATH for the spec NAME (docstring DOC, defined at SITE): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
   :effects (alloc io fs-read fs-write fs-create net proc random time))
 
 (extern :function install ((s sut) (site string) (channel string)) u32
