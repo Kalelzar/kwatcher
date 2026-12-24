@@ -54,4 +54,64 @@
   (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: last
   (kwspec:await (none amqp #t))) ;later:
 
-(export later-ons suite)
+;;; A branch is chosen by a call, so that none is compiled away.
+(defun branch-p ((n u32))
+  "Whether N is 1."
+  (= n 1))
+
+;;; In the specs below an `on` in one branch does not come after a form that
+;;; waits in another; it does after one before the branches, and one after
+;;; them comes after the forms in each.
+
+(defspec later-if () ()
+  "The branches of an `if`."
+  (kwspec:await (none amqp #t)) ;later: then else after-if
+  (if (branch-p 1)
+      (progn (kwspec:send public (kwspec:http:get "/1")) ;later: then after-if
+             (kwspec:on idp (any-p raw) (respond 200 "{}")) ;on: then
+             nil)
+      (progn (kwspec:await (none amqp #t)) ;later: else after-if
+             (kwspec:on idp (any-p raw) (respond 200 "{}")) ;on: else
+             nil))
+  (kwspec:on idp (any-p raw) (respond 200 "{}"))) ;on: after-if
+
+(defspec later-cond () ()
+  "The clauses of a `cond`."
+  (kwspec:await (none amqp #t)) ;later: first second third after-cond
+  (cond ((branch-p 1) (kwspec:await (none amqp #t)) ;later: first after-cond
+                      (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: first
+                      nil)
+        ((branch-p 2) (kwspec:await-all ((some amqp #t))) ;later: second after-cond
+                      (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: second
+                      nil)
+        (#t (kwspec:await (none amqp #t)) ;later: third after-cond
+            (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: third
+            nil))
+  (kwspec:on idp (any-p raw) (respond 200 "{}"))) ;on: after-cond
+
+(defspec later-typecase () ()
+  "The clauses of a `typecase`."
+  (let ((n (or u32 nil) nil))
+    (kwspec:await (none amqp #t)) ;later: nil-type default after-typecase
+    (typecase n
+      (nil (kwspec:await (none amqp #t)) ;later: nil-type after-typecase
+           (kwspec:on idp (any-p raw) (respond 200 "{}")) ;on: nil-type
+           nil)
+      ((progn (kwspec:await (none amqp #t)) ;later: default after-typecase
+              (kwspec:on idp (any-p raw) (respond 200 "{}")) ;on: default
+              nil))))
+  (kwspec:on idp (any-p raw) (respond 200 "{}"))) ;on: after-typecase
+
+(defspec later-catch () ()
+  "The clauses of a `catch`, which come after what they catch from."
+  (catch (progn (kwspec:await (none amqp #t)) ;later: spec-failed any after-catch
+                nil)
+    (:spec-failed (kwspec:await (none amqp #t)) ;later: spec-failed after-catch
+                  (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: spec-failed
+                  nil)
+    (#t (kwspec:await (none amqp #t)) ;later: any after-catch
+        (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: any
+        nil))
+  (kwspec:on idp (any-p raw) (respond 200 "{}"))) ;on: after-catch
+
+(export later-ons later-if later-cond later-typecase later-catch suite)

@@ -23,6 +23,8 @@
 //! - Each `send`, `await` and `await-all` is given the `on`s that come after
 //!   it in its body or in one around it, for the report of a request that
 //!   waits. A body is what binds `ex`, which is what ends a handler (§6.4).
+//!   One in another branch of an `if`, a `cond`, a `typecase` or a `catch`
+//!   does not come after it: only one of the two runs.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -47,7 +49,7 @@ const Walk = struct {
     module: *Module,
     suite: *const form.Payload,
     refused: std.ArrayList(form.Refused) = .empty,
-    /// In the order they run.
+    /// Those an `on` the walk comes to may come after.
     waiting: std.ArrayList(Waiting) = .empty,
     /// The first of `waiting` in the body the walk is in.
     body_start: usize = 0,
@@ -56,6 +58,16 @@ const Walk = struct {
 
     fn all(w: *Walk, nodes: []Node) Error!void {
         for (nodes) |*node| try w.walk(node);
+    }
+
+    /// One of the branches of a form, of which one runs: its forms that wait
+    /// are set aside in `done`, out of reach of the `on`s of the others, for
+    /// the form to put back after the last.
+    fn branch(w: *Walk, nodes: []Node, done: *std.ArrayList(Waiting)) Error!void {
+        const start = w.waiting.items.len;
+        try w.all(nodes);
+        try done.appendSlice(w.a, w.waiting.items[start..]);
+        w.waiting.shrinkRetainingCapacity(start);
     }
 
     /// `node` and what it holds, in the order it runs.
@@ -80,9 +92,13 @@ const Walk = struct {
             },
             .lambda => |*lambda| try w.all(lambda.body),
             .progn => |*progn| try w.all(progn.body),
-            .cond => |*cond| for (cond.conditions) |clause| {
-                try w.walk(clause.left);
-                try w.walk(clause.right);
+            .cond => |*cond| {
+                var done: std.ArrayList(Waiting) = .empty;
+                for (cond.conditions) |clause| {
+                    try w.walk(clause.left);
+                    try w.branch(clause.right[0..1], &done);
+                }
+                try w.waiting.appendSlice(w.a, done.items);
             },
             .cons => |*cons| {
                 try w.walk(cons.left);
@@ -90,12 +106,16 @@ const Walk = struct {
             },
             .typecase => |*typecase| {
                 try w.walk(typecase.subject);
-                for (typecase.clauses) |clause| try w.all(clause.body);
-                try w.walk(typecase.default);
+                var done: std.ArrayList(Waiting) = .empty;
+                for (typecase.clauses) |clause| try w.branch(clause.body, &done);
+                try w.branch(typecase.default[0..1], &done);
+                try w.waiting.appendSlice(w.a, done.items);
             },
             .catch_form => |*c| {
                 try w.walk(c.expr);
-                for (c.clauses) |clause| try w.walk(clause.value);
+                var done: std.ArrayList(Waiting) = .empty;
+                for (c.clauses) |clause| try w.branch(clause.value[0..1], &done);
+                try w.waiting.appendSlice(w.a, done.items);
             },
             .keyword_ref => |*keyword| try w.walk(keyword.value),
             else => {},

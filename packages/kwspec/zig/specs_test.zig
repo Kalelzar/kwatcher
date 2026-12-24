@@ -98,6 +98,22 @@ const failing = [_]Failing{
         "http-client request GET http://upstream.test/price?item=mug waited ",
         " ms with no handler\n  an `on` for http-client comes after this form, at ",
     } },
+    // The same of an await and of an await-all that time out.
+    .{ .spec = "late-handler-await", .kind = "await-timeout", .form = "(await ", .later = "http-client", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp",
+        " ms with no handler\n" ++
+            "  an `on` for http-client comes after this form, at ",
+    } },
+    .{ .spec = "late-handler-await-all", .kind = "await-timeout", .form = "(await-all ", .later = "http-client", .says = &.{
+        "after 700 ms 0 of 1 clauses are met",
+        " ms with no handler\n" ++
+            "  an `on` for http-client comes after this form, at ",
+    } },
+    // Negative: the `on` below the await is in the other branch of an `if`.
+    .{ .spec = "other-branch-handler", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp",
+        "http-client request GET http://upstream.test/price?item=mug waited ",
+    } },
     .{ .spec = "never-published", .kind = "await-timeout", .form = "(await ", .says = &.{
         "after 700 ms 0 of 1 records match on amqp",
         "amqp publish amq.direct/sut.heartbeat {\"n\":1}",
