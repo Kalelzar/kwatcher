@@ -68,6 +68,11 @@ const failing = [_]Failing{
         "false: (= (.total it) 9999)",
         "(.total it) = 3750",
     } },
+    // A string operand is reported as its bytes, without quotes.
+    .{ .spec = "wrong-item", .kind = "check", .form = "(kwspec:check ", .says = &.{
+        "false: (= (.item it) \"cup\")",
+        "(.item it) = mug",
+    } },
     .{ .spec = "unmatched-request", .kind = "closed-violation", .form = "(kwspec:closed ", .says = &.{
         "1 records on http-client were matched by no on and no await",
         "http-client request GET http://upstream.test/price?item=mug",

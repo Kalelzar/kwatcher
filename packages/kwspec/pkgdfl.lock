@@ -5,7 +5,7 @@
 (package std:fs :registry builtin :version "0.1.0" :hash "91de1acf25a6ad5993dc0937d10793b1")
 (package std:host :registry builtin :version "0.1.0" :hash "fd0a172817648f73907df051a2899dc1")
 (package std:io :registry builtin :version "0.1.0" :hash "dbbf237dc47ef94f388d3c5a1375c098")
-(package std:json :registry builtin :version "0.1.0" :hash "315ca541603df565f313c2aea26b4a55")
+(package std:json :registry builtin :version "0.1.0" :hash "ceb3f9932e0d26bac9b15714c1372e0a")
 (lazy kw-core :registry zig :path "vendor/core")
 (lazy kw-kwev :registry zig :path "vendor/kwev")
 (lazy kw-workspace :registry local :path "../../.kw-workspace")

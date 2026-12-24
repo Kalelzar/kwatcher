@@ -56,6 +56,15 @@
     (kwspec:await (exactly-once amqp kwspec:specs:orders:priced-order (kwspec:specs:orders:priced-p raw))
       (kwspec:check (= (.qty it) 3) (= (.total it) 9999)))))
 
+(defun wrong-item ((ex kwspec:executor))
+  "Checks an item the SUT does not give."
+  (kwspec:body
+    (kwspec:on http-client (kwspec:specs:orders:price-p raw)
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (kwspec:specs:orders:order "mug" 3))
+    (kwspec:await (exactly-once amqp kwspec:specs:orders:priced-order (kwspec:specs:orders:priced-p raw))
+      (kwspec:check (= (.item it) "cup")))))
+
 (defun unmatched-request ((ex kwspec:executor))
   "Leaves the upstream's request unanswered, on a closed channel. The SUT gives up on it (its config)."
   (kwspec:body
@@ -115,4 +124,4 @@
   (kwspec:body
     (kwspec:send public (kwspec:specs:orders:order "mug" 3))))
 
-(export undecodable refused-as-decoded wrong-total unmatched-request blocked never-published published-after-all one-clause-unmet one-clause-violated crash crash-at-startup)
+(export undecodable refused-as-decoded wrong-total wrong-item unmatched-request blocked never-published published-after-all one-clause-unmet one-clause-violated crash crash-at-startup)

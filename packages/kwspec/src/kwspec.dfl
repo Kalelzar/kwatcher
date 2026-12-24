@@ -520,7 +520,7 @@
           (foreach (from (dfull:items expression) 1)
             ;; An operand has no effect, so computing it again shows what it was.
             (unless (dfull:literalp it)
-              (setf values `(format "~A  ~A = ~S~%" ,values ,(string-form (text-of it)) ,it)))))
+              (setf values `(format "~A  ~A = ~A~%" ,values ,(string-form (text-of it)) ,it)))))
         (push-back out
                    `(unless (with-effects (alloc) ,expression)
                       (check-failed ,(symbol-form "ex") ,site ,(string-form (text-of expression))
