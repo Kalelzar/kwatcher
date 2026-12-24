@@ -142,6 +142,36 @@ fn isHead(items: []const Form, name: []const u8) bool {
     return items.len > 0 and items[0].data == .symbol and std.mem.eql(u8, items[0].data.symbol, name);
 }
 
+/// The items after the head of `form`, when it is a list headed by `head`.
+pub fn partsOf(form: *const Form, head: []const u8) ?[]const Form {
+    const items = FormParser.plainList(form) orelse return null;
+    return if (isHead(items, head)) items[1..] else null;
+}
+
+/// Whether `x` and `y` may be what two expansions of one macro call gave:
+/// they are the same but for their spans, their literals and the number a
+/// name ends with. dfull numbers the names it makes (`gensym`), and a macro
+/// may write the place of its call, which is not the same in both.
+pub fn same(x: *const Form, y: *const Form) bool {
+    if (std.meta.activeTag(x.data) != std.meta.activeTag(y.data)) return false;
+    const xs, const ys = switch (x.data) {
+        .symbol => |name| return std.mem.eql(u8, std.mem.trimEnd(u8, name, digits), std.mem.trimEnd(u8, y.data.symbol, digits)),
+        .keyword => |name| return std.mem.eql(u8, name, y.data.keyword),
+        .list => |l| lists: {
+            const other = y.data.list;
+            if (l.sugar != other.sugar or !std.mem.eql(u8, l.prefix, other.prefix)) return false;
+            break :lists .{ l.items, other.items };
+        },
+        .bracket => |items| .{ items, y.data.bracket },
+        else => return true,
+    };
+    if (xs.len != ys.len) return false;
+    for (xs, ys) |*a, *b| if (!same(a, b)) return false;
+    return true;
+}
+
+const digits = "0123456789";
+
 /// Append to `out` the VALUEs of `config`, a CONFIG.
 fn appendValues(a: std.mem.Allocator, config: *const Form, out: *std.ArrayList(*const Form)) !void {
     for (FormParser.plainList(config) orelse return) |*entry| {
@@ -152,18 +182,12 @@ fn appendValues(a: std.mem.Allocator, config: *const Form, out: *std.ArrayList(*
 
 /// `form`, one of `heads` in a `progn` a macro made, with all of it that is
 /// no code (`code`) wrapped, whatever is wrong with it: the parser tells
-/// that. Null when it is wrapped, or a call of a function of that name,
-/// `may_call` saying whether its module has one. There DFL walks the whole
-/// form as code, as it asks for the raw positions of a top-level form alone;
-/// `Reading` takes the wrapping off.
-pub fn wrapRaw(a: std.mem.Allocator, form: *const Form, may_call: bool) error{OutOfMemory}!?Form {
+/// that. Null when it is wrapped. There DFL walks the whole form as code, as
+/// it asks for the raw positions of a top-level form alone; `Reading` takes
+/// the wrapping off.
+pub fn wrapRaw(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}!?Form {
     const items = FormParser.plainList(form) orelse return null;
     if (items.len < 2 or isWrapped(&items[1])) return null;
-    if (may_call) {
-        // `()` or a list of lists, an arglist or bindings, is no expression.
-        const third = FormParser.plainList(if (items.len > 2) &items[2] else return null) orelse return null;
-        if (third.len > 0 and FormParser.plainList(&third[0]) == null) return null;
-    }
     const parts = (try code(a, form)) orelse return null;
     const out = try a.dupe(Form, items);
     for (items[1..], out[1..]) |*item, *to| to.* = try wrapped(a, item, parts);

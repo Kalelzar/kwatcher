@@ -1,0 +1,57 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A module may name its functions as the forms are named, whether it writes
+;;; them or a macro makes them: a list is a form where it is one of its
+;;; file's top-level forms, and a call anywhere else.
+
+(module kwspec-fixtures:names)
+(require kwspec)
+(require kwspec-fixtures:made)
+
+(defun defcontract ((a u8)) "Gives A." a)
+
+(kwspec-fixtures:made:forms (defun defspec ((a u8)) "Gives A." a))
+
+(defun written ()
+  "Calls a function a macro made, and one written."
+  (defspec (defcontract 42)))
+
+(kwspec-fixtures:made:forms
+ (defun defsuite ((a u8)) "Gives A." a)
+ (defun made ()
+   "Calls the function made beside it."
+   (defsuite (defspec (kwspec-fixtures:made:five)))))
+
+;; Macros give the specs, their names, and a call.
+(kwspec-fixtures:made:forms
+ (kwspec-fixtures:made:a-spec beside)
+ (kwspec-fixtures:made:forms (kwspec-fixtures:made:a-spec beside-too))
+ (defun given ()
+   "Is a call a macro gives."
+   (kwspec-fixtures:made:same (defspec (kwspec-fixtures:made:five))))
+ (defspec made-spec () ((kwspec-fixtures:made:refused (defspec (kwspec-fixtures:made:five))))
+   "Calls the functions in a VALUE and in its body."
+   (kwspec:check (= (defspec (kwspec-fixtures:made:five)) 5) (= (given) 5))))
+
+(defspec functions-named-as-forms () ((kwspec-fixtures:made:refused (defspec 1)))
+  "Each call is one, and each spec a spec."
+  (kwspec:check (= (defspec 42) 42) (= (written) 42) (= (made) 5))
+  (beside ex)
+  (beside-too ex)
+  (made-spec ex))
+
+(export functions-named-as-forms)

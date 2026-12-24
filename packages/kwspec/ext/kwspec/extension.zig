@@ -103,23 +103,37 @@ fn codeOf(_: *anyopaque, allocator: std.mem.Allocator, top: *const dfl.Reader.Fo
 }
 
 fn scopeOf(ctx: *anyopaque, call: *const Expansion.ScopeCall) anyerror!Expansion.Scoped {
-    const may_call = definesFunction(call.expansion, call.module, call.form.data.list.items[0].data.symbol);
-    const wrapped = (try form.wrapRaw(call.allocator, call.form, may_call)) orelse return .not_mine;
+    const wrapped = (try form.wrapRaw(call.allocator, call.form)) orelse return .not_mine;
+    if (!try isTopLevel(call)) return .not_mine;
     return .{ .scope = .{ .handle = ctx, .body = try call.allocator.dupe(dfl.Reader.Form, &.{wrapped}) } };
 }
 
-/// Whether a file of `module` defines a function `function`, as dfull tells it
-/// for its own scoping forms (dfull's `definesName`): one a macro defines is
-/// not known, and a call of it is refused as a misplaced form.
-fn definesFunction(expansion: *const Expansion, module: []const u8, function: []const u8) bool {
-    const info = expansion.moduleInfo(module) orelse return false;
-    for (info.files.items) |file| for (file.forms) |*top| {
-        const items = dfl.FormParser.plainList(top) orelse continue;
-        if (items.len < 2 or items[0].data != .symbol or items[1].data != .symbol) continue;
-        const head = items[0].data.symbol;
-        if (!std.mem.startsWith(u8, head, "def") and !std.mem.eql(u8, head, "extern")) continue;
-        if (std.mem.eql(u8, items[1].data.symbol, function)) return true;
+/// Whether `call.form` is a top-level form of its file, and so no call of a
+/// function of its head's name: one of those the form written there, which
+/// its span is in, expands to. DFL does not say where in an expansion a
+/// list is, so that form is expanded here again, and the forms of each
+/// `progn` in it, as DFL makes top-level forms of it. A list elsewhere in it
+/// may be the same as one of these, but then one of the two is an error: a
+/// form that is well formed does not read as a call.
+fn isTopLevel(call: *const Expansion.ScopeCall) !bool {
+    const info = call.expansion.moduleInfo(call.module) orelse return false;
+    var tops: std.ArrayList(dfl.Reader.Form) = .empty;
+    const at = call.form.span.start;
+    for (info.files.items) |file| if (std.mem.eql(u8, file.name, call.file)) {
+        for (file.forms) |top| if (top.span.start <= at and at < top.span.end) try tops.append(call.allocator, top);
     };
+    var fuel = info.fuel;
+    var serial: u64 = 0;
+    while (tops.pop()) |top| {
+        const expanded = switch (try call.expansion.expandForm(call.module, .{ .file = call.file, .span = top.span }, &top, false, &fuel, &serial)) {
+            .form => |f| f.form,
+            // Reported where DFL expands it.
+            .err, .out_of_fuel => continue,
+        };
+        if (form.partsOf(&expanded, "progn")) |parts| {
+            try tops.appendSlice(call.allocator, parts);
+        } else if (form.same(&expanded, call.form)) return true;
+    }
     return false;
 }
 

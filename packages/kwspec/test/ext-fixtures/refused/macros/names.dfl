@@ -1,0 +1,48 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a macro makes of a form is told as elsewhere in a module that names
+;;; a constant or a function as the form is named.
+
+(module kwspec-fixtures:macros:names)
+(require kwspec)
+(require kwspec-fixtures:macros:macros)
+
+(defconstant defspec u8 2 "Is no function.")
+
+(defun defstate ((a u8)) "Gives A." a)
+
+(kwspec-fixtures:macros:macros:forms ;! in defspec beside-a-constant: a spec takes no arguments yet
+ (defspec beside-a-constant (&optional (x u32 0)) ((kwspec-fixtures:macros:macros:refused 5))
+   "Has an argument."
+   (kwspec:closed amqp)))
+(kwspec-fixtures:macros:macros:forms ;! `defstate` comes with KWSPEC's phase 2d
+ (defstate (device code)
+   "Is a state."
+   (kwspec-fixtures:macros:macros:refused code))
+ (defun state () "Calls the function." (defstate defspec)))
+
+;; Its VALUEs and its body are code there too.
+(kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
+ (defspec beside-a-value () ((workers (kwspec-fixtures:macros:macros:refused)))
+   "Calls a macro in a VALUE."
+   (kwspec:closed amqp)))
+(kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
+ (defspec beside-a-body () ()
+   "Calls a macro in its body."
+   (kwspec-fixtures:macros:macros:refused)))
+
+(export defspec)
