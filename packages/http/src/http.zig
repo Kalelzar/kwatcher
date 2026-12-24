@@ -1575,6 +1575,69 @@ test "wildcard routes reach their handler with the rest of the path" {
     try std.testing.expectEqualStrings("[CORS] files", match.key);
 }
 
+test "cors: what a script of another origin gets to see" {
+    const Routes = comptime middleware.cors(From(struct {
+        pub fn @"POST /it @it"(ctx: struct { request: *Request, response: *Response }) ![]const u8 {
+            if (ctx.request.header("authorization") == null) return error.Unauthorized;
+            return "";
+        }
+    }, void));
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "cors-test" })
+        .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).routes(Routes).build());
+    const ET = D.EventList();
+    var handler = D.Handlers(ET, D.EventValues())[1].init(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var props: core.event.Properties = .{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var scoped: mem.ScopedAllocator = .{ .value = arena.allocator() };
+    var io = std.testing.io;
+    var conf: middleware.Cors.Config = .{ .allowed_origins = &.{"https://*.example.org"}, .exposed_headers = &.{ "X-One", "X-Two" } };
+    var binders = [_]dep.StaticBinder{
+        .{ .ptr = &props, .tag = "all" },
+        .{ .ptr = &scoped, .tag = "all" },
+        .{ .ptr = &io, .tag = "all" },
+        .{ .ptr = &conf, .tag = "all" },
+    };
+    var inj: dep.DepCtx = .{ .cache = .empty, .static = &binders, .value = &.{} };
+    defer inj.cache.deinit(std.testing.allocator);
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*core.event.Properties), .{ .static_ctx = 0 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 2 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*middleware.Cors.Config), .{ .static_ctx = 3 });
+
+    const Case = struct { method: httpz.Method, origin: []const u8, token: bool, status: u16, allow: ?[]const u8, headers: ?[]const u8, expose: ?[]const u8 };
+    const ours = "https://a.example.org";
+    for ([_]Case{
+        .{ .method = .OPTIONS, .origin = ours, .token = false, .status = 204, .allow = ours, .headers = "*, Authorization", .expose = null },
+        .{ .method = .OPTIONS, .origin = "https://evil.net", .token = false, .status = 204, .allow = null, .headers = null, .expose = null },
+        .{ .method = .POST, .origin = ours, .token = true, .status = 200, .allow = ours, .headers = null, .expose = "X-One, X-Two" },
+        // A script has to be able to tell a refusal from a broken connection.
+        .{ .method = .POST, .origin = ours, .token = false, .status = 401, .allow = ours, .headers = null, .expose = "X-One, X-Two" },
+        .{ .method = .POST, .origin = "https://evil.net", .token = true, .status = 200, .allow = null, .headers = null, .expose = null },
+    }) |case| {
+        var fixture = httpz.testing.init(.{});
+        defer fixture.deinit();
+        fixture.req.method = case.method;
+        fixture.url("/it");
+        fixture.header("origin", case.origin);
+        if (case.token) fixture.header("authorization", "Bearer x");
+        var ready: State = .waiting;
+        const event = try handler.routeEvent(fixture.req, fixture.res, &ready);
+        try handler.handle(.http_recv, event, &inj);
+        try std.testing.expectEqual(case.status, fixture.res.status);
+        for ([_]struct { []const u8, ?[]const u8 }{
+            .{ "Access-Control-Allow-Origin", case.allow },
+            .{ "Access-Control-Allow-Headers", case.headers },
+            .{ "Access-Control-Expose-Headers", case.expose },
+        }) |want| {
+            const got = fixture.res.headers.get(want[0]);
+            try std.testing.expectEqual(want[1] == null, got == null);
+            if (want[1]) |w| try std.testing.expectEqualStrings(w, got.?);
+        }
+    }
+}
+
 /// Runs a mount's `watch_inner` with a `stop()` before it or, forced through
 /// the allocator, while it starts the listener, and expects it to return.
 fn expectStopEndsWatch(comptime when: enum { before, starting }) !void {

@@ -35,23 +35,47 @@ const Statuses = packed struct(u9) {
     patch: u1 = 0,
 };
 
-pub const Config = struct { allowed_origins: []const []const u8 };
+pub const Config = struct {
+    /// `https://app.example.org`, or `https://*.example.org` for every
+    /// subdomain at any depth (not `example.org` itself). The scheme always
+    /// has to match, and so does the port, which a pattern can name:
+    /// `http://*.example.org:8080`.
+    allowed_origins: []const []const u8,
+    /// Response headers that scripts of another origin may read. Without
+    /// being listed here, `X-Correlation-Id` for one is hidden from them.
+    exposed_headers: []const []const u8 = &.{},
+
+    /// Whether `origin` (the request's `Origin`) is allowed. The middleware
+    /// only leaves out the headers for one that isn't: the request still runs.
+    /// A route that must not serve other origins has to ask here itself.
+    pub fn allows(self: *const Config, origin: []const u8) bool {
+        // FIXME: This should build a StringMap once instead of linear searching.
+        // Config doesn't change atm.
+        for (self.allowed_origins) |allowed| {
+            if (matches(allowed, origin)) return true;
+        }
+        return false;
+    }
+};
+
+fn matches(allowed: []const u8, origin: []const u8) bool {
+    const star = std.mem.indexOf(u8, allowed, "://*.") orelse return std.mem.eql(u8, allowed, origin);
+    const scheme = allowed[0 .. star + "://".len];
+    // With its dot, so that `evilexample.org` isn't one of `*.example.org`.
+    const domain = allowed[star + "://*".len ..];
+    if (!std.mem.startsWith(u8, origin, scheme) or !std.mem.endsWith(u8, origin, domain)) return false;
+    if (origin.len <= scheme.len + domain.len) return false;
+    for (origin[scheme.len .. origin.len - domain.len]) |c| switch (c) {
+        'a'...'z', '0'...'9', '-', '.', '_' => {},
+        else => return false,
+    };
+    return true;
+}
 
 const RType = response.Json(struct {}, &.{
     .no_content,
     .bad_request,
 });
-
-fn isAllowedOrigin(origins: []const []const u8, origin: []const u8) bool {
-    // FIXME: This should build a StringMap once instead of linear searching.
-    // Config doesn't change atm.
-    for (origins) |o| {
-        if (std.mem.eql(u8, o, origin)) {
-            return true;
-        }
-    }
-    return false;
-}
 
 const PreflightRouteHandlers = struct {
     pub fn create(comptime cache: Statuses) type {
@@ -112,11 +136,12 @@ const PreflightRouteHandlers = struct {
 
                         // NOTE: Maybe we should cache this
                         const conf = try inj.require(*Config);
-                        const is_allowed = isAllowedOrigin(conf.allowed_origins, origin.?);
+                        const is_allowed = conf.allows(origin.?);
                         if (is_allowed) {
                             res.header("Access-Control-Allow-Origin", origin.?);
                             res.header("Access-Control-Allow-Methods", method_payload);
-                            res.header("Access-Control-Allow-Headers", "*");
+                            // The wildcard leaves out Authorization.
+                            res.header("Access-Control-Allow-Headers", "*, Authorization");
                             res.header("Vary", "Origin");
                         }
 
@@ -169,10 +194,13 @@ const WrapRouteHandlers = struct {
                         if (origin) |o| {
                             // NOTE: Maybe we should cache this
                             const conf = try inj.require(*Config);
-                            const is_allowed = isAllowedOrigin(conf.allowed_origins, o);
+                            const is_allowed = conf.allows(o);
 
                             if (is_allowed) {
                                 res.header("Access-Control-Allow-Origin", origin.?);
+                                if (conf.exposed_headers.len > 0) {
+                                    res.header("Access-Control-Expose-Headers", try std.mem.join(res.arena, ", ", conf.exposed_headers));
+                                }
                             }
                             res.header("Vary", "Origin");
                         }
@@ -262,4 +290,37 @@ pub fn WithCors(comptime routes: []const type) []const type {
     }
 
     return mroutes ++ nroutes[0..count];
+}
+
+test "allowed origins: exact and by subdomain" {
+    const conf: Config = .{ .allowed_origins = &.{ "https://one.example.net", "https://*.example.org", "http://*.example.org:8080" } };
+    for ([_][]const u8{
+        "https://one.example.net",
+        "https://a.example.org",
+        "https://a-1.b.example.org",
+        "http://a.example.org:8080",
+    }) |origin| {
+        errdefer std.debug.print("{s}\n", .{origin});
+        try std.testing.expect(conf.allows(origin));
+    }
+    for ([_][]const u8{
+        "",
+        "null",
+        "https://",
+        "https://example.org",
+        "https://.example.org",
+        "https://evilexample.org",
+        "https://a.example.org.evil.net",
+        "https://evil.net/.example.org",
+        "https://evil.net#.example.org",
+        "https://evil.net:1.example.org",
+        "http://a.example.org",
+        "https://a.example.org:8080",
+        "https://two.example.net",
+        "https://a.one.example.net",
+        "https://*.example.org",
+    }) |origin| {
+        errdefer std.debug.print("{s}\n", .{origin});
+        try std.testing.expect(!conf.allows(origin));
+    }
 }
