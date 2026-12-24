@@ -170,7 +170,7 @@ dataflow-lisp's, and the workaround is gone from this package.
 
 What worked without friction: host files with several Zig files, `json:decode`
 of plain structs, generic functions, purity. A predicate that reaches `io` is
-refused with its witness (`test/fixtures/impure-predicate.dfl`); besides
+refused with its witness (`test/ext-fixtures/refused/impure-predicate-defun.dfl`); besides
 `effect_outside_bound` the checker reports the same mistake twice more, as the
 lambda's effect and as its error.
 
