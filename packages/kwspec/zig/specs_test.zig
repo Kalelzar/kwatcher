@@ -33,6 +33,7 @@ const passing = [_][]const u8{
     "each-await-has-its-window",
     "order-effects-in-any-order",
     "a-clause-has-its-own-it",
+    "an-await-has-its-own-it",
     "a-handler-ends-with-its-body",
     "a-handler-ends-with-its-let",
     "tick-publishes-one-heartbeat",
