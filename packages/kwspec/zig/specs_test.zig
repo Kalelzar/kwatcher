@@ -53,6 +53,9 @@ const Failing = struct {
     /// the spec's `defspec`.
     form: []const u8,
     says: []const []const u8,
+    /// The channel of the `on` after `form`, which the report names with its
+    /// place; no report names another `on`.
+    later: ?[]const u8 = null,
 };
 
 const failing = [_]Failing{
@@ -88,6 +91,12 @@ const failing = [_]Failing{
         "no response in 10000 ms",
         "http-client request GET http://upstream.test/price?item=mug waited ",
         " ms with no handler",
+    } },
+    // Its handler comes after the send; the one before it takes another path.
+    .{ .spec = "late-handler", .kind = "blocked-send", .form = "(send ", .later = "http-client", .says = &.{
+        "no response in 10000 ms",
+        "http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler\n  an `on` for http-client comes after this form, at ",
     } },
     .{ .spec = "never-published", .kind = "await-timeout", .form = "(await ", .says = &.{
         "after 700 ms 0 of 1 records match on amqp",
@@ -222,6 +231,12 @@ pub fn main(init: std.process.Init) !u8 {
         const form = std.mem.findPos(u8, source, defspec, f.form).?;
         r.expect(f.spec, got.stderr, try arena.print("\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
         for (f.says) |text| r.expect(f.spec, got.stderr, text);
+        const named = std.mem.count(u8, got.stderr, "comes after this form");
+        if (named != @intFromBool(f.later != null)) r.wrong("{s}: {d} `on`s are named as coming after in\n{s}", .{ f.spec, named, got.stderr });
+        if (f.later) |channel| {
+            const after = std.mem.findPos(u8, source, form + 1, "(on ").?;
+            r.expect(f.spec, got.stderr, try arena.print("\n  an `on` for {s} comes after this form, at specs/failing.dfl:{d}\n", .{ channel, Runner.lineOf(source, after) }));
+        }
     }
 
     // D8: no `--spec` is usage.

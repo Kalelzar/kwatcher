@@ -1,0 +1,57 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Which `on`s each form that waits is given (design §6.5): those that come
+;;; after it in its body or in one around it. A comment on the line of an
+;;; `on` names it, and one on the line of a form that waits lists the names it
+;;; is to be given, in order. zig/ext_test.zig reads the Zig of this file for
+;;; them.
+
+(module kwspec-fixtures:later)
+(require kwspec)
+(require kwspec:http)
+
+(defun any-p ((r kwspec:record))
+  "Any record."
+  (declare (ignore r))
+  #t)
+
+(defsuite suite
+    ((public :real :driver http)
+     (amqp :inverted)
+     (idp :inverted :driver http-client)
+     (api :inverted :driver http-client))
+  "Two channels that take answers.")
+
+(defspec later-ons () ()
+  "Has an `on` in each place one can be in, around forms that wait."
+  (kwspec:on idp (any-p raw) (respond 200 "{}")) ;on: earlier
+  (kwspec:send public (kwspec:http:get "/1") ;later: around around-let last
+    (kwspec:await (some amqp #t)) ;later: inside around around-let last
+    (kwspec:on idp (any-p raw) (respond 200 "{}"))) ;on: inside
+  (kwspec:on idp (any-p raw) (respond 200 "{}")) ;on: around
+  (let ((n u32 1))
+    (kwspec:on api (= n 1) (respond 200 "{}"))) ;on: around-let
+  (kwspec:await-all ((some amqp #t))) ;later: last
+  (let ((ex kwspec:executor ex))
+    (kwspec:send public (kwspec:http:get "/2")) ;later: in-ex last
+    (kwspec:on api (any-p raw) (respond 200 "{}"))) ;on: in-ex
+  (kwspec:await (some amqp #t) ;later: last
+    (kwspec:on api (any-p raw) (respond 200 "{}"))) ;on: own-body
+  (kwspec:on api (any-p raw) (respond 200 "{}")) ;on: last
+  (kwspec:await (none amqp #t))) ;later:
+
+(export later-ons suite)

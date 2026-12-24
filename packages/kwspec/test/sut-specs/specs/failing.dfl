@@ -22,6 +22,7 @@
 (require kwspec:cron :as cron)
 (require kwspec:host :as host)
 (require kwspec:http :as http)
+(require kwspec:http-client :as http-client)
 (require kwspec-sut-specs:orders :use)
 
 (defstruct shipped-order
@@ -70,6 +71,15 @@
 (defspec blocked () ((driver.upstream.timeout_ms 60000))
   "Leaves the upstream's request unanswered, and the SUT waits for it longer than the send does (its config)."
   (send public (order "mug" 3)))
+
+(defspec late-handler () ((driver.upstream.timeout_ms 60000))
+  "Answers the upstream's request only after the send that waits for it."
+  ;; Before the send, though it answers nothing: the report does not name it.
+  (on http-client (http-client:get-p raw "/stock")
+    (respond 200 "{}"))
+  (send public (order "mug" 3))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
 
 (defspec never-published () ()
   "Awaits a priced order where there is only a heartbeat."

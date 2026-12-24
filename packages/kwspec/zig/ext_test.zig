@@ -22,6 +22,7 @@
 //!   build makes no project compiler; its specs pass and fail against the
 //!   SUT as the defuns they stand for would;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
+//! - `later/`: each form that waits is given the `on`s that come after it;
 //! - `diff/`: a program that prints values as a report does and compares them
 //!   with `kwspec:diff` writes what its expected.txt has; `names/`, whose
 //!   types it compares too, compiles without it;
@@ -91,6 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
     r.compiler = command.items;
 
     try lowering(&r);
+    try laterOns(&r);
     try differences(&r);
     const refusals = try refused(&r);
 
@@ -167,6 +169,44 @@ fn lowering(r: *Runner) !void {
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
+}
+
+/// Each form that waits is given the `on`s that come after it in its body or
+/// in one around it (channels.zig), as later/later.dfl marks them.
+fn laterOns(r: *Runner) !void {
+    const file = fixtures ++ "/later/later.dfl";
+    const out = work ++ "/later.zig";
+    const got = try r.compile(&.{ "-o", out }, file);
+    if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+    const zig = try r.read(out);
+    var source: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, try r.read(file), '\n');
+    while (split.next()) |line| try source.append(r.arena, std.mem.trimEnd(u8, line, "\r"));
+    var forms: usize = 0;
+    for (source.items, 1..) |line, number| {
+        _, const names = std.mem.cut(u8, line, ";later:") orelse continue;
+        forms += 1;
+        // The argument after the form's site, as Zig writes a string.
+        var wanted: std.ArrayList(u8) = .empty;
+        var marks_of = std.mem.tokenizeScalar(u8, names, ' ');
+        while (marks_of.next()) |mark| {
+            const on_line, const on = for (source.items, 1..) |on, at| {
+                const named = std.mem.cut(u8, on, ";on: ") orelse continue;
+                if (std.mem.eql(u8, named[1], mark)) break .{ at, on };
+            } else return r.wrong("{s}: no `;on: {s}`", .{ file, mark });
+            const after = std.mem.cut(u8, on, "(kwspec:on ").?[1];
+            try wanted.print(r.arena, "{s} {s}:{d}\\n", .{ std.mem.cutScalar(u8, after, ' ').?[0], file, on_line });
+        }
+        const site = try r.arena.print("\"{s}:{d}: (", .{ file, number });
+        var at = (std.mem.find(u8, zig, site) orelse {
+            r.wrong("{s}:{d}: the Zig has no such form", .{ file, number });
+            continue;
+        }) + 1;
+        while (zig[at] != '"') at += if (zig[at] == '\\') 2 else 1;
+        const given = try r.arena.print("\", \"{s}\",", .{wanted.items});
+        if (!std.mem.startsWith(u8, zig[at..], given)) r.wrong("{s}:{d}: the form is not given \"{s}\" but {s}", .{ file, number, wanted.items, zig[at..@min(zig.len, at + 300)] });
+    }
+    if (forms == 0) r.wrong("{s}: marks no form", .{file});
 }
 
 /// What `~S`, `kwspec:cut` and `kwspec:diff` make of values.

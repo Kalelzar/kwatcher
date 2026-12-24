@@ -85,9 +85,11 @@ pub fn install(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFaile
     return sut.run.install(site, channel);
 }
 
-pub fn send(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, m: anytype, ids: []const u32, dispatch: anytype) !Record {
+pub fn send(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, m: anytype, ids: []const u32, dispatch: anytype) !Record {
     const headers = try ctx.allocator.alloc(records.Pair, m.headers.len);
     for (headers, m.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };
+    sut.run.later = later;
+    defer sut.run.later = "";
     return sut.run.send(site, channel, .{
         .kind = switch (m.kind) {
             .http_request => .http_request,
@@ -100,7 +102,7 @@ pub fn send(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, m: an
     }, ids, dispatch);
 }
 
-pub fn await_(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, quantifier: anytype, count: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
+pub fn await_(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, quantifier: anytype, count: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
     _ = ctx;
     const Predicate = struct {
         of: @TypeOf(predicate),
@@ -108,10 +110,12 @@ pub fn await_(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, qua
             return verdictOf(try p.of.call(r));
         }
     };
+    sut.run.later = later;
+    defer sut.run.later = "";
     return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate{ .of = predicate }, ids, dispatch);
 }
 
-pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, clauses: anytype, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) ![]const Record {
+pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, clauses: anytype, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) ![]const Record {
     const wanted = try ctx.allocator.alloc(run_.Clause, clauses.len);
     for (wanted, clauses) |*to, from| to.* = .{ .text = from.text, .channel = from.channel, .quantifier = quantifierOf(from.quantifier), .n = from.count };
     const Predicate = struct {
@@ -121,6 +125,8 @@ pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, clauses: anytype, time
         }
     };
     const held = try ctx.allocator.alloc(Record, clauses.len);
+    sut.run.later = later;
+    defer sut.run.later = "";
     try sut.run.awaitAll(site, wanted, timeout, Predicate{ .of = predicate }, ids, dispatch, held);
     return held;
 }
