@@ -46,6 +46,20 @@ const Failing = struct {
 };
 
 const failing = [_]Failing{
+    .{ .spec = "undecodable", .kind = "await-timeout", .form = "(kwspec:await ", .says = &.{
+        "after 2000 ms 0 of 1 records match on amqp\n" ++
+            "  1 record on amqp did not decode as shipped-order:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" ++
+            "      missing-slot at $.carrier\n" ++
+            "  0 other records on amqp in the window\n",
+    } },
+    // Negative: a record that decodes and fails the predicate is an other
+    // one, with nothing between these lines.
+    .{ .spec = "refused-as-decoded", .kind = "await-timeout", .form = "(kwspec:await ", .says = &.{
+        "after 2000 ms 0 of 1 records match on amqp\n" ++
+            "  1 other records on amqp in the window:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
+    } },
     .{ .spec = "wrong-total", .kind = "check", .form = "(kwspec:check ", .says = &.{
         "false: (= (.total it) 9999)",
         "(.total it) = 3750",

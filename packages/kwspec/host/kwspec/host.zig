@@ -106,7 +106,15 @@ pub fn await_(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, qua
         .count => .count,
         .none => .none,
     };
-    return sut.run.awaitRecords(site, channel, q, count, timeout, predicate, ids, dispatch);
+    const Predicate = struct {
+        of: @TypeOf(predicate),
+        pub fn call(p: @This(), r: Record) !run_.Verdict {
+            const v = try p.of.call(r);
+            const failure = v.undecodable orelse return if (v.matches) .match else .other;
+            return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
+        }
+    };
+    return sut.run.awaitRecords(site, channel, q, count, timeout, Predicate{ .of = predicate }, ids, dispatch);
 }
 
 pub fn checkFailed(sut: Sut, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {

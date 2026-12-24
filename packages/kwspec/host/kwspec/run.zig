@@ -44,6 +44,17 @@ pub const Record = struct { r: *const records.Record };
 
 pub const Quantifier = enum { some, exactly_once, count, none };
 
+/// What an `await`'s predicate makes of a record.
+pub const Verdict = union(enum) {
+    match,
+    other,
+    /// The body writes none of the `await`'s TYPE, so it is no match, for
+    /// the decoder's failure `kind` at `path` (§3.4).
+    undecodable: struct { expected: []const u8, kind: []const u8, path: []const u8 },
+};
+
+const Undecodable = struct { at: usize, expected: []const u8, why: []const u8 };
+
 pub const Kind = enum {
     check,
     @"await-timeout",
@@ -329,8 +340,8 @@ pub const Run = struct {
     // -- await ------------------------------------------------------------
 
     /// Waits until as many records of `channel` in the window as `quantifier`
-    /// wants satisfy `predicate.call(record)`. The first of them, or for
-    /// `none` an empty record.
+    /// wants are a `match` to `predicate.call(record)`. The first of them, or
+    /// for `none` an empty record.
     pub fn awaitRecords(run: *Run, site: []const u8, channel: []const u8, quantifier: Quantifier, n: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
         try run.begin();
         _ = try run.known(site, channel);
@@ -345,12 +356,26 @@ pub const Run = struct {
         var at = from;
         var matches: std.ArrayList(usize) = .empty;
         defer matches.deinit(run.gpa);
+        var undecodable: std.ArrayList(Undecodable) = .empty;
+        defer undecodable.deinit(run.gpa);
         while (true) {
             const s = try run.take(site);
             try run.handle(site, ids, dispatch);
             while (at < run.seen.items.len) : (at += 1) {
                 const r = run.seen.items[at].record;
-                if (run.visible(r, channel) and try predicate.call(.{ .r = r })) try matches.append(run.gpa, at);
+                if (!run.visible(r, channel)) continue;
+                switch (try predicate.call(.{ .r = r })) {
+                    .match => try matches.append(run.gpa, at),
+                    .other => {},
+                    .undecodable => |u| {
+                        // The strings are the predicate's: copy them.
+                        const arena = run.proc.arena.allocator();
+                        const why = try arena.print("{s} at {s}", .{ u.kind, u.path });
+                        // DFL names the kind `missing-slot`.
+                        std.mem.replaceScalar(u8, why[0..u.kind.len], '_', '-');
+                        try undecodable.append(run.gpa, .{ .at = at, .expected = try arena.dupe(u8, u.expected), .why = why });
+                    },
+                }
             }
             const now = nowMs(run.proc.io);
             var until = start + limit;
@@ -366,7 +391,7 @@ pub const Run = struct {
                 if (now >= quiet) break;
                 until = @min(until, quiet);
             }
-            if (now >= start + limit) return run.timedOut(site, channel, from, limit, matches.items, wanted);
+            if (now >= start + limit) return run.timedOut(site, channel, from, limit, matches.items, wanted, undecodable.items);
             run.proc.waitChange(s.version, until);
         }
         // `some` holds at its first match: what matched after it is the
@@ -385,18 +410,38 @@ pub const Run = struct {
 
     const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
 
-    fn timedOut(run: *Run, site: []const u8, channel: []const u8, from: usize, limit: i64, matches: []const usize, wanted: usize) Error {
+    fn timedOut(run: *Run, site: []const u8, channel: []const u8, from: usize, limit: i64, matches: []const usize, wanted: usize, undecodable: []const Undecodable) Error {
         if (matches.len == wanted) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n", .{ wanted, limit });
         var others: std.ArrayList(usize) = .empty;
         defer others.deinit(run.gpa);
+        // `undecodable` is in the order of the records.
+        var next: usize = 0;
         for (run.seen.items[from..], from..) |entry, i| {
+            if (next < undecodable.len and undecodable[next].at == i) {
+                next += 1;
+                continue;
+            }
             if (run.visible(entry.record, channel) and std.mem.findScalar(usize, matches, i) == null) try others.append(run.gpa, i);
         }
-        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} records match on {s}\n{s}  {d} other records on {s} in the window{s}\n{s}{s}", .{
-            limit,                      matches.len,      wanted,  channel,
-            try run.listed(matches),    others.items.len, channel, if (others.items.len > 0) ":" else "",
-            try run.listed(others.items), try run.waiting(),
+        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} records match on {s}\n{s}{s}  {d} other records on {s} in the window{s}\n{s}{s}", .{
+            limit,                                 matches.len,                                     wanted,            channel,
+            try run.listed(matches),               try run.listedUndecodable(channel, undecodable), others.items.len,  channel,
+            if (others.items.len > 0) ":" else "", try run.listed(others.items),                    try run.waiting(),
         });
+    }
+
+    /// The records that are none of an `await`'s TYPE, with why, for a
+    /// report; "" when there is none.
+    fn listedUndecodable(run: *Run, channel: []const u8, undecodable: []const Undecodable) error{OutOfMemory}![]const u8 {
+        if (undecodable.len == 0) return "";
+        const most = 10;
+        var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        out.writer.print("  {d} record{s} on {s} did not decode as {s}:\n", .{
+            undecodable.len, if (undecodable.len == 1) "" else "s", channel, undecodable[0].expected,
+        }) catch return error.OutOfMemory;
+        for (undecodable[0..@min(undecodable.len, most)]) |u| out.writer.print("    {f}\n      {s}\n", .{ run.seen.items[u.at].record, u.why }) catch return error.OutOfMemory;
+        if (undecodable.len > most) out.writer.print("    and {d} more\n", .{undecodable.len - most}) catch return error.OutOfMemory;
+        return out.written();
     }
 
     /// The records at `indices`, a line each, for a report.
@@ -527,10 +572,12 @@ const Fixture = struct {
     }
 };
 
+/// Matches the records whose body is `body`. It cannot read a body "bad".
 const Is = struct {
     body: []const u8,
-    fn call(p: Is, r: Record) error{}!bool {
-        return std.mem.eql(u8, r.r.body, p.body);
+    fn call(p: Is, r: Record) error{}!Verdict {
+        if (std.mem.eql(u8, r.r.body, "bad")) return .{ .undecodable = .{ .expected = "order", .kind = "missing_slot", .path = "$.qty" } };
+        return if (std.mem.eql(u8, r.r.body, p.body)) .match else .other;
     }
 };
 
@@ -594,6 +641,45 @@ test "none holds once nothing comes, and what it passed over is out of reach" {
     _ = try f.wait(.none, 0, "b");
     try testing.expect(nowMs(testing.io) - start >= 40);
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+}
+
+test "a record that does not decode counts toward no quantifier" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    // `none` and `exactly-once` hold with one beside them.
+    try f.publish("bad");
+    _ = try f.wait(.none, 0, "bad");
+    try f.publish("bad");
+    try f.publish("a");
+    try f.publish("bad");
+    _ = try f.wait(.exactly_once, 0, "a");
+    // `(count 2)` and `some` do not.
+    try f.publish("a");
+    try f.publish("bad");
+    try testing.expectError(error.SpecFailed, f.wait(.count, 2, "a"));
+    try f.expectFailure(.@"await-timeout", "1 of 2 records match");
+    f.run.failure = null;
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "bad"));
+    try f.expectFailure(.@"await-timeout", "0 of 1 records match");
+}
+
+test "a timed out await lists the records it could not decode apart from the other ones" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.publish("b");
+    try f.publish("bad");
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+    try testing.expectEqualStrings(
+        \\  after 120 ms 0 of 1 records match on amqp
+        \\  1 record on amqp did not decode as order:
+        \\    amqp publish bad
+        \\      missing-slot at $.qty
+        \\  1 other records on amqp in the window:
+        \\    amqp publish b
+        \\
+    , f.run.failure.?.text);
 }
 
 test "once the spec has a trace, await and closed see its records and the uncorrelated; AMQP's own calls never" {

@@ -112,7 +112,7 @@
   (kwspec:host:send (.sut ex) site channel m (.ids ex) (dispatcher ex)))
 
 (defun await-records ((ex executor) (site string) (channel string) (q kwspec:host:quantifier) (n u32) (timeout (or u64 nil))
-                      (predicate (fn (record) bool)))
+                      (predicate (fn (record) kwspec:host:verdict)))
   "`await` in the body of EX."
   (kwspec:host:await (.sut ex) site channel q n timeout predicate (.ids ex) (dispatcher ex)))
 
@@ -135,10 +135,22 @@
     (push-back headers (kwspec:host:make-header :name "content-type" :value "application/json"))
     (kwspec:host:make-response :status status :headers headers :body body)))
 
+(defun decode-body [[t type]] ((r record))
+  "What the body of R, as JSON, makes of a T."
+  (std:json:decode [t] (kwspec:host:body r)))
+
 (defun json-or-nil [[t type]] ((r record))
   "The T the body of R writes as JSON, nil when it writes none."
-  (let ((decoded (std:json:decoded t) (std:json:decode [t] (kwspec:host:body r))))
+  (let ((decoded (std:json:decoded t) (decode-body [t] r)))
     (.value decoded)))
+
+(defun verdict ((matches bool))
+  "What a predicate makes of a record it could read."
+  (kwspec:host:make-verdict :matches matches :expected "" :undecodable nil))
+
+(defun unread ((expected string) (failure (or std:json:failure nil)))
+  "What a typed predicate makes of a record whose body writes no EXPECTED, for FAILURE: no match."
+  (kwspec:host:make-verdict :matches #f :expected expected :undecodable failure))
 
 ;;; Reading forms.
 
@@ -278,11 +290,12 @@
                      (if typed
                          `(lambda ((,raw record))
                             (with-effects (alloc)
-                              (let ((decoded% (or ,type nil) (kwspec:json-or-nil [,type] ,raw)))
-                                (typecase decoded%
-                                  (nil #f)
-                                  ((let ((,it-name ,type decoded%)) (declare (ignorable ,it-name)) ,test))))))
-                         `(lambda ((,raw record)) (declare (ignorable ,raw)) (with-effects (alloc) ,test))))
+                              (let ((decoded% (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
+                                    (value% (or ,type nil) (.value decoded%)))
+                                (typecase value%
+                                  (nil (kwspec:unread ,(string-form (text-of type)) (.failure decoded%)))
+                                  ((let ((,it-name ,type value%)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))
+                         `(lambda ((,raw record)) (declare (ignorable ,raw)) (with-effects (alloc) (kwspec:verdict ,test)))))
           (inner dfull:form `(let ((,ex executor ,ex)) (declare (ignorable ,ex)) ,@rest)))
       (when typed
         (setf inner `(let ((,it-name ,type (or (kwspec:json-or-nil [,type] ,raw) (raise :spec-failed))))
@@ -354,4 +367,4 @@
       (push-back out `(closed-channel ,(symbol-form "ex") ,site ,(string-form (name-of it)))))
     `(progn ,@out nil)))
 
-(export form-error ms seconds record executor make json-or-nil body send await check on closed)
+(export form-error ms seconds record executor make decode-body json-or-nil verdict unread body send await check on closed)
