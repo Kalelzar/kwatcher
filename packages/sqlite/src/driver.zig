@@ -346,15 +346,20 @@ pub fn DriverBuilder(
                                 // as the queued path.
                                 _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
                                 const result = R.call(inj, .{ .db = &self.parent.db, .ctx = args });
-                                const ev = try self.callLater(
-                                    @unionInit(CallContext, @tagName(tag), args),
-                                    .{ .inj = inj },
-                                );
-                                const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate");
-                                const heap = try allocator.create(E);
-                                heap.* = ev;
                                 const shim = try inj.require(server.scheduler.InternalSchedulerShim);
-                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                const owner = try OwnedRecord.create(try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate"));
+                                const heap = heap: {
+                                    // Only until it is handed over: `result`
+                                    // may well be an error.
+                                    errdefer owner.deinit();
+                                    const heap = try owner.arena.allocator().create(E);
+                                    heap.* = try self.callLater(
+                                        @unionInit(CallContext, @tagName(tag), try clone(owner.arena.allocator(), args)),
+                                        .{ .inj = inj },
+                                    );
+                                    break :heap heap;
+                                };
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = owner.allocator() });
                                 return result;
                             }
                         };
@@ -472,6 +477,83 @@ pub fn From(comptime Container: type) []type {
             rp = rp.parse(Container, d);
         }
         return rp.routes;
+    }
+}
+
+/// The memory of an event on its way to the recorder. The recorder gets to it
+/// after the calling event is over, when whatever the arguments pointed at may
+/// be gone, so they are copied in here. It gives back a single pointer, the
+/// event's: `allocator` frees everything with that.
+const OwnedRecord = struct {
+    arena: std.heap.ArenaAllocator,
+
+    fn create(backing: std.mem.Allocator) !*OwnedRecord {
+        const self = try backing.create(OwnedRecord);
+        self.* = .{ .arena = .init(backing) };
+        return self;
+    }
+
+    fn deinit(self: *OwnedRecord) void {
+        const backing = self.arena.child_allocator;
+        self.arena.deinit();
+        backing.destroy(self);
+    }
+
+    fn allocator(self: *OwnedRecord) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = std.mem.Allocator.noAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn free(ptr: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {
+        const self: *OwnedRecord = @ptrCast(@alignCast(ptr));
+        self.deinit();
+    }
+};
+
+/// A copy of `value` that points at nothing outside of `arena`. For what a
+/// route can take as arguments, which the recorder can write out.
+fn clone(arena: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!@TypeOf(value) {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                const out = if (comptime p.sentinel()) |z| try arena.allocSentinel(p.child, value.len, z) else try arena.alloc(p.child, value.len);
+                for (out, value) |*to, from| to.* = try clone(arena, from);
+                return out;
+            },
+            .one => {
+                if (comptime @typeInfo(p.child) == .@"opaque" or @typeInfo(p.child) == .@"fn") return value;
+                const out = try arena.create(p.child);
+                out.* = try clone(arena, value.*);
+                return out;
+            },
+            else => return value,
+        },
+        .optional => return if (value) |v| try clone(arena, v) else null,
+        .array => {
+            var out = value;
+            for (&out) |*v| v.* = try clone(arena, v.*);
+            return out;
+        },
+        .@"struct" => |info| {
+            if (comptime info.layout == .@"packed") return value;
+            var out = value;
+            inline for (comptime metac.fieldsOf(info)) |f| {
+                if (comptime !f.is_comptime) @field(out, f.name) = try clone(arena, @field(value, f.name));
+            }
+            return out;
+        },
+        .@"union" => |info| {
+            if (comptime info.tag_type == null) return value;
+            switch (value) {
+                inline else => |v, tag| return @unionInit(T, @tagName(tag), try clone(arena, v)),
+            }
+        },
+        else => return value,
     }
 }
 
@@ -1259,6 +1341,96 @@ test "callImmediate: a Redacted route argument reaches the record as {len,blake3
 
     const op = comptime server.correlation.CorrelationID.opHash("test", "sqlite", "login");
     try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
+}
+
+test "callImmediate: the record keeps its own copy of the arguments" {
+    var conf: Config = .{ .path = ":memory:" };
+    var h = try RedactedTestHandler.init(std.testing.io, &conf, testTagged());
+    defer h.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ibuf: [4]RedactedTestEvent = undefined;
+    var iocc: [4]MPMCQueue(RedactedTestEvent).Occupancy = undefined;
+    var iq = MPMCQueue(RedactedTestEvent).init(&ibuf, &iocc);
+    var internal = RedactedTestInternal.init(std.testing.io);
+    internal.bind(&iq);
+    var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
+    var ctx = ImmediateTestCtx{ .shim = bridge.toShim() };
+    defer ctx.persistent.deinit();
+    var hub_owner = server.mem.PersistentAllocator.init(std.testing.io, arena);
+    var hub = dep.DependencyContainer(struct {}).newBlank(std.testing.io, RedactedTestRegistry, try hub_owner.suballocator("test")).static(.all, &ctx);
+    var inj = try hub.compile(.sqlite, .scoped, arena);
+    try hub.prepare(&inj, .sqlite, .scoped, arena);
+    try hub.actualize(.sqlite, .scoped, &inj);
+
+    // What a request's arena becomes once the request is over, which can be
+    // before the recorder gets to the record.
+    var name = "alice".*;
+    try h.scheduler().callImmediate(.login, .{ &name, .init(redacted_marker) }, &inj);
+    @memset(&name, 'x');
+
+    const w = try iq.pop(std.testing.io);
+    const payload = w.event_data.internal.record;
+    const carried: *RedactedTestEvent = @ptrCast(@alignCast(payload.ptr));
+    defer payload.allocator.destroy(carried);
+    try std.testing.expectEqualStrings("alice", @field(carried.event_data, "sqlite").call.login[0]);
+
+    // A route that fails is recorded as well.
+    try h.db.exec("DROP TABLE t");
+    var other = "bob".*;
+    const failed = h.scheduler().callImmediate(.login, .{ &other, .init(redacted_marker) }, &inj);
+    try std.testing.expect(std.meta.isError(failed));
+    @memset(&other, 'x');
+    const w2 = try iq.pop(std.testing.io);
+    const payload2 = w2.event_data.internal.record;
+    const carried2: *RedactedTestEvent = @ptrCast(@alignCast(payload2.ptr));
+    defer payload2.allocator.destroy(carried2);
+    try std.testing.expectEqualStrings("bob", @field(carried2.event_data, "sqlite").call.login[0]);
+}
+
+test "OwnedRecord copies everything behind a pointer and gives it all back" {
+    const Args = struct {
+        text: []const u8,
+        none: ?[]const u8,
+        some: ?[]const u8,
+        list: []const struct { n: u8, s: []const u8 },
+        one: *const u32,
+        z: [:0]const u8,
+        pick: union(enum) { a: []const u8, b: void },
+        fixed: [2][]const u8,
+    };
+    var text = "text".*;
+    var n: u32 = 7;
+    const E = struct { args: Args };
+    const owner = try OwnedRecord.create(std.testing.allocator);
+    const heap = try owner.arena.allocator().create(E);
+    heap.args = try clone(owner.arena.allocator(), Args{
+        .text = &text,
+        .none = null,
+        .some = text[1..],
+        .list = &.{ .{ .n = 1, .s = text[0..1] }, .{ .n = 2, .s = "" } },
+        .one = &n,
+        .z = "zero",
+        .pick = .{ .a = text[2..] },
+        .fixed = .{ text[0..2], text[2..] },
+    });
+    @memset(&text, 'x');
+    n = 0;
+    const got = heap.args;
+    try std.testing.expectEqualStrings("text", got.text);
+    try std.testing.expectEqual(null, got.none);
+    try std.testing.expectEqualStrings("ext", got.some.?);
+    try std.testing.expectEqual(2, got.list[1].n);
+    try std.testing.expectEqualStrings("t", got.list[0].s);
+    try std.testing.expectEqual(7, got.one.*);
+    try std.testing.expectEqualStrings("zero", got.z);
+    try std.testing.expectEqualStrings("xt", got.pick.a);
+    try std.testing.expectEqualStrings("te", got.fixed[0]);
+    // The testing allocator says so if this doesn't free it all.
+    owner.allocator().destroy(heap);
 }
 
 test "callLater builds the event without queueing" {
