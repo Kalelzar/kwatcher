@@ -145,7 +145,41 @@ fn specs(r: *Runner, sut: []const u8) !bool {
         const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
         r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
     }
+    try generated(r, harness, sut);
     return true;
+}
+
+/// The inputs of the specs of src/generated.dfl: for a seed those of
+/// generated.txt, on every platform.
+fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    var all: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ "numbers", "floats", "texts", "parts", "lists", "what-it-takes", "config-raises", "no-inputs" }) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
+        const status: u8 = if (std.mem.eql(u8, spec, "no-inputs") or std.mem.eql(u8, spec, "config-raises")) 1 else 0;
+        if (!std.meta.eql(got.term, .{ .exited = status })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        try all.appendSlice(r.arena, got.stderr);
+    }
+    const out = work ++ "/generated.txt";
+    try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = out, .data = all.items });
+    if (!std.mem.eql(u8, all.items, try r.read(fixtures ++ "/generated.txt")))
+        r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, fixtures });
+
+    // Without --seed each run has its own, and as many cases as an
+    // :integration suite says.
+    var seeds: [2][]const u8 = undefined;
+    for (&seeds) |*seed| {
+        const got = try r.run(&.{ harness, "--spec", "numbers", "--sut", sut }, ".");
+        const said = "spec numbers: passed\n  cases 5, seed ";
+        const at = std.mem.find(u8, got.stderr, said) orelse return r.wrong("numbers: no \"{s}\" in\n{s}", .{ said, got.stderr });
+        seed.* = got.stderr[at + said.len ..];
+    }
+    if (std.mem.eql(u8, seeds[0], seeds[1])) r.wrong("two runs without --seed have the seed {s}", .{seeds[0]});
+
+    for ([_][2][]const u8{ .{ "--seed", "x" }, .{ "--seed", "18446744073709551616" }, .{ "--cases", "0" }, .{ "--cases", "-1" } }) |option| {
+        const got = try r.run(&.{ harness, "--spec", "numbers", option[0], option[1], "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("{s} {s}: {f}\n{s}", .{ option[0], option[1], got.term, got.stderr });
+        r.expect(option[0], got.stderr, try r.arena.print("harness: {s} wants ", .{option[0]}));
+    }
 }
 
 /// A defspec adds nothing to the defun a spec was before there was one: the

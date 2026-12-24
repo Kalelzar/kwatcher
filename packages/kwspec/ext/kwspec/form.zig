@@ -17,11 +17,12 @@
 //! The parsers of KWSPEC's top-level forms (KWSPEC design §4.1 to §4.3,
 //! §4.8), and the functions each stands for:
 //!
-//!   (defspec NAME () ((PATH VALUE)...) "DOC" FORM...)
+//!   (defspec NAME ((ARG TYPE)...) ((PATH VALUE)...) "DOC" FORM...)
 //!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"])...) "DOC" OPTION...)
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
-//! runs it, and NAME%config, its CONFIG. A `defsuite` is the function NAME
+//! runs it, and NAME%config, its CONFIG; each takes the spec's arguments,
+//! whose values are generated (gen.zig). A `defsuite` is the function NAME
 //! (its channels), NAME%config and the program's `main`. The %settings
 //! functions NAME%config calls are made in registry.zig, as their names are
 //! those of no module's `require`.
@@ -70,7 +71,11 @@ pub const Problem = struct {
     detail: []const u8,
 };
 
-pub const Spec = struct { config: []Setting };
+pub const Spec = struct { config: []Setting, args: []const Arg };
+
+/// An argument of a spec, `(NAME TYPE)`; its type is that of the parameter
+/// of `Payload.function` after `ex`.
+pub const Arg = struct { name: []const u8, loc: dfl.Parser.SrcLoc };
 
 pub const Suite = struct {
     config: []Setting = &.{},
@@ -78,6 +83,12 @@ pub const Suite = struct {
     integration: bool = false,
     cases: ?u32 = null,
     report_holdout: ?ReportHoldout = null,
+
+    /// How many cases a spec with arguments has (§7.4): each has a SUT of
+    /// its own, and one of an `:integration` suite costs more.
+    pub fn casesOfSpec(s: Suite) u32 {
+        return s.cases orelse if (s.integration) 5 else 10;
+    }
 };
 
 pub const ReportHoldout = enum { count, none };
@@ -363,9 +374,9 @@ const Reading = struct {
 
     fn spec(r: *Reading) Error!Payload {
         try r.readName("the spec's name, a symbol without a module's path");
-        const args = if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null;
-        if (args == null) return r.expected(r.form, 2, "the arglist, ()");
-        if (args.?.len > 0) try r.wrong(FormParser.headSpan(&args.?[0]), "a spec takes no arguments yet: the ones generated from their types come with a later card of KWSPEC's phase 2b", .{});
+        const written = (if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null) orelse
+            return r.expected(r.form, 2, "the arglist, a list of (NAME TYPE)");
+        const args = try r.arguments(written);
         if (r.items.len <= 3) return r.expected(r.form, 3, "the CONFIG, a list of (PATH VALUE)");
         const settings = try r.config(r.form, 3);
         const doc = try r.docstring(4);
@@ -391,32 +402,71 @@ const Reading = struct {
             try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor"), try b.list(&.{ b.symbol("kwspec::enter"), ex }) })}),
             try b.list(try std.mem.concat(b.a, Form, &.{ &with, forms })),
         });
-        const params = try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor") })});
-        // What the registry calls: (catch (progn (NAME ex) #t) (#t #f)).
+        const names = try b.a.alloc(Form, args.len);
+        for (names, args) |*name, arg| name.* = b.symbol(arg.name);
+        const params = try b.list(try std.mem.concat(b.a, Form, &.{ &.{try b.list(&.{ ex, b.symbol("kwspec:executor") })}, written }));
+        // An argument may be there for the CONFIG alone, or for the body.
+        const declared: ?Form = if (args.len == 0) null else try b.list(&.{
+            b.symbol("declare"),
+            try b.list(try std.mem.concat(b.a, Form, &.{ &.{b.symbol("ignorable")}, names })),
+        });
+        // What the registry calls: (catch (progn (NAME ex ARG...) #t) (#t #f)).
         const run = try b.list(&.{
             b.symbol("catch"),
-            try b.list(&.{ b.symbol("progn"), try b.list(&.{ r.items[1], ex }), b.boolean(true) }),
+            try b.list(&.{ b.symbol("progn"), try b.list(try std.mem.concat(b.a, Form, &.{ &.{ r.items[1], ex }, names })), b.boolean(true) }),
             try b.list(&.{ b.boolean(true), b.boolean(false) }),
         });
         return .{
             .name = r.name,
             .module = r.p.module_name,
             .file = r.sourcePath(),
-            .function = try r.function(params, doc, body),
-            .configure = try r.configure(b, doc),
-            .entry = try r.named(try b.a.print("{s}%run", .{r.name}), params, doc, run),
-            .what = .{ .spec = .{ .config = settings } },
+            .function = try r.named(r.name, params, doc, declared, body),
+            .configure = try r.configure(b, r.items[2], names, doc, declared),
+            .entry = try r.named(try b.a.print("{s}%run", .{r.name}), params, doc, null, run),
+            .what = .{ .spec = .{ .config = settings, .args = args } },
         };
     }
 
-    /// `(defun NAME%config () (catch (NAME%settings) (#t nil)))`.
-    fn configure(r: *Reading, b: Builder, doc: *const Form) Error!Node {
+    /// The arguments of a spec, `written` in its arglist. Every one is
+    /// generated, so none is optional.
+    fn arguments(r: *Reading, written: []const Form) Error![]const Arg {
+        const out = try r.p.allocator.alloc(Arg, written.len);
+        var whole = true;
+        for (written, out, 0..) |*item, *arg, i| {
+            const parts = FormParser.plainList(item) orelse &.{};
+            const name = if (parts.len == 2) FormParser.plainSymbol(&parts[0]) else null;
+            arg.* = .{ .name = name orelse "", .loc = r.p.locOf(item) };
+            if (name == null or std.mem.findScalar(u8, name.?, ':') != null) {
+                whole = false;
+                try r.wrong(FormParser.headSpan(item), "expected an argument, (NAME TYPE), found {s}", .{try r.p.describe(item)});
+                // An `&optional`: what follows is written as it wants.
+                if (item.data == .symbol and std.mem.startsWith(u8, item.data.symbol, "&")) return error.Refused;
+                continue;
+            }
+            if (std.mem.eql(u8, name.?, "ex")) {
+                whole = false;
+                try r.wrong(FormParser.headSpan(item), "the argument `ex` has the name of the executor the body forms use", .{});
+            }
+            for (out[0..i], written[0..i]) |other, *first| {
+                if (!std.mem.eql(u8, other.name, name.?)) continue;
+                whole = false;
+                try r.wrong(FormParser.headSpan(item), "the argument `{s}` is given twice, first at line {d}", .{ name.?, first.span.line });
+                break;
+            }
+        }
+        // Refused now: the functions made of it would report it again.
+        return if (whole) out else error.Refused;
+    }
+
+    /// `(defun NAME%config PARAMS (catch (NAME%settings ARG...) (#t nil)))`,
+    /// `names` the ARGs that `params` has.
+    fn configure(r: *Reading, b: Builder, params: Form, names: []const Form, doc: *const Form, declared: ?Form) Error!Node {
         const body = try b.list(&.{
             b.symbol("catch"),
-            try b.list(&.{b.symbol(try b.a.print("{s}%settings", .{r.name}))}),
+            try b.list(try std.mem.concat(b.a, Form, &.{ &.{b.symbol(try b.a.print("{s}%settings", .{r.name}))}, names })),
             try b.list(&.{ b.boolean(true), .{ .span = b.at, .data = .nil } }),
         });
-        return r.named(try b.a.print("{s}%config", .{r.name}), try b.list(&.{}), doc, body);
+        return r.named(try b.a.print("{s}%config", .{r.name}), params, doc, declared, body);
     }
 
     fn suite(r: *Reading) Error!Payload {
@@ -450,9 +500,9 @@ const Reading = struct {
             .name = r.name,
             .module = r.p.module_name,
             .file = r.sourcePath(),
-            .function = try r.function(try b.list(&.{}), doc, try b.list(body.items)),
-            .configure = try r.configure(b, doc),
-            .entry = try r.named("main", params, doc, args),
+            .function = try r.named(r.name, try b.list(&.{}), doc, null, try b.list(body.items)),
+            .configure = try r.configure(b, try b.list(&.{}), &.{}, doc, null),
+            .entry = try r.named("main", params, doc, null, args),
             .what = .{ .suite = chosen },
         };
     }
@@ -463,17 +513,15 @@ const Reading = struct {
         return expansion.pathOf(r.p.module_name, r.p.source_name);
     }
 
-    /// The `defun` of the form's name with `params`, `doc` and `body`; what
-    /// is wrong in it is reported as in any function's, and refuses the form.
-    fn function(r: *Reading, params: Form, doc: *const Form, body: Form) !Node {
-        return r.named(r.name, params, doc, body);
-    }
-
-    /// `function`, of the name `name`.
-    fn named(r: *Reading, name: []const u8, params: Form, doc: *const Form, body: Form) !Node {
+    /// The `defun` of the name `name` with `params`, `doc`, the declaration
+    /// `declared` and `body`; what is wrong in it is reported as in any
+    /// function's, and refuses the form.
+    fn named(r: *Reading, name: []const u8, params: Form, doc: *const Form, declared: ?Form, body: Form) !Node {
         var defun = r.form.*;
         const written: Form = .{ .span = r.items[1].span, .data = .{ .symbol = name } };
-        defun.data.list.items = try r.p.allocator.dupe(Form, &.{ r.items[0], written, params, doc.*, body });
+        defun.data.list.items = try std.mem.concat(r.p.allocator, Form, &.{
+            &.{ r.items[0], written, params, doc.* }, if (declared) |d| &.{d} else &.{}, &.{body},
+        });
         return r.p.parseDefunShape(&defun);
     }
 

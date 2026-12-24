@@ -25,7 +25,7 @@
 
 (defun defstate ((a u8)) "Gives A." a)
 
-(kwspec-fixtures:macros:macros:forms ;! in defspec beside-a-constant: a spec takes no arguments yet
+(kwspec-fixtures:macros:macros:forms ;! in defspec beside-a-constant: expected an argument, (NAME TYPE), found the arglist marker `&optional`
  (defspec beside-a-constant (&optional (x u32 0)) ((kwspec-fixtures:macros:macros:refused 5))
    "Has an argument."
    (kwspec:closed amqp)))

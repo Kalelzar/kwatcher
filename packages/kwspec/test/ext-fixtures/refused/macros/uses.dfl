@@ -62,12 +62,12 @@
 
 ;; What is wrong with a form of a `progn` is told as of one written alone, and
 ;; nothing in its raw positions expands before that.
-(kwspec-fixtures:macros:macros:forms ;! in defspec optional: a spec takes no arguments yet
+(kwspec-fixtures:macros:macros:forms ;! in defspec optional: expected an argument, (NAME TYPE)
  (defspec optional (&optional (kwspec-fixtures:macros:macros:refused u32 0))
      ((kwspec-fixtures:macros:macros:refused 5))
    "Has an argument that is no list."
    (kwspec:closed amqp)))
-(kwspec-fixtures:macros:macros:forms ;! in defspec no-arglist: expected the arglist, (), found the symbol
+(kwspec-fixtures:macros:macros:forms ;! in defspec no-arglist: expected the arglist, a list of (NAME TYPE), found the symbol
  (defspec no-arglist kwspec-fixtures:macros:macros:refused
      ((kwspec-fixtures:macros:macros:refused 5))
    "Has a symbol for an arglist."
@@ -89,9 +89,9 @@
  (defsuite wrong-option ((amqp :inverted))
    "Has a list for an option."
    (kwspec-fixtures:macros:macros:refused)))
-(kwspec-fixtures:macros:macros:forms ;! in defspec first-of-two: a spec takes no arguments yet ;! in defspec second-of-two: a spec takes no arguments yet
- (defspec first-of-two ((n u32)) () "Has an argument." (kwspec:closed amqp))
- (defspec second-of-two ((n u32)) () "Has one too." (kwspec:closed amqp)))
+(kwspec-fixtures:macros:macros:forms ;! in defspec first-of-two: expected an argument, (NAME TYPE) ;! in defspec second-of-two: expected an argument, (NAME TYPE)
+ (defspec first-of-two ((n)) () "Has an argument of no type." (kwspec:closed amqp))
+ (defspec second-of-two ((n)) () "Has one too." (kwspec:closed amqp)))
 
 ;; A form of a later phase is refused before anything in it expands.
 (kwspec-fixtures:macros:macros:forms ;! `defcontract` comes with KWSPEC's phase 2d ;! `defstate` comes with KWSPEC's phase 2d

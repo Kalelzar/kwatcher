@@ -1,0 +1,172 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What the generators of a spec's arguments are made of (KWSPEC design §7.1,
+;;; §7.2). The extension makes one for each type (ext/kwspec/gen.zig), of
+;;; these functions: a spec calls nothing here.
+;;;
+;;; A generator has candidates it takes in order, one for each case, and
+;;; after the last of them draws random ones, until one satisfies the type.
+;;; All it draws comes from the case's `std:random:rng`, in the order written,
+;;; so a seed gives the same inputs on every platform.
+
+(module kwspec:gen)
+(require std:io)
+(require std:random)
+
+(deferrors generation-error
+  "A type of which a generator found no value; it has said so."
+  :no-candidate)
+
+(defconstant attempts u64 64
+  "How many random candidates a generator draws for one value.")
+
+(defun case-seed ((seed u64) (index u64))
+  "The seed of the case INDEX (from 0) of a run with SEED: that draw of SEED's generator."
+  (let ((r std:random:rng (std:random:make seed))
+        (out u64 (std:random:next-u64! r)))
+    (foreach (range 0 index)
+      (declare (ignore it))
+      (setf out (std:random:next-u64! r)))
+    out))
+
+;;; Where a generator is.
+
+(defstruct walk
+  "Which of its candidates a generator takes."
+  (index u64 "How many it has passed: the case, for an argument.")
+  (place u64 "Which argument or slot it is for: of two side by side, one takes each two candidates the other way round, so that they are not both at their lowest and then both at their highest.")
+  (depth u64 "How many lists the value is in."))
+
+(defun argument ((index u64) (place u64))
+  "Where the generator of the argument PLACE starts in the case INDEX."
+  (make-walk :index index :place place :depth 0))
+
+(defun slot ((w walk) (i u64))
+  "W for the slot I of a struct."
+  (make-walk :index (.index w) :place (+| u64 (.place w) i) :depth (.depth w)))
+
+(defun again ((w walk) (tries u64))
+  "W after TRIES values of it were refused."
+  (make-walk :index (+| u64 (.index w) tries) :place (.place w) :depth (.depth w)))
+
+(defun present ((w walk))
+  "W for the value of an `(or T nil)` that is not nil."
+  (make-walk :index (-| u64 (.index w) 1) :place (.place w) :depth (.depth w)))
+
+(defun element ((w walk) (i u64))
+  "W for the element I of a list: each is a candidate further than the one before."
+  (make-walk :index (+| u64 (-| u64 (.index w) 1) i) :place (.place w) :depth (+| u64 (.depth w) 1)))
+
+(defun walks-p ((w walk) (candidates u64))
+  "Whether W is at one of so many CANDIDATES, and not past them."
+  (< (.index w) candidates))
+
+(defun at [t type] ((i u64) (xs (list t)))
+  "The element I of XS. :no-candidate past its end."
+  (let ((found (or t nil) (nth i xs)))
+    (typecase found
+      (nil (raise :no-candidate))
+      (found))))
+
+(defun pick [t type] ((name string) (w walk) (found (list t)) (pool (list t)))
+  "The value of the type NAME: the one of FOUND, which was drawn, or that of POOL, the candidates that satisfy the type, at W. :no-candidate when both are empty."
+  (let ((from (list t) (if (= (length found) 0) pool found))
+        (count u64 (length from))
+        (start u64 (.index w))
+        (other u64 (logxor start (logand (.place w) 1))))
+    (when (= count 0)
+      (catch (std:io:format-line std:io:err "harness: the generator of ~A has no value: none of its candidates satisfies the type, nor one of ~D random ones" name attempts)
+        (#t nil))
+      (raise :no-candidate))
+    (cond ((< other count) (at other from))
+          ((< start count) (at start from))
+          (#t (at (wrap u64 (- start (wrap u64 (* (/ start count) count)))) from)))))
+
+;;; What is drawn.
+
+(defun upto! ((r std:random:rng) (hi u128))
+  "A number in [0, HI], each equally likely."
+  (let ((mask u128 hi)
+        (out u128 0)
+        (drawn bool #f))
+    ;; The least 2^n - 1 that is not below HI: at most half are refused.
+    (foreach (range 0 7) (setf mask (logior mask (shr mask (shl 1 it)))))
+    (until drawn
+      (setf out (std:random:next-u64! r))
+      (when (> mask 18446744073709551615)
+        (setf out (logior (shl (wrap u64 out) 64) (std:random:next-u64! r))))
+      (setf out (logand mask out))
+      (setf drawn (<= out hi)))
+    out))
+
+(defun between! ((r std:random:rng) (lo u64) (hi u64))
+  "A number in [LO, HI], for a LO that is not above HI."
+  (+| u64 lo (wrap u64 (upto! r (-| u64 hi lo)))))
+
+(defun offset! ((r std:random:rng) (lo u128) (span u128))
+  "LO plus a number in [0, SPAN], modulo 2^128: an integer of any type from its two's complement."
+  (wrap u128 (+ lo (upto! r span))))
+
+(defun float! ((r std:random:rng) (lo f64) (hi f64))
+  "A number in [LO, HI)."
+  (+ lo (* (std:random:unit-f64! r) (- hi lo))))
+
+(defun any! [t type] ((r std:random:rng) (xs (list t)))
+  "One of XS, each equally likely. :no-candidate when it has none."
+  (when (= (length xs) 0) (raise :no-candidate))
+  (at (between! r 0 (-| u64 (length xs) 1)) xs))
+
+(defun absent! ((r std:random:rng) (w walk))
+  "Whether an `(or T nil)` is nil at W: first not, then nil, then either."
+  (cond ((= (.index w) 0) #f)
+        ((= (.index w) 1) #t)
+        (#t (= (upto! r 1) 0))))
+
+(defun length! ((r std:random:rng) (w walk))
+  "How long a list is at W: 0, 1 and 3 elements, then up to 8. A list in a list has half as many at most, and in four of them none, so that a struct may hold a list of its own type."
+  (let ((most u64 (shr 8 (.depth w)))
+        (wanted u64 (cond ((= (.index w) 0) 0)
+                          ((= (.index w) 1) 1)
+                          ((= (.index w) 2) 3)
+                          (#t (between! r 0 most)))))
+    (if (> wanted most) most wanted)))
+
+(defun repeated ((byte u8) (count u64))
+  "The string of COUNT times BYTE."
+  (let ((out string ""))
+    (foreach (range 0 count) (declare (ignore it)) (push-back out byte))
+    out))
+
+(defun text! ((r std:random:rng) (lo u64) (hi u64))
+  "A string of LO to HI printable ASCII characters."
+  (let ((out string "")
+        (count u64 (between! r lo hi)))
+    (foreach (range 0 count)
+      (declare (ignore it))
+      (push-back out (wrap u8 (between! r 32 126))))
+    out))
+
+(defun byte! ((r std:random:rng) (members string))
+  "The string of one of MEMBERS, which has some."
+  (let ((out string "")
+        (byte u8 (or (nth (between! r 0 (-| u64 (length members) 1)) members) 0)))
+    (push-back out byte)
+    out))
+
+(export generation-error attempts case-seed
+        walk argument slot again present element walks-p pick
+        between! offset! float! any! absent! length! repeated text! byte!)

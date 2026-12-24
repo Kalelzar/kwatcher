@@ -31,6 +31,10 @@
   (total u64 "What they cost, in cents.")
   (carrier string "Who ships it."))
 
+(defspec qty-below-100 ((qty u32)) ()
+  "Says that a u32 is below 100."
+  (check (< qty 100)))
+
 (defspec undecodable () ()
   "Awaits a priced order as a type with a slot the publish lacks."
   (on http-client (price-p raw)
