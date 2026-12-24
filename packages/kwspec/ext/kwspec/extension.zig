@@ -36,6 +36,7 @@
 const std = @import("std");
 const dfl = @import("dfl");
 const form = @import("form.zig");
+const Expansion = dfl.Expansion;
 const Extension = dfl.Extension;
 const Parser = dfl.Parser;
 const Resolver = dfl.Resolver;
@@ -47,6 +48,7 @@ const name = "kwspec";
 pub const extension: Extension.Extension = .{
     .name = name,
     .forms = registerForms,
+    .expanders = &expanders,
     .effectContexts = declareContexts,
     .lowerStage1 = lower,
     .checkEffects = checkSpecEffects,
@@ -72,6 +74,38 @@ fn registerForms(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
 fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     try pipeline.declareEffectContext(spec_context, .{ .alloc = true, .io = true, .time = true });
     try pipeline.declareGeneratedContext(name, generated_context, .{ .alloc = true }, &.{});
+}
+
+/// An expander that owns no macro: it is here to say which parts of a
+/// `defspec` and a `defsuite` are code (`form.code`), so that a CONFIG's
+/// PATH is none even when it names a macro. The expanding is dfull's.
+/// A form in a `progn` a macro made is no top-level form while macros
+/// expand, and is reached as a scope's (`form.wrapRaw`).
+const expanders: Expansion.Expanders = .{ .may_own = mayHaveForms, .begin = beginExpansion };
+
+fn mayHaveForms(_: ?*anyopaque, text: []const u8) bool {
+    return std.mem.find(u8, text, "defspec") != null or std.mem.find(u8, text, "defsuite") != null;
+}
+
+fn beginExpansion(_: ?*anyopaque, expansion: *Expansion) anyerror!?Expansion.Expander {
+    return .{ .ctx = expansion, .macros = &.{}, .code = codeOf, .define = defineNothing, .expand1 = expandNothing, .scopes = &.{ "defspec", "defsuite" }, .scope = scopeOf };
+}
+
+fn codeOf(_: *anyopaque, allocator: std.mem.Allocator, top: *const dfl.Reader.Form) error{OutOfMemory}!?[]const *const dfl.Reader.Form {
+    return form.code(allocator, top);
+}
+
+fn scopeOf(ctx: *anyopaque, call: *const Expansion.ScopeCall) anyerror!Expansion.Scoped {
+    const wrapped = (try form.wrapRaw(call.allocator, call.form)) orelse return .not_mine;
+    return .{ .scope = .{ .handle = ctx, .body = try call.allocator.dupe(dfl.Reader.Form, &.{wrapped}) } };
+}
+
+fn defineNothing(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: *const dfl.Reader.Form) error{OutOfMemory}!?Extension.Lowered {
+    return null;
+}
+
+fn expandNothing(_: *anyopaque, _: *const Expansion.Call) anyerror!Expansion.Expanded {
+    return .not_mine;
 }
 
 fn payloadOf(node: Parser.ExtensionNode) ?*form.Payload {

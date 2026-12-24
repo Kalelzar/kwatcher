@@ -38,6 +38,26 @@
   "Answers as a contract says."
   (kwspec:on http-client #t (contract device-announce))) ;! :comes-with-phase-2d
 
+(defspec later-contract-on-amqp () ()
+  "Is the contract's handler of the design's §13.3, on a channel no handler answers yet."
+  (kwspec:on amqp (contract device-announce))) ;! :comes-with-phase-2d
+
+(defspec later-contract-matched () ()
+  "Has a matcher too."
+  (kwspec:on amqp #t (contract device-announce))) ;! :comes-with-phase-2d
+
+(defspec later-contract-second () ()
+  "Has it after a response of today."
+  (kwspec:on http-client #t (respond 200 "{}") (contract device-announce))) ;! :comes-with-phase-2d
+
+(defspec response-on-amqp () ()
+  "Comes with no phase: only http-client has responses."
+  (kwspec:on amqp #t (respond 200 "{}"))) ;! :only-http-client-responds
+
+(defspec no-response () ()
+  "Has a matcher alone."
+  (kwspec:on amqp #t)) ;! :malformed-form
+
 (defspec later-passthrough () ()
   "Asks the upstream."
   (kwspec:on http-client #t (passthrough))) ;! :comes-with-phase-2d

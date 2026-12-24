@@ -17,6 +17,7 @@
 ;;; Specs as the defuns that defspecs stand for. defspec.dfl has them as
 ;;; defspecs, each form on the same line.
 
+
 (module kwspec-fixtures:lowering)
 (require kwspec)
 (require kwspec:amqp)

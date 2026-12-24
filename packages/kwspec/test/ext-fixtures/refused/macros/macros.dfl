@@ -39,8 +39,36 @@
      "Is a macro's."
      (kwspec:closed amqp)))
 
+(defmacro a-suite (name)
+  "The defsuite NAME, whose channel and setting are named as a macro."
+  `(defsuite ,name ((kwspec-fixtures:macros:macros:refused :real :driver http))
+     "Is a macro's."
+     :config ((kwspec-fixtures:macros:macros:refused 5))))
+
+(defmacro several ()
+  "Specs and a suite, some of them made by other macros."
+  '(progn
+     (defspec one-of-several () ((kwspec-fixtures:macros:macros:refused 5))
+       "Is one of several."
+       (kwspec:closed amqp))
+     (progn
+       (kwspec-fixtures:macros:macros:a-spec another-of-several kwspec-fixtures:macros:macros:refused)
+       (kwspec-fixtures:macros:macros:a-suite another-suite))))
+
+(defmacro several-values ()
+  "A spec of a `progn` with a macro in a VALUE."
+  '(progn (defspec valued () ((workers (kwspec-fixtures:macros:macros:refused)))
+            "Calls a macro in a VALUE."
+            (kwspec:closed amqp))))
+
+(defmacro several-bodies ()
+  "A spec of a `progn` with a macro in its body."
+  '(progn (defspec bodied () ()
+            "Calls a macro in its body."
+            (kwspec-fixtures:macros:macros:refused))))
+
 (defmacro no-doc (name)
   "A defspec without a docstring."
   `(defspec ,name () () (kwspec:closed amqp)))
 
-(export refusal refused five a-spec no-doc)
+(export refusal refused five a-spec a-suite several several-values several-bodies no-doc)

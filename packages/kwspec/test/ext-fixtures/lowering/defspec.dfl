@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Specs as defspecs. defun.dfl has them as the defuns they stand for, each
-;;; form on the same line: zig/ext_test.zig wants the same Zig of both.
+;;; form on the same line: zig/ext_test.zig wants the same Zig of both. A
+;;; CONFIG adds nothing yet; its PATHs may name a macro or a word of DFL's.
 
 (module kwspec-fixtures:lowering)
 (require kwspec)
@@ -28,9 +29,9 @@
   "Whether R asks for a price."
   (kwspec:http-client:get-p r "/price"))
 
-(defspec every-form () ()
+(defspec every-form ()
+    ((kwspec:check 5) (when.size (kwspec:ms 5)) (driver.amqp.port function answers-p) (function #'answers-p))
   "Each body form, and a let that binds the executor again."
-
   (kwspec:closed http-client)
   (kwspec:on http-client (answers-p raw)
     (respond 503 "{}")
@@ -55,6 +56,7 @@
   "Has no form: the SUT starts, and nothing more.")
 
 ;; Last, as the functions the extension makes come after the module's own.
-(defsuite suite () "Binds nothing: a program with a defspec has a defsuite.")
+(defsuite suite () "Binds nothing: a program with a defspec has a defsuite."
+  :config ((kwspec:check 5) (let (kwspec:ms 5)) (driver.amqp.port function answers-p)))
 
 (export every-form runs-another no-form suite)

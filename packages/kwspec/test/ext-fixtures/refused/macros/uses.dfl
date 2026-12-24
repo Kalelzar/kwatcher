@@ -14,8 +14,9 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; A macro expands in a CONFIG's VALUEs and in a body. A list a PATH heads is one the
-;;; reader takes for a call when the PATH names a macro, and the form says so.
+;;; A macro expands in a CONFIG's VALUEs and in a body, and nowhere else: the
+;;; macro `refused`, which fails wherever it is expanded, may name a PATH or
+;;; a channel.
 
 (module kwspec-fixtures:macros:uses)
 (require kwspec)
@@ -33,8 +34,9 @@
   "Calls a macro in its body."
   (kwspec-fixtures:macros:macros:refused)) ;! its body raises :expanded
 
-(defspec path () ((kwspec-fixtures:macros:macros:five) ;! in defspec path: expected a (PATH VALUE), found the number 5
-                  (kwspec:check 5)) ;! in defspec path: the path of this setting names a macro, which dfl expanded: rename the macro
+(defspec path () ((kwspec-fixtures:macros:macros:refused 5)
+                  (kwspec-fixtures:macros:macros:refused.port (kwspec-fixtures:macros:macros:five))
+                  (kwspec-fixtures:macros:macros:refused)) ;! in defspec path: expected a (PATH VALUE), found the list
   "Has PATHs that name macros."
   (kwspec:closed amqp))
 
@@ -45,11 +47,18 @@
 ;; A macro may give a whole defspec.
 (kwspec-fixtures:macros:macros:a-spec given workers)
 (kwspec-fixtures:macros:macros:a-spec given workers) ;! a second spec of the program named 'given'
+(kwspec-fixtures:macros:macros:a-spec named-as-a-macro kwspec-fixtures:macros:macros:refused)
 (kwspec-fixtures:macros:macros:no-doc undocumented) ;! in defspec undocumented: expected the docstring, found the list
 
 (defsuite suite ((amqp :inverted))
   "Calls a macro in a VALUE."
-  :config ((driver.amqp.port (kwspec-fixtures:macros:macros:refused)))) ;! its body raises :expanded
+  :config ((kwspec-fixtures:macros:macros:refused 5)
+           (driver.amqp.port (kwspec-fixtures:macros:macros:refused)))) ;! its body raises :expanded
+
+;; Or several forms.
+(kwspec-fixtures:macros:macros:several)
+(kwspec-fixtures:macros:macros:several-values) ;! its body raises :expanded
+(kwspec-fixtures:macros:macros:several-bodies) ;! its body raises :expanded
 
 (defun nothing () "A module exports something." nil)
 

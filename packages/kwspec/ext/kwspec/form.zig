@@ -113,10 +113,101 @@ pub const heads = [_]Head{
     .{ .name = "defstate", .parse = parseLater, .syntax = .raw },
 };
 
-/// A CONFIG. DFL reads a PATH with dots in it as several symbols (`path`
-/// below), so what is code in a `(PATH VALUE)` is all but the first: those
-/// after it start with a dot, and name no macro.
+/// A CONFIG. DFL reads a PATH with dots in it as several symbols
+/// (`pathLength`), so what is code in a `(PATH VALUE)` is all but the first:
+/// those after it start with a dot, and name no macro. That leaves the
+/// `(PATH VALUE)` itself code, a call of what PATH names: `code` says it is
+/// none.
 const config_syntax: Extension.Syntax = .{ .list = &.{ .rest = .{ .list = &.{ .items = &.{.raw}, .rest = .code } } } };
+
+/// The forms in `top`, a top-level form, where macros expand, when it is a
+/// `defspec` or a `defsuite`; else null. They are the code positions of
+/// `heads`, told one by one, as a `Syntax` cannot say that a list with code
+/// in it is no call.
+pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const *const Form {
+    const items = FormParser.plainList(top) orelse return null;
+    var out: std.ArrayList(*const Form) = .empty;
+    if (isHead(items, "defspec")) {
+        if (items.len > 3) try appendValues(a, &items[3], &out);
+        if (items.len > 5) for (items[5..]) |*item| try out.append(a, item);
+    } else if (isHead(items, "defsuite")) {
+        if (items.len > 4) for (items[4 .. items.len - 1], items[5..]) |*option, *value| {
+            if (option.data == .keyword and std.mem.eql(u8, option.data.keyword, "config")) try appendValues(a, value, &out);
+        };
+    } else return null;
+    return out.items;
+}
+
+fn isHead(items: []const Form, name: []const u8) bool {
+    return items.len > 0 and items[0].data == .symbol and std.mem.eql(u8, items[0].data.symbol, name);
+}
+
+/// Append to `out` the VALUEs of `config`, a CONFIG.
+fn appendValues(a: std.mem.Allocator, config: *const Form, out: *std.ArrayList(*const Form)) !void {
+    for (FormParser.plainList(config) orelse return) |*entry| {
+        const parts = FormParser.plainList(entry) orelse continue;
+        for (parts[pathLength(parts)..]) |*part| try out.append(a, part);
+    }
+}
+
+/// `form`, a `defspec` or a `defsuite` in a `progn` a macro made, with its
+/// raw positions wrapped (`wrap`); null when they are, or when it is a call
+/// of a function of that name. There DFL walks the whole form as code, as it
+/// asks for the raw positions of a top-level form alone; `Reading` takes the
+/// wrapping off.
+pub fn wrapRaw(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}!?Form {
+    const items = FormParser.plainList(form) orelse return null;
+    // The arglist or the bindings: `()` or a list of lists, no expression.
+    const third = FormParser.plainList(if (items.len > 2) &items[2] else return null) orelse return null;
+    if (third.len > 0 and FormParser.plainList(&third[0]) == null) return null;
+    for (heads) |head| if (isHead(items, head.name)) {
+        var raw: std.ArrayList(*const Form) = .empty;
+        try Extension.rawForms(a, head.syntax, form, &raw);
+        // The first is the head.
+        return try wrapped(a, form, raw.items[1..]);
+    };
+    return null;
+}
+
+fn wrapped(a: std.mem.Allocator, form: *const Form, raw: []const *const Form) error{OutOfMemory}!Form {
+    for (raw) |r| if (r == form) return wrap(a, form);
+    const items = FormParser.plainList(form) orelse return form.*;
+    const out = try a.alloc(Form, items.len);
+    for (items, out) |*item, *to| to.* = try wrapped(a, item, raw);
+    var copy = form.*;
+    copy.data.list.items = out;
+    return copy;
+}
+
+/// A symbol no file can have: it has a space.
+const wrapping = "raw syntax";
+
+/// `form` in brackets, which hold no code, behind the symbol `wrapping`.
+fn wrap(a: std.mem.Allocator, form: *const Form) !Form {
+    const mark: Form = .{ .span = form.span, .data = .{ .symbol = wrapping } };
+    return .{ .span = form.span, .data = .{ .bracket = try a.dupe(Form, &.{ mark, form.* }) } };
+}
+
+/// `form` without the wrappings in it.
+fn unwrapped(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}!Form {
+    if (form.data == .bracket and isHead(form.data.bracket, wrapping)) return form.data.bracket[1];
+    const items = FormParser.plainList(form) orelse return form.*;
+    const out = try a.alloc(Form, items.len);
+    for (items, out) |*item, *to| to.* = try unwrapped(a, item);
+    var copy = form.*;
+    copy.data.list.items = out;
+    return copy;
+}
+
+/// How many of `parts`, the items of a `(PATH VALUE)`, are its PATH: a
+/// symbol, a word of DFL's own such as `when` too, and each `.NAME` after it,
+/// which DFL reads as a symbol of its own; no VALUE is one. 0 when there is
+/// no PATH.
+fn pathLength(parts: []const Form) usize {
+    var n: usize = 0;
+    while (n < parts.len and parts[n].data == .symbol and (parts[n].data.symbol[0] == '.') == (n > 0)) n += 1;
+    return n;
+}
 
 /// A top-level form of a later phase (§13).
 fn parseLater(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
@@ -124,7 +215,7 @@ fn parseLater(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemo
 }
 
 fn parseSpec(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
-    var r: Reading = .init(p, form);
+    var r: Reading = try .init(p, form);
     const spec = r.spec() catch |err| switch (err) {
         error.Refused => return .{ .err = r.lastError() },
         error.OutOfMemory => |e| return e,
@@ -133,7 +224,7 @@ fn parseSpec(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemor
 }
 
 fn parseSuite(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
-    var r: Reading = .init(p, form);
+    var r: Reading = try .init(p, form);
     const suite = r.suite() catch |err| switch (err) {
         error.Refused => return .{ .err = r.lastError() },
         error.OutOfMemory => |e| return e,
@@ -159,8 +250,10 @@ const Reading = struct {
 
     const Error = error{ OutOfMemory, Refused };
 
-    fn init(p: *FormParser, form: *const Form) Reading {
-        return .{ .p = p, .form = form, .items = FormParser.plainList(form).?, .errors_before = p.errors.items.len };
+    fn init(p: *FormParser, form: *const Form) !Reading {
+        const plain = try p.allocator.create(Form);
+        plain.* = try unwrapped(p.allocator, form);
+        return .{ .p = p, .form = plain, .items = FormParser.plainList(plain).?, .errors_before = p.errors.items.len };
     }
 
     fn lastError(r: *const Reading) Node {
@@ -292,40 +385,23 @@ const Reading = struct {
         const out = try r.p.allocator.alloc(Setting, entries.len);
         for (entries, out) |*entry, *setting| {
             const parts = FormParser.plainList(entry) orelse &.{};
-            // dfl leaves PATH as it is, but takes the list it heads for a
-            // macro's call when it names one: what that gave is no setting.
-            if (parts.len > 0 and parts[0].data == .symbol and r.isWritten(&r.items[0]) and !r.isWritten(&parts[0])) {
-                try r.wrong(FormParser.headSpan(entry), "the path of this setting names a macro, which dfl expanded: rename the macro", .{});
-                continue;
-            }
             const segments = pathLength(parts);
-            if (segments == 0 or parts.len != segments + 1) {
+            // A keyword is no VALUE: DFL reads it and the form after it as
+            // an argument of a call.
+            if (segments == 0 or parts.len == segments or parts[segments].data == .keyword) {
                 try r.wrong(FormParser.headSpan(entry), "expected a (PATH VALUE), found {s}", .{try r.p.describe(entry)});
                 continue;
             }
             var path: std.ArrayList(u8) = .empty;
             for (parts[0..segments]) |*segment| try path.appendSlice(r.p.allocator, segment.data.symbol);
+            // One expression, which may be two forms: `function NAME`.
             var at = segments;
+            const errors_before = r.p.errors.items.len;
             setting.* = .{ .path = path.items, .value = try r.p.parseExpression(entry, parts, &at, "a CONFIG") };
+            if (at < parts.len and r.p.errors.items.len == errors_before)
+                try r.wrong(FormParser.headSpan(&parts[at]), "expected the end of the (PATH VALUE), found {s}", .{try r.p.describe(&parts[at])});
         }
         return out;
-    }
-
-    /// How many of `parts`, the items of a `(PATH VALUE)`, are its PATH: a
-    /// symbol, and each `.NAME` after it, which DFL reads as a symbol of its
-    /// own; no VALUE is one. 0 when there is no PATH.
-    fn pathLength(parts: []const Form) usize {
-        if (parts.len == 0 or FormParser.plainSymbol(&parts[0]) == null) return 0;
-        var n: usize = 1;
-        while (n < parts.len and parts[n].data == .symbol and parts[n].data.symbol[0] == '.') n += 1;
-        return n;
-    }
-
-    /// Whether `symbol` is in the file where its span says, rather than one
-    /// a macro made.
-    fn isWritten(r: *const Reading, symbol: *const Form) bool {
-        const span = symbol.span;
-        return span.expansion == 0 and span.end <= r.p.source.len and std.mem.eql(u8, r.p.source[span.start..span.end], symbol.data.symbol);
     }
 
     const Channel = struct { name: []const u8, driver: Driver, mount: []const u8 };

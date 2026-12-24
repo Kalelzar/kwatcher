@@ -359,10 +359,13 @@
         (n dfull:form (dfull:form:sym (dfull:gensym "n")))
         (raw dfull:form (symbol-form "raw"))
         (at u64 0))
+    ;; Before the rules of today's responses: one of phase 2d may be on any
+    ;; channel, and `(contract NAME)` stands there without a matcher (§13.3).
+    (foreach (from forms (if (= (length forms) 2) 1 2))
+      (when (later-response-p (head-of it)) (raise :comes-with-phase-2d)))
     (when (= (length responses) 0) (raise :malformed-form))
     (unless (= channel "http-client") (raise :only-http-client-responds))
     (foreach responses
-      (when (later-response-p (head-of it)) (raise :comes-with-phase-2d))
       (unless (= (head-of it) "respond") (raise :unknown-response))
       (let ((parts (list dfull:form) (dfull:items it))
             (answer dfull:form `(answer ,(item parts 1) ,(item parts 2)))
