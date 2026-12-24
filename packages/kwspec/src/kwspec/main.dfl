@@ -28,6 +28,7 @@
 (require kwspec:host)
 (require std:args)
 (require std:io)
+(require std:json)
 
 (std:args:defparser cli
   "The arguments of a suite's harness."
@@ -68,6 +69,33 @@
     (foreach entries (push-back out it))
     (push-back out (make-entry :name name :doc doc :site site :config config :run run))
     out))
+
+(defun json-text ((text string))
+  "TEXT: the JSON of a CONFIG's VALUE."
+  text)
+
+;;; The encoders of a CONFIG's VALUE that no binding takes the type of
+;;; (ext/kwspec/extension.zig): each gives it one, nil included.
+
+(defun json-bool ((x (or bool nil)))
+  "The JSON of X."
+  (std:json:encode x))
+
+(defun json-i128 ((x (or i128 nil)))
+  "The JSON of X."
+  (std:json:encode x))
+
+(defun json-u128 ((x (or u128 nil)))
+  "The JSON of X."
+  (std:json:encode x))
+
+(defun json-f32 ((x (or f32 nil)))
+  "The JSON of X."
+  (std:json:encode x))
+
+(defun json-f64 ((x (or f64 nil)))
+  "The JSON of X."
+  (std:json:encode x))
 
 (defun no-settings ()
   "No setting."
@@ -117,4 +145,4 @@
                      (ended bool (funcall (.run found) (kwspec:make sut))))
                  (kwspec:host:finish sut ended)))))))))))
 
-(export configure spec-run entry no-entries with-entry no-settings with-setting run)
+(export configure spec-run entry no-entries with-entry json-text json-bool json-i128 json-u128 json-f32 json-f64 no-settings with-setting run)

@@ -88,19 +88,6 @@ pub const Setting = struct {
     value: Node,
     /// Where VALUE is written: an error about it is there.
     loc: dfl.Parser.SrcLoc,
-    encoding: Encoding,
-};
-
-/// What `std:json:encode` needs to be told of a VALUE's type, which it takes
-/// from the static type of its argument, before the checker has any.
-pub const Encoding = union(enum) {
-    /// Nothing: a name, a string, a bool, `function NAME`.
-    direct,
-    /// Arithmetic over number literals has no type of its own: `i128` or
-    /// `f64`.
-    typed: []const u8,
-    /// A call: a `let` binding takes the type it gives.
-    bound,
 };
 
 const Binding = enum { real, inverted, injected };
@@ -516,19 +503,7 @@ const Reading = struct {
             var at = segments;
             const errors_before = r.p.errors.items.len;
             const value = try r.p.parseExpression(entry, parts, &at, "a CONFIG");
-            setting.* = .{
-                .path = path.items,
-                .value = value,
-                .loc = r.p.locOf(&parts[segments]),
-                .encoding = if (at - segments != 1)
-                    .direct
-                else if (literalNumber(&parts[segments])) |number|
-                    .{ .typed = @tagName(number) }
-                else if (FormParser.plainList(&parts[segments]) != null)
-                    .bound
-                else
-                    .direct,
-            };
+            setting.* = .{ .path = path.items, .value = value, .loc = r.p.locOf(&parts[segments]) };
             if (at < parts.len and r.p.errors.items.len == errors_before)
                 try r.wrong(FormParser.headSpan(&parts[at]), "expected the end of the (PATH VALUE), found {s}", .{try r.p.describe(&parts[at])});
         }
@@ -629,24 +604,6 @@ const Reading = struct {
         try r.wrong(FormParser.headSpan(option), "`:{s}` comes with KWSPEC's phase 2d", .{option.data.keyword});
     }
 };
-
-/// The type a number literal, or arithmetic over number literals, is given
-/// for `std:json:encode`; null for any other form.
-fn literalNumber(form: *const Form) ?enum { i128, f64 } {
-    switch (form.data) {
-        .integer => return .i128,
-        .float => return .f64,
-        else => {},
-    }
-    const items = FormParser.plainList(form) orelse return null;
-    if (items.len < 2 or items[0].data != .symbol) return null;
-    for ([_][]const u8{ "+", "-", "*", "/", "/<" }) |operator| {
-        if (std.mem.eql(u8, items[0].data.symbol, operator)) break;
-    } else return null;
-    var float = false;
-    for (items[1..]) |*item| float = (literalNumber(item) orelse return null) == .f64 or float;
-    return if (float) .f64 else .i128;
-}
 
 /// Makes the forms a lowering adds, each at `at`.
 const Builder = struct {

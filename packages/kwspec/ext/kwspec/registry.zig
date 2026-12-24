@@ -21,10 +21,14 @@
 //!
 //! A `NAME%settings` is a chain of
 //!
-//!   (kwspec:main:with-setting SETTINGS "PATH" (std:json:encode VALUE))
+//!   (kwspec:main:with-setting SETTINGS "PATH" (NAME%json-K))
 //!
-//! over `(kwspec:main:no-settings)`, in the CONFIG's order, and a suite's
-//! `main` is
+//! over `(kwspec:main:no-settings)`, in the CONFIG's order. For the K-th
+//! setting, `NAME%value-K` is its VALUE and `NAME%json-K` its JSON text.
+//! `std:json:encode` takes its type from the static type of its argument,
+//! which DFL has for no untyped number (a call that returns a float
+//! literal, `(if C 1 2)`): so `NAME%json-K` is provisional until the
+//! VALUE's type is checked (`encoded`). A suite's `main` is
 //!
 //!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES)
 //!
@@ -74,47 +78,69 @@ const Code = struct {
         return c.module.function_table.get(of.function_definition.name);
     }
 
-    /// The JSON text of `setting`'s VALUE.
-    fn encoded(c: Code, module_name: []const u8, setting: form.Setting) !Node {
-        const loc = setting.loc;
-        const encode = "std:json:encode";
-        switch (setting.encoding) {
-            .direct => return c.call(loc, encode, &.{setting.value}),
-            .typed => |type_name| {
-                var out = try c.call(loc, encode, &.{setting.value});
-                const instantiation = try c.a.alloc(Node, 1);
-                instantiation[0] = c.symbol(loc, try c.module.symbol_table.add(type_name));
-                out.function_call.instantiation = instantiation;
-                return out;
-            },
-            .bound => {
-                const name = try c.module.symbol_table.add(try c.a.print("{s}:value%", .{module_name}));
-                const value = try c.a.create(Node);
-                value.* = setting.value;
-                const bindings = try c.a.alloc(Parser.LetBindingNode, 1);
-                bindings[0] = .{ .loc = loc, .at = loc, .name = name, .value = value };
-                const body = try c.a.alloc(Node, 1);
-                body[0] = try c.call(loc, encode, &.{c.symbol(loc, name)});
-                return .{ .let = .{ .loc = loc, .bindings = bindings, .body = body } };
-            },
-        }
+    /// The name of the function `NAME%KIND-K` of the K-th setting of
+    /// `payload`'s CONFIG.
+    fn ofSetting(c: Code, payload: *const form.Payload, kind: []const u8, k: usize) ![]const u8 {
+        return c.a.print("{s}%{s}-{d}", .{ c.nameOf(payload.function), kind, k });
+    }
+
+    /// A function `name` of no parameter, whose body is `body`, at `loc`.
+    fn thunk(c: Code, payload: *const form.Payload, name: []const u8, body: Node, loc: SrcLoc) !Parser.FunctionDefinitionNode {
+        var out = payload.configure.function_definition;
+        out.name = try c.module.function_table.add(name);
+        out.loc = loc;
+        out.body = try c.a.dupe(Node, &.{body});
+        return out;
     }
 };
+
+/// `NAME%value-K`, the VALUE of the K-th setting of `payload`'s CONFIG: the
+/// user's code, checked as such.
+pub fn value(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, k: usize, setting: form.Setting) !Parser.FunctionDefinitionNode {
+    const c: Code = .{ .a = a, .module = module };
+    return c.thunk(payload, try c.ofSetting(payload, "value", k), setting.value, setting.loc);
+}
+
+/// `NAME%json-K` around `text`: its provisional and its final form return
+/// what `kwspec:main:json-text` does, as DFL wants of the two.
+fn jsonText(c: Code, payload: *const form.Payload, k: usize, text: Node, loc: SrcLoc) !Parser.FunctionDefinitionNode {
+    return c.thunk(payload, try c.ofSetting(payload, "json", k), try c.call(loc, "kwspec:main:json-text", &.{text}), loc);
+}
+
+/// `NAME%json-K` as stage 1 emits it: no more than its return type.
+pub fn json(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, k: usize, setting: form.Setting) !Parser.FunctionDefinitionNode {
+    const c: Code = .{ .a = a, .module = module };
+    return jsonText(c, payload, k, Code.string(setting.loc, ""), setting.loc);
+}
+
+/// `NAME%json-K` as stage 2 finalises it:
+/// `(let ((MODULE:value% (NAME%value-K))) (std:json:encode MODULE:value%))`,
+/// whose binding takes what the checker knows of the call, an intrinsic's
+/// result included; or, where `encoder` names one of src/kwspec/main.dfl,
+/// `(ENCODER (NAME%value-K))`.
+pub fn encoded(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, k: usize, setting: form.Setting, encoder: ?[]const u8) !Parser.FunctionDefinitionNode {
+    const c: Code = .{ .a = a, .module = module };
+    const loc = setting.loc;
+    const given = try c.call(loc, try c.ofSetting(payload, "value", k), &.{});
+    if (encoder) |function| return jsonText(c, payload, k, try c.call(loc, function, &.{given}), loc);
+    const name = try module.symbol_table.add(try a.print("{s}:value%", .{payload.module}));
+    const bound = try a.create(Node);
+    bound.* = given;
+    const bindings = try a.dupe(Parser.LetBindingNode, &.{.{ .loc = loc, .at = loc, .name = name, .value = bound }});
+    const body = try a.dupe(Node, &.{try c.call(loc, "std:json:encode", &.{c.symbol(loc, name)})});
+    return jsonText(c, payload, k, .{ .let = .{ .loc = loc, .bindings = bindings, .body = body } }, loc);
+}
 
 /// `NAME%settings`, of the CONFIG of `payload`, whose form is at `loc`.
 pub fn settings(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, config: []const form.Setting, loc: SrcLoc) !Parser.FunctionDefinitionNode {
     const c: Code = .{ .a = a, .module = module };
     var chain = try c.call(loc, "kwspec:main:no-settings", &.{});
-    for (config) |setting| chain = try c.call(loc, "kwspec:main:with-setting", &.{
+    for (config, 0..) |setting, k| chain = try c.call(loc, "kwspec:main:with-setting", &.{
         chain,
         Code.string(setting.loc, setting.path),
-        try c.encoded(payload.module, setting),
+        try c.call(setting.loc, try c.ofSetting(payload, "json", k), &.{}),
     });
-    var out = payload.configure.function_definition;
-    out.name = try module.function_table.add(try a.print("{s}%settings", .{c.nameOf(payload.function)}));
-    out.loc = loc;
-    out.body = try a.dupe(Node, &.{chain});
-    return out;
+    return c.thunk(payload, try a.print("{s}%settings", .{c.nameOf(payload.function)}), chain, loc);
 }
 
 /// The `main` of the program whose suite is `suite` and whose specs are

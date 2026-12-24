@@ -20,6 +20,7 @@
 (module kwspec-fixtures:orders)
 (require kwspec)
 (require kwspec:amqp)
+(require kwspec:host)
 (require kwspec:http)
 (require kwspec:http-client)
 
@@ -103,6 +104,63 @@
     (respond 200 "{\"price\":100}"))
   (kwspec:send public (order "mug" 1))
   (kwspec:await (some http-client (= (kwspec:http-client:url raw) "http://struct.test/price?item=mug"))))
+
+;;; VALUEs that DFL types no binding or call of on their own: each is written
+;;; as `std:json:encode` writes its type.
+
+(defun half ()
+  "A float literal."
+  0.5)
+
+(defun twice ((x f64))
+  "Arithmetic over a float."
+  (* x 2.0))
+
+(defun twice32 ((x f32))
+  "Arithmetic over an f32."
+  (* x 2.0))
+
+(defun seven ()
+  "An integer literal."
+  7)
+
+(defun seven-p ()
+  "A comparison."
+  (= (seven) 7))
+
+(defun halves ()
+  "A list."
+  (let ((out (list f64) nil))
+    (push-back out 0.5)
+    out))
+
+(defun no-half ()
+  "A float or nil, here nil."
+  (if (= (seven) 8) 0.5 nil))
+
+(defun jsons ((settings (list kwspec:host:setting)))
+  "The JSON of each of SETTINGS, a space after each."
+  (let ((out string ""))
+    (foreach settings
+      (setf out (concat out (.json it) " ")))
+    out))
+
+(defspec values-in-config () ((x.if (if #t 1 2))
+                              (x.if_float (if #t 0.5 1.5))
+                              (x.float_call (half))
+                              (x.float_math (+ (half) 1.0))
+                              (x.f64_math (twice 1.25))
+                              (x.f32_math (twice32 0.125))
+                              (x.int_call (seven))
+                              (x.format (format "~D" (seven)))
+                              (x.comparison (seven-p))
+                              (x.list (halves))
+                              (x.nil_float (no-half)))
+  "Holds VALUEs for values-are-written: its PATHs are none the SUT knows, so it is not run.")
+
+(defspec values-are-written () ()
+  "The settings of values-in-config are the JSON of their VALUEs."
+  (kwspec:check (= (jsons (values-in-config%settings)) "1 0.5 0.5 1.5 2.5 0.25 7 \"7\" true [0.5] null ")))
 
 (defspec a-config-that-raises () ((driver.upstream.base_uri (broken-uri #t)))
   "Has a CONFIG that raises: the SUT is not started."
