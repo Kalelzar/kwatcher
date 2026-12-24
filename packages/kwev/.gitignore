@@ -9,3 +9,4 @@ cachegrind.out.*
 /.recording/
 /.kwev/
 *.kwev
+.dfl-cache/

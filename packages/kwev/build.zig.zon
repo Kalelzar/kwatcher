@@ -18,5 +18,9 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "schema",
+        "package.dfl",
+        "pkgdfl.lock",
+        "zettel.lock",
     },
 }

@@ -40,7 +40,8 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
+    const kw_core_dep = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    const kw_core = kw_core_dep.module("kw-core");
 
     // 3rd Party:
     // Always ReleaseFast: vendored C, never debugged from here, and Debug
@@ -57,6 +58,46 @@ pub fn build(b: *std.Build) !void {
     // 1st Party:
     kw_kwev.addImport("kw-core", kw_core);
 
+    // Zettel schema codegen: schema/transfer.dfl -> the kw-kwev-schema module,
+    // compiled by this DFL package's project compiler against kw-core's
+    // schema sources as a foreign import, as kw-protocol's build.zig does (it
+    // says why), so that the whole tree shares kw-core's Context.
+    const zettel_compile = zettelCompileTool(b, kw_core_dep.namedLazyPath("zettel-compile"));
+    const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
+    const core_schema_dir = kw_core_dep.namedLazyPath("schema-dir");
+    const lock_check = packageLockCheck(b, zettel_compile, b.path("."), "kw-kwev");
+    const gen = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-kwev-schema");
+    gen.addArgs(&.{ "--cache=off", "--root", "kwatcher:kwev:transfer" });
+    gen.addDirectoryArg(schema_dir);
+    gen.addArg("--import");
+    gen.addPrefixedDirectoryArg("kw-core-schema=", core_schema_dir);
+    gen.addArg("--zettel:lockfile");
+    gen.addFileArg(b.path("zettel.lock"));
+    gen.addArg("-o");
+    const schema_source = gen.addOutputFileArg("kw-kwev-schema.zig");
+    addSchema(b, kw_kwev, kw_core_dep, schema_source, target, optimize);
+
+    // ztl-lock locks new schema versions, ztl-verify is the pre-push check.
+    const lock = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-kwev ztl-lock");
+    lock.has_side_effects = true;
+    lock.addArgs(&.{ "--check", "--lock", "--cache=off", "--root", "kwatcher:kwev:transfer" });
+    lock.addDirectoryArg(schema_dir);
+    lock.addDirectoryArg(core_schema_dir);
+    lock.addArg("--zettel:lockfile");
+    lock.addFileArg(b.path("zettel.lock"));
+    lock.addPassthruArgs();
+    b.step("ztl-lock", "Lock new schema versions in zettel.lock (-- --zettel:relock NAME:V republishes one)").dependOn(&lock.step);
+
+    const verify = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-kwev ztl-verify");
+    verify.addArgs(&.{ "--check", "--cache=off", "--root", "kwatcher:kwev:transfer" });
+    verify.addDirectoryArg(schema_dir);
+    verify.addDirectoryArg(core_schema_dir);
+    verify.addArg("--zettel:lockfile");
+    verify.addFileArg(b.path("zettel.lock"));
+    verify.addArg("--zettel:check-locks");
+    verify.expectExitCode(0);
+    b.step("ztl-verify", "Check every schema version is locked in zettel.lock, with its layout and closure").dependOn(&verify.step);
+
     // Links:
     kw_kwev.linkLibrary(zstd);
 
@@ -66,10 +107,11 @@ pub fn build(b: *std.Build) !void {
     // gets its own ReleaseSafe instance of the module graph — the library
     // and its tests keep honest Debug.
     const tool_optimize: std.lang.Optimize = if (optimize == .debug) .safe else optimize;
-    const kw_core_tool = if (tool_optimize == optimize)
-        kw_core
+    const kw_core_tool_dep = if (tool_optimize == optimize)
+        kw_core_dep
     else
-        kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = tool_optimize }).module("kw-core");
+        kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = tool_optimize });
+    const kw_core_tool = kw_core_tool_dep.module("kw-core");
     const kw_kwev_tool = if (tool_optimize == optimize) kw_kwev else blk: {
         const m = b.createModule(.{
             .root_source_file = b.path("src/kwev.zig"),
@@ -82,6 +124,7 @@ pub fn build(b: *std.Build) !void {
         });
         m.addOptions("build_config", o);
         m.addImport("kw-core", kw_core_tool);
+        addSchema(b, m, kw_core_tool_dep, schema_source, target, tool_optimize);
         m.linkLibrary(zstd);
         break :blk m;
     };
@@ -162,6 +205,88 @@ pub fn build(b: *std.Build) !void {
     const docs_step = b.step("docs", "Generate docs");
     docs_step.dependOn(&install_docs.step);
     docs_step.dependOn(&lib.step);
+}
+
+/// The generated schema module, over the kw-core its importer uses.
+fn addSchema(
+    b: *std.Build,
+    to: *std.Build.Module,
+    kw_core_dep: *std.Build.Dependency,
+    source: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) void {
+    const m = b.createModule(.{ .root_source_file = source, .target = target, .optimize = optimize });
+    m.addImport("kw-core-schema", kw_core_dep.module("kw-core-schema"));
+    m.addImport("dfl_host", kw_core_dep.module("dfl_host"));
+    to.addImport("kw-kwev-schema", m);
+}
+
+/// The tool that runs a DFL package's project compiler (kw-core's
+/// tools/zettel_compile.zig).
+fn zettelCompileTool(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "zettel-compile",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+}
+
+/// A run of the project compiler of the DFL package in `package_dir`, the
+/// arguments to be added by the caller (as kw-core's build.zig does). dfl
+/// is found when the build runs, in `zig build --search-prefix DIR`'s
+/// DIR/bin, else on PATH (README.md); its file, the package file,
+/// pkgdfl.lock and `lock_check` (which it runs after) are inputs of the
+/// run.
+fn zettelCompile(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+    lock_check: std.Build.LazyPath,
+    name: []const u8,
+) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tool);
+    run.setName(b.fmt("zettel-compile {s}", .{name}));
+    addZettelCompileArgs(b, run, package_dir);
+    run.addFileInput(package_dir.path(b, "package.dfl"));
+    run.addFileInput(package_dir.path(b, "pkgdfl.lock"));
+    run.addFileInput(lock_check);
+    return run;
+}
+
+/// `dfl compiler` in `package_dir`, which fails when pkgdfl.lock disagrees
+/// with the package files; gives the file of what it prints, the command of
+/// the project compiler, whose path is keyed by Zettel's extension sources.
+/// pkgdfl.lock doesn't pin those (Zettel is a lazy dependency) and no
+/// zettelCompile run has them as inputs, so a cached one sees them change by
+/// this file. The run has side effects: it runs on every build, as `dfl
+/// compiler` by hand would.
+fn packageLockCheck(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+    name: []const u8,
+) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
+    run.setName(b.fmt("dfl compiler {s} (pkgdfl.lock)", .{name}));
+    run.has_side_effects = true;
+    run.addArg("--command");
+    const command = run.addOutputFileArg("compiler-command");
+    addZettelCompileArgs(b, run, package_dir);
+    return command;
+}
+
+fn addZettelCompileArgs(
+    b: *std.Build,
+    run: *std.Build.Step.Run,
+    package_dir: std.Build.LazyPath,
+) void {
+    run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
+    run.addArg(b.graph.zig_exe);
+    run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
 }
 
 fn kwWorkspace(b: *std.Build) bool {

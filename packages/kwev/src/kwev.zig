@@ -29,6 +29,7 @@ pub const recorder = @import("recorder.zig");
 pub const compress = @import("compress.zig");
 pub const crypt = @import("crypt.zig");
 pub const tools = @import("tools.zig");
+pub const transfer = @import("transfer.zig");
 const drivers = @import("kw-core").driver;
 const correlation = @import("kw-core").correlation;
 const redact = @import("kw-core").redact;
