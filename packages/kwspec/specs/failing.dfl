@@ -24,6 +24,29 @@
 (require kwspec:http)
 (require kwspec:specs:orders)
 
+(defstruct shipped-order
+  "A priced order with a slot the SUT's publish lacks."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents.")
+  (carrier string "Who ships it."))
+
+(defun undecodable ((ex kwspec:executor))
+  "Awaits a priced order as a type with a slot the publish lacks."
+  (kwspec:body
+    (kwspec:on http-client (kwspec:specs:orders:price-p raw)
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (kwspec:specs:orders:order "mug" 3))
+    (kwspec:await (exactly-once amqp shipped-order (kwspec:specs:orders:priced-p raw) :timeout (kwspec:seconds 2)))))
+
+(defun refused-as-decoded ((ex kwspec:executor))
+  "Awaits a total the priced order, which decodes, does not have."
+  (kwspec:body
+    (kwspec:on http-client (kwspec:specs:orders:price-p raw)
+      (respond 200 "{\"price\":1250}"))
+    (kwspec:send public (kwspec:specs:orders:order "mug" 3))
+    (kwspec:await (exactly-once amqp kwspec:specs:orders:priced-order (= (.total it) 9999) :timeout (kwspec:seconds 2)))))
+
 (defun wrong-total ((ex kwspec:executor))
   "Checks a total the SUT does not give."
   (kwspec:body
@@ -73,4 +96,4 @@
   (kwspec:body
     (kwspec:send public (kwspec:specs:orders:order "mug" 3))))
 
-(export wrong-total unmatched-request blocked never-published published-after-all crash crash-at-startup)
+(export undecodable refused-as-decoded wrong-total unmatched-request blocked never-published published-after-all crash crash-at-startup)
