@@ -40,6 +40,10 @@
 (defdependency sibling-kwev zig "../kwev" :lazy :module "kw-kwev")
 (defdependency kw-kwev zig "vendor/kwev" :lazy :module "kw-kwev")
 
+(defextension kwspec "ext/kwspec/extension.zig"
+  "The compiler extension: the top-level forms defspec and defsuite. A package that uses them lists it, (extensions dfull kwspec)."
+  (api 2))
+
 (defartifact sources "src" "The module kwspec and its driver modules.")
 (defartifact specs "specs" "The specs of examples/kwspec-sut, and the harness's main.")
 

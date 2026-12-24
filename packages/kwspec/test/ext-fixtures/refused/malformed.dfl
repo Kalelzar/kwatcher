@@ -1,0 +1,53 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What is no defspec and no defsuite.
+
+(module kwspec-fixtures:malformed)
+(require kwspec)
+
+(defspec) ;! in defspec: expected the spec's name, a symbol without a module's path, found the end of the form
+
+(defspec "a spec" () () ;! in defspec: expected the spec's name, a symbol without a module's path, found the string "a spec"
+  "Has a string for a name.")
+
+(defspec kwspec-fixtures:qualified () () ;! in defspec: expected the spec's name, a symbol without a module's path, found the symbol
+  "Has a name with a module's path.")
+
+(defspec no-arglist "Has nothing between its name and its docstring.") ;! in defspec no-arglist: expected the arglist, (), found the string
+
+(defspec no-config ()
+  "Has no CONFIG.") ;! in defspec no-config: expected a CONFIG, a list of (PATH VALUE), found the string
+
+(defspec bad-config () ((workers) ;! in defspec bad-config: expected a (PATH VALUE), found the list `(workers)`
+                        workers ;! in defspec bad-config: expected a (PATH VALUE), found the symbol `workers`
+                        ("workers" 1) ;! in defspec bad-config: expected a (PATH VALUE), found the list
+                        (workers 1 2) ;! in defspec bad-config: expected a (PATH VALUE), found the list
+                        (driver.upstream.timeout_ms)) ;! in defspec bad-config: expected a (PATH VALUE), found the list
+  "Has settings that are none."
+  (kwspec:closed amqp))
+
+(defspec bad-body () ()
+  "Has a form that is none."
+  (let ((x)) x)) ;! x
+
+(defsuite) ;! in defsuite: expected the suite's name, a symbol without a module's path, found the end of the form
+
+(defsuite no-bindings "Has no bindings.") ;! in defsuite no-bindings: expected the bindings, a list of (CHANNEL :real | :inverted | :injected [:driver D] [:mount "M"]), found the string
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

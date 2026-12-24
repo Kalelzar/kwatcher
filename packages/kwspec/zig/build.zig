@@ -15,7 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! `zig build test -Dsut=PATH`, here, builds the harness with `dfl` and runs
-//! the specs against the SUT at PATH (`specs_test.zig`).
+//! the specs against the SUT at PATH (`specs_test.zig`), then the fixtures of
+//! the compiler extension (`ext_test.zig`).
 
 const std = @import("std");
 
@@ -28,17 +29,23 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addFail("give the SUT: -Dsut=PATH, kwspec-sut built with -Dtest-client (README.md)").step);
         return;
     };
-    const specs_test = b.addRunArtifact(b.addExecutable(.{
-        .name = "specs_test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("specs_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    }));
-    specs_test.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
-    specs_test.addFileArg2(sut, .{ .make_absolute = true });
-    specs_test.setCwd(b.path(".."));
-    specs_test.has_side_effects = true;
-    test_step.dependOn(&specs_test.step);
+    // One after the other: both run `dfl` on the package.
+    var before: ?*std.Build.Step = null;
+    for ([_][]const u8{ "specs_test", "ext_test" }) |name| {
+        const run = b.addRunArtifact(b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+            }),
+        }));
+        run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
+        run.addFileArg2(sut, .{ .make_absolute = true });
+        run.setCwd(b.path(".."));
+        run.has_side_effects = true;
+        if (before) |step| run.step.dependOn(step);
+        before = &run.step;
+        test_step.dependOn(&run.step);
+    }
 }

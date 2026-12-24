@@ -3,3 +3,7 @@ vendor export-ignore
 *.zon text eol=lf
 *.dfl text eol=lf
 pkgdfl.lock text eol=lf
+
+# The extension kwspec (package.dfl): a pkgdfl.lock records the hash of its
+# files as they are, so no checkout may convert their line ends.
+ext/** -text

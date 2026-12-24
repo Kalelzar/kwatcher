@@ -1,0 +1,70 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; order-is-priced of specs/orders.dfl as a defspec, and specs that show
+;;; what a defspec shares with the defun it stands for.
+
+(module kwspec-fixtures:orders)
+(require kwspec)
+(require kwspec:amqp)
+(require kwspec:http)
+(require kwspec:http-client)
+
+(defstruct priced-order
+  "What the SUT answers an order with, and publishes."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents."))
+
+(defun price-p ((r kwspec:record))
+  "Whether R asks the upstream for a price."
+  (kwspec:http-client:get-p r "/price"))
+
+(defun priced-p ((r kwspec:record))
+  "Whether R publishes a priced order."
+  (kwspec:amqp:publish-p r "amq.direct" "orders.priced"))
+
+(defun order ((item string) (qty u32))
+  "The request that orders QTY of ITEM."
+  (kwspec:http:post "/orders" :body (format "{\"item\":\"~A\",\"qty\":~D}" item qty)))
+
+(defspec order-is-priced () ()
+  "An order is answered with its total, and published once with the same."
+  (kwspec:closed http-client amqp)
+  (kwspec:on http-client (and (price-p raw) (= (kwspec:http-client:query raw) "item=mug"))
+    (respond 200 "{\"price\":1250}"))
+  (kwspec:send public (order "mug" 3)
+    (kwspec:check (= (kwspec:http:status raw) 201)))
+  (kwspec:await (exactly-once amqp priced-order (priced-p raw))
+    (kwspec:check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750))))
+
+(defspec a-spec-in-a-spec () ()
+  "A spec called by another ends with the one that runs: the handler here is still in force when order-is-priced is done."
+  (kwspec:on http-client (and (price-p raw) (= (kwspec:http-client:query raw) "item=cup"))
+    (respond 200 "{\"price\":100}"))
+  (order-is-priced ex)
+  (kwspec:send public (order "cup" 1)
+    (kwspec:check (= (kwspec:http:status raw) 201)))
+  (kwspec:await (some amqp (priced-p raw))))
+
+(defspec closed-at-the-end () ()
+  "What closed finds when the spec ends fails it: nothing awaits the publish."
+  (kwspec:closed amqp)
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (kwspec:send public (order "mug" 3)))
+
+(export order-is-priced a-spec-in-a-spec closed-at-the-end)

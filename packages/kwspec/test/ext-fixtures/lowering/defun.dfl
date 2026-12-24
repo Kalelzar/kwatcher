@@ -1,0 +1,60 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs as the defuns that defspecs stand for. defspec.dfl has them as
+;;; defspecs, each form on the same line.
+
+(module kwspec-fixtures:lowering)
+(require kwspec)
+(require kwspec:amqp)
+(require kwspec:cron)
+(require kwspec:http)
+(require kwspec:http-client)
+
+(defun answers-p ((r kwspec:record))
+  "Whether R asks for a price."
+  (kwspec:http-client:get-p r "/price"))
+
+(defun every-form ((ex kwspec:executor))
+  "Each body form, and a let that binds the executor again."
+  (kwspec:body
+    (kwspec:closed http-client)
+    (kwspec:on http-client (answers-p raw)
+      (respond 503 "{}")
+      (respond 200 "{}"))
+    (let ((ex kwspec:executor ex)
+          (n u32 3))
+      (kwspec:on http-client (kwspec:http-client:post-p raw "/")
+        (respond 200 "{}"))
+      (kwspec:send public (kwspec:http:post "/orders" :body (format "~D" n))
+        (kwspec:check (= (kwspec:http:status raw) 201))))
+    (kwspec:await (some amqp (kwspec:amqp:publish-p raw "a" "b") :timeout (kwspec:seconds 2))
+      (kwspec:send cron (kwspec:cron:tick "job")))
+    (kwspec:await ((count 2) amqp (kwspec:amqp:publish-p raw "a" "b")))))
+
+(defun runs-another ((ex kwspec:executor))
+  "Runs another spec in its body."
+  (kwspec:body
+    (every-form ex)
+    (kwspec:send cron (kwspec:cron:tick "job"))))
+
+(defun no-form ((ex kwspec:executor))
+  "Has no form: the SUT starts, and nothing more." (kwspec:body nil))
+
+;; Last, as the functions the extension makes come after the module's own.
+(defsuite suite () "Binds nothing: a program with a defspec has a defsuite.")
+
+(export every-form runs-another no-form suite)

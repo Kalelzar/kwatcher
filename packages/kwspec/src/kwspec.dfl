@@ -26,6 +26,8 @@
 ;;;       (kwspec:send public (kwspec:http:post "/orders" :body "...")
 ;;;         (kwspec:check (= (kwspec:http:status raw) 201)))))
 ;;;
+;;; or a `defspec` of the extension (ext/kwspec/), which stands for one.
+;;;
 ;;; The forms name `ex`, `raw` and `it` in the code around them on purpose
 ;;; (CL's capture): `ex` is the executor of the body the form is in, with the
 ;;; handlers in force there; `raw` and `it` are the record's (§4.7).
@@ -41,7 +43,7 @@
 
 (deferrors form-error
   "A body form that is written wrong."
-  :malformed-form :unknown-quantifier :unknown-response :only-http-client-responds)
+  :malformed-form :unknown-quantifier :unknown-response :only-http-client-responds :comes-with-phase-2d)
 
 (defun ms ((n u64))
   "N milliseconds."
@@ -52,6 +54,15 @@
   (*| u64 n 1000))
 
 (defalias record kwspec:host:record "A record of a channel (`raw`), which the driver modules read.")
+
+;;; What the extension (ext/kwspec/) lowers a `defsuite` to: a function that
+;;; returns the list of its channels, each made by `make-channel`.
+
+(defalias channel kwspec:host:channel "A channel of a suite, as its `defsuite` binds it.")
+
+(defun make-channel ((name string) (driver string) (mount string))
+  "The channel NAME of the driver DRIVER, bound to the SUT's MOUNT."
+  (kwspec:host:make-channel :name name :driver driver :mount mount))
 
 ;;; The executor. An extern keeps nothing it is given (DFL's spec, §4.9), so
 ;;; the host never holds a closure: the handlers in force are in the
@@ -223,6 +234,8 @@
 
 ;;; Bodies. The body of a `kwspec:body`, a `send` and an `await` gets an `ex`
 ;;; of its own, so that the handlers installed in it end with it (§6.4).
+;;; A `defspec` has no `body` in it: the extension writes out what `body`
+;;; expands to (ext/kwspec/form.zig, `spec`), so the two change together.
 
 (defmacro body (&body forms)
   "The body of a spec: FORMS, in order, with the value of the last; then the end of the spec, with its handlers still in force."
@@ -318,6 +331,10 @@
                                     (with-effects (alloc) ,values))))))
     `(progn ,@out nil)))
 
+(defun later-response-p ((name string))
+  "Whether NAME is a response of the design's phase 2d."
+  (or (= name "contract") (= name "passthrough") (= name "respond-recorded")))
+
 (defmacro on (&whole form &rest forms)
   "(on CHANNEL MATCHER (respond STATUS BODY)...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth response, those after the last with the last."
   (declare (transparent))
@@ -332,6 +349,7 @@
     (when (= (length responses) 0) (raise :malformed-form))
     (unless (= channel "http-client") (raise :only-http-client-responds))
     (foreach responses
+      (when (later-response-p (head-of it)) (raise :comes-with-phase-2d))
       (unless (= (head-of it) "respond") (raise :unknown-response))
       (let ((parts (list dfull:form) (dfull:items it))
             (answer dfull:form `(answer ,(item parts 1) ,(item parts 2)))
@@ -354,4 +372,10 @@
       (push-back out `(closed-channel ,(symbol-form "ex") ,site ,(string-form (name-of it)))))
     `(progn ,@out nil)))
 
-(export form-error ms seconds record executor make json-or-nil body send await check on closed)
+(defmacro verify (&rest forms)
+  "(verify CONTRACT ...): comes with the design's phase 2d."
+  (declare (ignore forms))
+  (raise :comes-with-phase-2d))
+
+(export form-error ms seconds record channel make-channel executor make json-or-nil
+        body send await check on closed verify)

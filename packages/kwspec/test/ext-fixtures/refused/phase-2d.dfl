@@ -1,0 +1,51 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What comes with a later phase of KWSPEC is known, and refused.
+
+(module kwspec-fixtures:phase-2d)
+(require kwspec)
+
+(defcontract device-announce (name) ;! `defcontract` comes with KWSPEC's phase 2d
+  "A contract.")
+
+(defstate (a-device-exists name) ;! `defstate` comes with KWSPEC's phase 2d
+  "A state.")
+
+(defsuite passthrough
+    ((idp :real :driver http :upstream "http://idp.test") ;! in defsuite passthrough: `:upstream` comes with KWSPEC's phase 2d
+     (amqp :inverted))
+  "Has an upstream.")
+
+(defspec later-forms () ()
+  "Verifies a contract."
+  (kwspec:verify device-announce)) ;! :comes-with-phase-2d
+
+(defspec later-contract () ()
+  "Answers as a contract says."
+  (kwspec:on http-client #t (contract device-announce))) ;! :comes-with-phase-2d
+
+(defspec later-passthrough () ()
+  "Asks the upstream."
+  (kwspec:on http-client #t (passthrough))) ;! :comes-with-phase-2d
+
+(defspec later-recording () ()
+  "Answers with a recording."
+  (kwspec:on http-client #t (respond-recorded "token"))) ;! :comes-with-phase-2d
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

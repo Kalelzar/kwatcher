@@ -1,0 +1,46 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A macro that says where it was expanded.
+
+(module kwspec-fixtures:macros:macros)
+(require dfull)
+(require kwspec)
+
+(deferrors refusal
+  "What `refused` fails with."
+  :expanded)
+
+(defmacro refused (&rest forms)
+  "Fails wherever it is expanded."
+  (declare (ignore forms))
+  (raise :expanded))
+
+(defmacro five ()
+  "Gives 5."
+  '5)
+
+(defmacro a-spec (name path)
+  "The defspec NAME with a setting of PATH."
+  `(defspec ,name () ((,path 5) (driver.amqp.port 5672))
+     "Is a macro's."
+     (kwspec:closed amqp)))
+
+(defmacro no-doc (name)
+  "A defspec without a docstring."
+  `(defspec ,name () () (kwspec:closed amqp)))
+
+(export refusal refused five a-spec no-doc)

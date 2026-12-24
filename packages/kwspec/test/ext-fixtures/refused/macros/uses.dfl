@@ -1,0 +1,56 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A macro expands in a CONFIG's VALUEs and in a body. A list a PATH heads is one the
+;;; reader takes for a call when the PATH names a macro, and the form says so.
+
+(module kwspec-fixtures:macros:uses)
+(require kwspec)
+(require kwspec-fixtures:macros:macros)
+
+(defspec value () ((driver.upstream.timeout_ms (kwspec-fixtures:macros:macros:refused))) ;! its body raises :expanded
+  "Calls a macro in a VALUE."
+  (kwspec:closed amqp))
+
+(defspec single-value () ((workers (kwspec-fixtures:macros:macros:refused))) ;! its body raises :expanded
+  "Calls a macro in a VALUE whose PATH has no dot."
+  (kwspec:closed amqp))
+
+(defspec body () ()
+  "Calls a macro in its body."
+  (kwspec-fixtures:macros:macros:refused)) ;! its body raises :expanded
+
+(defspec path () ((kwspec-fixtures:macros:macros:five) ;! in defspec path: expected a (PATH VALUE), found the number 5
+                  (kwspec:check 5)) ;! in defspec path: the path of this setting names a macro, which dfl expanded: rename the macro
+  "Has PATHs that name macros."
+  (kwspec:closed amqp))
+
+(defspec expanded () ((driver.amqp.port (kwspec-fixtures:macros:macros:five)))
+  "Is well formed: what a macro gives is as good as what is written."
+  (kwspec:closed amqp))
+
+;; A macro may give a whole defspec.
+(kwspec-fixtures:macros:macros:a-spec given workers)
+(kwspec-fixtures:macros:macros:a-spec given workers) ;! a second spec of the program named 'given'
+(kwspec-fixtures:macros:macros:no-doc undocumented) ;! in defspec undocumented: expected the docstring, found the list
+
+(defsuite suite ((amqp :inverted))
+  "Calls a macro in a VALUE."
+  :config ((driver.amqp.port (kwspec-fixtures:macros:macros:refused)))) ;! its body raises :expanded
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

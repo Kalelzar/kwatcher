@@ -4,7 +4,8 @@ Specifications of kwatcher applications, run against the application itself:
 KWSPEC's phase 2a, **the spike** (the KWSPEC design, `design.md` v0.4, §15.1).
 It exists to find out whether the design's semantics hold. What it found is in
 [docs/spike-findings.md](docs/spike-findings.md); phase 2b replaces the
-hand-written parts with a compiler extension.
+hand-written parts with a compiler extension, card by card
+([docs/delta/](docs/delta/)).
 
 A spec starts the application (the SUT) as a subprocess, talks to it over
 loopback HTTP, plays its upstream, its broker and its timers, and checks what
@@ -23,13 +24,36 @@ it does:
       (kwspec:check (= (.total it) 3750)))))
 ```
 
+With the extension, in a package whose `defpackage` lists
+`(extensions dfull kwspec)`, the same spec is a `defspec`, in a program with
+one `defsuite`:
+
+```lisp
+(defsuite kwspec-sut
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted))
+  "The mounts of examples/kwspec-sut.")
+
+(defspec order-is-priced () ()
+  "An order is answered with its total, and published once with the same."
+  (kwspec:closed http-client amqp)
+  ...)
+```
+
+Each stands for a function a `main` written by hand still has to call:
+`(kwspec-sut)` returns the channels, and `(order-is-priced ex)` runs the spec.
+`test/ext-fixtures/` is such a package. A CONFIG is parsed and not used yet.
+
 | Where | What |
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
+| `ext/kwspec/` | the compiler extension: `defspec` and `defsuite` |
 | `specs/` | the specs of the umbrella's `examples/kwspec-sut`, those that must fail (`failing.dfl`), and the harness's `main` |
-| `zig/` | the test that runs the specs |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
+| `zig/` | the tests that run the specs and the fixtures |
 
 ## Building and running
 
@@ -42,7 +66,7 @@ cd packages/kwspec
 dfl build                                         # the harness
 dfl test                                          # the executor's unit tests
 dfl run -- --spec order-is-priced --sut ../../zig-out/bin/kwspec-sut
-(cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec
+(cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
 On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S] --sut

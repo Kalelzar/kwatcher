@@ -14,22 +14,19 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; A spec whose predicate reaches `io`, which must not compile (KWSPEC design
-;;; §3.2): `dfl --check` says effect_outside_bound. test/specs_test.zig
-;;; checks it.
+;;; A program with a spec has a suite.
 
-(module kwspec:fixtures:impure-predicate)
+(module kwspec-fixtures:no-suite)
 (require kwspec)
-(require std:io)
 
-(defun loud-p ((r kwspec:record))
-  "Whether R has a body, saying so."
-  (std:io:format-line std:io:err "asked")
-  (> (length (kwspec:host:body r)) 0))
+(defspec suiteless () () ;! a spec in a program without a defsuite: 'suiteless'
+  "Is in no suite."
+  (kwspec:closed amqp))
 
-(defun impure ((ex kwspec:executor))
-  "Awaits with a predicate that writes."
-  (kwspec:body
-    (kwspec:await (some amqp (loud-p raw)))))
+(defspec suiteless-too () ()
+  "Is in none either, which is said once."
+  (kwspec:closed amqp))
 
-(export impure)
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

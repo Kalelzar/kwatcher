@@ -1,0 +1,76 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The harness of the fixtures, written by hand as specs/main.dfl is: it
+;;; calls the functions the defsuite and the defspecs stand for.
+;;;
+;;;   fixtures --spec NAME --sut PATH
+;;;
+;;; Exit status: 0 when the spec passed, 1 when it failed, 2 when there is
+;;; none of that name.
+
+(module kwspec-fixtures)
+(require kwspec)
+(require kwspec:host)
+(require kwspec-fixtures:orders)
+(require std:args)
+(require std:io)
+
+(std:args:defparser cli
+  "The arguments of the harness."
+  (spec string "" "The spec to run.")
+  (sut  string "" "The SUT's executable, built with -Dtest-client."))
+
+(defsuite kwspec-sut
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :integration
+  :cases 5
+  :config ((driver.upstream.base_uri "http://upstream.test")))
+
+(defun config ()
+  "What the SUT does not start without."
+  (let ((out (list kwspec:host:setting) nil))
+    (push-back out (kwspec:host:make-setting :path "driver.upstream.base_uri" :json "\"http://upstream.test\""))
+    (push-back out (kwspec:host:make-setting :path "driver.amqp.credentials" :json "{\"username\":\"guest\",\"password\":\"guest\"}"))
+    out))
+
+(defun run ((spec string) (ex kwspec:executor))
+  "Runs SPEC."
+  (cond ((= spec "order-is-priced") (kwspec-fixtures:orders:order-is-priced ex))
+        ((= spec "a-spec-in-a-spec") (kwspec-fixtures:orders:a-spec-in-a-spec ex))
+        ((= spec "closed-at-the-end") (kwspec-fixtures:orders:closed-at-the-end ex)))
+  nil)
+
+(defun known-p ((spec string))
+  "Whether `run` runs a spec of this name."
+  (or (= spec "order-is-priced") (= spec "a-spec-in-a-spec") (= spec "closed-at-the-end")))
+
+(defun main ((args (list string)))
+  "Runs the spec the arguments name."
+  (let ((parsed cli (cli:parse args))
+        (spec string (.spec parsed)))
+    (if (known-p spec)
+        (let ((sut kwspec:host:sut (kwspec:host:start (.sut parsed) spec "" 0 (kwspec-sut) (config)))
+              (ended bool (catch (progn (run spec (kwspec:make sut)) #t)
+                            (#t #f))))
+          (kwspec:host:finish sut ended))
+        (progn (std:io:format-line std:io:err "fixtures: no spec is named '~A'" spec) (clamp u8 2)))))
+
+(export main)

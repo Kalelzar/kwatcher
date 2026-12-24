@@ -1,0 +1,442 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! The parsers of KWSPEC's top-level forms (KWSPEC design §4.1 to §4.3,
+//! §4.8), and the function each stands for:
+//!
+//!   (defspec NAME () ((PATH VALUE)...) "DOC" FORM...)
+//!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"])...) "DOC" OPTION...)
+//!
+//! An error is reported at the item it is about, or at the `)` of the list
+//! an item is missing from. The forms and options of later phases are known
+//! and refused, saying so.
+
+const std = @import("std");
+const dfl = @import("dfl");
+const Extension = dfl.Extension;
+const FormParser = dfl.FormParser;
+const Node = dfl.Parser.Node;
+const Form = dfl.Reader.Form;
+const Span = dfl.Reader.Span;
+
+/// What a form is read as, the payload of its `extension` node.
+pub const Payload = struct {
+    /// As written, without its module.
+    name: []const u8,
+    /// The module of its file.
+    module: []const u8,
+    /// The function it stands for, a `function_definition`.
+    function: Node,
+    what: union(enum) { spec: Spec, suite: Suite },
+    /// What the program it is in makes of it (extension.zig, `lower`).
+    problem: ?Problem = null,
+    defined: bool = false,
+
+    pub fn config(p: *Payload) []Setting {
+        return switch (p.what) {
+            inline else => |w| w.config,
+        };
+    }
+};
+
+pub const Problem = struct {
+    kind: dfl.Resolver.Diagnostic.Kind,
+    name: []const u8,
+    detail: []const u8,
+};
+
+pub const Spec = struct { config: []Setting };
+
+pub const Suite = struct {
+    config: []Setting = &.{},
+    holdout: bool = false,
+    integration: bool = false,
+    cases: ?u32 = null,
+    report_holdout: ?ReportHoldout = null,
+};
+
+pub const ReportHoldout = enum { count, none };
+
+/// A `(PATH VALUE)` of a CONFIG, VALUE an expression of the form's module.
+pub const Setting = struct { path: []const u8, value: Node };
+
+const Binding = enum { real, inverted, injected };
+
+/// The drivers, each with the one binding it takes (§5.2).
+const Driver = enum {
+    http,
+    @"http-client",
+    amqp,
+    cron,
+
+    fn binding(d: Driver) Binding {
+        return switch (d) {
+            .http => .real,
+            .@"http-client", .amqp => .inverted,
+            .cron => .injected,
+        };
+    }
+};
+const driver_names = "http, http-client, amqp or cron";
+
+const Head = struct {
+    name: []const u8,
+    parse: Extension.FormParser,
+    /// Which positions are code, where macros expand: the VALUEs of a
+    /// CONFIG and the body of a spec, and nothing else (dfull design §6).
+    syntax: Extension.Syntax,
+};
+
+pub const heads = [_]Head{
+    .{ .name = "defspec", .parse = parseSpec, .syntax = .{ .list = &.{
+        .items = &.{ .raw, .raw, .raw, config_syntax, .raw },
+        .rest = .code,
+    } } },
+    .{ .name = "defsuite", .parse = parseSuite, .syntax = .{ .list = &.{
+        .items = &.{ .raw, .raw, .raw, .raw },
+        .keywords = &.{.{ .name = "config", .value = config_syntax }},
+    } } },
+    .{ .name = "defcontract", .parse = parseLater, .syntax = .raw },
+    .{ .name = "defstate", .parse = parseLater, .syntax = .raw },
+};
+
+/// A CONFIG. DFL reads a PATH with dots in it as several symbols (`path`
+/// below), so what is code in a `(PATH VALUE)` is all but the first: those
+/// after it start with a dot, and name no macro.
+const config_syntax: Extension.Syntax = .{ .list = &.{ .rest = .{ .list = &.{ .items = &.{.raw}, .rest = .code } } } };
+
+/// A top-level form of a later phase (§13).
+fn parseLater(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
+    return .{ .err = try p.report(FormParser.headSpan(form), "`{s}` comes with KWSPEC's phase 2d", .{headOf(form)}) };
+}
+
+fn parseSpec(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
+    var r: Reading = .init(p, form);
+    const spec = r.spec() catch |err| switch (err) {
+        error.Refused => return .{ .err = r.lastError() },
+        error.OutOfMemory => |e| return e,
+    };
+    return r.payload(spec);
+}
+
+fn parseSuite(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
+    var r: Reading = .init(p, form);
+    const suite = r.suite() catch |err| switch (err) {
+        error.Refused => return .{ .err = r.lastError() },
+        error.OutOfMemory => |e| return e,
+    };
+    return r.payload(suite);
+}
+
+fn headOf(form: *const Form) []const u8 {
+    return FormParser.plainList(form).?[0].data.symbol;
+}
+
+/// Reads one form. `Refused` is an item without which the rest cannot be
+/// read; after an error that leaves the rest readable the reading goes on,
+/// so that each is reported. Either refuses the form.
+const Reading = struct {
+    p: *FormParser,
+    form: *const Form,
+    items: []const Form,
+    /// The form's name, once read.
+    name: []const u8 = "",
+    /// How many errors the file had before the form's.
+    errors_before: usize,
+
+    const Error = error{ OutOfMemory, Refused };
+
+    fn init(p: *FormParser, form: *const Form) Reading {
+        return .{ .p = p, .form = form, .items = FormParser.plainList(form).?, .errors_before = p.errors.items.len };
+    }
+
+    fn lastError(r: *const Reading) Node {
+        const errors = r.p.errors.items;
+        const last = errors[errors.len - 1];
+        return .{ .err = .{ .msg = last.message, .start = last.span.start, .end = last.span.end } };
+    }
+
+    fn payload(r: *Reading, read: Payload) !Extension.ParsedForm {
+        if (r.p.errors.items.len > r.errors_before) return .{ .err = r.lastError() };
+        const out = try r.p.allocator.create(Payload);
+        out.* = read;
+        return .{ .payload = out };
+    }
+
+    /// Report an error at `span`: "in defspec NAME: ...".
+    fn wrong(r: *Reading, span: Span, comptime fmt: []const u8, args: anytype) !void {
+        const text = try r.p.allocator.print(fmt, args);
+        const space = if (r.name.len > 0) " " else "";
+        _ = try r.p.report(span, "in {s}{s}{s}: {s}", .{ headOf(r.form), space, r.name, text });
+    }
+
+    /// Report that `what` was expected at the item `i` of `list`.
+    fn expected(r: *Reading, list: *const Form, i: usize, what: []const u8) Error {
+        const items = FormParser.plainList(list).?;
+        if (i < items.len) {
+            try r.wrong(FormParser.headSpan(&items[i]), "expected {s}, found {s}", .{ what, try r.p.describe(&items[i]) });
+        } else {
+            try r.wrong(try r.p.closeOf(list), "expected {s}, found the end of the form", .{what});
+        }
+        return error.Refused;
+    }
+
+    fn readName(r: *Reading, what: []const u8) Error!void {
+        const written = if (r.items.len > 1) FormParser.plainSymbol(&r.items[1]) else null;
+        if (written == null or std.mem.findScalar(u8, written.?, ':') != null) return r.expected(r.form, 1, what);
+        r.name = written.?;
+    }
+
+    fn docstring(r: *Reading, i: usize) Error!*const Form {
+        if (i >= r.items.len or r.items[i].data != .string) return r.expected(r.form, i, "the docstring");
+        return &r.items[i];
+    }
+
+    fn spec(r: *Reading) Error!Payload {
+        try r.readName("the spec's name, a symbol without a module's path");
+        const args = if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null;
+        if (args == null) return r.expected(r.form, 2, "the arglist, ()");
+        if (args.?.len > 0) try r.wrong(FormParser.headSpan(&args.?[0]), "a spec takes no arguments yet: the ones generated from their types come with a later card of KWSPEC's phase 2b", .{});
+        if (r.items.len <= 3) return r.expected(r.form, 3, "the CONFIG, a list of (PATH VALUE)");
+        const settings = try r.config(r.form, 3);
+        const doc = try r.docstring(4);
+
+        // What `(kwspec:body FORM...)` expands to (src/kwspec.dfl), around
+        // the body: `ex` is the executor the body forms name. A spec with
+        // no form (§4.8 allows it) has the body `nil`.
+        const b: Builder = .{ .a = r.p.allocator, .at = FormParser.headSpan(r.form) };
+        const ex = b.symbol("ex");
+        const with = [_]Form{
+            b.symbol("with"),
+            b.symbol("depth%"),
+            b.symbol("u32"),
+            try b.list(&.{ b.symbol("kwspec:executor:depth"), ex }),
+            .{ .span = b.at, .data = .{ .keyword = "all" } },
+            try b.list(&.{ b.symbol("nothrow"), try b.list(&.{ b.symbol("kwspec::leave"), ex }) }),
+            try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignore"), b.symbol("depth%") }) }),
+        };
+        const none = [_]Form{.{ .span = b.at, .data = .nil }};
+        const forms: []const Form = if (r.items.len > 5) r.items[5..] else &none;
+        const body = try b.list(&.{
+            b.symbol("let"),
+            try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor"), try b.list(&.{ b.symbol("kwspec::enter"), ex }) })}),
+            try b.list(try std.mem.concat(b.a, Form, &.{ &with, forms })),
+        });
+        const params = try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor") })});
+        return .{
+            .name = r.name,
+            .module = r.p.module_name,
+            .function = try r.function(params, doc, body),
+            .what = .{ .spec = .{ .config = settings } },
+        };
+    }
+
+    fn suite(r: *Reading) Error!Payload {
+        try r.readName("the suite's name, a symbol without a module's path");
+        const bindings = (if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null) orelse
+            return r.expected(r.form, 2, "the bindings, a list of " ++ binding_text);
+        const b: Builder = .{ .a = r.p.allocator, .at = FormParser.headSpan(r.form) };
+        const out = b.symbol("out");
+        // (let ((out (list kwspec:channel) nil)) (push-back out CHANNEL)... out)
+        var body: std.ArrayList(Form) = .empty;
+        try body.appendSlice(b.a, &.{
+            b.symbol("let"),
+            try b.list(&.{try b.list(&.{ out, try b.list(&.{ b.symbol("list"), b.symbol("kwspec:channel") }), .{ .span = b.at, .data = .nil } })}),
+        });
+        for (bindings, 0..) |*binding, i| {
+            const bound = r.channel(binding, bindings[0..i]) catch |err| switch (err) {
+                // The next binding can be read all the same.
+                error.Refused => continue,
+                error.OutOfMemory => |e| return e,
+            };
+            try body.append(b.a, try b.list(&.{ b.symbol("push-back"), out, try b.list(&.{
+                b.symbol("kwspec:make-channel"), try b.string(bound.name), try b.string(@tagName(bound.driver)), try b.string(bound.mount),
+            }) }));
+        }
+        try body.append(b.a, out);
+        const doc = try r.docstring(3);
+        const chosen = try r.options();
+        return .{
+            .name = r.name,
+            .module = r.p.module_name,
+            .function = try r.function(try b.list(&.{}), doc, try b.list(body.items)),
+            .what = .{ .suite = chosen },
+        };
+    }
+
+    /// The `defun` of the form's name with `params`, `doc` and `body`; what
+    /// is wrong in it is reported as in any function's, and refuses the form.
+    fn function(r: *Reading, params: Form, doc: *const Form, body: Form) !Node {
+        var defun = r.form.*;
+        defun.data.list.items = try r.p.allocator.dupe(Form, &.{ r.items[0], r.items[1], params, doc.*, body });
+        return r.p.parseDefunShape(&defun);
+    }
+
+    /// The CONFIG at the item `i` of `list`.
+    fn config(r: *Reading, list: *const Form, i: usize) Error![]Setting {
+        const item = &FormParser.plainList(list).?[i];
+        const entries = FormParser.plainList(item) orelse return r.expected(list, i, "a CONFIG, a list of (PATH VALUE)");
+        const out = try r.p.allocator.alloc(Setting, entries.len);
+        for (entries, out) |*entry, *setting| {
+            const parts = FormParser.plainList(entry) orelse &.{};
+            // dfl leaves PATH as it is, but takes the list it heads for a
+            // macro's call when it names one: what that gave is no setting.
+            if (parts.len > 0 and parts[0].data == .symbol and r.isWritten(&r.items[0]) and !r.isWritten(&parts[0])) {
+                try r.wrong(FormParser.headSpan(entry), "the path of this setting names a macro, which dfl expanded: rename the macro", .{});
+                continue;
+            }
+            const segments = pathLength(parts);
+            if (segments == 0 or parts.len != segments + 1) {
+                try r.wrong(FormParser.headSpan(entry), "expected a (PATH VALUE), found {s}", .{try r.p.describe(entry)});
+                continue;
+            }
+            var path: std.ArrayList(u8) = .empty;
+            for (parts[0..segments]) |*segment| try path.appendSlice(r.p.allocator, segment.data.symbol);
+            var at = segments;
+            setting.* = .{ .path = path.items, .value = try r.p.parseExpression(entry, parts, &at, "a CONFIG") };
+        }
+        return out;
+    }
+
+    /// How many of `parts`, the items of a `(PATH VALUE)`, are its PATH: a
+    /// symbol, and each `.NAME` after it, which DFL reads as a symbol of its
+    /// own; no VALUE is one. 0 when there is no PATH.
+    fn pathLength(parts: []const Form) usize {
+        if (parts.len == 0 or FormParser.plainSymbol(&parts[0]) == null) return 0;
+        var n: usize = 1;
+        while (n < parts.len and parts[n].data == .symbol and parts[n].data.symbol[0] == '.') n += 1;
+        return n;
+    }
+
+    /// Whether `symbol` is in the file where its span says, rather than one
+    /// a macro made.
+    fn isWritten(r: *const Reading, symbol: *const Form) bool {
+        const span = symbol.span;
+        return span.expansion == 0 and span.end <= r.p.source.len and std.mem.eql(u8, r.p.source[span.start..span.end], symbol.data.symbol);
+    }
+
+    const Channel = struct { name: []const u8, driver: Driver, mount: []const u8 };
+    const binding_text = "(CHANNEL :real | :inverted | :injected [:driver D] [:mount \"M\"])";
+
+    /// The channel `binding` binds (§4.3); `before`, the bindings before it.
+    fn channel(r: *Reading, binding: *const Form, before: []const Form) Error!Channel {
+        const parts = FormParser.plainList(binding) orelse {
+            try r.wrong(FormParser.headSpan(binding), "expected a binding, " ++ binding_text ++ ", found {s}", .{try r.p.describe(binding)});
+            return error.Refused;
+        };
+        const channel_name = (if (parts.len > 0) FormParser.plainSymbol(&parts[0]) else null) orelse
+            return r.expected(binding, 0, "the channel's name");
+        for (before) |*other| {
+            const first = FormParser.plainList(other) orelse continue;
+            if (first.len == 0 or !std.mem.eql(u8, FormParser.plainSymbol(&first[0]) orelse continue, channel_name)) continue;
+            try r.wrong(FormParser.headSpan(&parts[0]), "the channel `{s}` is bound twice, first at line {d}", .{ channel_name, first[0].span.line });
+            break;
+        }
+        const bound = (if (parts.len > 1 and parts[1].data == .keyword) std.meta.stringToEnum(Binding, parts[1].data.keyword) else null) orelse
+            return r.expected(binding, 1, "how the channel is bound, :real, :inverted or :injected");
+
+        var driver: ?Driver = null;
+        var mount: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < parts.len) : (i += 2) {
+            const option = if (parts[i].data == .keyword) parts[i].data.keyword else "";
+            if (std.mem.eql(u8, option, "upstream")) {
+                try r.later(&parts[i]);
+            } else if (std.mem.eql(u8, option, "driver")) {
+                if (driver != null) try r.twice(&parts[i]);
+                driver = (if (i + 1 < parts.len and parts[i + 1].data == .symbol) std.meta.stringToEnum(Driver, parts[i + 1].data.symbol) else null) orelse
+                    return r.expected(binding, i + 1, "a driver, " ++ driver_names);
+            } else if (std.mem.eql(u8, option, "mount")) {
+                if (mount != null) try r.twice(&parts[i]);
+                if (i + 1 >= parts.len or parts[i + 1].data != .string or parts[i + 1].data.string.value.len == 0) return r.expected(binding, i + 1, "the mount's name, a string");
+                mount = parts[i + 1].data.string.value;
+            } else return r.expected(binding, i, ":driver, :mount or the end of the binding");
+        }
+        const taken = driver orelse std.meta.stringToEnum(Driver, channel_name) orelse {
+            try r.wrong(FormParser.headSpan(&parts[0]), "the channel `{s}` is named after no driver: give it one, :driver " ++ driver_names, .{channel_name});
+            return error.Refused;
+        };
+        if (bound != taken.binding()) try r.wrong(FormParser.headSpan(&parts[1]), "the driver {s} takes :{s}, not :{s}", .{ @tagName(taken), @tagName(taken.binding()), @tagName(bound) });
+        return .{ .name = channel_name, .driver = taken, .mount = mount orelse channel_name };
+    }
+
+    /// The options of a `defsuite`, its items after the docstring.
+    fn options(r: *Reading) Error!Suite {
+        const Option = enum { holdout, integration, cases, @"report-holdout", config, upstream };
+        const all = ":holdout, :integration, :cases, :report-holdout, :config";
+        var out: Suite = .{};
+        var given: std.EnumSet(Option) = .empty;
+        var i: usize = 4;
+        while (i < r.items.len) : (i += 1) {
+            const item = &r.items[i];
+            const option = (if (item.data == .keyword) std.meta.stringToEnum(Option, item.data.keyword) else null) orelse
+                return r.expected(r.form, i, "an option, " ++ all);
+            if (given.contains(option)) try r.twice(item);
+            given.insert(option);
+            switch (option) {
+                .holdout => out.holdout = true,
+                .integration => out.integration = true,
+                .cases => {
+                    i += 1;
+                    const n = if (i < r.items.len and r.items[i].data == .integer) std.fmt.parseInt(u32, r.items[i].data.integer, 10) catch 0 else 0;
+                    if (n == 0) return r.expected(r.form, i, "how many cases a spec has, a positive integer");
+                    out.cases = n;
+                },
+                .@"report-holdout" => {
+                    i += 1;
+                    out.report_holdout = (if (i < r.items.len and r.items[i].data == .symbol) std.meta.stringToEnum(ReportHoldout, r.items[i].data.symbol) else null) orelse
+                        return r.expected(r.form, i, "what is reported of a hold-out suite, count or none");
+                },
+                .config => {
+                    i += 1;
+                    if (i >= r.items.len) return r.expected(r.form, i, "a CONFIG, a list of (PATH VALUE)");
+                    out.config = try r.config(r.form, i);
+                },
+                .upstream => {
+                    try r.later(item);
+                    i += 1;
+                },
+            }
+        }
+        return out;
+    }
+
+    fn twice(r: *Reading, option: *const Form) !void {
+        try r.wrong(FormParser.headSpan(option), "`:{s}` is given twice", .{option.data.keyword});
+    }
+
+    fn later(r: *Reading, option: *const Form) !void {
+        try r.wrong(FormParser.headSpan(option), "`:{s}` comes with KWSPEC's phase 2d", .{option.data.keyword});
+    }
+};
+
+/// Makes the forms a lowering adds, each at `at`.
+const Builder = struct {
+    a: std.mem.Allocator,
+    at: Span,
+
+    fn symbol(b: Builder, text: []const u8) Form {
+        return .{ .span = b.at, .data = .{ .symbol = text } };
+    }
+
+    fn string(b: Builder, value: []const u8) !Form {
+        return .{ .span = b.at, .data = .{ .string = .{ .value = value, .raw = try b.a.print("\"{s}\"", .{value}) } } };
+    }
+
+    fn list(b: Builder, items: []const Form) !Form {
+        return .{ .span = b.at, .data = .{ .list = .{ .items = try b.a.dupe(Form, items) } } };
+    }
+};

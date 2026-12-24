@@ -1,0 +1,213 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! Runs the fixtures of kwspec's compiler extension (test/ext-fixtures/):
+//!
+//!   ext_test DFL SUT     (in the package's directory)
+//!
+//! - its package, which depends on kwspec by path, builds, and a second
+//!   build makes no project compiler; its specs pass and fail against the
+//!   SUT as the defuns they stand for would;
+//! - `lowering/`: a defspec and the defun it stands for are the same Zig;
+//! - `refused/`: each program, a file or a directory of them, has the errors
+//!   its `;! TEXT` comments say, each on its line, and no other; and the
+//!   same diagnostics with the analysis cache off, empty and filled.
+
+const std = @import("std");
+
+const fixtures = "test/ext-fixtures";
+/// Where the test writes: beside its own build's cache, which git ignores.
+const work = "zig/.zig-cache/ext_test";
+
+const Runner = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dfl: []const u8,
+    /// The project compiler with kwspec's extension, and its options.
+    compiler: []const []const u8 = &.{},
+    failures: usize = 0,
+
+    fn run(r: *Runner, argv: []const []const u8, cwd: []const u8) !std.process.RunResult {
+        return std.process.run(r.arena, r.io, .{ .argv = argv, .cwd = .{ .path = cwd } });
+    }
+
+    fn wrong(r: *Runner, comptime fmt: []const u8, args: anytype) void {
+        r.failures += 1;
+        std.debug.print("ext_test: " ++ fmt ++ "\n", args);
+    }
+
+    fn expect(r: *Runner, name: []const u8, text: []const u8, wanted: []const u8) void {
+        if (std.mem.find(u8, text, wanted) == null) r.wrong("{s}: no \"{s}\" in\n{s}", .{ name, wanted, text });
+    }
+
+    fn read(r: *Runner, path: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .unlimited);
+    }
+
+    /// Compile kwspec's sources with `file`, in the package's directory.
+    fn compile(r: *Runner, options: []const []const u8, file: []const u8) !std.process.RunResult {
+        return r.run(try std.mem.concat(r.arena, []const u8, &.{ r.compiler, options, &.{ "--library", "src", file } }), ".");
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len != 3) {
+        std.debug.print("usage: ext_test DFL SUT\n", .{});
+        return 2;
+    }
+    var r: Runner = .{ .arena = arena, .io = init.io, .dfl = args[1] };
+    const cwd = std.Io.Dir.cwd();
+    try cwd.deleteTree(init.io, work);
+    try cwd.createDirPath(init.io, work);
+
+    if (!try specs(&r, args[2])) return 1;
+
+    const found = try r.run(&.{ r.dfl, "compiler" }, ".");
+    if (!found.term.success()) {
+        std.debug.print("ext_test: dfl compiler fails:\n{s}\n", .{found.stderr});
+        return 1;
+    }
+    var command: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeAny(u8, found.stdout, "\r\n");
+    while (lines.next()) |line| try command.append(arena, line);
+    r.compiler = command.items;
+
+    try lowering(&r);
+    const refusals = try refused(&r);
+
+    if (r.failures > 0) {
+        std.debug.print("ext_test: {d} failures\n", .{r.failures});
+        return 1;
+    }
+    std.debug.print("ext_test: the fixtures' specs ran as they must, a defspec is its defun, and {d} programs were refused\n", .{refusals});
+    return 0;
+}
+
+/// Build the fixtures' package and run its specs; false when it does not
+/// build.
+fn specs(r: *Runner, sut: []const u8) !bool {
+    var harness: []const u8 = "";
+    for (0..2) |i| {
+        const built = try r.run(&.{ r.dfl, "build" }, fixtures);
+        const said = "executable 'fixtures' (";
+        const at = std.mem.find(u8, built.stderr, said);
+        if (!built.term.success() or at == null) {
+            std.debug.print("ext_test: dfl build of {s} fails:\n{s}\n", .{ fixtures, built.stderr });
+            return false;
+        }
+        const dir = std.mem.cutScalar(u8, built.stderr[at.? + said.len ..], ')').?[0];
+        harness = try r.arena.print("{s}/{s}/zig-out/bin/fixtures{s}", .{ fixtures, dir, @import("builtin").target.exeFileExt() });
+        if (i > 0 and std.mem.find(u8, built.stderr, "building the project compiler") != null)
+            r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
+    }
+
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec" }) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
+    }
+    {
+        const spec = "closed-at-the-end";
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, "spec closed-at-the-end: failed: closed-violation\n");
+        r.expect(spec, got.stderr, "1 records on amqp were matched by no on and no await");
+        // The place of the form as written, not of the defspec.
+        const source = try r.read(fixtures ++ "/src/orders.dfl");
+        const form = std.mem.findPos(u8, source, std.mem.find(u8, source, "(defspec " ++ spec).?, "(kwspec:closed ").?;
+        const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
+        r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
+    }
+    return true;
+}
+
+/// A defspec adds nothing to the defun a spec was before there was one.
+fn lowering(r: *Runner) !void {
+    var emitted: [2][]const u8 = undefined;
+    for ([_][]const u8{ "defspec", "defun" }, &emitted) |name, *zig| {
+        const out = try r.arena.print("{s}/{s}.zig", .{ work, name });
+        const file = try r.arena.print("{s}/lowering/{s}.dfl", .{ fixtures, name });
+        const got = try r.compile(&.{ "-o", out }, file);
+        if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+        // The sites of the forms name the file.
+        zig.* = try std.mem.replaceOwned(u8, r.arena, try r.read(out), try r.arena.print("{s}.dfl:", .{name}), "FILE:");
+    }
+    if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
+    if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
+}
+
+/// An error a comment `;! TEXT` says its line has.
+const Marked = struct { file: []const u8, line: usize, text: []const u8, found: bool = false };
+
+/// Check each program of refused/; how many there are.
+fn refused(r: *Runner) !usize {
+    const top = fixtures ++ "/refused";
+    var dir = try std.Io.Dir.cwd().openDir(r.io, top, .{ .iterate = true });
+    defer dir.close(r.io);
+    var count: usize = 0;
+    var programs = dir.iterate();
+    while (try programs.next(r.io)) |entry| : (count += 1) {
+        const path = try r.arena.print("{s}/{s}", .{ top, entry.name });
+        var marked: std.ArrayList(Marked) = .empty;
+        if (entry.kind == .directory) {
+            var files = try dir.openDir(r.io, entry.name, .{ .iterate = true });
+            defer files.close(r.io);
+            var it = files.iterate();
+            while (try it.next(r.io)) |file| try marks(r, try r.arena.print("{s}/{s}", .{ path, file.name }), &marked);
+        } else try marks(r, path, &marked);
+        if (marked.items.len == 0) r.wrong("{s}: says no error it has", .{path});
+
+        const off = try r.compile(&.{ "--check", "--cache=off" }, path);
+        if (!std.meta.eql(off.term, .{ .exited = 1 })) r.wrong("{s}: {f}", .{ path, off.term });
+        const text = try std.mem.concat(r.arena, u8, &.{ off.stdout, off.stderr });
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| if (std.mem.find(u8, line, ": error: ") != null) {
+            for (marked.items) |*m| {
+                const at = try r.arena.print("{s}:{d}: error: ", .{ m.file, m.line });
+                if (m.found or std.mem.cutPrefix(u8, line, at) == null or std.mem.find(u8, line, m.text) == null) continue;
+                m.found = true;
+                break;
+            } else r.wrong("{s}: an error no comment says: {s}", .{ path, line });
+        };
+        for (marked.items) |m| if (!m.found) r.wrong("{s}: no error \"{s}\" at {s}:{d} in\n{s}", .{ path, m.text, m.file, m.line, text });
+
+        const caches = [_][]const u8{ "--cache=on", "--cache-dir", work ++ "/cache", "--global-cache-dir", work ++ "/global" };
+        for ([_][]const u8{ "empty", "filled" }) |state| {
+            const on = try r.compile(&(.{"--check"} ++ caches), path);
+            if (!std.meta.eql(on.term, off.term) or !std.mem.eql(u8, on.stdout, off.stdout) or !std.mem.eql(u8, on.stderr, off.stderr))
+                r.wrong("{s}: with the analysis cache, {s}:\n{s}{s}\nwithout it:\n{s}", .{ path, state, on.stdout, on.stderr, text });
+        }
+    }
+    return count;
+}
+
+/// Add what the comments `;! TEXT` of the file at `path` say to `out`; a
+/// line may have several.
+fn marks(r: *Runner, path: []const u8, out: *std.ArrayList(Marked)) !void {
+    var lines = std.mem.splitScalar(u8, try r.read(path), '\n');
+    var number: usize = 1;
+    while (lines.next()) |line| : (number += 1) {
+        var texts = std.mem.splitSequence(u8, line, ";! ");
+        _ = texts.next();
+        while (texts.next()) |text| try out.append(r.arena, .{
+            .file = std.fs.path.basename(path),
+            .line = number,
+            .text = std.mem.trimEnd(u8, text, " \r"),
+        });
+    }
+}

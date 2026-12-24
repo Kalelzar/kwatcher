@@ -147,9 +147,9 @@ pub fn main(init: std.process.Init) !u8 {
     {
         const name = "impure-predicate";
         const got = try r.run(&.{
-            dfl,                         "--check",                     "--library",             "src/kwspec.dfl",
-            "src/kwspec/amqp.dfl",       "src/kwspec/cron.dfl",         "src/kwspec/host.dfl",   "src/kwspec/http.dfl",
-            "src/kwspec/http-client.dfl", "test/fixtures/impure-predicate.dfl",
+            dfl,                          "--check",                                              "--library",           "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl",                                  "src/kwspec/host.dfl", "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", "test/ext-fixtures/refused/impure-predicate-defun.dfl",
         });
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ name, got.term, got.stderr });
         const text = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });

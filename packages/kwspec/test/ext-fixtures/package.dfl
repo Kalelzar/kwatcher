@@ -1,0 +1,58 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The fixtures of kwspec's compiler extension (ext/kwspec/), as a package
+;;; that depends on kwspec by path, as a user's does. zig/ext_test.zig runs
+;;; them.
+;;;
+;;;   src/       a defsuite and defspecs, with a main written by hand
+;;;   lowering/  one spec written twice: a defspec, and the defun it stands for
+;;;   refused/   programs that must not compile, each with its errors
+
+(module kwspec-fixtures:package)
+(require pkgdfl)
+(require std:fs)
+
+(defpackage kwspec-fixtures "kwspec's fixtures"
+  "A suite and its specs, compiled with the extension kwspec."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../.." :lazy)
+
+;; What kwspec's host files import, chosen as kwspec's package file does.
+(defdependency kw-workspace local "../../../../.kw-workspace" :lazy)
+(defdependency sibling-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-core zig "../../vendor/core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency sibling-kwev zig "../../../kwev" :lazy :module "kw-kwev")
+(defdependency kw-kwev zig "../../vendor/kwev" :lazy :module "kw-kwev")
+
+(defartifact sources "src" "The suite, its specs, and the harness's main.")
+
+(defstep harness ()
+  "The harness: fixtures --spec NAME --sut PATH."
+  (let ((siblings bool (and (std:fs:exists-p "../../../../.kw-workspace")
+                            (std:fs:exists-p "../../../core/build.zig.zon")
+                            (std:fs:exists-p "../../../kwev/build.zig.zon"))))
+    (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                       (if siblings sibling-core kw-core)
+                                       (if siblings sibling-kwev kw-kwev))
+                       :main "kwspec-fixtures:main"
+                       :name "fixtures")))
+
+(export kwspec-fixtures harness)
