@@ -250,17 +250,16 @@ pub const Run = struct {
         , .{ status, kwev, kwrc, std.mem.trimEnd(u8, run.proc.inbox.stderr.items, "\r\n") });
     }
 
-    /// Whether `await` and `closed` see `r` on `channel` (§6.6). Of AMQP's
-    /// calls they see the publishes: the rest is the driver's own talk with
-    /// its broker.
+    /// Whether `await` and `closed` see `r` on `channel`.
     fn visible(run: *const Run, r: *const records.Record, channel: []const u8) bool {
-        if (!std.mem.eql(u8, r.channel, channel)) return false;
-        if (r.driver == .amqp and !std.mem.eql(u8, r.op, "publish")) return false;
-        return run.inScope(r);
+        return std.mem.eql(u8, r.channel, channel) and run.inScope(r);
     }
 
-    /// Whether `r` is of the spec's traces, or has no correlation (§6.6).
+    /// Whether `r` is of the spec's traces, or has no correlation (§6.6). Of
+    /// AMQP's calls only the publishes are records of the channel: the rest is
+    /// the driver's own talk with its broker (§6.5).
     fn inScope(run: *const Run, r: *const records.Record) bool {
+        if (r.driver == .amqp and !std.mem.eql(u8, r.op, "publish")) return false;
         return r.correlation == null or Inbox.inScope(run.proc.inbox.roots.items, r.correlation);
     }
 
@@ -914,8 +913,17 @@ test "an event of the KWEV log keeps an await-all's window open, but does not op
     }
 }
 
-test "once the spec has a trace, its records and the uncorrelated keep an await-all's window open, others not" {
-    for ([_]enum { own, uncorrelated, other }{ .own, .uncorrelated, .other }) |of| {
+test "once the spec has a trace, its records and the uncorrelated keep an await-all's window open; others and AMQP's own calls do not" {
+    const Of = enum { own, uncorrelated, other };
+    for ([_]struct { []const u8, Of, bool }{
+        .{ "publish", .own, true },
+        .{ "publish", .uncorrelated, true },
+        .{ "publish", .other, false },
+        .{ "open_channel", .own, false },
+        .{ "open_channel", .uncorrelated, false },
+        .{ "ack", .own, false },
+    }) |case| {
+        const op, const of, const keeps_open = case;
         var f: Fixture = undefined;
         f.init();
         defer f.deinit();
@@ -924,7 +932,7 @@ test "once the spec has a trace, its records and the uncorrelated keep an await-
         f.run.timeout_ms = 40_000;
         const now = nowMs(testing.io);
         try f.publish("a");
-        try f.put(.amqp, "publish", "b", switch (of) {
+        try f.put(.amqp, op, "b", switch (of) {
             .own => root.hop(testing.io, 2),
             .uncorrelated => null,
             .other => .newRoot(testing.io, 0, 1),
@@ -932,12 +940,13 @@ test "once the spec has a trace, its records and the uncorrelated keep an await-
         f.run.proc.inbox.arrivals.items[1].at_ms = now + 5_000;
         try f.publishAt("a", now, 12_000, 0);
         const got = f.waitAll(&.{onAmqp(.exactly_once, 0, "a")}, null);
-        if (of != .other) {
+        if (keeps_open) {
             try testing.expectError(error.SpecFailed, got);
             try f.expectFailure(.@"await-violation", "a: 2 records match, and 1 may");
         } else {
             try got;
             try testing.expectEqual(2, f.run.window);
+            _ = try f.wait(.some, 0, "a");
         }
     }
 }
