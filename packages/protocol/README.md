@@ -1,9 +1,10 @@
 # kw-protocol
 
-kwatcher's protocol: client registration, secrets and advisories, with
-their wire schemas (`schema/`), which Zettel compiles into one module per
-domain (`kw-cr-schema`, `kw-secret-schema`, `kw-advisory-schema`) against
-kw-core's `kw-core-schema`.
+kwatcher's protocol: client registration, secrets and advisories, and the
+messages of the kw-ggx programs, with their wire schemas (`schema/`), which
+Zettel compiles into one module per domain (`kw-cr-schema`,
+`kw-secret-schema`, `kw-advisory-schema`, `kw-ggx-schema`) against kw-core's
+`kw-core-schema`.
 
 ## Building
 

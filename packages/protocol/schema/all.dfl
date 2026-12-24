@@ -23,6 +23,7 @@
 (require kwatcher:protocol:client-registration)
 (require kwatcher:protocol:secret)
 (require kwatcher:protocol:advisory)
+(require kwatcher:protocol:ggx)
 
 (defconstant lock-anchor u8 1 "Modules must export something; the lock steps only need the requires above.")
 (export lock-anchor)

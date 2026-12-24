@@ -22,6 +22,7 @@ const TaggedAllocator = @import("kw-core").mem.TaggedAllocator;
 pub const client_registration = @import("client-registration/client_registration.zig");
 pub const secret = @import("secret/v0/secret.zig");
 pub const advisory = @import("advisory/v1/advisory.zig");
+pub const ggx = @import("ggx/v1/ggx.zig");
 
 pub const Kind = enum {
     client_registration,
@@ -101,6 +102,7 @@ pub fn deps(
 // `use` is the generic entry point; exercise it for both supported driver kinds.
 // (`deps` is the deep DI entry point, exercised by the runtime/example build.)
 comptime {
+    @setEvalBranchQuota(10_000);
     metac.refAllDeclsRecursive(@This());
 
     const Ctx = client_registration.ProtocolContext;

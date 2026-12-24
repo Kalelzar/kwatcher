@@ -1,0 +1,277 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+(module kwatcher:protocol:ggx)
+
+;;; What the kw-ggx programs tell each other: kw-ggx asks kw-ggx-planner about
+;;; teams, and kw-ggx-search shares its battles with every kw-ggx-worker.
+;;; These messages travel as JSON. Programs built before this file send and
+;;; read them too, so version 1 has their field names, order and defaults.
+;;; Bytes are base64.
+;;;
+;;; `module` alone heads a form, so as a name it is written with that of its enum
+;;; or struct (`upgrade:module`). Zig and JSON have just `module`.
+
+(defenum status u8
+  "How a worker answers.
+done: the battles are fought.
+ready: not about a batch, the worker is there and has kept a blob.
+redelivered: another worker had this batch and never answered. It may have
+died of it.
+missing: the worker lacks the game data or a bundle, and wants a blob."
+  done ready redelivered missing failed)
+
+(defenum outcome u8
+  "How a question ended.
+unknown: the enemies have skills the simulator lacks.
+unfit: this team can't be sent there, or has somebody the simulator lacks."
+  done unknown unfit failed)
+
+(defenum kind u8
+  "What a climb is about: ggxsim/climb.py, for the next two ggxsim/score.py,
+then ggxsim/coop.py, ggxsim/raising.py, ggxsim/gearing.py and ggxsim/seats.py.
+climb: how far an account gets along a row of stages.
+score: the best team against each of these bosses, by damage.
+worth: what the unit `card` would change on these stages.
+coop: the three teams for each of these co-op levels. Three teams are one
+team, with a \"|\" between them.
+raise: what to raise next, by what the best teams at these stages gain.
+gear: the gear to aim for on the unit `card`.
+link: who should have a seat on the level link.
+maze: which Maze Dive areas these teams can clear."
+  climb score worth coop raise gear link maze)
+
+(defenum news u8
+  "What a climb has to tell.
+search: looking for a new team for this stage.
+stage: the team to send there.
+score: the team for this boss. A better one may follow.
+worth: `values` are the best without her, with her as drawn, and with her
+built up.
+coop: the three teams for this level, as one. `wins` are clears, `mean` is
+damage to the boss, `values` the part of all enemies' HP that goes. Better
+ones may follow.
+raise: the team there, and `raises` with what each does for it. Gear comes
+last, for all stages at once: quest 0.
+gear: `fits`, the best first and what she wears last; `missing` are the quests
+they were tried at.
+link: `links`, the best change found and then the one asked about.
+end: always the last one.
+alive: still at it."
+  search stage score worth coop raise gear link end alive)
+
+(defenum why u8
+  "Why a climb ended at that stage (ggxsim/climb.py)."
+  none all unknown weak time failed)
+
+(defenum upgrade u8
+  "What can be raised."
+  skill upgrade:module gear)
+
+(defstruct batch-info
+  "Some battles, for whichever worker is free."
+  (id u64 "The batch's number. Its scores carry it too.")
+  (gamedata string "Hash of the game data.")
+  (bundles (list string) "Hashes of the search bundle, then of those of --also.")
+  (body string "The battles: ggxsim's batch.zig."))
+
+(defstruct scores-info
+  "A worker's answer."
+  (id u64 "The batch's number.")
+  (worker string "Who answers.")
+  (status status "What became of the batch.")
+  (took-ns i64 "How long the battles took." :default 0)
+  (body string "The scores: ggxsim's batch.zig." :default ""))
+
+(defstruct blob-info
+  "Game data or a search bundle."
+  (hash string "Hash of the bytes.")
+  (body string "The bytes."))
+
+(defstruct question-info
+  "How often a team wins a stage (muvluv-ggx-helpers SIM-PLAN.md)."
+  (id u64 "The question's number. Its answer carries it too.")
+  (snapshot string "The account, as text (ggxsim/snapshot.py).")
+  (quest i64 "The stage's quest.")
+  (attr (or i64 nil) "Attribute the stage is limited to." :default nil)
+  (party string "\"115302@1.3,...\": card, line, position")
+  (memories string "Ids in slot order, with commas.")
+  (fights u32 "How many fights to simulate."))
+
+(defstruct answer-info
+  "How often it does."
+  (id u64 "The question's number.")
+  (status outcome "How the question ended.")
+  (wins u32 "Fights won." :default 0)
+  (fights u32 "Fights simulated." :default 0)
+  (mean f64 "Average part of the enemies' HP taken, or the average score." :default 0.0)
+  (errors u32 "Fights the simulator gave up on. They count as lost." :default 0)
+  (missing (list i64) "What the simulator lacks." :default nil)
+  (why string "What went wrong, in words." :default "")
+  (engine string "Hash of the simulator that answers.")
+  (gamedata string "Hash of its game data.")
+  (took-ns i64 "How long it took." :default 0))
+
+(defstruct rung
+  "One stage of a climb."
+  (stage i64 "Its place in the row.")
+  (quest i64 "Its quest."))
+
+(defstruct team
+  "Units and their memories, written as in a question."
+  (party string "\"115302@1.3,...\": card, line, position")
+  (memories string "Ids in slot order, with commas."))
+
+(defstruct climb-info
+  "How far an account gets along these stages, or one of the other long jobs."
+  (id u64 "The climb's number. Its news carry it too.")
+  (snapshot string "The account, as text (ggxsim/snapshot.py).")
+  (attr (or i64 nil) "Attribute the stages are limited to." :default nil)
+  (stages (list rung) "Where to climb. Without stages: stop.")
+  (teams (list team) "Known ones, those to prefer first.")
+  (search bool "Whether to look for new ones where these don't do." :default #t)
+  (good f64 "Part of the fights won from which on a stage is safe." :default 0.98)
+  (least f64 "The least that is worth trying." :default 0.1)
+  (minutes u32 "No new search after that long." :default 20)
+  (kind kind "What it is about." :default kind:climb)
+  (bests (list i64) "score: the most damage so far at each stage." :default nil)
+  (tries u32 "score: how often a day one can try." :default 5)
+  (card i64 "worth: whom it is about." :default 0)
+  (scored u32 "worth: how many of the stages (the first ones) are about damage." :default 0)
+  (attrs (list i64) "worth: the attribute the others are limited to, 0 for none." :default nil)
+  (keep bool "link: whether the five who set the level stay." :default #t)
+  (seats (list i64) "link: seats to compare with those there are (all 21)." :default nil))
+
+(defstruct price
+  "A part of what something costs."
+  (item i64 "The item. 0 is credits.")
+  (amount i64 "How many."))
+
+(defstruct raise
+  "One thing to raise and what the team gains by it, as a part of what it does
+now (ggxsim/raising.py)."
+  (card i64 "Whose it is.")
+  (what upgrade "What to raise.")
+  (id i64 "The skill's number, or that of the account's module.")
+  (tier i64 "A module's tier after it." :default 0)
+  (from i64 "The level before it." :default 0)
+  (to i64 "The level after it." :default 0)
+  (gain f64 "What the team gains.")
+  (cost (list price) "What it costs.")
+  (locks (list i64) "gear: the lines to keep in the next roll." :default nil))
+
+(defstruct module-stats
+  "What to aim for on one module."
+  (module-stats:module i64 "The module.")
+  (stats (list i64) "Its three stats."))
+
+(defstruct fit
+  "A target for the gear of one unit (ggxsim/gearing.py): three stats for each
+module, and what the best teams with her gain."
+  (modules (list module-stats) "The modules.")
+  (gain f64 "The gain with lines of the middle rank.")
+  (low f64 "With the worst.")
+  (high f64 "With the best.")
+  (rolls f64 "Rolls to expect, with every line that fits locked.")
+  (credits i64 "Credits to expect.")
+  (per (list f64) "`gain` at each of the places."))
+
+(defstruct goal
+  "A boss, with the average damage of the best team, or a track: how many of its
+stages are safe, from `quest` on."
+  (quest i64 "The boss, or the track's first stage.")
+  (stages bool "Whether it is a track.")
+  (now f64 "With the seats there are.")
+  (then f64 "With the others.")
+  (team (list string) "The best team."))
+
+(defstruct link
+  "Other seats on the level link (ggxsim/seats.py): who leaves, who comes, and
+what that does for each goal."
+  (out (list i64) "Who leaves.")
+  (in (list i64) "Who comes.")
+  (goals (list goal) "What it does."))
+
+(defstruct climbed-info
+  "A climb's news as they come."
+  (id u64 "The climb's number.")
+  (n u32 "Counts the news, so that a lost one is noticed; `alive` repeats the
+last number.")
+  (news news "What there is to tell.")
+  (stage i64 "The stage it is about." :default 0)
+  (quest i64 "Its quest." :default 0)
+  (party string "The team, as in a question." :default "")
+  (memories string "The team's memories." :default "")
+  (found bool "Not one of the teams that came along." :default #f)
+  (wins u32 "Fights won." :default 0)
+  (fights u32 "Fights simulated." :default 0)
+  (mean f64 "As in an answer." :default 0.0)
+  (why why "end: why there." :default why:none)
+  (missing (list i64) "What the simulator lacks." :default nil)
+  (text string "More about it, in words." :default "")
+  (values (list f64) "score: the chance of each reward step in one try." :default nil)
+  (beat f64 "score: the chance of a new best in one try." :default 0.0)
+  (low f64 "score: the damage of a bad try. One in ten is worse." :default 0.0)
+  (mid f64 "score: that of a middling one. Half are worse." :default 0.0)
+  (high f64 "score: that of a good one. One in ten is better." :default 0.0)
+  (raises (list raise) "raise: what to raise, and what it does." :default nil)
+  (fits (list fit) "gear: what to aim for." :default nil)
+  (links (list link) "link: which seats to change." :default nil)
+  (engine string "Hash of the simulator that tells.")
+  (gamedata string "Hash of its game data."))
+
+(defschema batch batch-info "ggx-batch"
+  "Battles to fight."
+  (1 "From kw-ggx-search to one worker." id gamedata bundles body))
+
+(defschema scores scores-info "ggx-scores"
+  "The scores of a batch."
+  (1 "From a worker to kw-ggx-search, for a batch or a blob."
+    id worker status took-ns body))
+
+(defschema blob blob-info "ggx-blob"
+  "Bytes the workers need."
+  (1 "For every worker of this engine. Each answers `ready`, which is how a
+search learns who is there."
+    hash body))
+
+(defschema question question-info "ggx-question"
+  "How often a team wins a stage."
+  (1 "From a kw-ggx page to kw-ggx-planner."
+    id snapshot quest attr party memories fights))
+
+(defschema answer answer-info "ggx-answer"
+  "The answer to a question."
+  (1 "From kw-ggx-planner to the kw-ggx that asked."
+    id status wins fights mean errors missing why engine gamedata took-ns))
+
+(defschema climb climb-info "ggx-climb"
+  "How far an account gets, or another long job."
+  (1 "From kw-ggx to kw-ggx-planner. Without stages: stop."
+    id snapshot attr stages teams search good least minutes kind bests tries card
+    scored attrs keep seats))
+
+(defschema climbed climbed-info "ggx-climbed"
+  "A climb's news."
+  (1 "From kw-ggx-planner to kw-ggx, many for one climb."
+    id n news stage quest party memories found wins fights mean why missing text
+    values beat low mid high raises fits links engine gamedata))
+
+(export batch scores blob question answer climb climbed
+        batch-info scores-info blob-info question-info answer-info climb-info
+        climbed-info
+        status outcome kind news why upgrade
+        rung team price raise module-stats fit goal link)
