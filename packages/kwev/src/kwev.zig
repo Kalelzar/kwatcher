@@ -30,6 +30,7 @@ pub const compress = @import("compress.zig");
 pub const crypt = @import("crypt.zig");
 pub const tools = @import("tools.zig");
 pub const transfer = @import("transfer.zig");
+pub const properties = @import("properties.zig");
 const drivers = @import("kw-core").driver;
 const correlation = @import("kw-core").correlation;
 const redact = @import("kw-core").redact;
@@ -101,7 +102,9 @@ pub fn append(w: *std.Io.Writer, salt: [32]u8, evt: anytype) !void {
 // form (`CorrelationID.format`, the same form headers and AMQP properties
 // carry) instead of letting zon expand the packed struct field by field.
 // An unset id is omitted entirely, `attempts` only when non-zero — the
-// readers' defaults reconstruct both.
+// readers' defaults reconstruct both. The rest is how the event went
+// (`properties.zig`, which reads all of it back): only names of errors and
+// numbers, since properties stay readable where payloads are sealed.
 fn writeRecordProperties(w: *std.Io.Writer, props: anytype, redacted: bool) !void {
     const unset = props.correlation_id.isUnset();
     try w.writeAll(".{");
@@ -114,6 +117,30 @@ fn writeRecordProperties(w: *std.Io.Writer, props: anytype, redacted: bool) !voi
         if (sep) try w.writeAll(",");
         try w.print(".correlation_id=\"{f}\"", .{props.correlation_id});
         sep = true;
+    }
+    if (comptime @hasField(@TypeOf(props), "timing")) {
+        const timing = props.timing;
+        if (timing.picked_up_real) |at| {
+            const us = properties.sinceTrace(at.toNanoseconds(), props.correlation_id);
+            try w.print("{s}.at={d}", .{ if (sep) "," else "", us });
+            sep = true;
+        }
+        if (timing.durationUs()) |us| {
+            try w.print("{s}.dur={d}", .{ if (sep) "," else "", us });
+            sep = true;
+        }
+        if (timing.waitUs()) |us| if (us >= properties.min_wait_us) {
+            try w.print("{s}.wait={d}", .{ if (sep) "," else "", us });
+            sep = true;
+        };
+        if (props.err) |name| {
+            try w.print("{s}.err=\"{f}\"", .{ if (sep) "," else "", std.zig.fmtString(name) });
+            sep = true;
+        }
+        if (props.http_status) |status| {
+            try w.print("{s}.http_status={d}", .{ if (sep) "," else "", status });
+            sep = true;
+        }
     }
     if (redacted) {
         if (sep) try w.writeAll(",");
@@ -175,7 +202,10 @@ pub fn inscribe(kwev: *KWEV, comptime driver: drivers.Drivers) !usize {
             .header_a = .{
                 // Version 1: record properties carry the correlation id in
                 // its hex-64 big-endian wire form, not as a zon struct.
-                .version = 1,
+                // Version 2: they also say when the event was handled, how
+                // long it took and how it ended (`properties.zig`). Readers
+                // of version 1 ignore that, so it stays the minimum.
+                .version = properties.format_version,
                 .min_version = 1,
                 .conf_by = .{ 'H', 'D', 'R', 'A' },
                 .client_name = client_name,
@@ -314,6 +344,51 @@ test "writeRecordProperties: compact forms" {
         ".{.attempts=2,.correlation_id=\"" ++ test_cid_hex ++ "\"}",
         w.buffered(),
     );
+}
+
+test "writeRecordProperties: how an event went, and back" {
+    const Props = @import("kw-core").event.Properties;
+    const at = std.Io.Timestamp.fromNanoseconds;
+    var buf: [256]u8 = undefined;
+
+    var w = std.Io.Writer.fixed(&buf);
+    var props = Props{
+        .correlation_id = test_cid,
+        .timing = .{
+            .enqueued = at(0),
+            .picked_up = at(4_100_000),
+            .picked_up_real = at(0x0102030405060708 + 1_520_000),
+            .done = at(4_410_000),
+        },
+        .err = "NotFound",
+        .http_status = 404,
+    };
+    try writeRecordProperties(&w, props, true);
+    try std.testing.expectEqualStrings(
+        ".{.correlation_id=\"" ++ test_cid_hex ++
+            "\",.at=1520,.dur=310,.wait=4100,.err=\"NotFound\",.http_status=404,.redacted=true}",
+        w.buffered(),
+    );
+    try std.testing.expectEqualDeep(properties.Properties{
+        .correlation_id = test_cid,
+        .at = 1520,
+        .dur = 310,
+        .wait = 4100,
+        .err = "NotFound",
+        .http_status = 404,
+        .redacted = true,
+    }, properties.parse(w.buffered()).?);
+
+    // A wait under a millisecond isn't worth its bytes; success says nothing.
+    props = .{ .timing = .{ .enqueued = at(0), .picked_up = at(999_000), .picked_up_real = at(7_000), .done = at(999_000) } };
+    w = std.Io.Writer.fixed(&buf);
+    try writeRecordProperties(&w, props, false);
+    try std.testing.expectEqualStrings(".{.at=7,.dur=0}", w.buffered());
+
+    // Names may be anything Zig lets one quote.
+    w = std.Io.Writer.fixed(&buf);
+    try writeRecordProperties(&w, Props{ .timing = .{ .picked_up_real = at(0) }, .err = "a\"},.dur=9" }, false);
+    try std.testing.expectEqual(null, properties.parse(w.buffered()).?.dur);
 }
 
 fn readStream(bytes: []const u8, allocator: std.mem.Allocator) !structures.StreamedEvent {

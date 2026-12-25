@@ -150,6 +150,7 @@ Every fully-resolved parsing context MUST contain exactly one HDRA chunk. It con
 | Version | Meaning                                                                          |
 |---------|----------------------------------------------------------------------------------|
 | 1       | Event properties carry the correlation id in its hex-64 textual wire form (§5.7) |
+| 2       | They also say when the event was handled, how long it took and how it ended (§4.7.1). Readers of version 1 can read it, so `Minimum Version` stays 1 |
 
 **Version history:** the wide event chunks (EVN2, EMT2, EDA2, SEV2; §4.16) did not change `Version`: each wide chunk carries its own format version instead (§4.16.1). A version 1 file may hold the old event chunks (EVNT, EMTA, EDAT, SEVT), the wide ones, or both.
 
@@ -427,6 +428,25 @@ EVNT is the old, narrow form of EVN2 (§4.16.2): writers write EVN2 only; reader
 **Encoding:**
 
 This specification does not enforce the contents of Data or Properties, with one exception: Properties MUST carry the event's correlation id, encoded in its 64-character hex wire form (§5.7).
+
+#### 4.7.1 Properties
+
+Properties are a ZON struct. Readers MUST ignore fields they don't know, and accept any order.
+
+| Field             | Meaning                                                                                        | Left out when                      |
+|-------------------|------------------------------------------------------------------------------------------------|------------------------------------|
+| `.attempts`       | Delivery attempts                                                                              | 0                                  |
+| `.correlation_id` | The correlation id (§5.7), as a string                                                         | unset                              |
+| `.at`             | When a consumer picked the event up: µs after the correlation id's timestamp, or since 1970 without a correlation id. Negative when the clock of the machine that began the trace is ahead | never (version 2)                  |
+| `.dur`            | From pick-up until the handler was done, µs                                                    | never (version 2)                  |
+| `.wait`           | From enqueueing until pick-up, µs                                                              | under 1 ms, or it never queued     |
+| `.err`            | The name of the error the handler ended with, `"Canceled"` when it called itself off           | it succeeded                       |
+| `.http_status`    | The status an HTTP driver served or received                                                   | other drivers, or no response      |
+| `.redacted`       | `true`: Data has fingerprints in place of secrets                                              | it has none                        |
+
+`.dur` and `.wait` come from a monotonic clock, `.at` from the wall clock. A missing `.err` only means success in files of version 2.
+
+Properties stay readable where payloads are encrypted (§4.10), so nothing variable or confidential may go into them: names of errors and numbers, but no paths, routing keys or messages.
 
 The reference encoding is:
 
