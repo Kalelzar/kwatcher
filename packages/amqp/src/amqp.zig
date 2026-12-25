@@ -449,6 +449,23 @@ pub fn DriverBuilder(
                     send_owned,
                 };
 
+                fn writeMessage(
+                    w: *std.Io.Writer,
+                    comptime what: @EnumLiteral(),
+                    exchange: []const u8,
+                    routing_key: []const u8,
+                    body: []const u8,
+                    props: *const Client.Properties,
+                    redelivered: bool,
+                ) !void {
+                    try w.print(".{{.type=.{t},.exchange=\"{f}\",.routing_key=\"{f}\",.body_len={d}", .{
+                        what, std.zig.fmtString(exchange), std.zig.fmtString(routing_key), body.len,
+                    });
+                    if (props.content_type) |t| try w.print(",.content_type=\"{f}\"", .{std.zig.fmtString(t)});
+                    if (redelivered) try w.writeAll(",.redelivered=true");
+                    try w.writeAll("}");
+                }
+
                 /// The payload for `send` events.
                 /// It's an union keyed by the publish route id.
                 pub const PublishData = PubCallContext;
@@ -477,10 +494,11 @@ pub fn DriverBuilder(
                         internal.deinit();
                     }
 
+                    /// kwev record: where the message came from and what it
+                    /// was like, but not the body, which may hold secrets.
                     pub fn write(self: ConsumeData, w: *std.Io.Writer) !void {
-                        _ = self;
-                        // TODO: This needs to contain something more interesting
-                        try w.writeAll(".{ .type = AmqpConsume }");
+                        const in = &self.internal.incoming;
+                        try writeMessage(w, .AmqpConsume, in.exchange, in.routing_key, self.body, &in.message.basic_properties, in.redelivered);
                     }
                 };
 
@@ -491,10 +509,16 @@ pub fn DriverBuilder(
                     body: []const u8,
                     internal: Client.ReturnedMessage,
 
+                    /// Called by the runtime after the event has been recorded.
+                    pub fn release(self: UnroutedData) void {
+                        var internal = self.internal;
+                        internal.deinit();
+                    }
+
+                    /// As `ConsumeData.write`: where the message should have gone.
                     pub fn write(self: UnroutedData, w: *std.Io.Writer) !void {
-                        _ = self;
-                        // TODO: This needs to contain something more interesting
-                        try w.writeAll(".{ .type = AmqpUnrouted }");
+                        const m = &self.internal;
+                        try writeMessage(w, .AmqpUnrouted, m.exchange, m.routing_key, self.body, &m.message.basic_properties, false);
                     }
                 };
 
@@ -503,8 +527,7 @@ pub fn DriverBuilder(
                 const ReplayData = struct {
                     pub fn write(self: ReplayData, w: *std.Io.Writer) !void {
                         _ = self;
-                        // TODO: This needs to contain something more interesting
-                        try w.writeAll(".{ .type = AmqpReplay }");
+                        try w.writeAll(".{.type=.AmqpReplay}");
                     }
                 };
 
@@ -905,7 +928,6 @@ pub fn DriverBuilder(
                             evprop: EventPropertiesEx,
                         ) anyerror!void {
                             if (comptime UnroutedRoutes.len == 0) return;
-                            defer @constCast(event).internal.deinit();
                             switch (k) {
                                 inline else => |e| {
                                     const idx = comptime @backingInt(e);
@@ -960,6 +982,7 @@ pub fn DriverBuilder(
                                         var h = self.callConsumerRoute(R, inj, rctx.value, evprop, delivery) catch |err| switch (err) {
                                             error.Canceled => {
                                                 std.log.debug("Reply route '{s}' declined; staying silent.", .{@tagName(e)});
+                                                if (inj.require(*EventProperties)) |p| p.err = @errorName(err) else |_| {}
                                                 return;
                                             },
                                             else => return err,
@@ -3580,6 +3603,12 @@ test "the test client under the driver: a publish comes out as a record, its ret
     try std.testing.expectEqual(F.ET.amqp_unrouted, returned.event_type);
     try std.testing.expectEqual(cause, returned.properties.correlation_id);
     try std.testing.expectError(error.ReturnHandled, h.handle(.amqp_unrouted, returned, &inj.ctx));
+    // The message is still there for the recorder, which comes after.
+    var record: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&record);
+    try returned.event_data.amqp.unrouted.write(&w);
+    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), ".{.type=.AmqpUnrouted,.exchange=\"amq.direct\",.routing_key=\""));
+    returned.event_data.amqp.unrouted.release();
 
     // The consume route's consumer binds; the harness delivers to it.
     const Binder = struct {
@@ -3616,6 +3645,13 @@ test "the test client under the driver: a publish comes out as a record, its ret
     try std.testing.expectEqual(origin_id, event.properties.correlation_id);
     const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
     try std.testing.expectError(error.HandlerFailed, h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client));
+    // Where it came from, but nothing of what it said.
+    w = std.Io.Writer.fixed(&record);
+    try event.event_data.amqp.recv.write(&w);
+    try std.testing.expectEqualStrings(
+        ".{.type=.AmqpConsume,.exchange=\"amq.direct\",.routing_key=\"owned\",.body_len=52,.content_type=\"application/json\"}",
+        w.buffered(),
+    );
     event.event_data.amqp.recv.release();
     // The failed handler's delivery is rejected: the nack carries the
     // deliver's trace.
