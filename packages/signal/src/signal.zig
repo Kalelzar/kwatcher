@@ -230,11 +230,16 @@ pub fn DriverBuilder(
                                     const R = comptime ForSignal(rctx, Routes);
                                     if (comptime R.len == 0) return;
                                     const props = try inj.require(*server.event.Properties);
+                                    const io = try inj.require(std.Io);
                                     const origin = props.correlation_id;
                                     inline for (R, 0..) |Route, ri| {
                                         props.correlation_id = origin;
+                                        // Every route is timed on its own. Only the
+                                        // first one waited in the queue and nowhere else.
+                                        if (comptime ri != 0) props.beginDirect(io);
                                         _ = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), Route.id);
                                         try Route.call(inj, data.signal_info);
+                                        props.finish(io, null);
                                         if (comptime ri != R.len - 1) {
                                             const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("signal");
                                             const shim = try inj.require(server.scheduler.InternalSchedulerShim);
