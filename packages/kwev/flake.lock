@@ -4,17 +4,17 @@
       "flake": false,
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1797968987,
-        "narHash": "sha256-XmXkNI7Is6K9cHUda6npW8albCgGf7QFvRsvwNlwsG4=",
+        "lastModified": 1798150681,
+        "narHash": "sha256-YxXSyDX/i8e8k9vtYSK8Hp8dyRfbVRgS2EryW2SYows=",
         "ref": "refs/heads/master",
-        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
-        "revCount": 2081,
+        "rev": "01af7351f406a58ee789771b3252587e8f696ede",
+        "revCount": 2133,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
       },
       "original": {
         "exportIgnore": true,
-        "rev": "9d74dd4e03e1b3a59d4b0812d4f3f480808b8f22",
+        "rev": "01af7351f406a58ee789771b3252587e8f696ede",
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git"
       }
@@ -48,11 +48,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1798011403,
-        "narHash": "sha256-5kA0w3hQ2vQJMh+bqF6KPnWEY8KUdHUAo5H8t8Fso0Q=",
+        "lastModified": 1798176609,
+        "narHash": "sha256-twtS/uvXAZRE5vfwfyXgwkeLF9m4onf+0jX4ZOAh5M8=",
         "ref": "refs/heads/master",
-        "rev": "a40ed1fc5255ca28b0e40ce45bcbd45c9b45068c",
-        "revCount": 163,
+        "rev": "d12c81c9b1a8d8514a4de58f11c7e5fc68836cf3",
+        "revCount": 168,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-core.git"
       },
@@ -92,11 +92,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1798009682,
-        "narHash": "sha256-qg8HZSzb7AB53bRXQJmhQhZla9sGDsOdl6GWt8n65wc=",
+        "lastModified": 1798168102,
+        "narHash": "sha256-IfSJv8bmHSvwZzKd8Sq5+aMo0fTlONOa3+iwP9i9hbM=",
         "ref": "refs/heads/master",
-        "rev": "413e4355f43b8094d6356d051fc22637027c39ad",
-        "revCount": 1227,
+        "rev": "9f387562247dbf16f4886772df3baedb7d848144",
+        "revCount": 1235,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/zettel.git"
       },
