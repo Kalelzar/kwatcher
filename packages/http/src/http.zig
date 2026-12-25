@@ -50,6 +50,7 @@ pub const data = @import("http/response.zig");
 pub const Response = httpz.Response;
 pub const Request = httpz.Request;
 pub const DefaultErrorHandler = @import("http/default_error_handler.zig").DefaultErrorHandler;
+const request_record = @import("http/request_record.zig");
 pub const security = @import("security.zig");
 
 // TODO: pub const default = @import("amqp/default.zig").default;
@@ -192,10 +193,18 @@ pub fn DriverBuilder(
                     /// Null when the response is parked: the consumer finishes
                     /// it with `res.finish()`. Otherwise an httpz thread waits on it.
                     ready: ?*State,
+                    /// What the record says about the request. A copy: `req`
+                    /// is gone once the response is out, before the event is
+                    /// recorded. Null when there was no memory for it.
+                    described: ?request_record.Described = null,
 
                     pub fn write(self: RequestData, w: *std.Io.Writer) !void {
-                        _ = self;
-                        try w.writeAll(".{ .type = HTTP }");
+                        try w.writeAll(if (self.described) |d| d.text else ".{.type=.HTTP}");
+                    }
+
+                    /// Called by the runtime after the event has been recorded.
+                    pub fn release(self: RequestData) void {
+                        if (self.described) |d| d.deinit();
                     }
                 };
 
@@ -476,8 +485,9 @@ pub fn DriverBuilder(
 
                         /// Route a request and build its event. `ready` is null for
                         /// a parked response, else what the waiting thread waits on.
+                        /// The event owns its `described`: whoever doesn't get it
+                        /// onto the queue calls `release`.
                         fn routeEvent(self: *@This(), req: *httpz.Request, res: *httpz.Response, ready: ?*State) !E {
-                            _ = self;
                             const method: HttpTemplate.Parser.HttpVerb = switch (req.method) {
                                 .CONNECT => .connect,
                                 .DELETE => .delete,
@@ -533,6 +543,7 @@ pub fn DriverBuilder(
                                     .id = id,
                                     .captures = match.captures,
                                     .ready = ready,
+                                    .described = if (self.server_allocator) |a| request_record.describe(a, req) catch null else null,
                                 } }),
                                 .properties = .{
                                     .correlation_id = if (correlation) |c| core.event.CorrelationID.parse(c) orelse .unset else .unset,
@@ -571,6 +582,7 @@ pub fn DriverBuilder(
                                 // Park first: a consumer may pick the event up and
                                 // finish the response before the push returns.
                                 res.park() catch |e| {
+                                    @field(ev.event_data, @tagName(key)).recv.release();
                                     ErrorHandler.preQueue(self.io, e, req, res);
                                     self.releaseInFlight();
                                     continue;
@@ -583,7 +595,9 @@ pub fn DriverBuilder(
 
                             self.queue.?.tryPushMany(self.io, events[0..n], self.enqueue_timeout_ns) catch {
                                 for (events[0..n], parked[0..n]) |ev, res| {
-                                    ErrorHandler.preQueue(self.io, error.QueueFull, @field(ev.event_data, @tagName(key)).recv.req, res);
+                                    const recv = @field(ev.event_data, @tagName(key)).recv;
+                                    recv.release();
+                                    ErrorHandler.preQueue(self.io, error.QueueFull, recv.req, res);
                                     self.finishParked(res);
                                 }
                             };
@@ -603,11 +617,15 @@ pub fn DriverBuilder(
                             // thread, it just cannot be canceled.
                             var ready: State = .waiting;
 
+                            const ev = try self.routeEvent(req, res, &ready);
                             const slot = self.queue.?.tryPush(
                                 self.io,
-                                try self.routeEvent(req, res, &ready),
+                                ev,
                                 self.enqueue_timeout_ns,
-                            ) catch return error.QueueFull;
+                            ) catch {
+                                @field(ev.event_data, @tagName(key)).recv.release();
+                                return error.QueueFull;
+                            };
 
                             // Spin briefly first: most requests finish in a few
                             // microseconds, well under the cost of a futex sleep and wake.
@@ -673,6 +691,14 @@ pub fn DriverBuilder(
                                 self.finishParked(event.res);
                             };
 
+                            // How it went, for the record. Runs like the metrics
+                            // below, while the response can still be read.
+                            var failure: ?anyerror = null;
+                            defer if (injector.require(*core.event.Properties)) |props| {
+                                props.http_status = event.res.status;
+                                props.finish(self.io, failure);
+                            } else |_| {};
+
                             var evp = evprop;
                             if (comptime Routes.len != 0) {
                                 switch (route) {
@@ -699,6 +725,8 @@ pub fn DriverBuilder(
                                 evp,
                                 @constCast(&event),
                             ) catch |e| {
+                                // The error handler may well answer it and be done.
+                                failure = e;
                                 const final = ErrorHandler.postQueue(self.io, e, event.req, event.res);
                                 if (final) |f| return f;
                             };
@@ -1874,9 +1902,29 @@ test "HTTP route metrics distinguish mounted drivers and observe failed handlers
             fixture.url("/probe");
             if (missing) fixture.header("x-miss", "1");
             var ready: State = .waiting;
+            handler.server_allocator = std.testing.allocator;
+            defer handler.server_allocator = null;
             const event = try handler.routeEvent(fixture.req, fixture.res, &ready);
+            const recv = @field(event.event_data, @tagName(tag)[0 .. @tagName(tag).len - "_recv".len]).recv;
+            defer recv.release();
+            const p = try ctx.require(*core.event.Properties);
+            p.beginDirect(std.testing.io);
             try handler.handle(tag, event, ctx);
             try std.testing.expectEqual(@as(u16, if (missing) 404 else 200), fixture.res.status);
+
+            // What the server records, although the error handler answered
+            // the failure and the request's memory may be gone by then.
+            try std.testing.expectEqual(fixture.res.status, p.http_status.?);
+            try std.testing.expect(p.timing.durationUs() != null);
+            if (missing)
+                try std.testing.expectEqualStrings("NotFound", p.err.?)
+            else
+                try std.testing.expectEqual(null, p.err);
+            fixture.url("/overwritten");
+            var buf: [128]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            try recv.write(&w);
+            try std.testing.expectEqualStrings(".{.type=.HTTP,.method=.GET,.path=\"/probe\"}", w.buffered());
             try std.testing.expectEqual(State.done, ready);
         }
     };
