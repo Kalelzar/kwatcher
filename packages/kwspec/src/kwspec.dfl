@@ -183,6 +183,11 @@
   "What a predicate makes of a record it could read."
   (kwspec:host:make-verdict :matches matches :expected "" :undecodable nil))
 
+(defun untyped-verdict ((it nil) (matches bool))
+  "`verdict`, of a predicate without a TYPE. It is given IT for Zig, which refuses a variable that only `(= it nil)` uses: dfl compiles that to true."
+  (declare (ignore it))
+  (verdict matches))
+
 (defun unread ((expected string) (failure (or std:json:failure nil)))
   "What a typed predicate makes of a record whose body writes no EXPECTED, for FAILURE: no match."
   (kwspec:host:make-verdict :matches #f :expected expected :undecodable failure))
@@ -319,23 +324,19 @@
   "(verdict-of PREDICATE [TYPE]): the `kwspec:host:verdict` of PREDICATE on the record `raw`, whose payload is `it` when TYPE is given; `it` is nil without one."
   (declare (transparent))
   (let ((raw dfull:form (symbol-form "raw"))
-        (it-name dfull:form (symbol-form "it"))
-        ;; TEST sees these, so they may be no names of its own.
-        (used dfull:form (dfull:form:sym (dfull:gensym "used")))
-        (decoded dfull:form (dfull:form:sym (dfull:gensym "decoded")))
-        (value dfull:form (dfull:form:sym (dfull:gensym "value"))))
+        (it-name dfull:form (symbol-form "it")))
+    ;; TEST sees every name bound here, so `it` is the only one: any other,
+    ;; a `gensym` too, is one that the code around the form may have.
     (typecase type
       ;; Without a TYPE `it` is nil (§4.7), whatever it is around the form.
-      ;; USED: Zig refuses a variable that only `(= it nil)` uses, which dfl
-      ;; compiles to true.
-      (nil `(let ((,it-name nil nil) (,used nil ,it-name))
-              (declare (ignorable ,it-name ,used))
-              (kwspec:verdict ,test)))
-      (`(let ((,decoded (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
-              (,value (or ,type nil) (.value ,decoded)))
-          (typecase ,value
-            (nil (kwspec:unread ,(string-form (text-of type)) (.failure ,decoded)))
-            ((let ((,it-name ,type ,value)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
+      (nil `(let ((,it-name nil nil)) (kwspec:untyped-verdict ,it-name ,test)))
+      ;; A body that writes no TYPE is decoded again, for why: to keep what
+      ;; the first time said takes a name.
+      (`(let ((,it-name (or ,type nil) (kwspec:json-or-nil [,type] ,raw)))
+          (typecase ,it-name
+            (nil (let ((,it-name (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw)))
+                   (kwspec:unread ,(string-form (text-of type)) (.failure ,it-name))))
+            ((let ((,it-name ,type ,it-name)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
 
 (defmacro await (&whole form &rest forms)
   "(await (QUANTIFIER CHANNEL [TYPE] PREDICATE [:timeout D]) BODY...): waits until QUANTIFIER holds in the window; BODY sees the record that matched as `raw`, and as `it` when TYPE is given."
@@ -497,7 +498,7 @@
           ((let ((record dfull:form `(kwspec:held held% ,number)))
              (push-back names name)
              (typecase type
-               ;; As `it` is without a type (§4.7); `used` as in `verdict-of`.
+               ;; As `it` is without a type (§4.7); `used` as in `untyped-verdict`.
                (nil (let ((used dfull:form (dfull:form:sym (dfull:gensym "used"))))
                       (push-back names used)
                       (push-back bindings `(,name nil nil))
@@ -598,6 +599,6 @@
   (raise :comes-with-phase-2d))
 
 (export form-error ms seconds record clause channel make-channel executor make decode-body json-or-nil
-        verdict verdict-of unread clause-of held
+        verdict untyped-verdict verdict-of unread clause-of held
         some-or-exactly-once-clause await-all-clause refused
         body send await await-all check on closed verify)

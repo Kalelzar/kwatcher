@@ -162,7 +162,7 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     const Broken = struct { spec: []const u8, invariant: []const u8, form: []const u8, says: []const u8 };
     const file = "src/invariants.dfl";
     const source = try r.read(fixtures ++ "/invariants/" ++ file);
-    for ([_][]const u8{ "order-is-refused", "no-order" }) |spec| {
+    for ([_][]const u8{ "order-is-refused", "no-order", "names-in-a-spec" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));

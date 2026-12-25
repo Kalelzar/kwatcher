@@ -97,6 +97,14 @@
   (kwspec:send cron (kwspec:cron:tick "heartbeat"))
   (kwspec:await (exactly-once amqp (beat-p raw))))
 
+(defspec names-in-a-spec () ()
+  "The names in an await's predicate are what they are around it, as in an invariant."
+  (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp beat (and (beat-p raw) (= (.n it) 1) (= decoded%2 9) (= (.n value%3) 42))))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp (and (beat-p raw) (= it nil) (= used%4 8))))))
+
 (defspec three-ticks () ()
   "Publishes three heartbeats."
   (foreach (range 0 3) (declare (ignore it))
@@ -167,6 +175,13 @@
       (kwspec:await (some amqp beat (beat-p raw))
         (kwspec:check (= matching%0 4) (= at%0 50) (= about%0 6) (= at-1 7)))
       (setf at%0 5))))
+
+(definvariant numbered-names-are-the-writers
+  "Those that dfull's gensym would write, were `verdict-of` to use it, are too."
+  (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8))
+    (kwspec:check (= (.n value%3) 42))
+    (kwspec:await (none amqp beat (and (beat-p raw) (or (= (.n value%3) 1) (not (= decoded%2 9))))))
+    (kwspec:await (none amqp (and (beat-p raw) (not (= used%4 8)))))))
 
 (definvariant about-no-record
   "Has no await."
