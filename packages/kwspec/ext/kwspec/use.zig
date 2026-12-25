@@ -151,10 +151,48 @@ const Uses = struct {
     }
 
     /// The spec whose function is `id`.
-    fn find(u: *const Uses, id: u64) ?usize {
+    fn defined(u: *const Uses, id: u64) ?usize {
         return for (u.specs, 0..) |p, i| {
             if (p.function.function_definition.name == id) break i;
         } else null;
+    }
+
+    /// The spec that a function named `id` in the module `from` is of, read as
+    /// DFL will read the name of its call (docs/dfl/spec/03, §3.2): also one
+    /// written `PATH::NAME`, or with the path of `from` itself, and one of a
+    /// module that `from` `:use`s. Whether it may be named so, and is the only
+    /// one, DFL says.
+    fn find(u: *const Uses, from: []const u8, id: u64) ?usize {
+        if (u.defined(id)) |i| return i;
+        const m = u.module;
+        for (m.qualified_names) |q| {
+            if (q.namespace != .function or q.id != id or !q.fallsBack() or !std.mem.eql(u8, q.module, from)) continue;
+            if (u.defined(q.other)) |i| return i;
+        }
+        inline for (.{ m.functions, m.generics }) |definitions| for (definitions) |d| if (d.name == id) return null;
+        const path, const name = std.mem.cutScalarLast(u8, m.function_table.get(id), ':') orelse return null;
+        if (!std.mem.eql(u8, path, from)) return null;
+        var hidden: ?usize = null;
+        for (m.file_requires) |file| {
+            const of = for (m.module_requires) |mr| {
+                if (std.mem.eql(u8, mr.file, file.file)) break mr.module;
+            } else continue;
+            if (!std.mem.eql(u8, of, from)) continue;
+            for (file.options, 0..) |options, r| if (options.use) for (u.specs, 0..) |p, i| {
+                if (!std.mem.eql(u8, p.module, file.modules[r]) or !std.mem.eql(u8, p.name, name)) continue;
+                if (u.exports(p)) return i;
+                hidden = i;
+            };
+        }
+        return hidden;
+    }
+
+    /// Whether the module of the spec `p` exports it.
+    fn exports(u: *const Uses, p: *const form.Payload) bool {
+        const m = u.module;
+        return for (m.exports, m.export_modules) |id, of| {
+            if (std.mem.eql(u8, of, p.module) and std.mem.eql(u8, dfl.Resolver.lastComponent(m.symbol_table.get(id)), p.name)) break true;
+        } else false;
     }
 
     /// A name that nothing in the program has: `PREFIX%N`.
@@ -302,7 +340,7 @@ const Walk = struct {
             return instead(u.a, u.module, loc, written.params);
         };
         const name = call.name(u.module);
-        const found = u.find(call.spec.symbol_id) orelse {
+        const found = u.find(w.p.module, call.spec.symbol_id) orelse {
             if (u.whole) try w.refuse(loc, kinds.unknown_spec, name, "a `use` runs the body of a `defspec` of the same program");
             return instead(u.a, u.module, loc, written.params);
         };

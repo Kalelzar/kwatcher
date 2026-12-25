@@ -18,6 +18,7 @@
 
 (module kwspec-sut-specs:uses-elsewhere)
 (require kwspec)
+(require kwspec-sut-specs:orders :use)
 (require kwspec-sut-specs:uses :as other)
 
 (defspec uses-one-of-another-module () ()
@@ -38,5 +39,15 @@
   "What that one leaves out is generated here; its handlers ended with its let."
   (kwspec:use uses-one-of-another-module)
   (kwspec:check (= (length (.ids ex)) 0)))
+
+(defspec uses-one-its-module-does-not-export () ()
+  "Its name is written as DFL wants it, and one of this module with its path."
+  (let ((said string (kwspec:use other::returns-early :n 10 :item "d")))
+    (kwspec:check (= said "d!")))
+  (kwspec:use kwspec-sut-specs:uses-elsewhere:uses-one-of-another-module))
+
+(defspec uses-a-spec-by-its-bare-name () ()
+  "It is of a module that this one takes its names of."
+  (kwspec:use order-is-priced))
 
 (export uses-one-of-another-module)

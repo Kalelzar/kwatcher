@@ -70,6 +70,8 @@ const passing = [_][]const u8{
     "sets-what-another-module-says",
     "sets-what-is-generated",
     "uses-one-that-uses-another-module",
+    "uses-one-its-module-does-not-export",
+    "uses-a-spec-by-its-bare-name",
 };
 /// Those of `passing` that have inputs, their own or a used spec's.
 const generated = [_][]const u8{
@@ -80,6 +82,7 @@ const generated = [_][]const u8{
     "sets-what-another-module-says",
     "sets-what-is-generated",
     "uses-one-that-uses-another-module",
+    "uses-one-its-module-does-not-export",
 };
 const rounds = 3;
 

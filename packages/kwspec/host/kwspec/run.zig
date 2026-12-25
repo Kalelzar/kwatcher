@@ -1488,6 +1488,47 @@ test "a form after a failure fails with it, and the first is the one reported" {
     try testing.expectEqualStrings("  the suite has no channel nope\n", f.run.failure.?.text);
 }
 
+test "a failure in a `use` is a precondition that names the outermost used spec, those it is in and what failed" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expectEqual(0, try f.run.use("specs/x.dfl:9: (use a)\n3", "a"));
+    try testing.expectEqual(1, try f.run.use("specs/x.dfl:5: (use b)\n3", "b"));
+    f.run.used(1);
+    try testing.expectEqual(1, try f.run.use("specs/x.dfl:6: (use c)\n3", "c"));
+    try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
+    try f.expectFailure(.precondition, "  precondition failed: `a` (in `c`): environment\n  used at specs/x.dfl:9: (use a)\n  the suite has no channel nope\n");
+    try testing.expectEqualStrings("specs/x.dfl:1: (on nope)", f.run.failure.?.site);
+    try testing.expectEqualStrings("environment\nspecs/x.dfl:9: (use a)\n3\nspecs/x.dfl:6: (use c)\n3", f.run.failure.?.within);
+}
+
+test "a failure once a `use` has ended is no precondition" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    f.run.used(try f.run.use("s", "a"));
+    try testing.expectError(error.SpecFailed, f.run.install("s", "nope"));
+    try f.expectFailure(.environment, "  the suite has no channel nope\n");
+}
+
+test "the handlers in force at the end of a used spec are the caller's, those it had when that has none to say" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const own: []const *const u8 = &.{&@as(u8, 1)};
+    const more: []const *const u8 = &.{ &@as(u8, 1), &@as(u8, 2) };
+    // A spec that is called as a function is in no `use`.
+    try f.run.hand(&.{ 4, 5 }, more);
+    const outer = try f.run.use("s", "a");
+    try testing.expectEqualSlices(u32, &.{4}, f.run.handedIds(&.{4}));
+    try testing.expectEqual(own.ptr, f.run.handedFunctions(own).ptr);
+    try f.run.hand(&.{ 4, 7 }, more);
+    try testing.expectEqualSlices(u32, &.{ 4, 7 }, f.run.handedIds(&.{4}));
+    try testing.expectEqualSlices(*const u8, more, f.run.handedFunctions(own));
+    f.run.used(outer);
+    try testing.expectEqual(0, f.run.uses.items.len);
+}
+
 test "a form that times out names the later `on`s of the channels a request waits on" {
     var f: Fixture = undefined;
     f.init();
