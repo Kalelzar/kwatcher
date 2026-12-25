@@ -26,7 +26,7 @@
 ;;; else. Beside it the macro writes a mark for each subexpression whose value
 ;;; the report has:
 ;;;
-;;;     (setf values% (note values% AT PLACE TEXT (unshown PATH)))
+;;;     (setf VALUES (note VALUES AT PLACE TEXT (unshown PATH)))
 ;;;
 ;;; Once the program is checked, the extension (ext/kwspec/check.zig) moves
 ;;; each mark to its subexpression X, which becomes `(let ((v X)) MARK v)`,
@@ -120,17 +120,25 @@
   (let ((at (or dfull:location nil) (dfull:location f)))
     (typecase at (nil "") ((format "~A:~D:~D" (.file at) (.line at) (.column at))))))
 
-(defun mark-form ((f dfull:form) (at u64) (path string))
-  "The mark of F, which is at AT of the text and at PATH."
+(defun unused-name ((name string) (f dfull:form))
+  "NAME, with as many `%` more as F has it, so that a binding of it around F takes the place of none of F's names."
+  (let ((out string name))
+    (while (> (length (split out (text-of f))) 1)
+      (setf out (concat out "%")))
+    out))
+
+(defun mark-form ((f dfull:form) (at u64) (path string) (values string))
+  "The mark of F, which is at AT of the text and at PATH. VALUES names those noted."
   (let ((out (list dfull:form) nil))
     (push-back out (dfull:form:sym (dfull:intern "mark" "kwspec")))
+    (push-back out (symbol-form values))
     (push-back out (dfull:form:literal (dfull:literal:integer (format "~D" at))))
     (push-back out (string-form (place-of f)))
     (push-back out (string-form (text-of f)))
     (push-back out (string-form path))
     (dfull:form:list out)))
 
-(defun marks-in ((call dfull:form) (at u64) (path string))
+(defun marks-in ((call dfull:form) (at u64) (path string) (values string))
   "The marks of the arguments of CALL, which is at AT of the text and at PATH, and of those in them; none for a form that is no call."
   (let ((out (list dfull:form) nil)
         (items (list dfull:form) (dfull:items call))
@@ -144,17 +152,17 @@
       (foreach items
         (when (argument-p call index)
           (let ((here string (format "~A~D/~D " inner argument count)))
-            (when (shown-p it) (push-back out (mark-form it start here)))
-            (foreach (marks-in it start here) (push-back out it)))
+            (when (shown-p it) (push-back out (mark-form it start here values)))
+            (foreach (marks-in it start here values) (push-back out it)))
           (setf argument (+| u64 argument 1)))
         (setf start (+| u64 start (length (text-of it)) 1))
         (setf index (+| u64 index 1))))
     out))
 
-(defmacro mark (at place text path)
-  "(mark AT PLACE TEXT PATH): the mark of a subexpression of the `check` around it, whose values are in `values%`."
+(defmacro mark (values at place text path)
+  "(mark VALUES AT PLACE TEXT PATH): the mark of a subexpression of the `check` around it, whose values are in VALUES."
   (declare (transparent))
-  `(setf values% (note values% ,at ,place ,text (unshown ,path))))
+  `(setf ,values (note ,values ,at ,place ,text (unshown ,path))))
 
 (defmacro check (&whole form &rest forms)
   "(check EXPR...): each EXPR, which has no effect but `alloc`, must be true. For one that is not, the report has the values of the arguments in it, and where two structs that are not `=` differ."
@@ -162,15 +170,19 @@
   (let ((site dfull:form (site-of "check" form forms))
         (out (list dfull:form) nil))
     (foreach forms
-      (let ((marks (list dfull:form) (marks-in it 0 "")))
+      ;; The expression sees what is bound here.
+      (let ((name string (unused-name "values%" it))
+            (values dfull:form (symbol-form name))
+            (differences dfull:form (symbol-form (unused-name "differences%" it)))
+            (marks (list dfull:form) (marks-in it 0 "" name)))
         (when (and (= (head-of it) "=") (= (length (dfull:items it)) 3))
-          (push-back marks '(setf differences% (uncompared))))
+          (push-back marks `(setf ,differences (uncompared))))
         (push-back out
-                   `(let ((values% (list subexpression) nil)
-                          (differences% (list string) nil))
+                   `(let ((,values (list subexpression) nil)
+                          (,differences (list string) nil))
                       ,@marks
                       (unless (with-effects (alloc) ,it)
-                        (check-failed ,(symbol-form "ex") ,site ,(string-form (text-of it)) values% differences%))))))
+                        (check-failed ,(symbol-form "ex") ,site ,(string-form (text-of it)) ,values ,differences))))))
     `(progn ,@out nil)))
 
 (export check check-failed subexpression note mark unshown uncompared)
