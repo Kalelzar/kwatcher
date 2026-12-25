@@ -135,7 +135,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8) !?[]const u8 {
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -259,6 +259,26 @@ fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
         .{ .spec = "check-shows-a-keyword-left-out", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
             "                                        |\n" ++
             "                                        nil\n" },
+        .{ .spec = "check-shows-a-nil-that-is-there", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |     |                  |\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     nil\n" ++
+            "  the two differ:\n" ++
+            "    nil ≠ #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" },
+        .{ .spec = "check-shows-a-nil-that-is-left-out", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |\n" ++
+            "     nil\n" },
+        .{ .spec = "check-shows-a-first-that-is-nil", .says = "  (= (first-is-nil) (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |              |                  |\n" ++
+            "     |              |                  (\"x\")\n" ++
+            "     |              #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     nil\n" ++
+            "  the two differ:\n" ++
+            "    nil ≠ #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" },
+        .{ .spec = "check-shows-a-refined-optional", .says = "  (= n nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
         .{ .spec = "check-shows-an-expression", .says = "  (or (= n 1) (small-p n))\n" },
     }) |case| {
         const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");

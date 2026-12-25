@@ -238,9 +238,22 @@ const Types = struct {
         return t.primitive(try t.a.print("{c}{d}", .{ @as(u8, if (int.signed) 'i' else 'u'), int.bits }));
     }
 
+    /// `x` without its nil, null when it has none. A refinement of an optional
+    /// is one too, and an intersection what its first part is.
+    fn withoutNil(t: *const Types, x: *EnvType) !?*EnvType {
+        const of_type = base(x);
+        if (of_type.* == .intersection) return t.withoutNil(of_type.intersection.parts.items[0]);
+        return t.root().withoutNil(of_type);
+    }
+
     /// `(or T nil)`; T when it holds nil.
     fn nilable(t: *const Types, x: *EnvType) !*EnvType {
-        if (isNil(x) or try t.root().withoutNil(x) != null) return x;
+        return if (try t.mayBeNil(x)) x else t.optional(x);
+    }
+
+    /// The type of Zig's `?T` of `x`: an optional in an optional, when `x` may
+    /// be nil.
+    fn optional(t: *const Types, x: *EnvType) !*EnvType {
         var parts: std.ArrayList(*EnvType) = .empty;
         try parts.appendSlice(t.a, &.{ x, try t.primitive("nil") });
         return t.root().makeType(.{ .type_union = .{ .parts = parts } });
@@ -249,17 +262,19 @@ const Types = struct {
     /// `x` without nil, an optional's in an optional too.
     fn present(t: *const Types, x: *EnvType) !*EnvType {
         var out = x;
-        while (try t.root().withoutNil(out)) |some| out = some;
+        while (try t.withoutNil(out)) |some| out = some;
         return out;
     }
 
-    /// Whether a value of `x` is an optional in an optional (`parameter`).
+    /// Whether a value of `x` is an optional in an optional: that of a
+    /// `parameter`, or of an `nth` in a list whose elements may be nil. One
+    /// whose inner optional is nil is there, to an `=`.
     fn nested(t: *const Types, x: *EnvType) !bool {
-        return try t.mayBeNil(try t.root().withoutNil(x) orelse return false);
+        return try t.mayBeNil(try t.withoutNil(x) orelse return false);
     }
 
     fn mayBeNil(t: *const Types, x: *EnvType) !bool {
-        return isNil(x) or try t.root().withoutNil(x) != null;
+        return isNil(x) or try t.withoutNil(x) != null;
     }
 
     fn last(t: *Types, nodes: []const *IrNode) anyerror!?*EnvType {
@@ -313,6 +328,21 @@ const Types = struct {
         return try t.checker.staticType(node) orelse try t.root().knownType(node, max_depth);
     }
 
+    /// The type of `node` where Zig is told none, as an operand of an `=` is
+    /// not. An `nth` is `if (...) ELEMENT else null` there: one optional, also
+    /// of an element that may be nil. Where it is returned or passed on it has
+    /// the type `of` gives, an optional in an optional.
+    fn alone(t: *Types, node: *IrNode) !?*EnvType {
+        const given = try t.of(node) orelse return null;
+        var tail = node.valueTail();
+        while (tail.* == .call and tail.call.target.* == .intrinsic) switch (tail.call.target.intrinsic.kind) {
+            .id, .nothrow => tail = tail.call.arguments.items[0].valueTail(),
+            .nth => return if (try t.nested(given)) try t.withoutNil(given) else given,
+            else => break,
+        };
+        return given;
+    }
+
     /// Whether `object` is an `&optional` or `&keyword` parameter that a call
     /// may leave out: with no default it is then nil, whatever its type says
     /// (DFL's `ZigBackend.ztypeOfObject`).
@@ -326,11 +356,7 @@ const Types = struct {
     /// The type of the `omittable` parameter `object`: an optional in an
     /// optional, when its own has nil.
     fn parameter(t: *const Types, object: *EnvObject) !*EnvType {
-        const own = object.argument.atype;
-        if (!try t.mayBeNil(own)) return t.nilable(own);
-        var parts: std.ArrayList(*EnvType) = .empty;
-        try parts.appendSlice(t.a, &.{ own, try t.primitive("nil") });
-        return t.root().makeType(.{ .type_union = .{ .parts = parts } });
+        return t.optional(object.argument.atype);
     }
 
     /// Whether the checker has every call pass `object`, a keyword parameter
@@ -361,6 +387,8 @@ const Types = struct {
         if ((try t.reading.getOrPut(t.a, function)).found_existing) return said;
         defer _ = t.reading.remove(function);
         const body = try t.of(value.?) orelse return said;
+        // The body's, unless its signature has nil already.
+        if (signature == null or !try t.mayBeNil(signature.?)) if (try t.nested(body)) return body;
         const nil = try t.mayBeNil(body) or (signature != null and try t.mayBeNil(signature.?));
         if (isNil(body)) return if (signature) |s| s else body;
         const given = switch ((try t.present(body)).*) {
@@ -396,13 +424,13 @@ const Types = struct {
             .id, .nothrow => if (arguments.len == 1) return t.of(arguments[0]),
             .nth => if (arguments.len == 2) {
                 const sequence = try t.root().sequenceOf(try t.of(arguments[1]) orelse return null) orelse return null;
-                return if (t.checker.indicesProved(node)) sequence.element else try t.nilable(sequence.element);
+                return if (t.checker.indicesProved(node)) sequence.element else try t.optional(sequence.element);
             },
             .alist_get => if (arguments.len >= 2) {
                 const map = try t.root().sequenceOf(try t.of(arguments[1]) orelse return null) orelse return null;
                 if (map.kind != .alist) return null;
                 const value = map.element.apply.args.items[1];
-                return if (arguments.len == 3 or node.call.key_bound) value else try t.nilable(value);
+                return if (arguments.len == 3 or node.call.key_bound) value else try t.optional(value);
             },
             .@"or" => return t.either(arguments),
             .logand, .logior, .logxor, .lognot, .shl, .shr, .logcount => return t.bits(kind, arguments),
@@ -834,9 +862,11 @@ const Writer = struct {
         };
     }
 
-    /// `t` without its refinements, nil kept.
+    /// `t` without its refinements, nil kept, and an optional in an optional:
+    /// as one, a value whose inner optional is nil would be nil, and an `=`
+    /// would leave the other operand out.
     fn whole(w: *Writer, t: *EnvType) !*EnvType {
-        return if (try w.checker.root.withoutNil(t)) |some| try w.types.nilable(base(some)) else base(t);
+        return if (try w.types.withoutNil(t)) |some| try w.types.optional(try w.whole(some)) else base(t);
     }
 
     /// The type of the binding of `value`, which gives a `given`.
@@ -848,9 +878,10 @@ const Writer = struct {
             const t = base(formal.arg_type);
             if (try root.unprintedPart(t) != null) return null;
             const optional = formal.kind == .optional or formal.kind == .keyword;
+            if (optional and formal.default == null and try w.types.nested(given)) return try w.types.optional(t);
             return if (optional and try w.types.mayBeNil(given)) try w.types.nilable(t) else t;
         };
-        const all = try w.whole(given);
+        const all = try w.whole(if (try w.types.nested(given)) (try w.types.alone(value)).? else given);
         if (call.* != .call or call.call.target.* != .intrinsic) return if (isPair(value)) null else all;
         const kind = call.call.target.intrinsic.kind;
         switch (kind) {
@@ -863,13 +894,12 @@ const Writer = struct {
             },
             // Zig compares an integer with a float that may be nil as they are,
             // but none of the 128 bits that bit operators are given here. Nor
-            // does it compare those with an optional in an optional, which only
-            // a name still is: anything else is bound as one optional.
+            // does it compare those with an optional in an optional.
             .eq => {
                 if (numberOf(all)) |number| if (number == .int and number.int.bits == 128) for (call.call.arguments.items) |operand| {
-                    const other = try w.types.of(operand) orelse continue;
+                    const other = try w.types.alone(operand) orelse continue;
                     if (!try w.types.mayBeNil(other)) continue;
-                    if (operand.* == .ref and try w.types.nested(other)) return null;
+                    if (try w.types.nested(other)) return null;
                     if (numberOf(try w.types.present(other))) |n| if (n == .float) return null;
                 };
                 return all;
@@ -961,7 +991,7 @@ const Writer = struct {
         var optional: [2]bool = undefined;
         var types: [2]*EnvType = undefined;
         for (c.operands, &optional, &types) |p, *may_be, *t| {
-            t.* = try w.whole((try w.types.of(p.?.node)).?);
+            t.* = try w.whole((try w.types.alone(p.?.node)).?);
             may_be.* = try w.types.mayBeNil(t.*);
         }
         var envs: [2]*Env = undefined;

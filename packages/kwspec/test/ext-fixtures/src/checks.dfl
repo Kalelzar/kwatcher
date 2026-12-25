@@ -162,6 +162,43 @@
   "ORDER is Bob's."
   (kwspec:check (= (purchase-of "bob" (parts-of "x")) order)))
 
+;;; A list whose elements may be nil: its first may be there and nil, which is
+;;; another nil to an `=` than that of a list with none.
+
+(defun nil-and-3 ()
+  "Two elements."
+  (let ((out (list (or u32 nil)) nil))
+    (push-back out nil)
+    (push-back out 3)
+    out))
+
+(defun first-number ((numbers (list (or u32 nil))))
+  "The first of NUMBERS, or nil when there is none."
+  (nth 0 numbers))
+
+(defun first-is-nil ()
+  "The first of a list of purchases, which is nil."
+  (let ((out (list (or purchase nil)) nil))
+    (push-back out nil)
+    (nth 0 out)))
+
+(defun was-given (&keyword (n (or u32 nil)))
+  "Whether N is no nil."
+  (not (= n nil)))
+
+(defun check-bobs-or-nil ((ex kwspec:executor) &keyword (order (or purchase nil)))
+  "ORDER is Bob's."
+  (kwspec:check (= order (purchase-of "bob" (parts-of "x")))))
+
+(deftrait not-77
+  (it (or u32 nil))
+  "A number other than 77, or nil."
+  (not (= it 77)))
+
+(defun check-not-77 ((ex kwspec:executor) (n not-77))
+  "N is nil."
+  (kwspec:check (= n nil)))
+
 (defspec checks-hold () ()
   "Each of these is true, evaluates nothing the plain expression does not, and compiles."
   (let ((none (list string) (no-parts))
@@ -232,6 +269,26 @@
   (check-no-keyword ex)
   (check-bobs-optional ex (purchase-of "bob" (parts-of "x")))
   (check-bobs-keyword ex :order (purchase-of "bob" (parts-of "x"))))
+
+(defspec checks-of-a-nil-that-is-there () ()
+  "A nil that a list has, and what it is compared with, are to a `check` what they are outside one."
+  (let ((numbers (list (or u32 nil)) (nil-and-3))
+        (n u32 0))
+    (let ((plain bool (= (first-number numbers) (progn (inc n) n)))
+          (ran u32 n))
+      (setf n 0)
+      (kwspec:check (= (= (first-number numbers) (progn (inc n) n)) plain) (= n ran)))
+    (setf n 0)
+    (let ((plain bool (= (progn (inc n) n) (nth 0 numbers)))
+          (ran u32 n))
+      (setf n 0)
+      (kwspec:check (= (= (progn (inc n) n) (nth 0 numbers)) plain) (= n ran)))
+    (let ((plain bool (= (first-number numbers) nil)))
+      (kwspec:check (= (= (first-number numbers) nil) plain)))
+    (let ((plain bool (was-given :n (first-number numbers))))
+      (kwspec:check (= (was-given :n (first-number numbers)) plain)))
+    (check-bobs-or-nil ex :order (purchase-of "bob" (parts-of "x")))
+    (check-not-77 ex nil)))
 
 (defspec check-shows-arguments () ()
   "The arguments of each call, in the order they are written."
@@ -311,6 +368,22 @@
 (defspec check-shows-a-keyword-left-out () ()
   "The same, of the operand on the right."
   (check-bobs-keyword ex))
+
+(defspec check-shows-a-nil-that-is-there () ()
+  "A nil that was passed, and the struct it was compared with."
+  (check-bobs-or-nil ex :order (first-is-nil)))
+
+(defspec check-shows-a-nil-that-is-left-out () ()
+  "Nil, and nothing of the struct, of the same parameter."
+  (check-bobs-or-nil ex))
+
+(defspec check-shows-a-first-that-is-nil () ()
+  "The same of a call's value."
+  (kwspec:check (= (first-is-nil) (purchase-of "bob" (parts-of "x")))))
+
+(defspec check-shows-a-refined-optional () ()
+  "A value that may be nil, by a type that says more of it."
+  (check-not-77 ex 17))
 
 (defspec check-shows-an-expression () ()
   "Nothing but the expression, when it is no call."
