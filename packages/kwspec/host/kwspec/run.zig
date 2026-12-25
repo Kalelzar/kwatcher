@@ -113,7 +113,13 @@ pub const Kind = enum {
     @"error",
 };
 
-const Failure = struct { kind: Kind, site: []const u8, text: []const u8 };
+const Failure = struct {
+    kind: Kind,
+    site: []const u8,
+    text: []const u8,
+    /// The name of the invariant that does not hold, of the kind `invariant`.
+    invariant: []const u8 = "",
+};
 
 pub const Error = error{ SpecFailed, OutOfMemory };
 
@@ -192,6 +198,7 @@ pub const Run = struct {
             run.failure = .{ .kind = kind, .site = try arena.dupe(u8, site), .text = text };
             if (run.invariant) |i| {
                 run.failure.?.kind = .invariant;
+                run.failure.?.invariant = i.name;
                 run.failure.?.text = try arena.print("  the invariant {s} does not hold, the definvariant at {s}:\n    {s}\n{s}", .{ i.name, i.site, i.doc, text });
             }
         }

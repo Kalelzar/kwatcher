@@ -39,6 +39,9 @@ pub const Failed = struct {
     /// The place and the text of the form that failed.
     site: []const u8,
     text: []const u8,
+    /// The invariant that does not hold, "" for another kind. Those one macro
+    /// call makes have their forms at one place.
+    invariant: []const u8,
 
     /// The failure of `run`, null when it has none.
     pub fn of(gpa: std.mem.Allocator, run: *const run_.Run) error{OutOfMemory}!?*Failed {
@@ -57,6 +60,7 @@ pub const Failed = struct {
             .kind = failure.kind,
             .site = try a.dupe(u8, failure.site),
             .text = try a.dupe(u8, failure.text),
+            .invariant = try a.dupe(u8, failure.invariant),
         };
         f.arena = arena.state;
         return f;
@@ -69,7 +73,7 @@ pub const Failed = struct {
     /// Whether `f` and `other` failed the same way: another way is another
     /// fault, whatever else they have in common.
     fn sameWay(f: *const Failed, other: *const Failed) bool {
-        return f.kind == other.kind and std.mem.eql(u8, f.site, other.site);
+        return f.kind == other.kind and std.mem.eql(u8, f.site, other.site) and std.mem.eql(u8, f.invariant, other.invariant);
     }
 };
 
@@ -176,6 +180,11 @@ const testing = std.testing;
 
 /// The failure of a run of a spec with the argument `qty`.
 fn failing(qty: []const u8, kind: run_.Kind, site: []const u8) !*Failed {
+    return breaking(qty, kind, site, "");
+}
+
+/// As `failing`, of the invariant `invariant`.
+fn breaking(qty: []const u8, kind: run_.Kind, site: []const u8, invariant: []const u8) !*Failed {
     var inputs_buf: [64]u8 = undefined;
     const run: run_.Run = .{
         .gpa = testing.allocator,
@@ -185,7 +194,7 @@ fn failing(qty: []const u8, kind: run_.Kind, site: []const u8) !*Failed {
         .site = "specs/x.dfl:9",
         .seed = 7,
         .inputs = try std.mem.print(&inputs_buf, "    qty = {s}\n", .{qty}),
-        .failure = .{ .kind = kind, .site = site, .text = "  what\n" },
+        .failure = .{ .kind = kind, .site = site, .text = "  what\n", .invariant = invariant },
     };
     return (try Failed.of(testing.allocator, &run)).?;
 }
@@ -227,6 +236,13 @@ test "a candidate is taken when it fails with the kind and at the site the case 
         \\  what
         \\
     );
+}
+
+test "a candidate that breaks another invariant is not taken" {
+    var s: Search = .init(testing.allocator, try breaking("9", .invariant, "s", "small"));
+    defer s.deinit();
+    try testing.expect(!s.take(try breaking("0", .invariant, "s", "even")));
+    try testing.expect(s.take(try breaking("5", .invariant, "s", "small")));
 }
 
 test "a case that does not fail each time it runs again is a likely race" {
