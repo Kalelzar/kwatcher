@@ -43,6 +43,10 @@
   "The length of NS, and N and M."
   (plus (length ns) (plus n m)))
 
+(defstruct handlers
+  "A number of them."
+  (n u64 "It."))
+
 (defspec in-an-argument-of-a-loop () ()
   "The handler is to end with the loop."
   (-some>> (more 1 2)
@@ -100,6 +104,37 @@
                 (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
   nil)
 
+(defspec in-the-body-before-an-ex-made-of-what-it-reads () ()
+  "What an `ex` is first bound to is evaluated before there is that `ex`, whatever its type and the form that binds it."
+  (-some-> (more 1 2)
+           (->> (plus (let ((ex u64 (length (.ids ex)))) (+| u64 ex 1)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (let ((ex handlers (make-handlers :n (length (.ids ex))))) (.n ex)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (let ((ex (fn (u64) u64) (let ((n u64 (length (.ids ex)))) $(((m u64)) (+| u64 m n))))) (funcall ex 1)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (var ex handlers (make-handlers :n (length (.ids ex))) (.n ex)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (var ex (fn (u64) u64) (let ((n u64 (length (.ids ex)))) $(((m u64)) (+| u64 m n))) (funcall ex 1)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (var ex (fn (u64) nil)
+                        (progn (kwspec:check (= (length (.ids ex)) 1)) $(((n u64)) (declare (ignore n)) nil))
+                        (funcall ex 3)
+                        3))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (var ex (or u64 nil) (length (.ids ex)) (or ex 1)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  (-some-> (more 1 2)
+           (->> (plus (with ex handlers (make-handlers :n (length (.ids ex))) :all nil (.n ex)))
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp'
+  nil)
+
 (defspec in-its-body () ()
   "The body of a loop has an executor of its own, and a step that does not loop needs none: no error."
   (let ((ns (list u64) nil))
@@ -131,6 +166,18 @@
                   (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
     (-some-> (more 1 2)
              (->> (plus (let ((f (fn (u64) u64) $(((ex u64)) (+| u64 ex 1)))) (funcall f 2)))
+                  (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
+    (-some-> (more 1 2)
+             (->> (plus (let ((ex handlers (make-handlers :n 3))) (.n ex)))
+                  (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
+    (-some-> (more 1 2)
+             (->> (plus (let ((ex (fn (u64) u64) $(((m u64)) (+| u64 m 1)))) (funcall ex 1)))
+                  (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
+    (-some-> (more 1 2)
+             (->> (plus (var ex handlers (make-handlers :n 3) (.n ex)))
+                  (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
+    (-some-> (more 1 2)
+             (->> (plus (var ex (fn (u64) u64) $(((m u64)) (+| u64 m 1)) (funcall ex 1)))
                   (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
     ;; The last argument of a `-->` is its last step: the loop is before it.
     (-some-> (more 1 2)

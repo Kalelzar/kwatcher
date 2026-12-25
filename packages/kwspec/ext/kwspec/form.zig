@@ -66,6 +66,8 @@ pub const Payload = struct {
     /// What its body forms may not say: an `on` in a lambda (handlers.zig),
     /// what is not of the suite's channels (channels.zig).
     refused: []const Refused = &.{},
+    /// What is refused only if `handlers.endsEarly`, by number, from 1.
+    refused_early: []const Refused = &.{},
     defined: bool = false,
 
     pub fn config(p: *Payload) []Setting {

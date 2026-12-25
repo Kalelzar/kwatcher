@@ -50,6 +50,8 @@ const passing = [_][]const u8{
     "a-threaded-handler-ends-with-its-iteration",
     "a-threaded-handler-in-no-loop",
     "a-threaded-form-with-an-ex-of-its-own",
+    "a-threaded-form-with-an-ex-of-any-type",
+    "a-threaded-ex-made-of-the-executor",
     "a-handler-ends-with-its-clause",
     "a-handler-ends-with-its-branch",
     "each-handler-ends-with-its-own-form",

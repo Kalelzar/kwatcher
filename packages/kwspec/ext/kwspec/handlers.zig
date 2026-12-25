@@ -35,7 +35,8 @@
 //! `-->` and `->>` put each value into the next step, a loop's body too, so
 //! they are first made the nested calls DFL makes of them. A step of a
 //! `-some->` or a `-some>>` has to stay a call, so one whose handler could end
-//! where it is to only in another shape is refused.
+//! where it is to only in another shape is refused. What reads the executor is
+//! told by what its names are bound to, once DFL has bound them (`endsEarly`).
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -44,6 +45,8 @@ const form = @import("form.zig");
 const Parser = dfl.Parser;
 const Node = Parser.Node;
 const Module = dfl.Resolver.PreparedModule;
+const IrNode = dfl.Ir.IrNode;
+const EnvObject = dfl.Resolver.Resolver.Environment.EnvObject;
 
 const in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_lambda", .description = "an `on` in a lambda, for the channel" } };
 const in_step: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_step", .description = "an `on` in an argument of a step that may loop, for the channel" } };
@@ -73,21 +76,14 @@ const nil_threads = std.StaticStringMap(bool).initComptime(.{
 /// What an `on` expands to: the `ex` it sets, and what a refusal names.
 const On = struct { ex: Parser.RefNode, loc: Parser.SrcLoc, channel: []const u8 };
 
-/// What a threading form that a `-some->` or a `-some>>` keeps as it is
-/// written puts into a step: as its first argument or its last, and whether
-/// its code reads the handlers in force.
-const Given = struct { first: bool, reads: bool };
-
 const Walk = struct {
     a: std.mem.Allocator,
     module: *Module,
     refused: std.ArrayList(form.Refused) = .empty,
+    /// Those refused only if `endsEarly`: number N is that of the executor
+    /// given to the body it is in.
+    early: std.ArrayList(form.Refused) = .empty,
     lambda_depth: usize = 0,
-    /// The symbol `ex` of the spec's module, which `on`s set.
-    ex: u64,
-    /// How many times what is walked so far names the executor in force: `ex`,
-    /// but for what an inner form binds as `ex`, once the walk has left it.
-    reads: usize = 0,
 
     const Error = error{OutOfMemory};
     /// An `on` that no form the walk has left ends.
@@ -133,12 +129,7 @@ const Walk = struct {
             .lambda => |*lambda| {
                 w.lambda_depth += 1;
                 defer w.lambda_depth -= 1;
-                const reads = w.reads;
-                const found = try w.all(lambda.body);
-                for (lambda.arglist.arg) |arg| {
-                    if (arg.tag == .arg and arg.value.arg.name == w.ex) w.reads = reads;
-                }
-                return found;
+                return w.all(lambda.body);
             },
             .cons => |*cons| {
                 var found = try w.walk(cons.left);
@@ -146,13 +137,9 @@ const Walk = struct {
                 return found;
             },
             .keyword_ref => |*keyword| return w.walk(keyword.value),
-            .ref => |ref| {
-                if (ref.symbol_id == w.ex) w.reads += 1;
-                return null;
-            },
             else => return null,
         };
-        if (found) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on);
+        if (found) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on, 0);
         return null;
     }
 
@@ -198,24 +185,20 @@ const Walk = struct {
         return if (loc.line == 0 and i < thread.step_locs.len) thread.step_locs[i] else loc;
     }
 
-    /// The arguments of `call`, and its body when it is a loop. `given`: what
-    /// it is given besides, as a step.
-    fn callForm(w: *Walk, call: *Parser.FunctionCallNode, given: ?Given) Error!Open {
+    /// The arguments of `call`, and its body when it is a loop. `given`:
+    /// whether what it is given besides, as a step, is its first argument or
+    /// its last.
+    fn callForm(w: *Walk, call: *Parser.FunctionCallNode, given: ?bool) Error!Open {
         const name = w.module.function_table.get(call.name);
-        const before = @intFromBool(given != null and given.?.first);
+        const before = @intFromBool(given orelse false);
         const start = if (loops.get(name)) |at| @min(call.params.len, at - before) else call.params.len;
         const plain = threads.has(name);
         const first = nil_threads.get(name) orelse threads.get(name);
-        const reads = w.reads;
         var found: Open = null;
         for (call.params[0..start], 0..) |*param, i| {
             const step = if (first != null and i + before > 0 and param.* == .function_call) &param.function_call else null;
-            // A step must stay a call, so it cannot be given an executor. A
-            // `-some->` and a `-some>>` give it only the value they bound.
-            const open = (if (step) |step_call| try w.callForm(step_call, .{
-                .first = first.?,
-                .reads = plain and (w.reads > reads or (before == 1 and given.?.reads)),
-            }) else try w.walk(param)) orelse continue;
+            // A step must stay a call, so it cannot be given an executor.
+            const open = (if (step) |step_call| try w.callForm(step_call, first) else try w.walk(param)) orelse continue;
             // What a `-->` or a `->>` has in a step goes into those after it.
             const looped = (step != null and loops.has(w.module.function_table.get(step.?.name))) or
                 (plain and for (call.params[i + 1 ..]) |*later| {
@@ -227,9 +210,12 @@ const Walk = struct {
                 keep(&found, open);
         }
         if (start < call.params.len) if (try w.all(call.params[start..])) |on| {
-            if (given) |value| if (!value.first and value.reads)
-                try w.refuse(before_value, on, "the handler would end before that, which reads the handlers in force: write it in the body");
-            const scoped = try w.own(call.params[start..], on);
+            var number: u32 = 0;
+            if (given == false) {
+                try w.early.append(w.a, refusal(before_value, on, "the handler would end before that, which reads the handlers in force: write it in the body"));
+                number = @intCast(w.early.items.len);
+            }
+            const scoped = try w.own(call.params[start..], on, number);
             call.params = try std.mem.concat(w.a, Node, &.{ call.params[0..start], &.{scoped} });
         };
         return found;
@@ -254,58 +240,15 @@ const Walk = struct {
     /// handlers of what comes after that binding.
     fn letForm(w: *Walk, let: *Parser.LetNode) Error!Open {
         var found: Open = null;
-        // The reads up to where the form binds `ex`: those after are of that.
-        var outside: ?usize = null;
-        for (let.bindings, 0..) |binding, i| {
-            keep(&found, unbound(let.bindings[0..i], try w.walk(binding.value)));
-            if (binding.name == w.ex) outside = outside orelse w.reads;
-        }
-        // The body of a `var` may start with what it binds the name to.
-        const start = @intFromBool(outside != null and let.var_form and let.body.len > 0 and w.isType(let.bindings[0].value));
-        var inner = try w.all(let.body[0..start]);
-        if (start > 0) outside = w.reads;
+        for (let.bindings, 0..) |binding, i| keep(&found, unbound(let.bindings[0..i], try w.walk(binding.value)));
         // One that is all of the body ends with it: one executor does for
         // both, but for a cleanup, which runs between the two ends.
-        const rest = let.body[start..];
-        const nested = let.cleanups.len == 0 and rest.len == 1 and rest[0] == .let;
-        keep(&inner, if (nested) try w.letForm(&rest[0].let) else try w.all(rest));
+        const nested = let.cleanups.len == 0 and let.body.len == 1 and let.body[0] == .let;
+        var inner = if (nested) try w.letForm(&let.body[0].let) else try w.all(let.body);
         for (let.cleanups) |cleanup| keep(&inner, try w.walk(cleanup.value));
-        if (outside) |reads| w.reads = reads;
+        // The body of a `var` may start with what it binds the name to.
         keep(&found, if (let.var_form) inner else unbound(let.bindings, inner));
         return found;
-    }
-
-    /// Whether `node`, the form after a `var`'s name, is its type and not what
-    /// it is bound to. DFL tells by what the names mean (`looksLikeType` in its
-    /// resolver.zig), which is not known yet; a type written as a call, `(or
-    /// u64 nil)`, ends with one, and `(or a 0)` and `(+| u64 a b)` do not.
-    fn isType(w: *Walk, node: *const Node) bool {
-        switch (node.*) {
-            .ref => |ref| {
-                const name = w.module.symbol_table.get(ref.symbol_id);
-                return dfl.Builtins.PrimitiveType.parse(name) != null or w.namesType(name);
-            },
-            .function_call => |call| {
-                if (w.namesType(w.module.function_table.get(call.name))) return true;
-                var i = call.params.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (call.params[i] != .nil) return w.isType(&call.params[i]);
-                }
-                return false;
-            },
-            else => return false,
-        }
-    }
-
-    /// Whether the program has a type `name`, whichever module's it is.
-    fn namesType(w: *Walk, name: []const u8) bool {
-        const last = dfl.Resolver.lastComponent(name);
-        inline for (.{ "structs", "traits", "enums", "unions", "aliases" }) |types| {
-            for (@field(w.module, types)) |t|
-                if (std.mem.eql(u8, dfl.Resolver.lastComponent(w.module.symbol_table.get(t.name)), last)) return true;
-        }
-        return false;
     }
 
     fn unbound(bindings: []const Parser.LetBindingNode, open: Open) Open {
@@ -316,24 +259,29 @@ const Walk = struct {
 
     /// A branch or a clause, one form.
     fn branch(w: *Walk, node: *Node) Error!void {
-        if (try w.walk(node)) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on);
+        if (try w.walk(node)) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on, 0);
     }
 
     /// The forms of a body, in one with an executor of its own when an `on`
     /// among them needs it.
     fn body(w: *Walk, nodes: []Node) Error![]Node {
         const on = try w.all(nodes) orelse return nodes;
-        return w.a.dupe(Node, &.{try w.own(nodes, on)});
+        return w.a.dupe(Node, &.{try w.own(nodes, on, 0)});
     }
 
-    /// `(let ((ex kwspec:executor ex)) NODE...)`.
-    fn own(w: *Walk, nodes: []Node, on: On) Error!Node {
+    /// `(let ((ex kwspec:executor ex)) NODE...)`. Its `ex` is written nowhere,
+    /// so the empty place of its name holds `number`, for `endsEarly` to know
+    /// it by; 0 for none.
+    fn own(w: *Walk, nodes: []Node, on: On, number: u32) Error!Node {
         const loc = dfl.Resolver.nodeLoc(&nodes[0]);
+        var name_loc = loc;
+        name_loc.name_start_byte = number;
+        name_loc.name_end_byte = number;
         const parts = try w.a.dupe(Node, &.{
             .{ .ref = .{ .loc = loc, .symbol_id = try w.module.symbol_table.add("kwspec:executor") } },
             .{ .ref = .{ .loc = loc, .symbol_id = on.ex.symbol_id } },
         });
-        const bindings = try w.a.dupe(Parser.LetBindingNode, &.{.{ .loc = loc, .at = loc, .name = on.ex.symbol_id, .type = &parts[0], .value = &parts[1] }});
+        const bindings = try w.a.dupe(Parser.LetBindingNode, &.{.{ .loc = name_loc, .at = loc, .name = on.ex.symbol_id, .type = &parts[0], .value = &parts[1] }});
         return .{ .let = .{ .loc = loc, .bindings = bindings, .body = nodes } };
     }
 
@@ -358,21 +306,89 @@ const Walk = struct {
     }
 
     fn refuse(w: *Walk, kind: dfl.Resolver.Diagnostic.Kind, on: On, detail: []const u8) Error!void {
-        try w.refused.append(w.a, .{ .loc = on.loc, .problem = .{ .kind = kind, .name = on.channel, .detail = detail } });
+        try w.refused.append(w.a, refusal(kind, on, detail));
     }
 };
+
+fn refusal(kind: dfl.Resolver.Diagnostic.Kind, on: On, detail: []const u8) form.Refused {
+    return .{ .loc = on.loc, .problem = .{ .kind = kind, .name = on.channel, .detail = detail } };
+}
 
 fn keep(found: *Walk.Open, more: Walk.Open) void {
     found.* = found.* orelse more;
 }
 
-/// Give each form of `spec` that ends a handler an executor of its own. What
-/// is refused.
-pub fn scope(a: std.mem.Allocator, module: *Module, spec: *form.Payload) ![]const form.Refused {
-    // Its first parameter is `ex`, and its body the `let` form.zig makes, which
-    // binds that again.
-    const function = &spec.function.function_definition;
-    var w: Walk = .{ .a = a, .module = module, .ex = function.arglist.arg[0].value.arg.name };
-    _ = try w.all(function.body);
-    return w.refused.items;
+/// Give each form of `spec` that ends a handler an executor of its own, and
+/// note in it what is refused.
+pub fn scope(a: std.mem.Allocator, module: *Module, spec: *form.Payload) !void {
+    var w: Walk = .{ .a = a, .module = module };
+    _ = try w.all(spec.function.function_definition.body);
+    spec.refused = w.refused.items;
+    spec.refused_early = w.early.items;
+}
+
+/// Whether, in `nodes`, forms of a spec as DFL resolved them, a form after the
+/// body with the executor `number` (`own`), and so threaded there, names the
+/// executor that one is a copy of: it is to have the handlers of that body.
+/// DFL has bound each name by now, so an `ex` in what a form binds its own
+/// `ex` to is the one around that form, whatever the form and the type are.
+pub fn endsEarly(nodes: []const *IrNode, number: u32) bool {
+    for (nodes, 1..) |node, next| {
+        if (copiedBy(node, number)) |ex| return names(nodes[next..], ex);
+        if (anyPart(node, number, endsEarly)) return true;
+    }
+    return false;
+}
+
+/// The executor that the one `number` is a copy of, when `node` is its `let`.
+fn copiedBy(node: *const IrNode, number: u32) ?*const EnvObject {
+    if (node.* != .let or node.let.bindings.items.len != 1) return null;
+    const binding = node.let.bindings.items[0];
+    const loc = binding.object.local.loc;
+    if (loc.name_start_byte != number or loc.name_end_byte != number) return null;
+    return if (binding.init.* == .ref) binding.init.ref.target else null;
+}
+
+fn names(nodes: []const *IrNode, object: *const EnvObject) bool {
+    for (nodes) |node| {
+        switch (node.*) {
+            .ref => |ref| if (ref.target == object) return true,
+            .assign => |assign| if (assign.target == object) return true,
+            else => {},
+        }
+        if (anyPart(node, object, names)) return true;
+    }
+    return false;
+}
+
+/// Whether `of` holds, with `with`, for one of the bodies and the operands
+/// `node` is made of.
+fn anyPart(node: *const IrNode, with: anytype, comptime of: fn ([]const *IrNode, @TypeOf(with)) bool) bool {
+    switch (node.*) {
+        .call => |call| return of(call.arguments.items, with),
+        inline .keyword_arg, .narrow, .trait_test, .assign => |n| return of(&.{n.value}, with),
+        .typecase => |typecase| {
+            for (typecase.clauses.items) |clause| if (of(clause.body.items, with)) return true;
+            if (typecase.default_body) |default| if (of(&.{default}, with)) return true;
+            return of(&.{typecase.subject}, with);
+        },
+        .let => |let| {
+            for (let.bindings.items) |binding| if (of(&.{binding.init}, with)) return true;
+            return of(let.body.items, with) or of(let.cleanups.forms, with);
+        },
+        .cond => |cond| {
+            for (cond.clauses.items) |clause| if (of(&.{clause.condition}, with) or of(&.{clause.value}, with)) return true;
+            return false;
+        },
+        .foreach => |foreach| return of(&.{foreach.sequence}, with) or of(foreach.body.items, with),
+        .@"while" => |loop| return of(&.{loop.condition}, with) or of(loop.body.items, with),
+        .lambda => |lambda| return of(lambda.body.items, with),
+        .@"catch" => |c| {
+            for (c.clauses.items) |clause| if (of(&.{clause.value}, with)) return true;
+            return of(&.{c.body}, with);
+        },
+        .block, .list => |forms| return of(forms.items, with),
+        .struct_literal => |literal| return of(literal.fields.items, with),
+        .ref, .func_ref, .anyint, .anyfloat, .string, .boolean, .nil => return false,
+    }
 }
