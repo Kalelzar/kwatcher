@@ -111,21 +111,29 @@ pub fn send(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel
 
 pub fn await_(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, quantifier: anytype, count: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
     _ = ctx;
-    const Predicate = struct {
-        of: @TypeOf(predicate),
+    sut.run.later = later;
+    defer sut.run.later = "";
+    return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate(@TypeOf(predicate)){ .of = predicate }, ids, dispatch);
+}
+
+/// The predicate of an `await`.
+fn Predicate(comptime Of: type) type {
+    return struct {
+        of: Of,
         pub fn call(p: @This(), r: Record) !run_.Verdict {
             return verdictOf(try p.of.call(r));
         }
     };
-    sut.run.later = later;
-    defer sut.run.later = "";
-    return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate{ .of = predicate }, ids, dispatch);
+}
+
+pub fn matching(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, quantifier: anytype, count: u32, predicate: anytype) ![]const Record {
+    return sut.run.matching(ctx.allocator, site, channel, quantifierOf(quantifier), count, Predicate(@TypeOf(predicate)){ .of = predicate });
 }
 
 pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, clauses: anytype, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) ![]const Record {
     const wanted = try ctx.allocator.alloc(run_.Clause, clauses.len);
     for (wanted, clauses) |*to, from| to.* = .{ .text = from.text, .channel = from.channel, .quantifier = quantifierOf(from.quantifier), .n = from.count };
-    const Predicate = struct {
+    const ClausePredicate = struct {
         of: @TypeOf(predicate),
         pub fn call(p: @This(), clause: u32, r: Record) !run_.Verdict {
             return verdictOf(try p.of.call(clause, r));
@@ -134,7 +142,7 @@ pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, cla
     const held = try ctx.allocator.alloc(Record, clauses.len);
     sut.run.later = later;
     defer sut.run.later = "";
-    try sut.run.awaitAll(site, wanted, timeout, Predicate{ .of = predicate }, ids, dispatch, held);
+    try sut.run.awaitAll(site, wanted, timeout, ClausePredicate{ .of = predicate }, ids, dispatch, held);
     return held;
 }
 
@@ -156,6 +164,20 @@ pub fn checkFailed(sut: Sut, site: []const u8, expression: []const u8, values: [
     return sut.run.fail(.check, site, "  false: {s}\n{s}", .{ expression, values });
 }
 
+pub fn invariantCheckFailed(sut: Sut, about: ?Record, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {
+    const r = about orelse return checkFailed(sut, site, expression, values);
+    return sut.run.fail(.check, site, "  false: {s}\n{s}  of the record\n    {f}\n", .{ expression, values, r.r });
+}
+
+pub fn judge(ctx: anytype, sut: Sut, name: []const u8, doc: []const u8, site: []const u8) !bool {
+    _ = ctx;
+    return sut.run.judge(.{ .name = name, .doc = doc, .site = site });
+}
+
+pub fn judged(sut: Sut, ended: bool) void {
+    sut.run.judged(ended);
+}
+
 pub fn closed(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!void {
     return sut.run.closed(site, channel);
 }
@@ -174,6 +196,10 @@ pub fn kill(sut: Sut) void {
 
 pub fn finish(sut: Sut, ended: bool) Outcome {
     const run = sut.run;
+    run.checkClosed() catch |err| switch (err) {
+        error.SpecFailed => {}, // the report says so
+        error.OutOfMemory => @panic("OOM"),
+    };
     if (!ended) run.fail(.@"error", "the body of the spec", "  it raised an error that is not the harness's\n", .{}) catch {};
     run.proc.stop();
     const failed = search.Failed.of(gpa, run) catch @panic("OOM");

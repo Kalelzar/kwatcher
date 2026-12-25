@@ -44,6 +44,11 @@
   "Answers a channel by its driver, whatever its name: no error."
   (kwspec:on idp #t (respond 200 "{}")))
 
+(definvariant looks-at-an-unbound-one
+  "Names a channel the suite does not bind."
+  (kwspec:await (some elsewhere #t) ;! the suite has no channel 'elsewhere' — the suite 'suite' binds public, amqp and idp
+    (kwspec:await (none neither #t)))) ;! the suite has no channel 'neither'
+
 (defsuite suite
     ((public :real :driver http)
      (amqp :inverted)

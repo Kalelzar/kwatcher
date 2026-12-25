@@ -16,7 +16,7 @@
 
 //! KWSPEC's compiler extension (KWSPEC design §3.5), which package.dfl's
 //! `defextension kwspec` names and a project compiler links in: the
-//! top-level forms `defspec` and `defsuite`.
+//! top-level forms `defspec`, `defsuite` and `definvariant`.
 //!
 //! - `form.zig` reads the forms (§4.2, §4.3, §4.8) and what they lower to,
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
@@ -26,16 +26,18 @@
 //!   case with their values (§7.1).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
 //!   and the `on`s that come after each form that waits.
+//! - `invariant.zig` gives the body forms their meaning in a `definvariant`
+//!   (§6.9).
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
 //!   program by (§12.2).
 //! - Here: the rules that span the forms of a program, the lowering, and the
-//!   effects a spec may have (§3.2).
+//!   effects a spec and an invariant may have (§3.2).
 //!
 //! A `defspec` is the `defun` a spec was before there was a `defspec`: it is
 //! given to DFL as one the user wrote, each of its forms at its own place,
 //! so whatever is wrong in it is reported as in any function. So are the
-//! functions of its CONFIG, which are the user's code too. A `defsuite`'s
-//! function is generated code (`Pipeline.emit`).
+//! functions of its CONFIG, and a `definvariant`, which are the user's code
+//! too. A `defsuite`'s function is generated code (`Pipeline.emit`).
 //!
 //! The body forms (`kwspec:send`, `kwspec:await`, ...) are macros of
 //! src/kwspec.dfl, expanded before the parsers here see them. The analysis
@@ -71,6 +73,8 @@ pub const extension: Extension.Extension = .{
 
 /// The effect context of a spec: its body is the user's code (§3.2).
 const spec_context = "spec body";
+/// The effect context of an invariant, which only looks at what a run left.
+const invariant_context = "invariant body";
 /// The effect context of the code generated here: the channels of a suite,
 /// and each `NAME%json-K`, which calls a CONFIG's VALUE and so has its
 /// effects, of any kind, and what generates a spec's arguments and runs it.
@@ -89,6 +93,7 @@ fn registerForms(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
 
 fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     try pipeline.declareEffectContext(spec_context, .{ .alloc = true, .io = true, .time = true });
+    try pipeline.declareEffectContext(invariant_context, .{ .alloc = true });
     try pipeline.declareGeneratedContext(name, generated_context, .all, &gen.externs);
 }
 
@@ -190,12 +195,14 @@ const kinds = struct {
     const requires_no_kwspec = kind("requires_no_kwspec", "a module that does not require kwspec has the form");
     const second_suite = kind("second_suite", "a second defsuite in the program:");
     const no_suite = kind("no_suite", "a spec in a program without a defsuite:");
+    const no_suite_of_invariant = kind("no_suite", "an invariant in a program without a defsuite:");
     const duplicate_spec = kind("duplicate_spec", "a second spec of the program named");
     const ungeneratable_argument = kind("ungeneratable_argument", "no value is generated for the argument");
 };
 
-/// Hold the body forms of each spec to the channels of the suite (design
-/// §4.3): the first, as a second is refused. Without one, `judge` says so.
+/// Hold the body forms of each spec and invariant to the channels of the
+/// suite (design §4.3): the first, as a second is refused. Without one,
+/// `judge` says so.
 fn checkChannels(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     // After an error in a file the defsuite may be what was refused, and the
@@ -207,7 +214,7 @@ fn checkChannels(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     } else return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what == .spec) p.refused = try channels.check(pipeline.allocator, module, suite, p);
+        if (p.what != .suite) p.refused = try channels.check(pipeline.allocator, module, suite, p);
     }
 }
 
@@ -215,10 +222,10 @@ fn checkChannels(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
 /// the function it stands for is to be defined all the same.
 const Verdict = struct { problem: ?form.Problem = null, define: bool = true };
 
-/// Judge the forms of the program (D4: one suite, and every spec is in it),
-/// define the functions of each (the registry is the suite's `main`,
-/// registry.zig), and what `kwspec:diff` compares the types of the program
-/// by.
+/// Judge the forms of the program (D4: one suite, and every spec and
+/// invariant is in it), define the functions of each (the registry is the
+/// suite's `main`, registry.zig), and what `kwspec:diff` compares the types
+/// of the program by.
 fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
@@ -226,6 +233,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     // Defining a function makes `module.functions` anew, not this list.
     const nodes = module.extension_forms;
     var specs: std.ArrayList(registry.Spec) = .empty;
+    var invariants: std.ArrayList(registry.Spec) = .empty;
     var suite: ?struct { payload: *form.Payload, node: Parser.ExtensionNode, loc: dfl.Parser.SrcLoc } = null;
     for (nodes, 0..) |node, i| {
         const p = payloadOf(node) orelse continue;
@@ -247,14 +255,21 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 try define(a, module, node.loc, p.entry.function_definition);
                 if (verdict.problem == null) try specs.append(a, .{ .payload = p, .loc = node.loc });
             },
+            .invariant => {
+                try define(a, module, node.loc, p.function.function_definition);
+                try define(a, module, node.loc, p.entry.function_definition);
+                if (verdict.problem == null) try invariants.append(a, .{ .payload = p, .loc = node.loc });
+            },
         }
     }
-    // After the specs, so that the registry has every one. They are the
+    // After the others, so that the registry has every one. They are the
     // user's code, as the specs are: their effects are not those of what is
     // generated (`emit`).
     const s = suite orelse return;
     try require(a, module, s.payload.module, &registry.needed);
-    for (specs.items) |spec| try require(a, module, s.payload.module, &.{spec.payload.module});
+    for ([_][]const registry.Spec{ specs.items, invariants.items }) |registered| {
+        for (registered) |r| try require(a, module, s.payload.module, &.{r.payload.module});
+    }
     try defineValues(pipeline, module, s.node, s.payload);
     try define(a, module, s.loc, try registry.settings(a, module, s.payload, s.payload.what.suite.config, s.loc));
     try define(a, module, s.loc, s.payload.configure.function_definition);
@@ -270,7 +285,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         const run = try gen.provisionalCase(a, module, home, p, node.loc);
         if (p.what.spec.args.len > 0) try pipeline.emitProvisional(node, p.name, run) else try define(a, module, node.loc, run);
     }
-    try define(a, module, s.loc, try registry.main(a, module, s.payload, specs.items, s.loc));
+    try define(a, module, s.loc, try registry.main(a, module, s.payload, specs.items, invariants.items, s.loc));
 }
 
 /// Define `NAME%value-K` and the provisional `NAME%json-K` of each setting of
@@ -505,6 +520,8 @@ fn judge(pipeline: *const Extension.Pipeline, module: *const Resolver.PreparedMo
                 .{ .kind = kinds.duplicate_spec, .name = p.name, .detail = try a.print("the first is at {s}:{d}, and --spec names one of them", .{ first.file, first.line }) }
             else
                 continue,
+            // DFL refuses a second of one module, and no option names one.
+            .invariant => continue,
         };
         // In one module DFL would refuse the second function of the name
         // too, saying the same.
@@ -512,10 +529,10 @@ fn judge(pipeline: *const Extension.Pipeline, module: *const Resolver.PreparedMo
         return .{ .problem = problem, .define = !same };
     }
     // After an error in a file the defsuite may be what was refused.
-    if (p.what == .spec and !has_suite and pipeline.errors == 0) {
-        // Said once, at the first spec.
+    if (!has_suite and pipeline.errors == 0) {
+        // Said once, at the first form.
         for (nodes[0..i]) |other| if (payloadOf(other) != null) return .{};
-        return .{ .problem = .{ .kind = kinds.no_suite, .name = p.name, .detail = "a program is one suite, whose defsuite binds the channels its specs name" } };
+        return .{ .problem = .{ .kind = if (p.what == .spec) kinds.no_suite else kinds.no_suite_of_invariant, .name = p.name, .detail = "a program is one suite, whose defsuite binds the channels its specs name" } };
     }
     return .{};
 }
@@ -555,14 +572,19 @@ fn explainNothing(_: []const u8) ?Extension.UnresolvedExplanation {
     return null;
 }
 
-/// Hold each spec to the effects a spec may have (§3.2).
+/// Hold each spec and each invariant to the effects it may have (§3.2).
 fn checkSpecEffects(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const resolver = pipeline.resolver orelse return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what != .spec or !p.defined) continue;
+        const context = switch (p.what) {
+            .suite => continue,
+            .spec => spec_context,
+            .invariant => invariant_context,
+        };
+        if (!p.defined) continue;
         const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
-        _ = try pipeline.checkEffectContext(spec_context, .{ .object = function });
+        _ = try pipeline.checkEffectContext(context, .{ .object = function });
     }
 }

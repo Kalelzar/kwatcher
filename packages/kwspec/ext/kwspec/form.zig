@@ -19,13 +19,15 @@
 //!
 //!   (defspec NAME ((ARG TYPE)...) ((PATH VALUE)...) "DOC" FORM...)
 //!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"])...) "DOC" OPTION...)
+//!   (definvariant NAME "DOC" FORM)
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
 //! runs it, and NAME%config, its CONFIG; each takes the spec's arguments,
 //! whose values are generated (gen.zig). A `defsuite` is the function NAME
 //! (its channels), NAME%config and the program's `main`. The %settings
 //! functions NAME%config calls are made in registry.zig, as their names are
-//! those of no module's `require`.
+//! those of no module's `require`. A `definvariant` is the function NAME and
+//! NAME%run, as a spec's.
 //!
 //! An error is reported at the item it is about, or at the `)` of the list
 //! an item is missing from. The forms and options of later phases are known
@@ -33,6 +35,7 @@
 
 const std = @import("std");
 const dfl = @import("dfl");
+const Rewriter = @import("invariant.zig").Rewriter;
 const Extension = dfl.Extension;
 const FormParser = dfl.FormParser;
 const Node = dfl.Parser.Node;
@@ -49,14 +52,15 @@ pub const Payload = struct {
     file: []const u8,
     /// The function it stands for, a `function_definition`.
     function: Node,
-    /// `NAME%config`, what NAME%settings gives, or nil when that raised.
+    /// `NAME%config`, what NAME%settings gives, or nil when that raised. An
+    /// invariant has none: `.nil`.
     configure: Node,
-    /// A spec's `NAME%run`; a suite's `main`, whose body registry.zig writes.
+    /// `NAME%run`; a suite's `main`, whose body registry.zig writes.
     entry: Node,
     /// The name of the function that runs a case of a spec (gen.zig), once
     /// the program it is in is known.
     case: []const u8 = "",
-    what: union(enum) { spec: Spec, suite: Suite },
+    what: union(enum) { spec: Spec, suite: Suite, invariant },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
     /// What its body forms may not say of the suite's channels
@@ -66,6 +70,7 @@ pub const Payload = struct {
 
     pub fn config(p: *Payload) []Setting {
         return switch (p.what) {
+            .invariant => &.{},
             inline else => |w| w.config,
         };
     }
@@ -77,7 +82,7 @@ pub const Problem = struct {
     detail: []const u8,
 };
 
-/// A problem of a form inside a spec, at its place.
+/// A problem of a form inside a spec or an invariant, at its place.
 pub const Refused = struct { loc: dfl.Parser.SrcLoc, problem: Problem };
 
 pub const Spec = struct { config: []Setting, args: []const Arg };
@@ -137,7 +142,8 @@ const Head = struct {
     name: []const u8,
     parse: Extension.FormParser,
     /// Which positions are code, where macros expand: the VALUEs of a
-    /// CONFIG and the body of a spec, and nothing else (dfull design §6).
+    /// CONFIG and the body of a spec or an invariant, and nothing else
+    /// (dfull design §6).
     syntax: Extension.Syntax,
 };
 
@@ -149,6 +155,10 @@ pub const heads = [_]Head{
     .{ .name = "defsuite", .parse = parseSuite, .syntax = .{ .list = &.{
         .items = &.{ .raw, .raw, .raw, .raw },
         .keywords = &.{.{ .name = "config", .value = config_syntax }},
+    } } },
+    .{ .name = "definvariant", .parse = parseInvariant, .syntax = .{ .list = &.{
+        .items = &.{ .raw, .raw, .raw },
+        .rest = .code,
     } } },
     .{ .name = "defcontract", .parse = parseLater, .syntax = .raw },
     .{ .name = "defstate", .parse = parseLater, .syntax = .raw },
@@ -175,11 +185,15 @@ pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const 
         if (items.len > 4) for (items[4 .. items.len - 1], items[5..]) |*option, *value| {
             if (option.data == .keyword and std.mem.eql(u8, option.data.keyword, "config")) try appendValues(a, value, &out);
         };
+    } else if (isHead(items, "definvariant")) {
+        if (items.len > 3) for (items[3..]) |*item| try out.append(a, item);
     } else if (!isHead(items, "defcontract") and !isHead(items, "defstate")) return null;
     return out.items;
 }
 
-fn isHead(items: []const Form, name: []const u8) bool {
+/// Whether `items`, those of a list, start with the symbol `name`, which may
+/// be a word of DFL's own.
+pub fn isHead(items: []const Form, name: []const u8) bool {
     return items.len > 0 and items[0].data == .symbol and std.mem.eql(u8, items[0].data.symbol, name);
 }
 
@@ -325,6 +339,15 @@ fn parseSuite(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemo
     return r.payload(suite);
 }
 
+fn parseInvariant(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
+    var r: Reading = try .init(p, form);
+    const invariant = r.invariant() catch |err| switch (err) {
+        error.Refused => return .{ .err = lastError(r.p) },
+        error.OutOfMemory => |e| return e,
+    };
+    return r.payload(invariant);
+}
+
 fn headOf(form: *const Form) []const u8 {
     return FormParser.plainList(form).?[0].data.symbol;
 }
@@ -423,21 +446,55 @@ const Reading = struct {
             b.symbol("declare"),
             try b.list(try std.mem.concat(b.a, Form, &.{ &.{b.symbol("ignorable")}, names })),
         });
-        // What the registry calls: (catch (progn (NAME ex ARG...) #t) (#t #f)).
-        const run = try b.list(&.{
-            b.symbol("catch"),
-            try b.list(&.{ b.symbol("progn"), try b.list(try std.mem.concat(b.a, Form, &.{ &.{ r.items[1], ex }, names })), b.boolean(true) }),
-            try b.list(&.{ b.boolean(true), b.boolean(false) }),
-        });
         return .{
             .name = r.name,
             .module = r.p.module_name,
             .file = r.sourcePath(),
             .function = try r.named(r.name, params, doc, declared, body),
             .configure = try r.configure(b, r.items[2], names, doc, declared),
-            .entry = try r.named(try b.a.print("{s}%run", .{r.name}), params, doc, null, run),
+            .entry = try r.runs(b, params, names, doc),
             .what = .{ .spec = .{ .config = settings, .args = args } },
         };
+    }
+
+    fn invariant(r: *Reading) Error!Payload {
+        try r.readName("the invariant's name, a symbol without a module's path");
+        const doc = try r.docstring(2);
+        if (r.items.len <= 3) return r.expected(r.form, 3, "the form that checks it");
+        if (r.items.len > 4) return r.expected(r.form, 4, "the end of the form");
+        const b: Builder = .{ .a = r.p.allocator, .at = FormParser.headSpan(r.form) };
+        const ex = b.symbol("ex");
+        const nil: Form = .{ .span = b.at, .data = .nil };
+        const rewriter: Rewriter = try .init(r.p, r.name, &r.items[3]);
+        // Bound again to be ignorable: a FORM may have no body form in it.
+        const body = try b.list(&.{
+            b.symbol("let"),
+            try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor"), ex })}),
+            try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignorable"), ex }) }),
+            try rewriter.rewrite(&r.items[3], nil),
+            nil,
+        });
+        const params = try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor") })});
+        return .{
+            .name = r.name,
+            .module = r.p.module_name,
+            .file = r.sourcePath(),
+            .function = try r.named(r.name, params, doc, null, body),
+            .configure = .{ .nil = .{} },
+            .entry = try r.runs(b, params, &.{}, doc),
+            .what = .invariant,
+        };
+    }
+
+    /// What the registry calls, `names` the ARGs that `params` has:
+    /// `(defun NAME%run PARAMS (catch (progn (NAME ex ARG...) #t) (#t #f)))`.
+    fn runs(r: *Reading, b: Builder, params: Form, names: []const Form, doc: *const Form) Error!Node {
+        const run = try b.list(&.{
+            b.symbol("catch"),
+            try b.list(&.{ b.symbol("progn"), try b.list(try std.mem.concat(b.a, Form, &.{ &.{ r.items[1], b.symbol("ex") }, names })), b.boolean(true) }),
+            try b.list(&.{ b.boolean(true), b.boolean(false) }),
+        });
+        return r.named(try b.a.print("{s}%run", .{r.name}), params, doc, null, run);
     }
 
     /// The arguments of a spec, `written` in its arglist. Every one is
@@ -669,11 +726,11 @@ const Reading = struct {
 };
 
 /// Makes the forms a lowering adds, each at `at`.
-const Builder = struct {
+pub const Builder = struct {
     a: std.mem.Allocator,
     at: Span,
 
-    fn symbol(b: Builder, text: []const u8) Form {
+    pub fn symbol(b: Builder, text: []const u8) Form {
         return .{ .span = b.at, .data = .{ .symbol = text } };
     }
 
@@ -681,11 +738,15 @@ const Builder = struct {
         return .{ .span = b.at, .data = .{ .boolean = value } };
     }
 
+    pub fn integer(b: Builder, digits_: []const u8) Form {
+        return .{ .span = b.at, .data = .{ .integer = digits_ } };
+    }
+
     fn string(b: Builder, value: []const u8) !Form {
         return .{ .span = b.at, .data = .{ .string = .{ .value = value, .raw = try b.a.print("\"{s}\"", .{value}) } } };
     }
 
-    fn list(b: Builder, items: []const Form) !Form {
+    pub fn list(b: Builder, items: []const Form) !Form {
         return .{ .span = b.at, .data = .{ .list = .{ .items = try b.a.dupe(Form, items) } } };
     }
 };

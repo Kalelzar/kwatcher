@@ -93,6 +93,13 @@
  (defspec first-of-two ((n)) () "Has an argument of no type." (kwspec:closed amqp))
  (defspec second-of-two ((n)) () "Has one too." (kwspec:closed amqp)))
 
+(kwspec-fixtures:macros:macros:forms ;! in definvariant: expected the invariant's name, a symbol without a module's path, found the list
+ (definvariant (kwspec-fixtures:macros:macros:refused)
+   "Has a list for a name."
+   (kwspec-fixtures:macros:macros:five)))
+(kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
+ (definvariant beside "Calls a macro in its form." (kwspec-fixtures:macros:macros:refused)))
+
 ;; A form of a later phase is refused before anything in it expands.
 (kwspec-fixtures:macros:macros:forms ;! `defcontract` comes with KWSPEC's phase 2d ;! `defstate` comes with KWSPEC's phase 2d
  (defcontract announce ()

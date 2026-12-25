@@ -67,6 +67,7 @@
   (sut string "The SUT's executable.")
   (channels (list kwspec:host:channel) "The channels of the suite.")
   (settings (list kwspec:host:setting) "The suite's CONFIG.")
+  (invariants (list invariant) "The invariants of the suite.")
   (seed u64 "The seed of the run.")
   (index u64 "Which of its cases it is, from 0.")
   (count u64 "How many it has.")
@@ -96,6 +97,34 @@
     (foreach entries (push-back out it))
     (push-back out (make-entry :name name :doc doc :site site :generated generated :run run))
     out))
+
+;;; The invariants of the suite (design §6.9). The extension holds one to its
+;;; effects too: it only looks at the run.
+
+(defstruct invariant
+  "An invariant of the registry."
+  (name string "Its name.")
+  (doc string "Its docstring.")
+  (site string "The FILE:LINE of its definvariant.")
+  (run spec-run "Looks at the run: whether it raised nothing."))
+
+(defun no-invariants ()
+  "No invariant."
+  (let ((out (list invariant) nil))
+    out))
+
+(defun with-invariant ((invariants (list invariant)) (name string) (doc string) (site string) (run spec-run))
+  "INVARIANTS, then the invariant NAME."
+  (let ((out (list invariant) nil))
+    (foreach invariants (push-back out it))
+    (push-back out (make-invariant :name name :doc doc :site site :run run))
+    out))
+
+(defun hold ((sut kwspec:host:sut) (invariants (list invariant)))
+  "Holds the run of SUT, whose spec has ended, to INVARIANTS, up to the first that does not hold."
+  (foreach invariants
+    (when (kwspec:host:judge sut (.name it) (.doc it) (.site it))
+      (kwspec:host:judged sut (funcall (.run it) (kwspec:make sut))))))
 
 (defun json-text ((text string))
   "TEXT: the JSON of a CONFIG's VALUE."
@@ -193,12 +222,13 @@
   (ungenerated c))
 
 (defun run-case ((c case) (config configure) (body spec-run)) :returns outcome
-  "Runs BODY against a SUT of its own, with the suite's CONFIG and then CONFIG's. Says nothing."
+  "Runs BODY against a SUT of its own, with the suite's CONFIG and then CONFIG's, and holds the run to the suite's invariants. Says nothing."
   (let ((own (or (list kwspec:host:setting) nil) (funcall config)))
     (typecase own
       (nil nil)
       ((let ((sut kwspec:host:sut (kwspec:host:start (.sut c) (.spec c) (.doc c) (.site c) (.seed c) (.inputs c) (.channels c) (joined (.settings c) own)))
              (ended bool (funcall body (kwspec:make sut))))
+         (hold sut (.invariants c))
          (kwspec:host:finish sut ended))))))
 
 (defconstant re-runs u64 10
@@ -266,8 +296,9 @@
       (say (format "harness: ~A wants a number from ~D to 18446744073709551615, not '~A'" option least text)))
     fits))
 
-(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64))
-  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. One with arguments has CASES cases, unless ARGS say how many."
+(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64)
+            (invariants (list invariant)))
+  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. One with arguments has CASES cases, unless ARGS say how many. Each run is held to INVARIANTS."
   (let ((parsed cli (cli:parse args))
         (name string (.spec parsed))
         (seed (or u64 nil) (number-of (.seed parsed)))
@@ -290,7 +321,7 @@
                   (index u64 0))
               (while (and (= status 0) (< index count))
                 (setf status (funcall (.run found) (make-case :spec name :doc (.doc found) :site (.site found) :sut (.sut parsed)
-                                                              :channels channels :settings shared
+                                                              :channels channels :settings shared :invariants invariants
                                                               :seed chosen :index index :count count :inputs "")))
                 (setf index (+| u64 index 1)))
               (when (= status 0)
@@ -298,5 +329,5 @@
                 (when (.generated found) (say (format "  cases ~D, seed ~D" count chosen))))
               status))))))))
 
-(export configure spec-run case entry no-entries with-entry json-text json-bool json-i128 json-u128 json-f32 json-f64
+(export configure spec-run case entry no-entries with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64
         no-settings with-setting case-seed argument with-input ungenerated no-case outcome run-case begin shrunk end run-once run)
