@@ -382,7 +382,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
         "shrinks-without-end",      "shrinks-words",          "shrinks-in-a-macro", "shrinks-in-functions",
         "shrinks-one-error",        "shrinks-at-one-raise",   "shrinks-at-one-call", "shrinks-in-one-call",   "shrinks-a-depth",
-        "shrinks-in-deep-calls",    "shrinks-no-deeper-calls",
+        "shrinks-in-deep-calls",    "shrinks-no-deeper-calls", "shrinks-beside-deeper-calls", "shrinks-beside-deep-calls",
     });
 
     // Without --seed each run has its own, and as many cases as the

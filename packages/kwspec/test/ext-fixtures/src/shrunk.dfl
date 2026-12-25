@@ -241,4 +241,17 @@
   (std:io:format-line std:io:err "~S" n)
   (when (> n 0) (if (>= n 100) (one-side n 5000) (other-side n 5000))))
 
+;; An input whose place is known is made no smaller by one whose place is not,
+;; and the report does not say that there is none. With fewer calls it is told,
+;; and taken.
+(defspec shrinks-beside-deeper-calls ((n u8)) ()
+  "Raises one error at one place, below 100 through 5000 calls."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (raise-at n (if (>= n 100) 40 5000))))
+
+(defspec shrinks-beside-deep-calls ((n u8)) ()
+  "Raises one error at one place, below 100 through 60 calls."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (raise-at n (if (>= n 100) 40 60))))
+
 (export shrinks-a-list)
