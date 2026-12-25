@@ -128,7 +128,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
     }
 
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -205,10 +205,22 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
             "  the two differ:\n" ++
             "    .client.name: \"ann\" ≠ \"bob\"\n" },
-        .{ .spec = "check-shows-what-is-not-nil", .says = "  (= (purchase-of \"ann\" (no-parts)) nil)\n" ++
-            "     |                  |\n" ++
-            "     |                  nil\n" ++
-            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags nil)\n" },
+        .{ .spec = "check-shows-a-difference-from-one-that-may-be-nil", .says = "  (= (purchase-unless-9 1) (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |                     |                  |\n" ++
+            "     |                     |                  (\"x\")\n" ++
+            "     |                     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-what-an-equal-computed", .says = "  (= (progn (setf n 1) n) (nil-for-9 (more-of n)))\n" ++
+            "                          |          |        |\n" ++
+            "                          |          |        6\n" ++
+            "                          |          9\n" ++
+            "                          nil\n" },
+        .{ .spec = "check-shows-a-struct-that-is-nil", .says = "  (= (purchase-of \"bob\" (no-parts)) (purchase-unless-9 9))\n" ++
+            "                                    |\n" ++
+            "                                    nil\n" },
+        .{ .spec = "check-shows-what-is-not-nil", .says = "  (= (purchase-of \"ann\" (no-parts)) nil)\n" },
         .{ .spec = "check-shows-an-expression", .says = "  (or (= n 1) (small-p n))\n" },
     }) |case| {
         const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");

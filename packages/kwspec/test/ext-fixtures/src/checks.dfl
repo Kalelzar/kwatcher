@@ -104,6 +104,18 @@
   "Nil, whatever N is."
   (if (> n 3) nil nil))
 
+(defun more-of ((n u32))
+  "N and three more."
+  (+% u32 n 3))
+
+(defun nil-for-9 ((n u32))
+  "N, but nil for 9."
+  (if (= n 9) nil n))
+
+(defun purchase-unless-9 ((n u32))
+  "Ann's purchase, but nil for 9."
+  (if (= n 9) nil (purchase-of "ann" (parts-of "x"))))
+
 (defspec checks-hold () ()
   "Each of these is true, evaluates nothing the plain expression does not, and compiles."
   (let ((none (list string) (no-parts))
@@ -123,6 +135,7 @@
     (kwspec:check (= nobody nil))
     ;; DFL knows the answer.
     (kwspec:check (= (nothing-of n) nil) (= nil (nothing-of n)) (= (nothing-of n) (nothing-of 1)))
+    (kwspec:check (not (= n nil)))
     ;; What a macro cannot tell the type of.
     (kwspec:check (small-p 2) (= (small-p 3) #f) (not (or (small-p 3) (small-p 4))))
     (kwspec:check (= (low-bits n) 2) (= (logand n 3) (low-bits n)) (= (shl 1 3) 8))
@@ -131,6 +144,7 @@
     (kwspec:check (= (first-of none) "none") (= (first-of two) (first-of (parts-of "a"))))
     (kwspec:check (= (or (nth 1 two) "z") "b"))
     (kwspec:check (= (concat (guarded none) "!") "!") (= (concat (guarded two) "!") "a!"))
+    (kwspec:check (not (= (low-bits n) (half-or-nil n))) (not (= (half-or-nil 9) (logand n 3))))
     (kwspec:check (= (half-or-nil n) 0.5) (= (half-or-nil n) (half)) (= (half-or-nil 9) nil))
     ;; Arithmetic no type holds, which a conversion takes.
     (kwspec:check (= (clamp u8 (- n 500)) 0) (= (wrap u8 (+ n 255)) 5) (= (-| u32 n 7) 0))
@@ -144,6 +158,23 @@
     (kwspec:check (= (--> n (low-bits)) 2) (= (let ((m n)) (+% u32 m 1)) 7))
     (kwspec:check (string:match "[a-z]+" (.item order)) (= (format "~D ~A" n (.item order)) "6 mug"))
     (kwspec:check (= order (purchase-of "ann" (parts-of "x"))))))
+
+(defspec check-leaves-out-an-operand () ()
+  "An `=` does not compute an operand when it knows the answer without: the other is nil. In a `check` it does not either."
+  (let ((absent (or u32 nil) nil)
+        (there (or u32 nil) 2)
+        (n u32 0))
+    (kwspec:check (not (= absent (progn (setf n 1) n))) (= n 0))
+    (kwspec:check (not (= (progn (setf n 1) n) absent)) (= n 0))
+    (kwspec:check (not (= (nil-for-9 9) (progn (setf n 1) n))) (= n 0))
+    (kwspec:check (= (= absent (progn (setf n 1) n)) #f) (= n 0))
+    (kwspec:check (not (= (= absent (progn (setf n 1) n)) (= there (progn (setf n 2) n)))) (= n 2))
+    ;; Nil by its type.
+    (kwspec:check (= (progn (setf n 3) (nothing-of n)) nil) (= n 2))
+    ;; One that is there needs the other, once.
+    (kwspec:check (not (= there (progn (inc n) n))) (= n 3))
+    (kwspec:check (not (= (progn (inc n) n) there)) (= n 4))
+    (kwspec:check (= (= there (progn (inc n) n)) #f) (= n 5))))
 
 (defspec check-shows-arguments () ()
   "The arguments of each call, in the order they are written."
@@ -182,13 +213,26 @@
   (let ((order purchase (purchase-of "ann" (parts-of "x"))))
     (kwspec:check (= order (purchase-of "bob" (.tags order))))))
 
+(defspec check-shows-a-difference-from-one-that-may-be-nil () ()
+  "Where two structs differ, one of which may have been nil."
+  (kwspec:check (= (purchase-unless-9 1) (purchase-of "bob" (parts-of "x")))))
+
+(defspec check-shows-what-an-equal-computed () ()
+  "Nothing of an operand that was left out, as the other is nil."
+  (let ((n u32 6))
+    (kwspec:check (= (progn (setf n 1) n) (nil-for-9 (more-of n))))))
+
+(defspec check-shows-a-struct-that-is-nil () ()
+  "Nothing of the struct that was left out, and no difference."
+  (kwspec:check (= (purchase-of "bob" (no-parts)) (purchase-unless-9 9))))
+
 (defspec check-shows-an-expression () ()
   "Nothing but the expression, when it is no call."
   (let ((n u32 6))
     (kwspec:check (or (= n 1) (small-p n)))))
 
 (defspec check-shows-what-is-not-nil () ()
-  "A call that never gives nil."
+  "A call that never gives nil: the answer is known, and nothing is computed."
   (kwspec:check (= (purchase-of "ann" (no-parts)) nil)))
 
 (export purchase-of)

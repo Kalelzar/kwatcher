@@ -25,7 +25,8 @@
 //! So X is computed once, where it stands, and what DFL found of the
 //! expression (its types, what it proved, what it refuses) is that of the
 //! plain one. A name stays, with its mark before it. A constant is not
-//! computed.
+//! computed. A mark is where its X is, so it runs when X does: the operand an
+//! `=` leaves out, as the other is nil, is not shown.
 //!
 //! DFL's Zig gives a binding a type, so `v` needs one: the parameter's X is
 //! passed for (`v` is then converted as the argument was), else what X gives
@@ -623,8 +624,6 @@ const Plan = struct {
         /// Bound to a name of this type.
         bind: *EnvType,
     },
-    /// The `=` whose operands are bound before it (`bindOperands`).
-    lifted: ?*IrNode = null,
 };
 
 const Writer = struct {
@@ -632,10 +631,13 @@ const Writer = struct {
     checker: *Checker,
     types: Types,
     plans: std.ArrayList(Plan) = .empty,
+    /// The operands DFL's Zig may leave out, each with its `=`.
+    left_out: std.ArrayList(struct { equal: *IrNode, operand: *IrNode }) = .empty,
     names: usize = 0,
     /// The EXPR, when it is an `=` of two structs: what notes their
-    /// differences, and the function that tells them.
-    compared: ?struct { equal: *IrNode, set: *IrNode, function: *EnvObject } = null,
+    /// differences, the function that tells them, and what becomes of the
+    /// operands (`compareStructs`).
+    compared: ?struct { equal: *IrNode, set: *IrNode, function: *EnvObject, operands: [2]?Plan = .{ null, null } } = null,
 
     fn ir(w: *Writer, value: IrNode) !*IrNode {
         return w.checker.root.makeIr(value);
@@ -674,8 +676,12 @@ const Writer = struct {
         const arguments = try argumentsOf(w.a, w.checker, node) orelse return;
         // Not the call the macro read: DFL made it another.
         if (arguments.len != mark.count) return;
-        const start = w.plans.items.len;
+        const evaluated = if (isEqual(node)) try w.evaluatedOperands(node.call.arguments.items) else null;
+        if (evaluated) |operands| for (operands, node.call.arguments.items) |is_evaluated, operand| {
+            if (!is_evaluated and operand.* != .nil) try w.left_out.append(w.a, .{ .equal = node, .operand = operand });
+        };
         for (mark.arguments.keys(), mark.arguments.values()) |index, inner| {
+            if (evaluated) |operands| if (!operands[index]) continue;
             const argument = arguments[index];
             const value = argument.at[0].*;
             if (w.checker.unreached_nils.contains(value)) continue;
@@ -685,40 +691,29 @@ const Writer = struct {
             // type of its own to hold every value of it.
             if (node.* == .narrow and Checker.fixedTypeArith(node.narrow.policy, value)) continue;
             const how = try w.howShown(node, argument, value) orelse continue;
-            try w.plans.append(w.a, .{ .at = argument.at, .node = value, .set = set, .how = how });
-        }
-        if (!try w.bindsOperands(node)) return;
-        for (node.call.arguments.items) |*operand| {
-            const p = w.operandPlan(start, operand) orelse continue;
-            p.lifted = node;
-            if (p.how == .name) p.how = .{ .bind = try w.whole((try w.types.of(p.node)).?) };
+            const p: Plan = .{ .at = argument.at, .node = value, .set = set, .how = how };
+            if (w.compared != null and w.compared.?.equal == node) w.compared.?.operands[index] = p else try w.plans.append(w.a, p);
         }
     }
 
-    /// The plan, of those from `start` on, for the operand at `operand`.
-    fn operandPlan(w: *Writer, start: usize, operand: **IrNode) ?*Plan {
-        for (w.plans.items[start..]) |*p| if (p.at[0] == operand) return p;
-        return null;
-    }
-
-    /// Whether the operands of `node` are bound before it: it is an `=`
-    /// whose Zig may evaluate one of them only, or none, as one is nil or may
-    /// be, or whose operands are needed after it. Each has to have a plan, or
-    /// be a literal, for the order to stay.
-    fn bindsOperands(w: *Writer, node: *IrNode) !bool {
-        if (!isEqual(node)) return false;
-        var may_leave_out = false;
-        for (node.call.arguments.items) |*operand| {
-            switch (operand.*.*) {
-                .nil => may_leave_out = true,
-                .anyint, .anyfloat, .string, .boolean => {},
-                else => {
-                    if (w.operandPlan(0, operand) == null) return false;
-                    if (try w.types.mayBeNil((try w.types.of(operand.*)).?)) may_leave_out = true;
-                },
-            }
+    /// Which operands of an `=` DFL's Zig evaluates (`emitCall` of its
+    /// `ZigBackend`), if only when the other is there: with one that is nil
+    /// by its type, the other when that may be nil, and else neither, as the
+    /// answer is known. A mark in what is left out would leave `values%` a
+    /// `var` nothing assigns, which Zig refuses; so where the type of an
+    /// operand is not known, neither is said to be.
+    fn evaluatedOperands(w: *Writer, operands: []const *IrNode) ![2]bool {
+        var nil: [2]bool = undefined;
+        var optional: [2]bool = undefined;
+        for (operands, &nil, &optional) |operand, *is_nil, *may_be| {
+            const t = try w.types.of(operand) orelse return .{ false, false };
+            is_nil.* = isNil(t);
+            // DFL may have `nil` for a value of which that is one branch's.
+            if (is_nil.* and !try w.givesNil(operand)) return .{ false, false };
+            may_be.* = !is_nil.* and try w.types.mayBeNil(t);
         }
-        return may_leave_out or (w.compared != null and w.compared.?.equal == node);
+        if (!nil[0] and !nil[1]) return .{ true, true };
+        return optional;
     }
 
     /// How the value `value`, the argument `argument` of `call`, is shown;
@@ -789,7 +784,17 @@ const Writer = struct {
                 if (number != .int or try w.checker.floatKind(call) != null) return all;
                 return try w.types.integer(w.checker.intTypeOf(value) orelse w.checker.arithInt(call.call.arguments.items) orelse return null);
             },
-            .eq, .car, .cdr, .pair_key, .pair_value => return all,
+            // Zig compares an integer with a float that may be nil as they are,
+            // but none of the 128 bits that bit operators are given here.
+            .eq => {
+                if (numberOf(all)) |number| if (number == .int and number.int.bits == 128) for (call.call.arguments.items) |operand| {
+                    const other = try w.types.of(operand) orelse continue;
+                    if (!try w.types.mayBeNil(other)) continue;
+                    if (numberOf(try w.types.present(other))) |n| if (n == .float) return null;
+                };
+                return all;
+            },
+            .car, .cdr, .pair_key, .pair_value => return all,
             // The parts of a pair are converted to those of the type it goes
             // to, which is not known here.
             else => return if (isPair(value)) null else all,
@@ -818,7 +823,7 @@ const Writer = struct {
 
     fn apply(w: *Writer, scope: *Env) !void {
         // Those in an argument come before it.
-        for (w.plans.items) |p| if (p.lifted == null) {
+        for (w.plans.items) |p| {
             const to = switch (p.how) {
                 .name => try w.ir(.{ .block = try w.list(&.{ try w.print(p.set, p.node.ref.target), p.node }) }),
                 .before => |call| {
@@ -841,63 +846,72 @@ const Writer = struct {
             };
             try w.keepFacts(p.node, to);
             for (p.at) |at| at.* = to;
-        };
-        for (w.plans.items, 0..) |p, i| if (p.lifted) |equal| {
-            // Once for its operands, which are planned together.
-            for (w.plans.items[0..i]) |before| {
-                if (before.lifted == equal) break;
-            } else try w.bindOperands(scope, equal);
-        };
+        }
+        if (w.compared != null) try w.compareStructs(scope);
+        for (w.left_out.items) |x| try w.mention(x.operand, x.equal);
     }
 
-    /// Bind the operands of the `=` `equal` before it, in order, and note
-    /// them. For two structs a check compares, what follows when they are not
-    /// equal notes their differences.
-    fn bindOperands(w: *Writer, scope: *Env, equal: *IrNode) !void {
-        const operands = try w.list(equal.call.arguments.items);
-        var values: [2]?*EnvObject = .{ null, null };
+    /// Name `operand` before `equal`, in code that never runs:
+    ///
+    ///     (progn (cond (#f OPERAND) (#t nil)) EQUAL)
+    ///
+    /// Zig refuses a parameter or a `var` that only what is left out uses.
+    fn mention(w: *Writer, operand: *IrNode, equal: *IrNode) !void {
+        var clauses: std.ArrayList(IrNode.CondClause) = .empty;
+        try clauses.append(w.a, .{ .condition = try w.ir(.{ .boolean = false }), .value = operand });
+        try clauses.append(w.a, .{ .condition = try w.ir(.{ .boolean = true }), .value = try w.ir(.nil) });
+        const forms = try w.list(&.{ try w.ir(.{ .cond = .{ .clauses = clauses } }), try w.ir(equal.*) });
+        equal.* = .{ .block = forms };
+    }
+
+    /// Bind the two structs a check compares before the `=`, and note their
+    /// differences when they are not equal:
+    ///
+    ///     (let ((v X)) MARK (let ((w Y)) MARK (cond ((= v w) #t) (#t SET #f))))
+    ///
+    /// They are evaluated as DFL's Zig does for a plain `=`: where one of the
+    /// two may be nil that one is first, and the other is left out when it is.
+    fn compareStructs(w: *Writer, scope: *Env) !void {
+        const c = w.compared.?;
+        const operands = c.equal.call.arguments.items;
+        var optional: [2]bool = undefined;
+        var types: [2]*EnvType = undefined;
+        for (c.operands, &optional, &types) |p, *may_be, *t| {
+            t.* = try w.whole((try w.types.of(p.?.node)).?);
+            may_be.* = try w.types.mayBeNil(t.*);
+        }
         var envs: [2]*Env = undefined;
-        for (equal.call.arguments.items, operands.items, &values, &envs) |*operand, *to, *value, *env| {
-            const p = w.operandPlan(0, operand) orelse continue;
-            to.* = switch (p.how) {
-                .bind => |t| bound: {
-                    env.* = try scope.childNamed("(check)");
-                    value.* = try w.local(env.*, t);
-                    break :bound try w.ref(value.*.?);
-                },
-                .constant => if (operand.*.constIntValue() == null) try w.ir(.nil) else operand.*,
-                .name, .before => unreachable,
-            };
+        var values: [2]*EnvObject = undefined;
+        for (types, &envs, &values) |t, *env, *value| {
+            env.* = try scope.childNamed("(check)");
+            value.* = try w.local(env.*, t);
         }
-        var body = try w.ir(.{ .call = .{ .target = equal.call.target, .arguments = operands } });
-        if (w.compared) |c| if (c.equal == equal) {
-            c.set.assign.value = try w.ir(.{ .call = .{ .target = c.function, .arguments = try w.list(&.{ try w.ref(values[0].?), try w.ref(values[1].?) }) } });
-            var clauses: std.ArrayList(IrNode.CondClause) = .empty;
-            try clauses.append(w.a, .{ .condition = body, .value = try w.ir(.{ .boolean = true }) });
-            try clauses.append(w.a, .{
-                .condition = try w.ir(.{ .boolean = true }),
-                .value = try w.ir(.{ .block = try w.list(&.{ c.set, try w.ir(.{ .boolean = false }) }) }),
-            });
-            body = try w.ir(.{ .cond = .{ .clauses = clauses } });
-        };
-        // From the last to the first: each is in the body of the one before.
-        var i = operands.items.len;
-        while (i > 0) {
-            i -= 1;
-            const operand = &equal.call.arguments.items[i];
-            const p = w.operandPlan(0, operand) orelse continue;
-            if (values[i]) |v| {
-                var bindings: std.ArrayList(IrNode.LetBinding) = .empty;
-                try bindings.append(w.a, .{ .object = v, .init = operand.* });
-                body = try w.ir(.{ .let = .{ .env = envs[i], .bindings = bindings, .body = try w.list(&.{ try w.print(p.set, v), body }) } });
-                continue;
+        const refs = [2]*IrNode{ try w.ref(values[0]), try w.ref(values[1]) };
+        c.set.assign.value = try w.ir(.{ .call = .{ .target = c.function, .arguments = try w.list(&refs) } });
+        var body = try w.either(
+            try w.ir(.{ .call = .{ .target = c.equal.call.target, .arguments = try w.list(&.{ try w.ref(values[0]), try w.ref(values[1]) }) } }),
+            true,
+            try w.ir(.{ .block = try w.list(&.{ c.set, try w.ir(.{ .boolean = false }) }) }),
+        );
+        const first: usize = if (optional[1] and !optional[0]) 1 else 0;
+        for ([_]usize{ 1 - first, first }) |i| {
+            if (i == first and optional[0] != optional[1]) {
+                const absent = try w.ir(.{ .call = .{ .target = c.equal.call.target, .arguments = try w.list(&.{ try w.ref(values[i]), try w.ir(.nil) }) } });
+                body = try w.either(absent, false, body);
             }
-            const mark = note(p.set, try w.ir(.{ .string = p.how.constant }));
-            // A form that gives nil is evaluated all the same.
-            const evaluated = operand.*.* != .nil and operand.*.constIntValue() == null;
-            body = try w.ir(.{ .block = if (evaluated) try w.list(&.{ operand.*, mark, body }) else try w.list(&.{ mark, body }) });
+            var bindings: std.ArrayList(IrNode.LetBinding) = .empty;
+            try bindings.append(w.a, .{ .object = values[i], .init = operands[i] });
+            body = try w.ir(.{ .let = .{ .env = envs[i], .bindings = bindings, .body = try w.list(&.{ try w.print(c.operands[i].?.set, values[i]), body }) } });
         }
-        equal.* = body.*;
+        c.equal.* = body.*;
+    }
+
+    /// `(cond (CONDITION SAYS) (#t OTHER))`.
+    fn either(w: *Writer, condition: *IrNode, says: bool, other: *IrNode) !*IrNode {
+        var clauses: std.ArrayList(IrNode.CondClause) = .empty;
+        try clauses.append(w.a, .{ .condition = condition, .value = try w.ir(.{ .boolean = says }) });
+        try clauses.append(w.a, .{ .condition = try w.ir(.{ .boolean = true }), .value = other });
+        return w.ir(.{ .cond = .{ .clauses = clauses } });
     }
 };
 
@@ -924,6 +938,12 @@ pub fn instrument(pipeline: *Pipeline) !void {
             w.compared = .{ .equal = expression, .set = check.compared.?, .function = function };
         };
         try w.plan(expression, &check.root);
+        // Both are shown or their differences are not: `hasDiff` takes a type
+        // only if each part of it is printed.
+        if (w.compared) |c| if (c.operands[0] == null or c.operands[1] == null) {
+            for (c.operands) |operand| if (operand) |p| try w.plans.append(a, p);
+            w.compared = null;
+        };
         // Each mark goes to its subexpression, or away.
         check.body.items[0] = check.body.items[check.body.items.len - 1];
         check.body.shrinkRetainingCapacity(1);
