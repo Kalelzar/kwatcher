@@ -281,22 +281,27 @@ fn lowering(r: *Runner) !void {
         const start = std.mem.find(u8, all, "\npub const kwspec_fixtures = struct {") orelse
             return r.wrong("lowering: {s} has no module of the fixtures", .{out});
         const end = std.mem.findPos(u8, all, start + 1, "\n};") orelse all.len;
-        // The sites of the forms name the file, and the column, which a body
-        // in a `kwspec:body` does not share.
-        zig.* = try std.mem.replaceOwned(u8, r.arena, try withoutColumns(r, all[start..end]), try r.arena.print("{s}.dfl:", .{name}), "FILE:");
+        // The sites of the forms name the file, and have what tells two of
+        // one place and text apart: a body in a `kwspec:body` has other
+        // columns, and one with a threaded form written out other numbers.
+        zig.* = try std.mem.replaceOwned(u8, r.arena, try withoutNumbers(r, all[start..end]), try r.arena.print("{s}.dfl:", .{name}), "FILE:");
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
 }
 
-/// `zig` without the columns in the sites of its forms: `\n9 form%1` is
-/// `\n form%1`.
-fn withoutColumns(r: *Runner, zig: []const u8) ![]const u8 {
+/// `zig` without the columns and the numbers in the sites of its forms:
+/// `\n9 form%1` is `\n form%`.
+fn withoutNumbers(r: *Runner, zig: []const u8) ![]const u8 {
+    const digits = "0123456789";
     var out: std.ArrayList(u8) = .empty;
     var parts = std.mem.splitSequence(u8, zig, " form%");
-    while (parts.next()) |part| {
-        if (parts.peek() == null) try out.appendSlice(r.arena, part) else try out.print(r.arena, "{s} form%", .{std.mem.trimEnd(u8, part, "0123456789")});
+    var part = parts.first();
+    while (parts.next()) |next| {
+        try out.print(r.arena, "{s} form%", .{std.mem.trimEnd(u8, part, digits)});
+        part = std.mem.trimStart(u8, next, digits);
     }
+    try out.appendSlice(r.arena, part);
     return out.items;
 }
 
