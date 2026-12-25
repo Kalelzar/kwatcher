@@ -19,6 +19,7 @@
 ;;; them.
 ;;;
 ;;;   src/       a defsuite and defspecs
+;;;   invariants/  a package of its own: a suite with invariants
 ;;;   lowering/  one spec written twice: a defspec, and the defun it stands for
 ;;;   diff/      a program that prints and compares values, and what it writes
 ;;;   refused/   programs that must not compile, each with its errors

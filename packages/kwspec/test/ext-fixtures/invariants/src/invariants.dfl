@@ -1,0 +1,208 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A suite of its own with invariants (design §6.9), each of which one spec
+;;; breaks: zig/ext_test.zig says which. Every other spec holds it, most of
+;;; them as they have no record it is about.
+
+(module kwspec-invariants)
+(require kwspec)
+(require kwspec:amqp)
+(require kwspec:cron)
+(require kwspec:http)
+(require kwspec:http-client)
+
+(defstruct credentials
+  "How the SUT's AMQP driver logs in."
+  (username string "The user.")
+  (password string "The password."))
+
+(defsuite kwspec-sut
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :config ((driver.upstream.base_uri "http://suite.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(defstruct priced-order
+  "What the SUT answers an order with, and publishes."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents."))
+
+(defstruct beat
+  "A heartbeat."
+  (n u64 "How many there were since the SUT started, with this one."))
+
+(deferrors refusal
+  "What a spec and an invariant here raise."
+  :no-cups)
+
+(defun price-p ((r kwspec:record))
+  "Whether R asks the upstream for a price."
+  (kwspec:http-client:get-p r "/price"))
+
+(defun priced-p ((r kwspec:record))
+  "Whether R publishes a priced order."
+  (kwspec:amqp:publish-p r "amq.direct" "orders.priced"))
+
+(defun beat-p ((r kwspec:record))
+  "Whether R publishes a heartbeat."
+  (kwspec:amqp:publish-p r "amq.direct" "sut.heartbeat"))
+
+(defun order ((item string) (qty u32))
+  "The request that orders QTY of ITEM."
+  (kwspec:http:post "/orders" :body (format "{\"item\":\"~A\",\"qty\":~D}" item qty)))
+
+(defspec order-is-priced () ()
+  "An order is answered with its total, and published once with the same."
+  (kwspec:closed http-client amqp)
+  (kwspec:on http-client (and (price-p raw) (= (kwspec:http-client:query raw) "item=mug"))
+    (respond 200 "{\"price\":1250}"))
+  (kwspec:send public (order "mug" 3)
+    (kwspec:check (= (kwspec:http:status raw) 201)))
+  (kwspec:await (exactly-once amqp priced-order (priced-p raw))
+    (kwspec:check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750))))
+
+(defspec order-then-error () ()
+  "Raises an error of its own after an order: the run is still looked at."
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (kwspec:send public (order "mug" 1))
+  (raise :no-cups))
+
+(defspec order-is-refused () ()
+  "The upstream fails: the answer is 502."
+  (kwspec:on http-client (price-p raw)
+    (respond 500 "{}"))
+  (kwspec:send public (order "mug" 3)))
+
+(defspec no-order () ()
+  "Sends nothing on the channel the first invariant is about."
+  (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+  (kwspec:await (exactly-once amqp (beat-p raw))))
+
+(defspec names-in-a-spec () ()
+  "The names in an await's predicate are what they are around it, as in an invariant."
+  (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp beat (and (beat-p raw) (= (.n it) 1) (= decoded%2 9) (= (.n value%3) 42))))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp (and (beat-p raw) (= it nil) (= used%4 8))))))
+
+(defspec three-ticks () ()
+  "Publishes three heartbeats."
+  (foreach (range 0 3) (declare (ignore it))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp (beat-p raw)))))
+
+(deftrait few (it u32) "1 to 3." (and (>= it 1) (<= it 3)))
+
+(defspec some-ticks ((n few)) ()
+  "Publishes N heartbeats. The first case has one, the second three."
+  (foreach (range 0 n) (declare (ignore it))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp (beat-p raw)))))
+
+(defspec any-order-is-refused ((qty few)) ()
+  "The upstream fails, whatever is ordered: the answer is 502."
+  (kwspec:on http-client (price-p raw)
+    (respond 500 "{}"))
+  (kwspec:send public (order "mug" qty)))
+
+(defspec four-ticks () ()
+  "Publishes four, and leaves the last on a closed channel, which is checked after the invariants."
+  (kwspec:closed amqp)
+  (foreach (range 0 3) (declare (ignore it))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp (beat-p raw))))
+  (kwspec:send cron (kwspec:cron:tick "heartbeat")))
+
+(defspec order-of-a-cup () ()
+  "Orders what an invariant raises an error for."
+  (kwspec:on http-client (price-p raw)
+    (respond 500 "{}"))
+  (kwspec:send public (order "cup" 1)))
+
+(defspec heartbeat-left () ()
+  "Leaves a heartbeat that only invariants match on a closed channel."
+  (kwspec:closed amqp)
+  (kwspec:send cron (kwspec:cron:tick "heartbeat")))
+
+(definvariant orders-are-refused
+  "Every order is answered 502."
+  (kwspec:await (some public (kwspec:http:post-p raw "/orders"))
+    (kwspec:check (= (kwspec:http:status raw) 502))))
+
+(definvariant no-fourth-heartbeat
+  "There are at most three heartbeats in a run."
+  (kwspec:await (none amqp beat (= (.n it) 4))))
+
+(definvariant heartbeats-stay-below-three
+  "No heartbeat is the third."
+  (kwspec:await (some amqp beat (beat-p raw))
+    (kwspec:check (< (.n it) 3))))
+
+(definvariant no-cup-is-asked-for
+  "Raises an error that is none of the harness's."
+  (kwspec:await (some http-client (= (kwspec:http-client:query raw) "item=cup"))
+    (raise :no-cups)))
+
+(definvariant awaits-in-an-await
+  "In the BODY of an await without a type, `it` is what it is around it, and `raw` its own record."
+  (let ((most u64 9))
+    (kwspec:await (some amqp beat (beat-p raw))
+      (kwspec:await (some amqp (beat-p raw))
+        (kwspec:check (<= (.n it) most) (beat-p raw)))
+      (kwspec:await (some http-client #t)
+        (kwspec:check (price-p raw)))
+      (kwspec:check (beat-p raw)))))
+
+(definvariant names-are-the-writers
+  "The names in an await are what they are around it, those that look like kwspec's own too."
+  (let ((matching% u64 1) (at% u64 2) (about% u64 3)
+        (matching%0 u64 4) (at%0 u64 5) (about%0 u64 6) (at-1 u64 7)
+        (used% u64 8) (decoded% u64 9) (value% u64 10))
+    ;; What the predicates say of the names is false: a `some` that matches
+    ;; nothing would hold.
+    (kwspec:await (none amqp (and (beat-p raw) (not (= used% 8)))))
+    (kwspec:await (none amqp beat (and (beat-p raw) (not (and (= decoded% 9) (= value% 10))))))
+    (kwspec:await (some amqp (beat-p raw))
+      (kwspec:check (= matching% 1) (= at% 2) (= about% 3)
+                    (= matching%0 4) (= at%0 5) (= about%0 6) (= at-1 7))
+      (setf at%0 50)
+      (kwspec:await (some amqp beat (beat-p raw))
+        (kwspec:check (= matching%0 4) (= at%0 50) (= about%0 6) (= at-1 7)))
+      (setf at%0 5))))
+
+(definvariant numbered-names-are-the-writers
+  "Those that dfull's gensym would write, were `verdict-of` to use it, are too."
+  (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8))
+    (kwspec:check (= (.n value%3) 42))
+    (kwspec:await (none amqp beat (and (beat-p raw) (or (= (.n value%3) 1) (not (= decoded%2 9))))))
+    (kwspec:await (none amqp (and (beat-p raw) (not (= used%4 8)))))))
+
+(definvariant about-no-record
+  "Has no await."
+  (kwspec:check (= (length "") 0)))
+
+(definvariant nothing-to-check
+  "Has no body form."
+  nil)
+
+(export refusal credentials)

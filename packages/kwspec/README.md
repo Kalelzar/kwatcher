@@ -55,6 +55,18 @@ string, an enum, a struct, a version of a Zettel schema, a list, a refinement
 of one of these, or an `(or T nil)`. The report gives the inputs of the case
 that failed, and the seed: `--seed` with it makes the same inputs again.
 
+A `definvariant` is about every run of every spec of the program. It is looked
+at once the spec has ended, over all its records, and waits for nothing: the
+body of its `await` runs for each record that matches, none too. Each case of a
+spec with arguments is a run.
+
+```lisp
+(definvariant an-order-is-priced-or-refused
+  "Every order is answered 201 or 502."
+  (await (some public (http:post-p raw "/orders"))
+    (check (or (= (http:status raw) 201) (= (http:status raw) 502)))))
+```
+
 | Where | What |
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
@@ -63,9 +75,9 @@ that failed, and the seed: `--seed` with it makes the same inputs again.
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators of the specs' arguments are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, the generators of the specs' arguments, and what `kwspec:diff` compares each struct, enum and union by |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant` and the generated `main`, the generators of the specs' arguments, and what `kwspec:diff` compares each struct, enum and union by |
 | `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 

@@ -141,6 +141,19 @@
   (await-all ((some http-client (price-p raw))
               (none amqp (priced-p raw)))))
 
+(defspec breaks-an-invariant () ()
+  "Orders more than an invariant allows. Nothing in it is wrong."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (send public (order "mug" 60)))
+
+;; The other specs, those with a generated quantity too, order 50 at most.
+(definvariant orders-are-small
+  "No priced order is of 60 or more."
+  (await (some amqp priced-order (priced-p raw))
+    (check (< (.qty it) 60))))
+
 (defspec crash () ()
   "The SUT ends while an await waits."
   (send cron (cron:tick "heartbeat"))
