@@ -42,6 +42,12 @@ const passing = [_][]const u8{
     "an-await-has-its-own-it",
     "a-handler-ends-with-its-body",
     "a-handler-ends-with-its-let",
+    "a-handler-ends-with-its-when",
+    "a-handler-ends-with-its-iteration",
+    "a-handler-ends-with-its-clause",
+    "a-handler-ends-with-its-branch",
+    "each-handler-ends-with-its-own-form",
+    "a-handler-that-is-a-value",
     "tick-publishes-one-heartbeat",
 };
 const rounds = 3;

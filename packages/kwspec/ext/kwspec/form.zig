@@ -55,8 +55,8 @@ pub const Payload = struct {
     what: union(enum) { spec: Spec, suite: Suite },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
-    /// What its body forms may not say of the suite's channels
-    /// (channels.zig).
+    /// What its body forms may not say: an `on` in a lambda (handlers.zig),
+    /// what is not of the suite's channels (channels.zig).
     refused: []const Refused = &.{},
     defined: bool = false,
 

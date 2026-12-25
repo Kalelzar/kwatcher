@@ -22,6 +22,7 @@
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
+//! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
 //!   and the `on`s that come after each form that waits.
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
@@ -45,6 +46,7 @@ const dfl = @import("dfl");
 const channels = @import("channels.zig");
 const diff = @import("diff.zig");
 const form = @import("form.zig");
+const handlers = @import("handlers.zig");
 const registry = @import("registry.zig");
 const Expansion = dfl.Expansion;
 const Extension = dfl.Extension;
@@ -60,7 +62,7 @@ pub const extension: Extension.Extension = .{
     .forms = registerForms,
     .expanders = &expanders,
     .effectContexts = declareContexts,
-    .staticCheck = checkChannels,
+    .staticCheck = checkBodies,
     .lowerStage1 = lower,
     .lowerStage2 = encode,
     .checkEffects = checkSpecEffects,
@@ -190,20 +192,26 @@ const kinds = struct {
     const duplicate_spec = kind("duplicate_spec", "a second spec of the program named");
 };
 
-/// Hold the body forms of each spec to the channels of the suite (design
-/// §4.3): the first, as a second is refused. Without one, `judge` says so.
-fn checkChannels(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
+/// End the handlers of each spec where they are to end (design §6.4), and
+/// hold its body forms to the channels of the suite (§4.3): the first, as a
+/// second is refused. Without one, `judge` says so.
+fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     // After an error in a file the defsuite may be what was refused, and the
     // first of those left is not the program's.
     if (pipeline.errors > 0) return;
+    const a = pipeline.allocator;
+    for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what == .spec) p.refused = try handlers.scope(a, module, p);
+    }
     const suite = for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         if (p.what == .suite) break p;
     } else return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what == .spec) p.refused = try channels.check(pipeline.allocator, module, suite, p);
+        if (p.what == .spec) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
     }
 }
 

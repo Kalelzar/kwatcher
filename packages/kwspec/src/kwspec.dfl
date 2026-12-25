@@ -71,8 +71,11 @@
 ;;; `dispatcher`'s function, which runs the one the host names, for as long
 ;;; as the call lasts. `on` sets the nearest `ex`, so a handler ends where
 ;;; that binding does: with the innermost `kwspec:body`, `send`, `await` or
-;;; `await-all` around it. A form of DFL's own, such as `let`, ends one only
-;;; when it binds `ex` again: `(let ((ex kwspec:executor ex)) ...)`.
+;;; `await-all` around it. In a `defspec` it ends with the innermost form of
+;;; DFL's own too, such as a `let` or a branch of an `if`: the extension
+;;; (ext/kwspec/handlers.zig, which knows what `on` expands to) binds `ex`
+;;; again there, `(let ((ex kwspec:executor ex)) ...)`. In a `defun` such a
+;;; form ends one only when that is written.
 
 (defalias handler (fn (u32 kwspec:host:record) (or kwspec:host:response nil))
   "An `on` form: the response to its Nth match (from 0) when the record is one, else nil.")

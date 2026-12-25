@@ -29,6 +29,18 @@
   "Whether R asks for a price."
   (kwspec:http-client:get-p r "/price"))
 
+(defun nth-of ((n u64))
+  "N, by a call, so that no branch is compiled away."
+  n)
+
+(defun branch-p ((ex kwspec:executor) (n u64))
+  "Whether EX has N handlers, which is known only when it runs."
+  (= (length (.ids ex)) n))
+
+(defun nth-p ((r kwspec:record) (n u64))
+  "Whether R asks for a price, and N is past 0."
+  (and (answers-p r) (> n 0)))
+
 (defspec every-form ()
     ((kwspec:check 5) (when.size (kwspec:ms 5)) (driver.amqp.port (* 2 21)) (function "f"))
   "Each body form, and a let that binds the executor again."
@@ -45,6 +57,69 @@
   (kwspec:await (some amqp (kwspec:amqp:publish-p raw "a" "b") :timeout (kwspec:seconds 2))
     (kwspec:send cron (kwspec:cron:tick "job")))
   (kwspec:await ((count 2) amqp (kwspec:amqp:publish-p raw "a" "b"))))
+
+(defspec ends-handlers () ()
+  "An `on` in each form that ends one."
+
+  ;; To the end of the spec.
+  (kwspec:on http-client (nth-p raw 21) (respond 200 "{}"))
+  (let ((n u64 (nth-of 1)))
+    (kwspec:on http-client (nth-p raw n) (respond 200 "{}"))
+    (kwspec:send cron (kwspec:cron:tick "job"))
+    (let ((m u64 (nth-of n)))
+      (kwspec:on http-client (nth-p raw m) (respond 200 "{}")))
+    (kwspec:send cron (kwspec:cron:tick "job")))
+  ;; One is all of the other's body: one executor does for both.
+  (let ((n u64 (nth-of 2)))
+    (let ((m u64 (nth-of n)))
+      (kwspec:on http-client (nth-p raw m) (respond 200 "{}"))))
+  (var n (nth-of 3)
+    (kwspec:on http-client (nth-p raw n) (respond 200 "{}")))
+  (with n u64 (nth-of 4) :all (nothrow (kwspec:send cron (kwspec:cron:tick "job")))
+    (kwspec:on http-client (nth-p raw n) (respond 200 "{}")))
+  ;; Its cleanup is not to have the handler of its body.
+  (with n u64 (nth-of 5) :all (nothrow (kwspec:send cron (kwspec:cron:tick "job")))
+    (let ((m u64 (nth-of n)))
+      (kwspec:on http-client (nth-p raw m) (respond 200 "{}"))))
+  (progn (kwspec:on http-client (nth-p raw 6) (respond 200 "{}")) nil)
+  (with-effects (alloc io time) (kwspec:on http-client (nth-p raw 7) (respond 200 "{}")))
+  (when (branch-p ex 8)
+    (kwspec:on http-client (nth-p raw 8) (respond 200 "{}")))
+  (unless (branch-p ex 9)
+    (kwspec:on http-client (nth-p raw 9) (respond 200 "{}"))
+    (kwspec:send cron (kwspec:cron:tick "job")))
+  (if (branch-p ex 10)
+      (kwspec:on http-client (nth-p raw 10) (respond 200 "{}"))
+      (kwspec:on http-client (nth-p raw 11) (respond 200 "{}")))
+  (cond ((branch-p ex 12) (kwspec:on http-client (nth-p raw 12) (respond 200 "{}")) nil)
+        ((branch-p ex 13) (kwspec:send cron (kwspec:cron:tick "job")))
+        (#t (kwspec:on http-client (nth-p raw 13) (respond 200 "{}")) nil))
+  (let ((n (or u64 nil) (nth-of 14)))
+    (typecase n
+      (nil (kwspec:on http-client (nth-p raw 14) (respond 200 "{}")) nil)
+      ((progn (kwspec:on http-client (nth-p raw n) (respond 200 "{}")) nil))))
+  (catch (progn (kwspec:on http-client (nth-p raw 15) (respond 200 "{}")) nil)
+    (:spec-failed (kwspec:on http-client (nth-p raw 16) (respond 200 "{}")) nil)
+    (#t (kwspec:on http-client (nth-p raw 17) (respond 200 "{}")) nil))
+  (foreach (range 0 2)
+    (kwspec:on http-client (nth-p raw it) (respond 200 "{}"))
+    (kwspec:send cron (kwspec:cron:tick "job")))
+  (--> (range 0 2)
+       (foreach (kwspec:on http-client (nth-p raw it) (respond 200 "{}"))))
+  (var left u64 (nth-of 2)
+    (while (> left 0)
+      (kwspec:on http-client (nth-p raw 18) (respond 200 "{}"))
+      (setf left (-| u64 left 1))))
+  (let ((ns (list u64) nil))
+    (push-back ns 1)
+    (let ((ms (map ns (kwspec:on http-client (nth-p raw it) (respond 200 "{}")) it))
+          (sum u64 (fold-left ns (nth-of 0) (kwspec:on http-client (nth-p raw it) (respond 200 "{}")) (+| u64 acc it))))
+      (kwspec:check (= (length ms) sum))))
+  ;; An `on` whose value is a form's, and one that is in no body of it.
+  (let ((set kwspec:executor (kwspec:on http-client (nth-p raw 19) (respond 200 "{}"))))
+    (kwspec:check (> (length (.handlers set)) 0)))
+  (let ((set kwspec:executor (let ((n u64 (nth-of 20))) (kwspec:on http-client (nth-p raw n) (respond 200 "{}")))))
+    (kwspec:check (> (length (.handlers set)) 0))))
 
 (defspec runs-another () ()
   "Runs another spec in its body."
@@ -64,4 +139,4 @@
   "Binds what the specs name."
   :config ((kwspec:check 5) (let (kwspec:ms 5)) (driver.amqp.port (* 2 21))))
 
-(export every-form runs-another no-form suite)
+(export every-form ends-handlers runs-another no-form suite)
