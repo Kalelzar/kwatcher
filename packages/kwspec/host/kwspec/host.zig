@@ -106,21 +106,29 @@ pub fn send(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel
 
 pub fn await_(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, quantifier: anytype, count: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
     _ = ctx;
-    const Predicate = struct {
-        of: @TypeOf(predicate),
+    sut.run.later = later;
+    defer sut.run.later = "";
+    return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate(@TypeOf(predicate)){ .of = predicate }, ids, dispatch);
+}
+
+/// The predicate of an `await`.
+fn Predicate(comptime Of: type) type {
+    return struct {
+        of: Of,
         pub fn call(p: @This(), r: Record) !run_.Verdict {
             return verdictOf(try p.of.call(r));
         }
     };
-    sut.run.later = later;
-    defer sut.run.later = "";
-    return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate{ .of = predicate }, ids, dispatch);
+}
+
+pub fn matching(ctx: anytype, sut: Sut, site: []const u8, channel: []const u8, quantifier: anytype, count: u32, predicate: anytype) ![]const Record {
+    return sut.run.matching(ctx.allocator, site, channel, quantifierOf(quantifier), count, Predicate(@TypeOf(predicate)){ .of = predicate });
 }
 
 pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, clauses: anytype, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) ![]const Record {
     const wanted = try ctx.allocator.alloc(run_.Clause, clauses.len);
     for (wanted, clauses) |*to, from| to.* = .{ .text = from.text, .channel = from.channel, .quantifier = quantifierOf(from.quantifier), .n = from.count };
-    const Predicate = struct {
+    const ClausePredicate = struct {
         of: @TypeOf(predicate),
         pub fn call(p: @This(), clause: u32, r: Record) !run_.Verdict {
             return verdictOf(try p.of.call(clause, r));
@@ -129,7 +137,7 @@ pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, cla
     const held = try ctx.allocator.alloc(Record, clauses.len);
     sut.run.later = later;
     defer sut.run.later = "";
-    try sut.run.awaitAll(site, wanted, timeout, Predicate{ .of = predicate }, ids, dispatch, held);
+    try sut.run.awaitAll(site, wanted, timeout, ClausePredicate{ .of = predicate }, ids, dispatch, held);
     return held;
 }
 
@@ -148,9 +156,22 @@ fn verdictOf(v: anytype) run_.Verdict {
 }
 
 pub fn checkFailed(ctx: anytype, sut: Sut, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {
+    return invariantCheckFailed(ctx, sut, null, site, expression, values, differences);
+}
+
+pub fn invariantCheckFailed(ctx: anytype, sut: Sut, about: ?Record, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {
     const subexpressions = try ctx.allocator.alloc(run_.Subexpression, values.len);
     for (subexpressions, values) |*to, from| to.* = .{ .at = from.at, .place = from.place, .text = from.text, .value = from.value };
-    return sut.run.checkFailed(site, expression, subexpressions, differences);
+    return sut.run.checkFailed(about, site, expression, subexpressions, differences);
+}
+
+pub fn judge(ctx: anytype, sut: Sut, name: []const u8, doc: []const u8, site: []const u8) !bool {
+    _ = ctx;
+    return sut.run.judge(.{ .name = name, .doc = doc, .site = site });
+}
+
+pub fn judged(sut: Sut, ended: bool) void {
+    sut.run.judged(ended);
 }
 
 pub fn closed(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!void {
@@ -171,6 +192,10 @@ pub fn kill(sut: Sut) void {
 
 pub fn finish(sut: Sut, ended: bool) u8 {
     const run = sut.run;
+    run.checkClosed() catch |err| switch (err) {
+        error.SpecFailed => {}, // the report says so
+        error.OutOfMemory => @panic("OOM"),
+    };
     if (!ended) run.fail(.@"error", "the body of the spec", "  it raised an error that is not the harness's\n", .{}) catch {};
     run.proc.stop();
     if (run.failure) |failure| {

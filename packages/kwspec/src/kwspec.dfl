@@ -148,6 +148,14 @@
   "`closed` in the body of EX."
   (kwspec:host:closed (.sut ex) site channel))
 
+;;; What the extension makes of `await` in a `definvariant`
+;;; (ext/kwspec/invariant.zig).
+
+(defun matching ((ex executor) (site string) (channel string) (q kwspec:host:quantifier) (n u32)
+                 (predicate (fn (record) kwspec:host:verdict)))
+  "The records of the whole run that an `await` in an invariant is about."
+  (kwspec:host:matching (.sut ex) site channel q n predicate))
+
 (defun answer ((status u16) (body string))
   "What `(respond STATUS BODY)` answers: BODY as JSON."
   (let ((headers (list kwspec:host:header) nil))
@@ -167,6 +175,11 @@
   "What a predicate makes of a record it could read."
   (kwspec:host:make-verdict :matches matches :expected "" :undecodable nil))
 
+(defun untyped-verdict ((it nil) (matches bool))
+  "`verdict`, of a predicate without a TYPE. It is given IT for Zig, which refuses a variable that only `(= it nil)` uses: dfl compiles that to true."
+  (declare (ignore it))
+  (verdict matches))
+
 (defun unread ((expected string) (failure (or std:json:failure nil)))
   "What a typed predicate makes of a record whose body writes no EXPECTED, for FAILURE: no match."
   (kwspec:host:make-verdict :matches #f :expected expected :undecodable failure))
@@ -176,7 +189,7 @@
   (kwspec:host:make-clause :text text :channel channel :quantifier quantifier :count n))
 
 (defun held ((records (list record)) (i u64))
-  "The record the clause I of an `await-all` matched, of RECORDS."
+  "The record the clause I of an `await-all` matched, of RECORDS; or the match I of an invariant's `await`."
   (declare (raises :spec-failed))
   (or (nth i records) (raise :spec-failed)))
 
@@ -304,18 +317,18 @@
   (declare (transparent))
   (let ((raw dfull:form (symbol-form "raw"))
         (it-name dfull:form (symbol-form "it")))
+    ;; TEST sees every name bound here, so `it` is the only one: any other,
+    ;; a `gensym` too, is one that the code around the form may have.
     (typecase type
       ;; Without a TYPE `it` is nil (§4.7), whatever it is around the form.
-      ;; `used%`: Zig refuses a variable that only `(= it nil)` uses, which
-      ;; dfl compiles to true.
-      (nil `(let ((,it-name nil nil) (used% nil ,it-name))
-              (declare (ignorable ,it-name used%))
-              (kwspec:verdict ,test)))
-      (`(let ((decoded% (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
-              (value% (or ,type nil) (.value decoded%)))
-          (typecase value%
-            (nil (kwspec:unread ,(string-form (text-of type)) (.failure decoded%)))
-            ((let ((,it-name ,type value%)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
+      (nil `(let ((,it-name nil nil)) (kwspec:untyped-verdict ,it-name ,test)))
+      ;; A body that writes no TYPE is decoded again, for why: to keep what
+      ;; the first time said takes a name.
+      (`(let ((,it-name (or ,type nil) (kwspec:json-or-nil [,type] ,raw)))
+          (typecase ,it-name
+            (nil (let ((,it-name (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw)))
+                   (kwspec:unread ,(string-form (text-of type)) (.failure ,it-name))))
+            ((let ((,it-name ,type ,it-name)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
 
 (defmacro await (&whole form &rest forms)
   "(await (QUANTIFIER CHANNEL [TYPE] PREDICATE [:timeout D]) BODY...): waits until QUANTIFIER holds in the window; BODY sees the record that matched as `raw`, and as `it` when TYPE is given."
@@ -477,7 +490,7 @@
           ((let ((record dfull:form `(kwspec:held held% ,number)))
              (push-back names name)
              (typecase type
-               ;; As `it` is without a type (§4.7); `used` as `used%` below.
+               ;; As `it` is without a type (§4.7); `used` as in `untyped-verdict`.
                (nil (let ((used dfull:form (dfull:form:sym (dfull:gensym "used"))))
                       (push-back names used)
                       (push-back bindings `(,name nil nil))
@@ -539,7 +552,7 @@
                (with-effects (alloc) (if ,matcher (cond ,@clauses) nil)))))))
 
 (defmacro closed (&whole form &rest forms)
-  "(closed CHANNEL...): when the spec ends, every record of its traces on each CHANNEL must have been matched, by an `on` or an `await`."
+  "(closed CHANNEL...): when the spec ends, every record of its traces on each CHANNEL must have been matched, by an `on` or an `await` of the spec."
   (declare (transparent))
   (let ((site dfull:form (site-of "closed" form forms))
         (out (list dfull:form) nil))
@@ -553,6 +566,6 @@
   (raise :comes-with-phase-2d))
 
 (export form-error ms seconds record clause channel make-channel executor make decode-body json-or-nil
-        verdict verdict-of unread clause-of held
+        verdict untyped-verdict verdict-of unread clause-of held
         some-or-exactly-once-clause await-all-clause refused
         body send await await-all on closed verify)

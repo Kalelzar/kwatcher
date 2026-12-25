@@ -48,6 +48,10 @@
   "The failure of a `check` in the body of EX: EXPRESSION is false."
   (kwspec:host:check-failed (.sut ex) site expression values differences))
 
+(defun invariant-check-failed ((ex executor) (about (or record nil)) (site string) (expression string) (values (list subexpression)) (differences (list string)))
+  "What the extension makes of `check-failed` in a `definvariant` (ext/kwspec/invariant.zig): the failure of a `check` ABOUT the record of the `await` it is in."
+  (kwspec:host:invariant-check-failed (.sut ex) about site expression values differences))
+
 (defun note ((values (list subexpression)) (at u32) (place string) (text string) (printed (or string nil)))
   "VALUES, then the subexpression TEXT, written at PLACE and at AT of the expression's text, whose value is PRINTED; VALUES when it has no printed form."
   (let ((out (list subexpression) nil))

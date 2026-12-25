@@ -32,6 +32,9 @@
 //!   more comes, one more may.
 //! - `await` and `closed` see the records of the spec's traces and those
 //!   with no correlation; `on` sees every record.
+//! - An invariant sees what `await` does, of the whole run, once the end has
+//!   settled. It takes no record and moves no window, and what it matches is
+//!   not matched for `closed`, which is checked after it.
 
 const std = @import("std");
 const process = @import("process.zig");
@@ -118,6 +121,8 @@ pub const Kind = enum {
     crash,
     @"harness-backpressure",
     environment,
+    /// An invariant of the suite does not hold (§6.9).
+    invariant,
     /// The body raised an error that is none of the harness's.
     @"error",
 };
@@ -132,6 +137,14 @@ const Entry = struct {
     /// An `await` or an `on` matched it (`closed`).
     matched: bool = false,
     answered: bool = false,
+};
+
+/// A `definvariant` of the suite.
+pub const Invariant = struct {
+    name: []const u8,
+    doc: []const u8,
+    /// The `FILE:LINE` of its definvariant.
+    site: []const u8,
 };
 
 const Handler = struct {
@@ -168,6 +181,8 @@ pub const Run = struct {
     handlers: std.ArrayList(Handler) = .empty,
     closed_channels: std.ArrayList(struct { site: []const u8, channel: []const u8 }) = .empty,
     failure: ?Failure = null,
+    /// The invariant the run is being held to (`judge`): a failure is its.
+    invariant: ?Invariant = null,
     /// The `on`s that come after the form that waits, a line `CHANNEL
     /// FILE:LINE` each; its caller's, for as long as it waits.
     later: []const u8 = "",
@@ -187,7 +202,12 @@ pub const Run = struct {
     pub fn fail(run: *Run, kind: Kind, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
         if (run.failure == null) {
             const arena = run.proc.arena.allocator();
-            run.failure = .{ .kind = kind, .site = try arena.dupe(u8, site), .text = try arena.print(fmt, args) };
+            const text = try arena.print(fmt, args);
+            run.failure = .{ .kind = kind, .site = try arena.dupe(u8, site), .text = text };
+            if (run.invariant) |i| {
+                run.failure.?.kind = .invariant;
+                run.failure.?.text = try arena.print("  the invariant {s} does not hold, the definvariant at {s}:\n    {s}\n{s}", .{ i.name, i.site, i.doc, text });
+            }
         }
         return error.SpecFailed;
     }
@@ -652,15 +672,17 @@ pub const Run = struct {
 
     /// The failure of the check of `expression` (§12.2). `values` is put in
     /// order.
-    pub fn checkFailed(run: *Run, site: []const u8, expression: []const u8, values: []Subexpression, differences: []const []const u8) Error!void {
+    pub fn checkFailed(run: *Run, about: ?Record, site: []const u8, expression: []const u8, values: []Subexpression, differences: []const []const u8) Error!void {
         try run.begin();
-        // Not `take`: the check is false, whatever became of the SUT.
-        _ = try run.snapshot();
+        // Not `take`: the check is false, whatever became of the SUT. What
+        // comes now is not of the run an invariant looks at.
+        if (run.invariant == null) _ = try run.snapshot();
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
         drawValues(&out.writer, expression, values) catch return error.OutOfMemory;
         if (differences.len > 0) out.writer.writeAll("  the two differ:\n") catch return error.OutOfMemory;
         for (differences) |line| out.writer.print("    {s}\n", .{line}) catch return error.OutOfMemory;
-        return run.fail(.check, site, "{s}{s}", .{ out.written(), try run.waiting() });
+        if (about) |r| out.writer.print("  of the record\n    {f}\n", .{r.r}) catch return error.OutOfMemory;
+        return run.fail(.check, site, "{s}{s}", .{ out.written(), if (run.invariant == null) try run.waiting() else "" });
     }
 
     /// `expression`, and under it each of `values` where it starts:
@@ -711,8 +733,8 @@ pub const Run = struct {
     }
 
     /// The end of a spec that has not failed (§6.1): waits until nothing more
-    /// comes (§6.3), handlers still answering, then checks the closed
-    /// channels.
+    /// comes (§6.3), handlers still answering. The invariants and
+    /// `checkClosed` follow, and see the records there are now.
     pub fn end(run: *Run, ids: []const u32, dispatch: anytype) !void {
         try run.begin();
         const site = "the end of the spec";
@@ -726,6 +748,52 @@ pub const Run = struct {
             if (now >= start + run.timeout_ms) return run.fail(.@"await-timeout", site, "  records kept coming for {d} ms: the spec did not settle\n", .{run.timeout_ms});
             run.proc.waitChange(s.version, @min(quiet, start + run.timeout_ms));
         }
+    }
+
+    /// Holds the run to `invariant` until `judged`; false, and not, when it
+    /// has failed.
+    pub fn judge(run: *Run, invariant: Invariant) error{OutOfMemory}!bool {
+        if (run.failure != null) return false;
+        const arena = run.proc.arena.allocator();
+        run.invariant = .{ .name = try arena.dupe(u8, invariant.name), .doc = try arena.dupe(u8, invariant.doc), .site = try arena.dupe(u8, invariant.site) };
+        return true;
+    }
+
+    /// The end of what `judge` began. `ended` is whether the invariant raised
+    /// nothing.
+    pub fn judged(run: *Run, ended: bool) void {
+        const invariant = run.invariant.?;
+        if (!ended) run.fail(.@"error", invariant.site, "  it raised an error that is not the harness's\n", .{}) catch {};
+        run.invariant = null;
+    }
+
+    /// An invariant's `await`: the records of `channel` of the whole run that
+    /// are a `match` to `predicate.call(record)`, in `allocator`. They must be
+    /// as many as `quantifier` wants, where `some` wants no more than there
+    /// are.
+    pub fn matching(run: *Run, allocator: std.mem.Allocator, site: []const u8, channel: []const u8, quantifier: Quantifier, n: u32, predicate: anytype) ![]const Record {
+        try run.begin();
+        _ = try run.known(site, channel);
+        const clause: Clause = .{ .text = site, .channel = channel, .quantifier = quantifier, .n = n };
+        const wanted = clause.wanted();
+        var found: Found = .{};
+        defer found.deinit(run.gpa);
+        for (run.seen.items, 0..) |entry, i| {
+            if (run.visible(entry.record, channel)) try run.note(&found, i, try predicate.call(.{ .r = entry.record }));
+        }
+        const matches = found.matches.items;
+        if (quantifier != .some) {
+            if (matches.len > wanted) return run.fail(.@"await-violation", site, "  {d} records of the run match, and {d} may:\n{s}", .{ matches.len, wanted, try run.listed(matches) });
+            if (matches.len < wanted) return run.fail(.@"await-violation", site, "  in the whole run {s}", .{try run.counted(clause, 0, run.seen.items.len, &found)});
+        }
+        const out = try allocator.alloc(Record, matches.len);
+        for (out, matches) |*to, i| to.* = .{ .r = run.seen.items[i].record };
+        return out;
+    }
+
+    /// Checks the closed channels, once the end of the spec has settled.
+    pub fn checkClosed(run: *Run) Error!void {
+        try run.begin();
         for (run.closed_channels.items) |c| {
             var left: std.ArrayList(usize) = .empty;
             defer left.deinit(run.gpa);
@@ -935,6 +1003,7 @@ test "one record counts for each clause of an await-all it matches, and closed h
     try f.waitAll(&.{onAmqp(.count, 2, "b")}, null);
     try f.run.closed("the closed", "amqp");
     try f.run.end(&.{}, None{});
+    try f.run.checkClosed();
 }
 
 test "an await-all of some completes at the last record it needed" {
@@ -1200,9 +1269,11 @@ test "once the spec has a trace, await and closed see its records and the uncorr
     _ = try f.wait(.some, 0, "loose");
     try f.run.closed("the closed", "amqp");
     try f.run.end(&.{}, None{});
+    try f.run.checkClosed();
 
     try f.put(.amqp, "publish", "left", root);
-    try testing.expectError(error.SpecFailed, f.run.end(&.{}, None{}));
+    try f.run.end(&.{}, None{});
+    try testing.expectError(error.SpecFailed, f.run.checkClosed());
     try f.expectFailure(.@"closed-violation", "1 records on amqp were matched by no on and no await:\n    amqp publish left");
     try testing.expectEqualStrings("the closed", f.run.failure.?.site);
 }
@@ -1332,6 +1403,104 @@ test "an on for a channel whose driver takes no answer fails at run time too" {
     try f.expectFailure(.environment, "channel amqp is amqp, which takes no answer");
 }
 
+/// The bodies of the records `matching` gives an invariant's `await` of amqp.
+fn matched(f: *Fixture, quantifier: Quantifier, n: u32, predicate: anytype) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try f.run.matching(f.arena.allocator(), "the await", "amqp", quantifier, n, predicate)) |r| try out.print(f.arena.allocator(), "{s} ", .{r.r.body});
+    return out.items;
+}
+
+/// Matches every record.
+const Any = struct {
+    fn call(_: Any, _: Record) error{}!Verdict {
+        return .match;
+    }
+};
+
+test "an invariant sees the in-scope records of the whole run, takes none, waits for none and moves nothing" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const other: CorrelationID = .newRoot(testing.io, 0, 1);
+    try f.put(.amqp, "publish", "startup", other);
+    try f.publish("loose");
+    const root = try f.run.proc.newRoot("a-spec");
+    try f.put(.amqp, "open_channel", "", root);
+    try f.put(.amqp, "publish", "first", root);
+    try f.put(.http_client, "request", "request", root);
+    _ = try f.wait(.some, 0, "first");
+    // The next await would see this one alone.
+    try f.put(.amqp, "publish", "last", root.hop(testing.io, 2));
+    try f.run.closed("the closed", "amqp");
+    try f.run.end(&.{}, None{});
+    const window = f.run.window;
+    const reach = f.run.reach;
+
+    // It came once the end had settled: no invariant sees it.
+    try f.put(.amqp, "publish", "late", root);
+    f.run.quiet_ms = 20_000;
+    f.run.timeout_ms = 40_000;
+    const start = nowMs(testing.io);
+    try testing.expect(try f.run.judge(.{ .name = "i", .doc = "I.", .site = "x.dfl:1" }));
+    try testing.expectEqualStrings("loose first last ", try matched(&f, .some, 0, Any{}));
+    try testing.expectEqualStrings("loose first last ", try matched(&f, .count, 3, Any{}));
+    try testing.expectEqualStrings("first ", try matched(&f, .exactly_once, 0, Is{ .body = "first" }));
+    // `none`, and a `some` that nothing matches, hold.
+    try testing.expectEqualStrings("", try matched(&f, .none, 0, Is{ .body = "startup" }));
+    try testing.expectEqualStrings("", try matched(&f, .some, 0, Is{ .body = "startup" }));
+    f.run.judged(true);
+    try testing.expect(nowMs(testing.io) - start < 10_000);
+    try testing.expectEqual(window, f.run.window);
+    try testing.expectEqual(reach, f.run.reach);
+
+    // What it matched is as unmatched as before, and the failure after it is
+    // its own.
+    try testing.expectError(error.SpecFailed, f.run.checkClosed());
+    try f.expectFailure(.@"closed-violation", "2 records on amqp were matched by no on and no await:\n    amqp publish loose\n    amqp publish last\n");
+}
+
+test "an invariant whose count does not hold in the run fails, naming it, and the first failure stays" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "a", "b", "a", "bad" }) |body| try f.publish(body);
+    try f.run.end(&.{}, None{});
+    const says =
+        \\  the invariant i does not hold, the definvariant at x.dfl:1:
+        \\    I.
+        \\
+    ;
+    const Case = struct { Quantifier, u32, []const u8, []const u8 };
+    for ([_]Case{
+        .{ .none, 0, "a", "  2 records of the run match, and 0 may:\n    amqp publish a\n    amqp publish a\n" },
+        .{ .exactly_once, 0, "a", "  2 records of the run match, and 1 may:\n    amqp publish a\n    amqp publish a\n" },
+        .{ .exactly_once, 0, "c", "  in the whole run 0 of 1 records match on amqp\n" ++
+            "  1 record on amqp did not decode as order:\n    amqp publish bad\n      missing-slot at $.qty\n" ++
+            "  3 other records on amqp in the window:\n    amqp publish a\n    amqp publish b\n    amqp publish a\n" },
+        .{ .count, 3, "a", "  in the whole run 2 of 3 records match on amqp\n    amqp publish a\n    amqp publish a\n" ++
+            "  1 record on amqp did not decode as order:\n    amqp publish bad\n      missing-slot at $.qty\n" ++
+            "  1 other records on amqp in the window:\n    amqp publish b\n" },
+    }) |case| {
+        const quantifier, const n, const body, const text = case;
+        f.run.failure = null;
+        try testing.expect(try f.run.judge(.{ .name = "i", .doc = "I.", .site = "x.dfl:1" }));
+        try testing.expectError(error.SpecFailed, matched(&f, quantifier, n, Is{ .body = body }));
+        f.run.judged(false);
+        try testing.expectEqual(.invariant, f.run.failure.?.kind);
+        try testing.expectEqualStrings("the await", f.run.failure.?.site);
+        try testing.expectEqualStrings(try f.arena.allocator().print("{s}{s}", .{ says, text }), f.run.failure.?.text);
+    }
+    // The run has failed: no other invariant is judged.
+    try testing.expect(!try f.run.judge(.{ .name = "j", .doc = "J.", .site = "x.dfl:2" }));
+
+    // One that raises an error of its own.
+    f.run.failure = null;
+    try testing.expect(try f.run.judge(.{ .name = "i", .doc = "I.", .site = "x.dfl:1" }));
+    f.run.judged(false);
+    try testing.expectEqualStrings("x.dfl:1", f.run.failure.?.site);
+    try testing.expectEqualStrings(says ++ "  it raised an error that is not the harness's\n", f.run.failure.?.text);
+}
+
 test "more than the harness holds is harness-backpressure" {
     var f: Fixture = undefined;
     f.init();
@@ -1351,7 +1520,7 @@ test "a failed check draws each value under its subexpression, the first below t
         .{ .at = 3, .value = "\"é2\"" },
         .{ .at = 14, .value = "\"x\"" },
     };
-    try testing.expectError(error.SpecFailed, f.run.checkFailed("s", "(= (f \"é\" n) b)", &values, &.{".a: 1 ≠ 2"}));
+    try testing.expectError(error.SpecFailed, f.run.checkFailed(null, "s", "(= (f \"é\" n) b)", &values, &.{".a: 1 ≠ 2"}));
     try testing.expectEqualStrings(
         \\  (= (f "é" n) b)
         \\     |      |  |
@@ -1363,7 +1532,7 @@ test "a failed check draws each value under its subexpression, the first below t
         \\
     , f.run.failure.?.text);
     // What follows a failure is not its cause.
-    try testing.expectError(error.SpecFailed, f.run.checkFailed("t", "#f", &.{}, &.{}));
+    try testing.expectError(error.SpecFailed, f.run.checkFailed(null, "t", "#f", &.{}, &.{}));
     try testing.expectEqualStrings("s", f.run.failure.?.site);
 }
 
@@ -1373,9 +1542,19 @@ test "a failed check names a request that waits, also one no form has taken yet,
     defer f.deinit();
     try f.publish("a");
     try f.put(.http_client, "request", "", null);
-    try testing.expectError(error.SpecFailed, f.run.checkFailed("s", "(or a b)", &.{}, &.{}));
+    try testing.expectError(error.SpecFailed, f.run.checkFailed(null, "s", "(or a b)", &.{}, &.{}));
     const text = f.run.failure.?.text;
     try testing.expect(std.mem.startsWith(u8, text, "  (or a b)\n  http-client request"));
     try testing.expect(std.mem.endsWith(u8, text, " ms with no handler\n"));
     try testing.expectEqual(2, std.mem.countScalar(u8, text, '\n'));
+
+    // One in an invariant names none, as the run is over, but its record.
+    f.run.failure = null;
+    try testing.expect(try f.run.judge(.{ .name = "i", .doc = "I.", .site = "x.dfl:1" }));
+    const seen = f.run.seen.items.len;
+    try f.publish("late");
+    try testing.expectError(error.SpecFailed, f.run.checkFailed(.{ .r = f.run.seen.items[0].record }, "s", "(or a b)", &.{}, &.{}));
+    try testing.expectEqualStrings("  the invariant i does not hold, the definvariant at x.dfl:1:\n    I.\n  (or a b)\n  of the record\n    amqp publish a\n", f.run.failure.?.text);
+    try testing.expectEqual(seen, f.run.seen.items.len);
+    f.run.judged(true);
 }

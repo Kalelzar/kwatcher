@@ -1,0 +1,53 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A suite with invariants, as a package of its own: a program is one suite,
+;;; and each of its invariants is about every spec. zig/ext_test.zig runs it.
+
+(module kwspec-invariants:package)
+(require pkgdfl)
+(require std:fs)
+
+(defpackage kwspec-invariants "kwspec's invariants"
+  "A suite with invariants and the specs that break them, compiled with the extension kwspec."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../../.." :lazy)
+
+;; What kwspec's host files import, chosen as kwspec's package file does.
+(defdependency kw-workspace local "../../../../../.kw-workspace" :lazy)
+(defdependency sibling-core zig "../../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-core zig "../../../vendor/core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency sibling-kwev zig "../../../../kwev" :lazy :module "kw-kwev")
+(defdependency kw-kwev zig "../../../vendor/kwev" :lazy :module "kw-kwev")
+
+(defartifact sources "src" "The suite, its specs and its invariants.")
+
+(defstep harness ()
+  "The harness: invariants --spec NAME --sut PATH."
+  (let ((siblings bool (and (std:fs:exists-p "../../../../../.kw-workspace")
+                            (std:fs:exists-p "../../../../core/build.zig.zon")
+                            (std:fs:exists-p "../../../../kwev/build.zig.zon"))))
+    (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                       (if siblings sibling-core kw-core)
+                                       (if siblings sibling-kwev kw-kwev))
+                       :main "kwspec-invariants:main"
+                       :name "invariants")))
+
+(export kwspec-invariants harness)

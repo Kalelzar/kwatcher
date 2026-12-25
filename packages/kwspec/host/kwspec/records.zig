@@ -173,16 +173,27 @@ fn decodeAs(
     return out;
 }
 
-const Fields = struct {
+pub const Fields = struct {
     arena: std.mem.Allocator,
     list: std.ArrayList(Pair) = .empty,
 
-    fn add(f: *Fields, name: []const u8, value: ?[]const u8) !void {
+    pub fn add(f: *Fields, name: []const u8, value: ?[]const u8) !void {
         if (value) |v| try f.list.append(f.arena, .{ .name = name, .value = v });
     }
 
     fn number(f: *Fields, name: []const u8, value: anytype) !void {
         try f.add(name, try f.arena.print("{d}", .{value}));
+    }
+
+    /// The path and the query of `url`, still encoded.
+    pub fn addPath(f: *Fields, url: []const u8) !void {
+        const uri = std.Uri.parse(url) catch return error.InvalidRecording;
+        try f.add("path", switch (uri.path) {
+            .raw, .percent_encoded => |p| if (p.len == 0) "/" else p,
+        });
+        if (uri.query) |q| try f.add("query", switch (q) {
+            .raw, .percent_encoded => |text| text,
+        });
     }
 };
 
@@ -191,13 +202,7 @@ fn httpClientFields(r: anytype, op: HttpClientOps, out: *Record, fields: *Fields
     try fields.add("method", try r.str());
     const url = try r.str();
     try fields.add("url", url);
-    const uri = std.Uri.parse(url) catch return error.InvalidRecording;
-    try fields.add("path", switch (uri.path) {
-        .raw, .percent_encoded => |p| if (p.len == 0) "/" else p,
-    });
-    if (uri.query) |q| try fields.add("query", switch (q) {
-        .raw, .percent_encoded => |text| text,
-    });
+    try fields.addPath(url);
     const count = try r.int(u32);
     var headers: std.ArrayList(Pair) = .empty;
     for (0..count) |_| {

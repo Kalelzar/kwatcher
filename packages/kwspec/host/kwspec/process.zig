@@ -430,11 +430,16 @@ pub const Process = struct {
             error.ReadFailed => return response.bodyErr() orelse err,
             else => return err,
         };
+        // What it answers, for the predicates of the driver module.
+        var fields: records.Fields = .{ .arena = arena };
+        try fields.add("method", try arena.dupe(u8, request.method));
+        try fields.addPath(url);
         record.* = .{
             .channel = request.channel,
             .driver = .http,
             .op = "response",
             .correlation = request.correlation,
+            .fields = fields.list.items,
             .headers = headers.items,
             .status = status,
             .body = body,

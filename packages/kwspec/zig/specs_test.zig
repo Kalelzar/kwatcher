@@ -154,6 +154,17 @@ const failing = [_]Failing{
         "  (none amqp (priced-p raw)): 1 records match, and 0 may:\n" ++
             "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
     } },
+    // The second order's record; the first holds.
+    .{ .spec = "breaks-an-invariant", .kind = "invariant", .form = "(check ", .says = &.{
+        "  the invariant orders-are-small does not hold, the definvariant at specs/failing.dfl:",
+        ":\n    No priced order is of 60 or more.\n" ++
+            "  (< (.qty it) 60)\n" ++
+            "     |     |\n" ++
+            "     |     #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 60 :total 75000)\n" ++
+            "     60\n" ++
+            "  of the record\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":60,\"total\":75000}\n",
+    } },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",
         "its last KWEV record: event ",
