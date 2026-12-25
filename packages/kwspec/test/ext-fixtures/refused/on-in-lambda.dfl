@@ -1,0 +1,57 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An `on` in a lambda, wherever in it, which no form of the spec ends
+;;; (design §6.4).
+
+(module kwspec-fixtures:on-in-lambda)
+(require kwspec)
+(require kwspec:http)
+
+(defspec in-its-body () ()
+  "Sets the executor of the spec around the lambda."
+  (let ((f (fn (u8) bool)
+           $(((n u8))
+             (kwspec:on idp #t (respond 200 "{}")) ;! an `on` in a lambda, for the channel 'idp' — a handler ends with the form of the spec its `on` is in
+             (= n 1))))
+    (kwspec:check (funcall f 1))))
+
+(defspec in-a-form-of-it () ()
+  "Sets executors of the lambda's own."
+  (let ((f (fn (u8) bool)
+           $(((n u8))
+             (let ((ex kwspec:executor ex))
+               (kwspec:on idp (= n 1) (respond 200 "{}")) ;! an `on` in a lambda, for the channel 'idp'
+               (when (= n 1)
+                 (kwspec:on api #t (respond 200 "{}")))) ;! an `on` in a lambda, for the channel 'api'
+             (= n 1))))
+    (kwspec:check (funcall f 1))))
+
+(defspec around-it () ()
+  "Has lambdas in and beside bodies with an `on` of their own: no error."
+  (let ((f (fn (u8) bool) $(((n u8)) (= n 1))))
+    (kwspec:on idp (funcall f 1) (respond 200 "{}"))
+    (kwspec:check (funcall f 1))))
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (api :inverted :driver http-client))
+  "Two channels that take answers.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

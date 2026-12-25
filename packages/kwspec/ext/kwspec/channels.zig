@@ -23,7 +23,8 @@
 //!   forms too, as invariant.zig writes them.
 //! - Each `send`, `await` and `await-all` is given the `on`s that come after
 //!   it in its body or in one around it, for the report of a request that
-//!   waits. A body is what binds `ex`, which is what ends a handler (§6.4).
+//!   waits. A body is what binds `ex`, which is what ends a handler (§6.4;
+//!   handlers.zig, which comes first, gives each form that ends one its own).
 //!   One in another branch of an `if`, a `cond`, a `typecase` or a `catch`
 //!   does not come after it: only one of the two runs.
 
@@ -126,11 +127,7 @@ const Walk = struct {
     /// What `call` says of a channel, when it is what a body form expands
     /// to.
     fn read(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
-        const written = w.module.function_table.get(call.name);
-        const colon = std.mem.findScalarLast(u8, written, ':') orelse return;
-        // The module kwspec's own, exported (`:`) or not (`::`).
-        if (!std.mem.eql(u8, std.mem.trimEnd(u8, written[0..colon], ":"), "kwspec")) return;
-        const name = written[colon + 1 ..];
+        const name = functionOf(w.module, call) orelse return;
         for (waiting_calls) |waits| if (std.mem.eql(u8, name, waits)) try w.waiting.append(w.a, .{ .call = call });
         const at: usize = if (std.mem.eql(u8, name, "with-handler") or std.mem.eql(u8, name, "closed-channel") or std.mem.eql(u8, name, "matching"))
             2
@@ -172,6 +169,15 @@ const Walk = struct {
         return out.items;
     }
 };
+
+/// The function of the module kwspec `call` calls, exported (`:`) or not
+/// (`::`); null when it calls another's.
+pub fn functionOf(module: *const Module, call: *const Parser.FunctionCallNode) ?[]const u8 {
+    const written = module.function_table.get(call.name);
+    const colon = std.mem.findScalarLast(u8, written, ':') orelse return null;
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, written[0..colon], ":"), "kwspec")) return null;
+    return written[colon + 1 ..];
+}
 
 /// Check the channels `spec`, or an invariant, names against those of
 /// `suite`, and give each of its forms that wait the `on`s after it. What is
