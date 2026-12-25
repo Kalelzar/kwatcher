@@ -151,6 +151,23 @@
         (kwspec:check (price-p raw)))
       (kwspec:check (beat-p raw)))))
 
+(definvariant names-are-the-writers
+  "The names in an await are what they are around it, those that look like kwspec's own too."
+  (let ((matching% u64 1) (at% u64 2) (about% u64 3)
+        (matching%0 u64 4) (at%0 u64 5) (about%0 u64 6) (at-1 u64 7)
+        (used% u64 8) (decoded% u64 9) (value% u64 10))
+    ;; What the predicates say of the names is false: a `some` that matches
+    ;; nothing would hold.
+    (kwspec:await (none amqp (and (beat-p raw) (not (= used% 8)))))
+    (kwspec:await (none amqp beat (and (beat-p raw) (not (and (= decoded% 9) (= value% 10))))))
+    (kwspec:await (some amqp (beat-p raw))
+      (kwspec:check (= matching% 1) (= at% 2) (= about% 3)
+                    (= matching%0 4) (= at%0 5) (= about%0 6) (= at-1 7))
+      (setf at%0 50)
+      (kwspec:await (some amqp beat (beat-p raw))
+        (kwspec:check (= matching%0 4) (= at%0 50) (= about%0 6) (= at-1 7)))
+      (setf at%0 5))))
+
 (definvariant about-no-record
   "Has no await."
   (kwspec:check (= (length "") 0)))

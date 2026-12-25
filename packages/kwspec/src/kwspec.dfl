@@ -319,19 +319,23 @@
   "(verdict-of PREDICATE [TYPE]): the `kwspec:host:verdict` of PREDICATE on the record `raw`, whose payload is `it` when TYPE is given; `it` is nil without one."
   (declare (transparent))
   (let ((raw dfull:form (symbol-form "raw"))
-        (it-name dfull:form (symbol-form "it")))
+        (it-name dfull:form (symbol-form "it"))
+        ;; TEST sees these, so they may be no names of its own.
+        (used dfull:form (dfull:form:sym (dfull:gensym "used")))
+        (decoded dfull:form (dfull:form:sym (dfull:gensym "decoded")))
+        (value dfull:form (dfull:form:sym (dfull:gensym "value"))))
     (typecase type
       ;; Without a TYPE `it` is nil (§4.7), whatever it is around the form.
-      ;; `used%`: Zig refuses a variable that only `(= it nil)` uses, which
-      ;; dfl compiles to true.
-      (nil `(let ((,it-name nil nil) (used% nil ,it-name))
-              (declare (ignorable ,it-name used%))
+      ;; USED: Zig refuses a variable that only `(= it nil)` uses, which dfl
+      ;; compiles to true.
+      (nil `(let ((,it-name nil nil) (,used nil ,it-name))
+              (declare (ignorable ,it-name ,used))
               (kwspec:verdict ,test)))
-      (`(let ((decoded% (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
-              (value% (or ,type nil) (.value decoded%)))
-          (typecase value%
-            (nil (kwspec:unread ,(string-form (text-of type)) (.failure decoded%)))
-            ((let ((,it-name ,type value%)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
+      (`(let ((,decoded (std:json:decoded ,type) (kwspec:decode-body [,type] ,raw))
+              (,value (or ,type nil) (.value ,decoded)))
+          (typecase ,value
+            (nil (kwspec:unread ,(string-form (text-of type)) (.failure ,decoded)))
+            ((let ((,it-name ,type ,value)) (declare (ignorable ,it-name)) (kwspec:verdict ,test)))))))))
 
 (defmacro await (&whole form &rest forms)
   "(await (QUANTIFIER CHANNEL [TYPE] PREDICATE [:timeout D]) BODY...): waits until QUANTIFIER holds in the window; BODY sees the record that matched as `raw`, and as `it` when TYPE is given."
@@ -493,7 +497,7 @@
           ((let ((record dfull:form `(kwspec:held held% ,number)))
              (push-back names name)
              (typecase type
-               ;; As `it` is without a type (§4.7); `used` as `used%` below.
+               ;; As `it` is without a type (§4.7); `used` as in `verdict-of`.
                (nil (let ((used dfull:form (dfull:form:sym (dfull:gensym "used"))))
                       (push-back names used)
                       (push-back bindings `(,name nil nil))

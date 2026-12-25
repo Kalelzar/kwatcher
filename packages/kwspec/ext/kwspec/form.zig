@@ -444,7 +444,7 @@ const Reading = struct {
         const b: Builder = .{ .a = r.p.allocator, .at = FormParser.headSpan(r.form) };
         const ex = b.symbol("ex");
         const nil: Form = .{ .span = b.at, .data = .nil };
-        const rewriter: Rewriter = .{ .p = r.p, .name = r.name };
+        const rewriter: Rewriter = try .init(r.p, r.name, &r.items[3]);
         // Bound again to be ignorable: a FORM may have no body form in it.
         const body = try b.list(&.{
             b.symbol("let"),

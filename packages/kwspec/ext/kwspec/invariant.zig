@@ -66,8 +66,45 @@ pub const Rewriter = struct {
     p: *FormParser,
     /// The invariant's name, for the errors.
     name: []const u8,
+    /// The names `eachMatch` binds around a BODY. An `await` in a BODY binds
+    /// them again: what it reads of the one around it, it reads before.
+    matches: []const u8,
+    at: []const u8,
+    record: []const u8,
 
     const Error = error{OutOfMemory};
+
+    /// For the invariant `name`, whose expanded FORM is `form`.
+    pub fn init(p: *FormParser, name: []const u8, form: *const Form) Error!Rewriter {
+        return .{
+            .p = p,
+            .name = name,
+            .matches = try fresh(p.allocator, form, "matching"),
+            .at = try fresh(p.allocator, form, "at"),
+            .record = try fresh(p.allocator, form, "about"),
+        };
+    }
+
+    /// A name `PREFIX%N`, as dfull's `gensym` writes them, that `form` does
+    /// not have: bound around a part of it, it takes the place of no name.
+    fn fresh(a: std.mem.Allocator, form: *const Form, prefix: []const u8) Error![]const u8 {
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            const name = try a.print("{s}%{d}", .{ prefix, n });
+            if (!mentions(form, name)) return name;
+        }
+    }
+
+    fn mentions(form: *const Form, name: []const u8) bool {
+        const items = switch (form.data) {
+            .symbol => |s| return std.mem.eql(u8, s, name),
+            .list => |l| l.items,
+            .bracket => |items| items,
+            else => return false,
+        };
+        for (items) |*item| if (mentions(item, name)) return true;
+        return false;
+    }
 
     /// `form`, in the body of an invariant. `about` is the record of the
     /// innermost `await` around it, nil outside one.
@@ -118,23 +155,24 @@ pub const Rewriter = struct {
     /// The `let` of an `await`, `items`, whose `binding` is that of its
     /// record, for each record that matches:
     ///
-    ///   (let ((matching% (list kwspec:record) (kwspec::matching ...))
-    ///         (at% u64 0))
-    ///     (while (< at% (length matching%))
-    ///       (let ((about% kwspec:record (kwspec:held matching% at%)))
-    ///         (declare (ignorable about%))
-    ///         (setf at% (+| u64 at% 1))
-    ///         (let ((RAW TYPE about%)) BODY... nil))))
+    ///   (let ((MATCHES (list kwspec:record) (kwspec::matching ...))
+    ///         (AT u64 0))
+    ///     (while (< AT (length MATCHES))
+    ///       (let ((RECORD kwspec:record (kwspec:held MATCHES AT)))
+    ///         (declare (ignorable RECORD))
+    ///         (setf AT (+| u64 AT 1))
+    ///         (let ((RAW TYPE RECORD)) BODY... nil))))
     ///
+    /// MATCHES, AT and RECORD are names the invariant does not have (`init`).
     /// It is no `foreach`, which would bind `it`: in the BODY of an `await`
     /// without a TYPE that is what it is around the `await`. The nil is there
     /// for a BODY that only raises: DFL emits no Zig that parses for a `while`
     /// whose body ends with a `let` that gives no value.
     fn eachMatch(r: Rewriter, items: []const Form, binding: []const Form, about: Form) Error!Form {
         const b: Builder = .{ .a = r.p.allocator, .at = items[0].span };
-        const all = b.symbol("matching%");
-        const at = b.symbol("at%");
-        const record = b.symbol("about%");
+        const all = b.symbol(r.matches);
+        const at = b.symbol(r.at);
+        const record = b.symbol(r.record);
         const u64_ = b.symbol("u64");
         const body = try b.a.alloc(Form, items.len + 1);
         body[0] = items[0];
