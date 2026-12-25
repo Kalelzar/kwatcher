@@ -50,10 +50,6 @@
   "Has it after a response of today."
   (kwspec:on http-client #t (respond 200 "{}") (contract device-announce))) ;! :comes-with-phase-2d
 
-(defspec response-on-amqp () ()
-  "Comes with no phase: only http-client has responses."
-  (kwspec:on amqp #t (respond 200 "{}"))) ;! :only-http-client-responds
-
 (defspec no-response () ()
   "Has a matcher alone."
   (kwspec:on amqp #t)) ;! :malformed-form

@@ -22,6 +22,8 @@
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
+//! - `channels.zig` reads the body forms of a spec: the channels they name,
+//!   and the `on`s that come after each form that waits.
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
 //!   program by (§12.2), `check.zig` those that say what the report of a
 //!   `kwspec:check` has of a value.
@@ -41,6 +43,7 @@
 
 const std = @import("std");
 const dfl = @import("dfl");
+const channels = @import("channels.zig");
 const check = @import("check.zig");
 const diff = @import("diff.zig");
 const form = @import("form.zig");
@@ -59,6 +62,7 @@ pub const extension: Extension.Extension = .{
     .forms = registerForms,
     .expanders = &expanders,
     .effectContexts = declareContexts,
+    .staticCheck = checkChannels,
     .lowerStage1 = lower,
     .lowerStage2 = encode,
     .checkEffects = checkSpecEffects,
@@ -188,6 +192,23 @@ const kinds = struct {
     const no_suite = kind("no_suite", "a spec in a program without a defsuite:");
     const duplicate_spec = kind("duplicate_spec", "a second spec of the program named");
 };
+
+/// Hold the body forms of each spec to the channels of the suite (design
+/// §4.3): the first, as a second is refused. Without one, `judge` says so.
+fn checkChannels(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
+    const module = pipeline.module orelse return;
+    // After an error in a file the defsuite may be what was refused, and the
+    // first of those left is not the program's.
+    if (pipeline.errors > 0) return;
+    const suite = for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what == .suite) break p;
+    } else return;
+    for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what == .spec) p.refused = try channels.check(pipeline.allocator, module, suite, p);
+    }
+}
 
 /// What is wrong with a form in the program it is in, or null; and whether
 /// the function it stands for is to be defined all the same.
@@ -419,8 +440,8 @@ fn report(resolver: *Resolver.Resolver, stage: Extension.ResolveStage) anyerror!
     if (stage != .before_types) return;
     for (resolver.source.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        const problem = p.problem orelse continue;
-        try resolver.ctx.diagFullAt(problem.kind, .err, node.loc, problem.name, "", problem.detail);
+        if (p.problem) |problem| try resolver.ctx.diagFullAt(problem.kind, .err, node.loc, problem.name, "", problem.detail);
+        for (p.refused) |r| try resolver.ctx.diagFullAt(r.problem.kind, .err, r.loc, r.problem.name, "", r.problem.detail);
     }
 }
 

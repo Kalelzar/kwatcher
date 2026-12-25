@@ -43,7 +43,7 @@
 
 (deferrors form-error
   "A body form that is written wrong."
-  :malformed-form :unknown-quantifier :unknown-response :only-http-client-responds :comes-with-phase-2d)
+  :malformed-form :unknown-quantifier :unknown-response :comes-with-phase-2d)
 
 (defun ms ((n u64))
   "N milliseconds."
@@ -119,19 +119,25 @@
     (push-back handlers run)
     (make-executor :sut (.sut ex) :ids ids :handlers handlers :depth (.depth ex))))
 
-(defun send-message ((ex executor) (site string) (channel string) (m kwspec:host:message))
+;;; LATER, of the calls below, is the `on`s that come after the form, a line
+;;; `CHANNEL FILE:LINE` each, which the report of a request that waits names.
+;;; The macros give "": a form does not see its siblings. The extension, which
+;;; sees the whole spec, writes them in (ext/kwspec/channels.zig, which knows
+;;; these calls, and those that name a channel, by their names and arguments).
+
+(defun send-message ((ex executor) (site string) (later string) (channel string) (m kwspec:host:message))
   "`send` in the body of EX."
-  (kwspec:host:send (.sut ex) site channel m (.ids ex) (dispatcher ex)))
+  (kwspec:host:send (.sut ex) site later channel m (.ids ex) (dispatcher ex)))
 
-(defun await-records ((ex executor) (site string) (channel string) (q kwspec:host:quantifier) (n u32) (timeout (or u64 nil))
-                      (predicate (fn (record) kwspec:host:verdict)))
+(defun await-records ((ex executor) (site string) (later string) (channel string) (q kwspec:host:quantifier) (n u32)
+                      (timeout (or u64 nil)) (predicate (fn (record) kwspec:host:verdict)))
   "`await` in the body of EX."
-  (kwspec:host:await (.sut ex) site channel q n timeout predicate (.ids ex) (dispatcher ex)))
+  (kwspec:host:await (.sut ex) site later channel q n timeout predicate (.ids ex) (dispatcher ex)))
 
-(defun await-all-records ((ex executor) (site string) (clauses (list kwspec:host:clause)) (timeout (or u64 nil))
-                          (predicate (fn (u32 record) kwspec:host:verdict)))
+(defun await-all-records ((ex executor) (site string) (later string) (clauses (list kwspec:host:clause))
+                          (timeout (or u64 nil)) (predicate (fn (u32 record) kwspec:host:verdict)))
   "`await-all` in the body of EX."
-  (kwspec:host:await-all (.sut ex) site clauses timeout predicate (.ids ex) (dispatcher ex)))
+  (kwspec:host:await-all (.sut ex) site later clauses timeout predicate (.ids ex) (dispatcher ex)))
 
 (defun leave ((ex executor))
   "The end of the body of EX: the end of the spec when it is the outermost."
@@ -283,7 +289,7 @@
         (rest (list dfull:form) (from forms 2))
         (ex dfull:form (symbol-form "ex"))
         (raw dfull:form (symbol-form "raw"))
-        (call dfull:form `(send-message ,ex ,site ,channel ,(item forms 1)))
+        (call dfull:form `(send-message ,ex ,site "" ,channel ,(item forms 1)))
         (inner dfull:form `(let ((,ex executor ,ex)) (declare (ignorable ,ex)) ,@rest)))
     (if (= (length rest) 0)
         `(progn ,call nil)
@@ -344,7 +350,7 @@
         (setf inner `(let ((,it-name ,type (or (kwspec:json-or-nil [,type] ,raw) (raise :spec-failed))))
                        (declare (ignorable ,it-name))
                        ,inner)))
-      (let ((call dfull:form `(await-records ,ex ,site ,channel ,member ,count ,timeout ,predicate)))
+      (let ((call dfull:form `(await-records ,ex ,site "" ,channel ,member ,count ,timeout ,predicate)))
         (if (= (length rest) 0)
             `(progn ,call nil)
             `(let ((,raw record ,call)) (declare (ignorable ,raw)) ,inner))))))
@@ -487,7 +493,7 @@
            ,@made
            (let ((held% (list record)
                         (await-all-records
-                          ,ex ,site clauses% ,timeout
+                          ,ex ,site "" clauses% ,timeout
                           ;; §3.2: a predicate may only allocate.
                           (lambda ((clause% u32) (,raw record))
                             (declare (ignorable ,raw))
@@ -506,7 +512,7 @@
   "(on CHANNEL MATCHER (respond STATUS BODY)...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth response, those after the last with the last."
   (declare (transparent))
   (let ((site dfull:form (site-of "on" form forms))
-        (channel string (name-of (item forms 0)))
+        (channel dfull:form (string-form (name-of (item forms 0))))
         (matcher dfull:form (item forms 1))
         (responses (list dfull:form) (from forms 2))
         (clauses (list dfull:form) nil)
@@ -518,7 +524,6 @@
     (foreach (from forms (if (= (length forms) 2) 1 2))
       (when (later-response-p (head-of it)) (raise :comes-with-phase-2d)))
     (when (= (length responses) 0) (raise :malformed-form))
-    (unless (= channel "http-client") (raise :only-http-client-responds))
     (foreach responses
       (unless (= (head-of it) "respond") (raise :unknown-response))
       (let ((parts (list dfull:form) (dfull:items it))
@@ -528,7 +533,7 @@
         (push-back clauses `(,(if (= at (length responses)) '#t `(= ,n ,number)) ,answer))))
     `(setf ,(symbol-form "ex")
            (with-handler
-             ,(symbol-form "ex") ,site ,(string-form channel)
+             ,(symbol-form "ex") ,site ,channel
              (lambda ((,n u32) (,raw record))
                (declare (ignorable ,n ,raw))
                (with-effects (alloc) (if ,matcher (cond ,@clauses) nil)))))))

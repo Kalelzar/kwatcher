@@ -162,6 +162,9 @@ pub const Run = struct {
     handlers: std.ArrayList(Handler) = .empty,
     closed_channels: std.ArrayList(struct { site: []const u8, channel: []const u8 }) = .empty,
     failure: ?Failure = null,
+    /// The `on`s that come after the form that waits, a line `CHANNEL
+    /// FILE:LINE` each; its caller's, for as long as it waits.
+    later: []const u8 = "",
 
     pub fn deinit(run: *Run) void {
         run.seen.deinit(run.gpa);
@@ -281,6 +284,8 @@ pub const Run = struct {
     pub fn install(run: *Run, site: []const u8, channel: []const u8) Error!u32 {
         try run.begin();
         const c = try run.known(site, channel);
+        // The extension refuses this in a defspec; a defun is not checked.
+        if (c.driver != .http_client) return run.fail(.environment, site, "  channel {s} is {s}, which takes no answer\n", .{ channel, c.driver.wireName() });
         try run.handlers.append(run.gpa, .{ .channel = c.name, .from = run.reach });
         return @intCast(run.handlers.items.len - 1);
     }
@@ -366,7 +371,7 @@ pub const Run = struct {
                 return .{ .r = entry.record };
             }
             if (s.request_failed) |err| return run.fail(.environment, site, "  the request failed: {t}\n", .{err});
-            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}", .{ run.timeout_ms, try run.waiting() });
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(), try run.comesLater() });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -390,7 +395,7 @@ pub const Run = struct {
                 const kind: Kind = if (std.mem.eql(u8, outcome, "backpressure")) .@"harness-backpressure" else .environment;
                 return run.fail(kind, site, "  the SUT did not take {s} of {s}: {f}\n", .{ event, spec.mount, reply });
             }
-            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n", .{run.timeout_ms});
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater() });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -545,8 +550,8 @@ pub const Run = struct {
     const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
 
     fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, limit: i64, found: *const Found) Error {
-        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n", .{ clause.wanted(), limit });
-        return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}", .{ limit, try run.counted(clause, from, run.seen.items.len, found), try run.waiting() });
+        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n{s}", .{ clause.wanted(), limit, try run.comesLater() });
+        return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, run.seen.items.len, found), try run.waiting(), try run.comesLater() });
     }
 
     fn allTimedOut(run: *Run, site: []const u8, clauses: []const Clause, from: usize, to: usize, limit: i64, found: []const Found) Error {
@@ -557,8 +562,8 @@ pub const Run = struct {
             met += @intFromBool(holds);
             each.writer.print("  {s}: {s}: {s}", .{ if (holds) "met" else "unmet", c.text, try run.counted(c, from, to, f) }) catch return error.OutOfMemory;
         }
-        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}\n{s}{s}", .{
-            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(),
+        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}\n{s}{s}{s}", .{
+            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(), try run.comesLater(),
         });
     }
 
@@ -617,6 +622,22 @@ pub const Run = struct {
         for (run.seen.items) |entry| {
             if (entry.answered or !entry.record.synchronous()) continue;
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
+        }
+        return out.written();
+    }
+
+    /// The `on`s of `later` whose channel has a request no handler has
+    /// answered, for the report of a form that timed out (§6.5).
+    fn comesLater(run: *Run) error{OutOfMemory}![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        var lines = std.mem.tokenizeScalar(u8, run.later, '\n');
+        while (lines.next()) |line| {
+            const channel, const place = std.mem.cutScalar(u8, line, ' ') orelse continue;
+            for (run.seen.items) |entry| {
+                if (entry.answered or !entry.record.synchronous() or !std.mem.eql(u8, entry.record.channel, channel)) continue;
+                out.writer.print("  an `on` for {s} comes after this form, at {s}\n", .{ channel, place }) catch return error.OutOfMemory;
+                break;
+            }
         }
         return out.written();
     }
@@ -1267,6 +1288,40 @@ test "a form after a failure fails with it, and the first is the one reported" {
         \\  the suite has no channel nope
         \\
     , w.buffered());
+}
+
+test "a form that times out names the later `on`s of the channels a request waits on" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    f.run.later = "idp x.dfl:3\nhttp-client x.dfl:4\n";
+    // No request waits: nothing to name.
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "y"));
+    try testing.expect(std.mem.find(u8, f.run.failure.?.text, "comes after") == null);
+    f.run.failure = null;
+    try f.put(.http_client, "request", "r", .newRoot(testing.io, 0, 1));
+    const line = "  an `on` for http-client comes after this form, at x.dfl:4\n";
+    for ([_]?[]const Clause{ null, &.{onAmqp(.some, 0, "y")} }) |clauses| {
+        const got = if (clauses) |c| f.waitAll(c, null) else if (f.wait(.some, 0, "y")) |_| {} else |err| err;
+        try testing.expectError(error.SpecFailed, got);
+        try f.expectFailure(.@"await-timeout", "with no handler\n" ++ line);
+        // Not that of a channel nothing waits on.
+        try testing.expect(std.mem.find(u8, f.run.failure.?.text, "for idp") == null);
+        f.run.failure = null;
+    }
+    // A violation is no timeout.
+    try f.publish("y");
+    try testing.expectError(error.SpecFailed, f.wait(.none, 0, "y"));
+    try testing.expectEqual(.@"await-violation", f.run.failure.?.kind);
+    try testing.expect(std.mem.find(u8, f.run.failure.?.text, "comes after") == null);
+}
+
+test "an on for a channel whose driver takes no answer fails at run time too" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expectError(error.SpecFailed, f.run.install("s", "amqp"));
+    try f.expectFailure(.environment, "channel amqp is amqp, which takes no answer");
 }
 
 test "more than the harness holds is harness-backpressure" {
