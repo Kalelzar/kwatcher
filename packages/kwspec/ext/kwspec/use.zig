@@ -536,7 +536,7 @@ const Walk = struct {
             joined.origin = origin;
             if (try w.takes(used, setting) != null) {
                 joined.of_arguments = true;
-                joined.value = try w.closed(loc, name, used, setting, types, given, values) orelse continue;
+                joined.value = try w.closed(loc, name, used, setting, types, given, values, &joined.takes) orelse continue;
             }
             try out.append(a, joined);
         }
@@ -567,12 +567,14 @@ const Walk = struct {
     /// WRITTEN is evaluated here besides in the body, so it may have no
     /// effect. Null when it cannot be: it reads what the body binds around the
     /// `use`. Where only DFL can tell, that is refused later (`form.Late`), as
-    /// is what the body narrows there.
-    fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *const form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node) Error!?Node {
+    /// is what the body narrows there. `given_to`: the GIVENs, which are to be
+    /// right for every input (start.zig).
+    fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *const form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node, given_to: *[]const form.Taken) Error!?Node {
         const u = w.u;
         const a = u.a;
         var outer: std.ArrayList(Parser.LetBindingNode) = .empty;
         var inner: std.ArrayList(Parser.LetBindingNode) = .empty;
+        var taken: std.ArrayList(form.Taken) = .empty;
         var known = true;
         for (used.function.function_definition.arglist.arg[1..], used.what.spec.args, types, given, values) |param, arg, t, g, value| {
             const own = param.value.arg;
@@ -587,12 +589,19 @@ const Walk = struct {
                     .loc = is.at,
                     .problem = .{ .kind = kinds.late_argument, .name = arg.name, .detail = try w.whyLate(name, setting, "what it reads, as the body binds or narrows it,") },
                 } });
+                try taken.append(a, .{
+                    .given = is.id,
+                    .arg = arg.name,
+                    .loc = is.at,
+                    .detail = try a.print("the CONFIG of `{s}`, which the SUT starts with, sets `{s}` by it", .{ name, setting.path }),
+                });
                 const body = try a.dupe(Node, &.{is.value});
                 try outer.append(a, try u.binding(is.at, is.id, t, .{ .progn = .{ .loc = is.at, .body = body, .effects = .{ .alloc = true } } }));
             }
             try inner.append(a, try u.binding(loc, own.name, t, value));
         }
         if (!known) return null;
+        given_to.* = taken.items;
         return try u.let(loc, outer.items, try u.let(loc, inner.items, setting.value));
     }
 

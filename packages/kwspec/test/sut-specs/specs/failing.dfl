@@ -199,6 +199,22 @@
   "Uses what uses it: that is what it needs."
   (use uses-below-20 :qty 7))
 
+(deftrait at-most-9 (it u8)
+  "Of one digit."
+  (<= it 9))
+
+(defspec waits-longer ((by at-most-9)) ((driver.upstream.timeout_ms (+| u32 300 by)))
+  "Has a CONFIG that takes few numbers."
+  by)
+
+;; The value is right for each n, so all are generated, and not only those the
+;; use is for.
+(defspec configures-for-any ((n u8)) ()
+  "Uses it with some, and says that there are no others."
+  (typecase n
+    (at-most-9 (use waits-longer :by (if (> n 9) (clamp u8 9) n)))
+    ((progn (check (< n 10)) nil))))
+
 (defspec awaits-an-order () ()
   "Awaits an order that nothing sends."
   (await (some amqp (priced-p raw) :timeout (ms 300))))

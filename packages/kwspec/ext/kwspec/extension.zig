@@ -24,6 +24,8 @@
 //!   `main` (§3.5), and the settings of each CONFIG.
 //! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
 //! - `use.zig` writes out each `use` of another spec (§14).
+//! - `start.zig` refuses what a `use` gives a CONFIG that is not right for
+//!   every input.
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
 //!   case with their values (§7.1).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
@@ -56,6 +58,7 @@ const form = @import("form.zig");
 const handlers = @import("handlers.zig");
 const gen = @import("gen.zig");
 const registry = @import("registry.zig");
+const start = @import("start.zig");
 const use = @import("use.zig");
 const Expansion = dfl.Expansion;
 const Extension = dfl.Extension;
@@ -329,6 +332,10 @@ fn lowerTyped(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const resolver = pipeline.resolver orelse return;
     const checker = pipeline.checker orelse return;
+    for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what == .spec and p.defined) try start.check(pipeline.allocator, module, resolver, checker, p);
+    }
     try encode(pipeline, module, resolver, checker);
     try generate(pipeline, module, resolver, checker);
 }

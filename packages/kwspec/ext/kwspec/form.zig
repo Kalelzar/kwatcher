@@ -135,7 +135,14 @@ pub const Setting = struct {
     of: []const u8 = "",
     origin: ?*const Node = null,
     of_arguments: bool = false,
+    /// The values that `use` gives which it takes (start.zig).
+    takes: []const Taken = &.{},
 };
+
+/// A value a `use` gives a CONFIG: the binding `given` of the function with
+/// the setting's VALUE and of that of the spec, for the argument `arg` of the
+/// used spec, `loc` in the `use`. `detail`: what the CONFIG does with it.
+pub const Taken = struct { given: u64, arg: []const u8, loc: dfl.Parser.SrcLoc, detail: []const u8 };
 
 /// A channel a suite binds (§4.3).
 pub const Channel = struct { name: []const u8, driver: Driver, mount: []const u8 };

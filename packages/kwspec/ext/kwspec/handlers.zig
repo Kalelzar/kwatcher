@@ -482,7 +482,7 @@ fn bindsObject(nodes: []const *IrNode, object: *const EnvObject) bool {
 
 /// Whether `of` holds, with `with`, for one of the bodies and the operands
 /// `node` is made of.
-fn anyPart(node: *const IrNode, with: anytype, comptime of: fn ([]const *IrNode, @TypeOf(with)) bool) bool {
+pub fn anyPart(node: *const IrNode, with: anytype, comptime of: fn ([]const *IrNode, @TypeOf(with)) bool) bool {
     switch (node.*) {
         .call => |call| return of(call.arguments.items, with),
         inline .keyword_arg, .narrow, .trait_test, .assign => |n| return of(&.{n.value}, with),

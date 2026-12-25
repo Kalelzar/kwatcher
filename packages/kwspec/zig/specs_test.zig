@@ -241,6 +241,12 @@ const failing = [_]Failing{
         "\n    uses-below-20.below-20.qty = 20\n  shrunk from\n    uses-below-20.below-20.qty = 50\n",
         "\n  precondition failed: `uses-below-20` (in `below-20`): check\n",
     } },
+    // What a `use` gives a CONFIG takes no input from the spec: 255 is none
+    // that it is for.
+    .{ .spec = "configures-for-any", .kind = "check", .form = "(check ", .says = &.{
+        "\n    n = 10\n  shrunk from\n    n = 255\n  fully minimal\n",
+        "\n  (< n 10)\n     |\n     10\n",
+    } },
     .{ .spec = "precondition-times-out", .kind = "precondition", .form = "(await ", .in = "awaits-an-order", .use = "(use awaits-an-order)", .says = &.{
         "\n  precondition failed: `awaits-an-order`: await-timeout\n",
         "\n  after 300 ms 0 of 1 records match on amqp\n",
