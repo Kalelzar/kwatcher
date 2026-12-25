@@ -128,7 +128,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
     }
 
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -197,6 +197,11 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             "     |               |       6\n" ++
             "     |               3\n" ++
             "     4\n" },
+        .{ .spec = "check-shows-arithmetic-of-literals", .says = "  (= half (* 0.25 (+ 1 2)))\n" ++
+            "     |    |       |\n" ++
+            "     |    |       3\n" ++
+            "     |    0.75\n" ++
+            "     0.5\n" },
         .{ .spec = "check-shows-a-difference", .says = "  (= order (purchase-of \"bob\" (.tags order)))\n" ++
             "     |     |                  |      |\n" ++
             "     |     |                  |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
@@ -221,6 +226,32 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             "                                    |\n" ++
             "                                    nil\n" },
         .{ .spec = "check-shows-what-is-not-nil", .says = "  (= (purchase-of \"ann\" (no-parts)) nil)\n" },
+        .{ .spec = "check-shows-an-optional", .says = "  (= x nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-a-keyword", .says = "  (= x nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-a-difference-from-an-optional", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |     |                  |\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-a-difference-from-a-keyword", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
+            "     |                  |               |\n" ++
+            "     |                  |               #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "     |                  (\"x\")\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"bob\" ≠ \"ann\"\n" },
+        .{ .spec = "check-shows-an-optional-left-out", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |\n" ++
+            "     nil\n" },
+        .{ .spec = "check-shows-a-keyword-left-out", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
+            "                                        |\n" ++
+            "                                        nil\n" },
         .{ .spec = "check-shows-an-expression", .says = "  (or (= n 1) (small-p n))\n" },
     }) |case| {
         const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");

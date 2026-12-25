@@ -246,8 +246,16 @@ const Types = struct {
         return t.root().makeType(.{ .type_union = .{ .parts = parts } });
     }
 
+    /// `x` without nil, an optional's in an optional too.
     fn present(t: *const Types, x: *EnvType) !*EnvType {
-        return try t.root().withoutNil(x) orelse x;
+        var out = x;
+        while (try t.root().withoutNil(out)) |some| out = some;
+        return out;
+    }
+
+    /// Whether a value of `x` is an optional in an optional (`parameter`).
+    fn nested(t: *const Types, x: *EnvType) !bool {
+        return try t.mayBeNil(try t.root().withoutNil(x) orelse return false);
     }
 
     fn mayBeNil(t: *const Types, x: *EnvType) !bool {
@@ -264,6 +272,15 @@ const Types = struct {
             .anyint => return try t.root().makeType(.anyint),
             .anyfloat => return try t.root().makeType(.anyfloat),
             .keyword_arg => |k| return t.of(k.value),
+            .ref => |r| {
+                if (t.omittable(r.target)) return try t.parameter(r.target);
+                // Past a test that it is not nil DFL has a name of its own for
+                // a parameter, of its type without nil; what an optional in an
+                // optional holds may be nil still.
+                var object = r.target;
+                while (t.checker.shadow_subjects.get(object)) |subject| object = subject;
+                if (object != r.target and t.omittable(object) and try t.nested(try t.parameter(object))) return null;
+            },
             .let => |l| return t.last(l.body.items),
             .block => |b| return t.last(b.items),
             .cond => {
@@ -294,6 +311,40 @@ const Types = struct {
             else => {},
         }
         return try t.checker.staticType(node) orelse try t.root().knownType(node, max_depth);
+    }
+
+    /// Whether `object` is an `&optional` or `&keyword` parameter that a call
+    /// may leave out: with no default it is then nil, whatever its type says
+    /// (DFL's `ZigBackend.ztypeOfObject`).
+    fn omittable(t: *const Types, object: *EnvObject) bool {
+        if (object.* != .argument) return false;
+        const a = object.argument;
+        if (a.default != null) return false;
+        return a.kind == .optional or (a.kind == .keyword and !t.required(object));
+    }
+
+    /// The type of the `omittable` parameter `object`: an optional in an
+    /// optional, when its own has nil.
+    fn parameter(t: *const Types, object: *EnvObject) !*EnvType {
+        const own = object.argument.atype;
+        if (!try t.mayBeNil(own)) return t.nilable(own);
+        var parts: std.ArrayList(*EnvType) = .empty;
+        try parts.appendSlice(t.a, &.{ own, try t.primitive("nil") });
+        return t.root().makeType(.{ .type_union = .{ .parts = parts } });
+    }
+
+    /// Whether the checker has every call pass `object`, a keyword parameter
+    /// with no default, as it has for a struct's slots.
+    fn required(t: *const Types, object: *EnvObject) bool {
+        for (t.root().functions.items) |o| if (requiredOf(o, object)) return true;
+        for (t.root().methods.items) |m| if (requiredOf(m.function, object)) return true;
+        return false;
+    }
+
+    fn requiredOf(function: *const EnvObject, object: *EnvObject) bool {
+        if (function.* != .function) return false;
+        const calls = function.function.slot_call orelse return false;
+        return calls.missing_keyword != null and std.mem.findScalar(*EnvObject, function.function.env.objects.items, object) != null;
     }
 
     /// What a call of `function` gives: what its `:returns` says, else what
@@ -386,18 +437,23 @@ const Types = struct {
     }
 
     /// The type of arithmetic of floats: the widest of those `arguments`
-    /// have; null when that of one is not known, or none has one.
+    /// have, no type for literals only; null when that of one is not known, or
+    /// none has one.
     fn widestFloat(t: *Types, arguments: []const *IrNode) !?*EnvType {
         var widest: ?u16 = null;
+        var literals: ?*EnvType = null;
+        var integers = false;
         for (arguments) |argument| {
             const one = try t.of(argument) orelse return null;
+            if (one.* == .anyfloat) literals = one;
             if (one.* == .anyint or one.* == .anyfloat) continue;
             switch (numberOf(one) orelse return null) {
                 .float => |width| widest = @max(widest orelse 0, width),
-                .int => {},
+                .int => integers = true,
             }
         }
-        return try t.primitive(if ((widest orelse return null) == 32) "f32" else "f64");
+        const width = widest orelse return if (integers) null else literals;
+        return try t.primitive(if (width == 32) "f32" else "f64");
     }
 
     fn bits(t: *Types, kind: dfl.Builtins.Intrinsic, arguments: []const *IrNode) !?*EnvType {
@@ -439,6 +495,8 @@ const Join = struct {
         j.unknown = true;
         const y = other orelse return;
         j.type = if (all) |x| both: {
+            // DFL has no type for these.
+            if (try t.nested(x) or try t.nested(y)) return;
             const nil = try t.mayBeNil(x) or try t.mayBeNil(y);
             const value = if (isNil(x)) y else if (isNil(y)) x else try j.values(try t.present(x), try t.present(y)) orelse return;
             if (!nil) break :both value;
@@ -621,6 +679,10 @@ const Plan = struct {
         before: *IrNode,
         /// A value known now, printed so: it stays, after its mark.
         constant: []const u8,
+        /// Arithmetic of literals, and a copy of it to print: it stays, after
+        /// its mark. A binding would make a float of it an `f64`, which is
+        /// not the `f32` it is compared with.
+        literal: *IrNode,
         /// Bound to a name of this type.
         bind: *EnvType,
     },
@@ -723,6 +785,8 @@ const Writer = struct {
         if (value.constIntValue()) |n| return .{ .constant = try w.a.print("{d}", .{n}) };
         // DFL may have `nil` for a value of which that is one branch's.
         if (isNil(given)) return if (try w.givesNil(value)) .{ .constant = "nil" } else null;
+        if (given.* == .anyfloat and argument.formal == null and isLiteral(value))
+            return if (try w.copyLiteral(value)) |copy| .{ .literal = copy } else null;
         const shown = switch (given.*) {
             .anyint => try w.types.primitive("i128"),
             .anyfloat => try w.types.primitive("f64"),
@@ -731,6 +795,19 @@ const Writer = struct {
         if (!settled(shown) or try w.checker.root.unprintedPart(shown) != null) return null;
         if (value.* == .ref) return if (argument.first) .{ .before = call } else .name;
         return .{ .bind = try w.typeFor(call, argument, value, shown) orelse return null };
+    }
+
+    /// A copy of `node`, a literal or arithmetic of literals; null for a form
+    /// that does more.
+    fn copyLiteral(w: *Writer, node: *IrNode) anyerror!?*IrNode {
+        if (node.* == .anyint or node.* == .anyfloat) return node;
+        if (node.* != .call) return null;
+        var copy = node.*;
+        copy.call.arguments = .empty;
+        for (node.call.arguments.items) |argument| try copy.call.arguments.append(w.a, try w.copyLiteral(argument) orelse return null);
+        const out = try w.ir(copy);
+        try w.keepFacts(node, out);
+        return out;
     }
 
     /// Whether all `node` can give is nil.
@@ -785,11 +862,14 @@ const Writer = struct {
                 return try w.types.integer(w.checker.intTypeOf(value) orelse w.checker.arithInt(call.call.arguments.items) orelse return null);
             },
             // Zig compares an integer with a float that may be nil as they are,
-            // but none of the 128 bits that bit operators are given here.
+            // but none of the 128 bits that bit operators are given here. Nor
+            // does it compare those with an optional in an optional, which only
+            // a name still is: anything else is bound as one optional.
             .eq => {
                 if (numberOf(all)) |number| if (number == .int and number.int.bits == 128) for (call.call.arguments.items) |operand| {
                     const other = try w.types.of(operand) orelse continue;
                     if (!try w.types.mayBeNil(other)) continue;
+                    if (operand.* == .ref and try w.types.nested(other)) return null;
                     if (numberOf(try w.types.present(other))) |n| if (n == .float) return null;
                 };
                 return all;
@@ -836,19 +916,23 @@ const Writer = struct {
                     continue;
                 },
                 .constant => |text| try w.ir(.{ .block = try w.list(&.{ note(p.set, try w.ir(.{ .string = text })), p.node }) }),
-                .bind => |t| bound: {
-                    const env = try scope.childNamed("(check)");
-                    const v = try w.local(env, t);
-                    var bindings: std.ArrayList(IrNode.LetBinding) = .empty;
-                    try bindings.append(w.a, .{ .object = v, .init = p.node });
-                    break :bound try w.ir(.{ .let = .{ .env = env, .bindings = bindings, .body = try w.list(&.{ try w.print(p.set, v), try w.ref(v) }) } });
-                },
+                .literal => |copy| try w.ir(.{ .block = try w.list(&.{ try w.bound(scope, p.set, copy, try w.types.primitive("f64")), p.node }) }),
+                .bind => |t| try w.bound(scope, p.set, p.node, t),
             };
             try w.keepFacts(p.node, to);
             for (p.at) |at| at.* = to;
         }
         if (w.compared != null) try w.compareStructs(scope);
         for (w.left_out.items) |x| try w.mention(x.operand, x.equal);
+    }
+
+    /// `(let ((v T VALUE)) SET v)`, SET printing v.
+    fn bound(w: *Writer, scope: *Env, set: *IrNode, value: *IrNode, t: *EnvType) !*IrNode {
+        const env = try scope.childNamed("(check)");
+        const v = try w.local(env, t);
+        var bindings: std.ArrayList(IrNode.LetBinding) = .empty;
+        try bindings.append(w.a, .{ .object = v, .init = value });
+        return w.ir(.{ .let = .{ .env = env, .bindings = bindings, .body = try w.list(&.{ try w.print(set, v), try w.ref(v) }) } });
     }
 
     /// Name `operand` before `equal`, in code that never runs:
@@ -917,6 +1001,27 @@ const Writer = struct {
 
 fn isEqual(node: *const IrNode) bool {
     return node.* == .call and node.call.target.* == .intrinsic and node.call.target.intrinsic.kind == .eq and node.call.arguments.items.len == 2;
+}
+
+/// Whether the Zig of `node` is a literal, or what Zig computes of literals
+/// (DFL's `ZigBackend.emitsComptime`).
+fn isLiteral(node: *const IrNode) bool {
+    return switch (node.*) {
+        .anyint, .anyfloat => true,
+        .keyword_arg => |k| isLiteral(k.value),
+        .let => |l| l.body.items.len > 0 and isLiteral(l.body.items[l.body.items.len - 1]),
+        .block => |b| b.items.len > 0 and isLiteral(b.items[b.items.len - 1]),
+        .call => |c| {
+            if (c.target.* != .intrinsic or c.arguments.items.len == 0) return false;
+            switch (c.target.intrinsic.kind) {
+                .id, .add, .sub, .mul, .div, .floor_div => {},
+                else => return false,
+            }
+            for (c.arguments.items) |argument| if (!isLiteral(argument)) return false;
+            return true;
+        },
+        else => false,
+    };
 }
 
 /// Whether `node` gives the pair a `cons` makes.

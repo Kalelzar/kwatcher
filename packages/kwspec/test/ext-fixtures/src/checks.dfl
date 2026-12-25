@@ -116,6 +116,52 @@
   "Ann's purchase, but nil for 9."
   (if (= n 9) nil (purchase-of "ann" (parts-of "x"))))
 
+;;; Parameters a call may leave out: nil then, though their types have none.
+
+(defun given (&optional (n u32))
+  "N, or nil."
+  n)
+
+(defun check-optionals ((ex kwspec:executor) (left-out bool) &optional (x u32) (order purchase) (y (or u32 nil)) (z f32))
+  "What holds of X, a 2, ORDER, Ann's purchase, Y, a 3, and Z, a tenth, or when all are LEFT-OUT."
+  (let ((n u32 0))
+    (kwspec:check (= (= x nil) left-out) (= (= nil order) left-out) (= (= (given x) nil) left-out))
+    (kwspec:check (= (= x (progn (setf n 2) n)) (not left-out)) (= n (if left-out 0 2)))
+    (kwspec:check (not (= (progn (inc n) n) x)) (= n (if left-out 0 3)))
+    (kwspec:check (= (= y nil) left-out) (= (= y (logand n 3)) (not left-out)) (= (= (progn n y) 3) (not left-out)))
+    ;; A tenth is another number as an `f64`.
+    (kwspec:check (= (= z (* 0.1 1)) (not left-out)))
+    (kwspec:check (= (= order (purchase-of "ann" (parts-of "x"))) (not left-out)))
+    (unless left-out (kwspec:check (= order (purchase-of "ann" (parts-of "x")))))))
+
+(defun check-keywords ((ex kwspec:executor) (left-out bool) &keyword (x u32) (order purchase) (y (or u32 nil)) (z f32))
+  "The same of `&keyword` parameters."
+  (let ((n u32 0))
+    (kwspec:check (= (= x nil) left-out) (= (= nil order) left-out) (= (= (given x) nil) left-out))
+    (kwspec:check (= (= x (progn (setf n 2) n)) (not left-out)) (= n (if left-out 0 2)))
+    (kwspec:check (not (= (progn (inc n) n) x)) (= n (if left-out 0 3)))
+    (kwspec:check (= (= y nil) left-out) (= (= y (logand n 3)) (not left-out)) (= (= (progn n y) 3) (not left-out)))
+    ;; A tenth is another number as an `f64`.
+    (kwspec:check (= (= z (* 0.1 1)) (not left-out)))
+    (kwspec:check (= (= order (purchase-of "ann" (parts-of "x"))) (not left-out)))
+    (unless left-out (kwspec:check (= (purchase-of "ann" (parts-of "x")) order)))))
+
+(defun check-no-optional ((ex kwspec:executor) &optional (x u32))
+  "X was left out."
+  (kwspec:check (= x nil)))
+
+(defun check-no-keyword ((ex kwspec:executor) &keyword (x u32))
+  "X was left out."
+  (kwspec:check (= x nil)))
+
+(defun check-bobs-optional ((ex kwspec:executor) &optional (order purchase))
+  "ORDER is Bob's."
+  (kwspec:check (= order (purchase-of "bob" (parts-of "x")))))
+
+(defun check-bobs-keyword ((ex kwspec:executor) &keyword (order purchase))
+  "ORDER is Bob's."
+  (kwspec:check (= (purchase-of "bob" (parts-of "x")) order)))
+
 (defspec checks-hold () ()
   "Each of these is true, evaluates nothing the plain expression does not, and compiles."
   (let ((none (list string) (no-parts))
@@ -176,6 +222,17 @@
     (kwspec:check (not (= (progn (inc n) n) there)) (= n 4))
     (kwspec:check (= (= there (progn (inc n) n)) #f) (= n 5))))
 
+(defspec checks-of-what-a-call-may-leave-out () ()
+  "An `&optional` or `&keyword` parameter is compared as it is outside a `check`, left out and not."
+  (check-optionals ex #t)
+  (check-optionals ex #f 2 (purchase-of "ann" (parts-of "x")) 3 0.1)
+  (check-keywords ex #t)
+  (check-keywords ex #f :x 2 :order (purchase-of "ann" (parts-of "x")) :y 3 :z 0.1)
+  (check-no-optional ex)
+  (check-no-keyword ex)
+  (check-bobs-optional ex (purchase-of "bob" (parts-of "x")))
+  (check-bobs-keyword ex :order (purchase-of "bob" (parts-of "x"))))
+
 (defspec check-shows-arguments () ()
   "The arguments of each call, in the order they are written."
   (let ((order purchase (purchase-of "ann" (parts-of "é"))))
@@ -208,6 +265,11 @@
   (let ((h holder (holder-of 3)))
     (kwspec:check (= (funcall (.f h) (.n h)) (* 2 3)))))
 
+(defspec check-shows-arithmetic-of-literals () ()
+  "What it comes to."
+  (let ((half f32 0.5))
+    (kwspec:check (= half (* 0.25 (+ 1 2))))))
+
 (defspec check-shows-a-difference () ()
   "Where two structs differ."
   (let ((order purchase (purchase-of "ann" (parts-of "x"))))
@@ -225,6 +287,30 @@
 (defspec check-shows-a-struct-that-is-nil () ()
   "Nothing of the struct that was left out, and no difference."
   (kwspec:check (= (purchase-of "bob" (no-parts)) (purchase-unless-9 9))))
+
+(defspec check-shows-an-optional () ()
+  "An `&optional` parameter compared with nil, which was not left out."
+  (check-no-optional ex 17))
+
+(defspec check-shows-a-keyword () ()
+  "A `&keyword` one."
+  (check-no-keyword ex :x 17))
+
+(defspec check-shows-a-difference-from-an-optional () ()
+  "Where the struct passed for an `&optional` parameter differs."
+  (check-bobs-optional ex (purchase-of "ann" (parts-of "x"))))
+
+(defspec check-shows-a-difference-from-a-keyword () ()
+  "Where the one passed for a `&keyword` parameter does."
+  (check-bobs-keyword ex :order (purchase-of "ann" (parts-of "x"))))
+
+(defspec check-shows-an-optional-left-out () ()
+  "Nil, and nothing of the struct it is not compared with."
+  (check-bobs-optional ex))
+
+(defspec check-shows-a-keyword-left-out () ()
+  "The same, of the operand on the right."
+  (check-bobs-keyword ex))
 
 (defspec check-shows-an-expression () ()
   "Nothing but the expression, when it is no call."
