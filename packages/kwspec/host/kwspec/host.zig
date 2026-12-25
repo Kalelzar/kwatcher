@@ -15,18 +15,23 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! The externs of the module kwspec:host (src/kwspec/host.dfl), over
-//! `run.zig`. The generated code hands its own structs and closures, whose
-//! types this module cannot name, so they come as `anytype`.
+//! `run.zig` and `search.zig`. The generated code hands its own structs and
+//! closures, whose types this module cannot name, so they come as `anytype`.
 
 const std = @import("std");
 const process = @import("process.zig");
 const records = @import("records.zig");
 const run_ = @import("run.zig");
+const search = @import("search.zig");
 
 const Run = run_.Run;
 
 pub const Record = run_.Record;
 pub const Sut = struct { run: *Run };
+/// Null: it passed. What it holds is that of the call it is given to.
+pub const Outcome = struct { failed: ?*search.Failed };
+/// Null: the case passed, or did not run.
+pub const Search = struct { of: ?*search.Search };
 
 /// Thread-safe, as the reading tasks need.
 const gpa = std.heap.smp_allocator;
@@ -167,23 +172,60 @@ pub fn kill(sut: Sut) void {
     sut.run.proc.crash();
 }
 
-pub fn finish(sut: Sut, ended: bool) u8 {
+pub fn finish(sut: Sut, ended: bool) Outcome {
     const run = sut.run;
     if (!ended) run.fail(.@"error", "the body of the spec", "  it raised an error that is not the harness's\n", .{}) catch {};
     run.proc.stop();
-    if (run.failure) |failure| {
-        var buf: [1024]u8 = undefined;
-        var stderr = std.Io.File.stderr().writerStreaming(run.proc.io, &buf);
-        run.report(failure, &stderr.interface) catch {};
-        stderr.interface.flush() catch {};
-    }
-    const passed = run.failure == null;
+    const failed = search.Failed.of(gpa, run) catch @panic("OOM");
     const threaded = run.proc.threaded;
     run.deinit();
     gpa.destroy(run);
     threaded.deinit();
     gpa.destroy(threaded);
-    return if (passed) 0 else 1;
+    return .{ .failed = failed };
+}
+
+pub fn follow(outcome: anytype) Search {
+    const failed = failureOf(outcome) orelse return .{ .of = null };
+    const s = gpa.create(search.Search) catch @panic("OOM");
+    s.* = .init(gpa, failed);
+    return .{ .of = s };
+}
+
+/// The failure of an `(or outcome nil)`.
+fn failureOf(outcome: anytype) ?*search.Failed {
+    return if (@as(?Outcome, outcome)) |o| o.failed else null;
+}
+
+pub fn failedP(s: Search) bool {
+    return s.of != null;
+}
+
+pub fn roundP(s: Search) bool {
+    return if (s.of) |of| of.round() else false;
+}
+
+pub fn mayP(s: Search) bool {
+    return s.of.?.may();
+}
+
+pub fn take(s: Search, outcome: anytype) bool {
+    return s.of.?.take(failureOf(outcome));
+}
+
+pub fn again(s: Search, outcome: anytype) void {
+    s.of.?.again(failureOf(outcome));
+}
+
+pub fn report(s: Search, case: []const u8) u8 {
+    const of = s.of.?;
+    var buf: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buf);
+    of.report(case, &stderr.interface) catch {};
+    stderr.interface.flush() catch {};
+    of.deinit();
+    gpa.destroy(of);
+    return 1;
 }
 
 pub fn field(r: Record, name: []const u8) ?[]const u8 {

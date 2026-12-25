@@ -543,6 +543,9 @@ const Log = struct {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         for (self.files.items) |f| {
+            // One of a SUT that was stopped at once: a last read would say
+            // that it is no log, and leave out the others.
+            if (mode == .final and !begun(self.io, f.file)) continue;
             while (try f.tail.next(scratch.allocator(), mode)) |item| {
                 const event = switch (item) {
                     .record => |r| r,
@@ -555,6 +558,14 @@ const Log = struct {
                 });
             }
         }
+    }
+
+    /// Whether the recorder has written the start of `file`, "KWEV", whose
+    /// bytes are 0 until then. Not its first byte, which the recorder locks.
+    fn begun(io: std.Io, file: File) bool {
+        var second: [1]u8 = .{0};
+        _ = file.readPositionalAll(io, &second, 1) catch return false;
+        return second[0] != 0;
     }
 
     /// Follows the files it does not follow yet. The recorder renames one
@@ -698,6 +709,22 @@ test "the config file holds the suite's settings, the spec's over them, and the 
     for (bad) |s| {
         try testing.expectError(error.InvalidSetting, configText(arena.allocator(), .{ .path = "", .config_file = "", .channels = &.{}, .settings = &.{s} }, 1));
     }
+}
+
+test "the log of a SUT that was stopped before it wrote any has no record, and is no error" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "kwev", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "kwev/sut-thread-1.kwev.part", .data = &@as([64]u8, @splat(0)) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kwev/sut-thread-2.kwev.part", .data = "" });
+    var log: Log = .{ .gpa = testing.allocator, .io = io, .dir = tmp.dir };
+    defer log.deinit();
+    defer log.close();
+    try log.poll(.live);
+    try log.poll(.final);
+    try testing.expectEqual(2, log.files.items.len);
+    try testing.expectEqual(0, log.fresh.items.len);
 }
 
 test "past its limit the inbox takes no record, and says so" {

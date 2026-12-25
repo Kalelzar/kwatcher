@@ -154,10 +154,15 @@ fn specs(r: *Runner, sut: []const u8) !bool {
     return true;
 }
 
-/// The inputs of the specs of src/generated.dfl: for a seed those of
-/// generated.txt, on every platform.
+/// The inputs of the specs of src/generated.dfl and src/shrunk.dfl: for a seed
+/// those of generated.txt and shrunk.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    try inputs(r, harness, sut, fixtures, &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
+        "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",   "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
+        "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",  "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
+        "shrinks-without-end",      "shrinks-words",
+    });
 
     // Without --seed each run has its own, and as many cases as the
     // suite's :cases says.
@@ -178,18 +183,18 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
 }
 
 /// Hold what the specs `pass` and then `fail` of `harness` say for the seed 7
-/// to the generated.txt of the package at `package`.
-fn inputs(r: *Runner, harness: []const u8, sut: []const u8, package: []const u8, pass: []const []const u8, fail: []const []const u8) !void {
+/// to the file `expected`.
+fn inputs(r: *Runner, harness: []const u8, sut: []const u8, expected: []const u8, pass: []const []const u8, fail: []const []const u8) !void {
     var all: std.ArrayList(u8) = .empty;
     for ([_][]const []const u8{ pass, fail }, 0..) |list, status| for (list) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = @intCast(status) })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         try all.appendSlice(r.arena, got.stderr);
     };
-    const out = try r.arena.print("{s}/{s}.txt", .{ work, std.fs.path.basename(package) });
+    const out = try r.arena.print("{s}/{s}-{s}", .{ work, std.fs.path.basename(std.fs.path.dirname(expected).?), std.fs.path.basename(expected) });
     try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = out, .data = all.items });
-    if (!std.mem.eql(u8, all.items, try r.read(try r.arena.print("{s}/generated.txt", .{package}))))
-        r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, package });
+    if (!std.mem.eql(u8, all.items, try r.read(expected)))
+        r.wrong("the generated inputs in {s} are not those of {s}", .{ out, expected });
 }
 
 /// The package whose specs take the versions of schemas. Its harness links the
@@ -205,7 +210,7 @@ fn schemas(r: *Runner, sut: []const u8) !void {
         const dir = std.mem.cutScalar(u8, got.stderr[at + said.len ..], ')').?[0];
         harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
     }
-    try inputs(r, harness, sut, package, &.{ "versions", "holders" }, &.{"below-50"});
+    try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders" }, &.{"below-50"});
 }
 
 /// A defspec adds nothing to the defun a spec was before there was one: the

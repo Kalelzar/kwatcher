@@ -29,6 +29,12 @@
 (extern :struct sut
   "The running SUT and everything the harness heard of it. A copy is the same one.")
 
+(extern :struct outcome
+  "What became of a run of a spec: that it passed, or how it failed. The first call it is given to takes it.")
+
+(extern :struct search
+  "What the harness makes of a case (design §7.3, §7.4): nothing when it passed or did not run; else the smallest inputs that fail as it did, and how often they fail. A copy is the same one.")
+
 (extern :struct record
   "A record of a channel: what the SUT sent (an upstream request, a publish), or a response to a `send`. The driver modules read it.")
 
@@ -128,9 +134,39 @@
   "Kills the SUT, as a crash would. For the specs of the harness itself."
   :effects (io))
 
-(extern :function finish ((s sut) (ended bool)) u8
-  "Stops the SUT, removes its directory, and prints the report of the spec, whose body raised nothing when ENDED, if it failed. The exit status: 0 when it passed. S is no more."
+(extern :function finish ((s sut) (ended bool)) outcome
+  "Stops the SUT and removes its directory. What became of the spec, whose body raised nothing when ENDED. S is no more."
   :effects (alloc io fs-read fs-write fs-create proc))
+
+;;; After a case, the harness (kwspec:main) looks for smaller inputs of one
+;;; that failed, runs it again, and reports it.
+
+(extern :function follow ((o (or outcome nil))) search
+  "The search that starts from O, a case's; nil of one that did not run."
+  :effects (alloc))
+
+(extern :function failed-p ((s search)) bool
+  "Whether the case of S failed.")
+
+(extern :function round-p ((s search)) bool
+  "Whether to go through the smaller inputs, once more: not when the case has not failed, none of the last round was taken, or there may be no more."
+  :effects (mutable))
+
+(extern :function may-p ((s search)) bool
+  "Whether one more of the smaller inputs may be run."
+  :effects (mutable))
+
+(extern :function take ((s search) (o (or outcome nil))) bool
+  "Whether O, what became of a run with smaller inputs, takes the place of what S has: only when it failed the same way, with the same kind of failure at the same form."
+  :effects (alloc mutable))
+
+(extern :function again ((s search) (o (or outcome nil))) nil
+  "Counts O, what became of one more run with the inputs S has."
+  :effects (alloc mutable))
+
+(extern :function report ((s search) (case string)) u8
+  "Prints the report of S, whose case failed; CASE is its line that says which case it is, \"\" for a spec without arguments. The exit status, which is not 0. S is no more."
+  :effects (alloc io))
 
 ;;; What the driver modules read a record with.
 
@@ -146,6 +182,7 @@
 (extern :function body ((r record)) string
   "The body of R.")
 
-(export spec-error sut record channel setting header message-kind message response quantifier verdict clause
+(export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause
         start install send await await-all check-failed closed end kill finish
+        follow failed-p round-p may-p take again report
         field record-header status body)

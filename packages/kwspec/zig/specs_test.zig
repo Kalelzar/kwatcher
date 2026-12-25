@@ -22,9 +22,10 @@
 //! - every spec of `passing` passes, three times over;
 //! - every spec of `failing` exits with 1, and its report names the spec, the
 //!   kind of failure, the places of its defspec and of the form, and the
-//!   values involved;
+//!   values involved, and that it failed each of the ten times it ran again;
 //! - a spec with arguments runs for ten cases, or as many as `--cases` says,
-//!   until one fails, whose inputs are in the report;
+//!   until one fails, whose inputs are in the report, and the smallest found
+//!   that fail the same way;
 //! - a harness asked for no spec, or for one there is not, exits with 2;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are.
@@ -63,9 +64,14 @@ const Failing = struct {
 
 const failing = [_]Failing{
     .{ .spec = "qty-below-100", .kind = "check", .form = "(check ", .says = &.{
-        "\n  seed 7\n  case 2 of 10\n    qty = 4294967295\nat ",
-        "false: (< qty 100)",
-        "qty = 4294967295",
+        "harness: the spec 'qty-below-100' failed in its case 2 of 10, seed 7: looking for smaller inputs",
+        "\n  seed 7\n  case 2 of 10\n    qty = 100\n  shrunk from\n    qty = 4294967295\n  fully minimal\n",
+        "  false: (< qty 100)\n  qty = 100\n",
+    } },
+    // 0, the first smaller quantity that is tried, fails as an await does.
+    .{ .spec = "none-of-0", .kind = "check", .form = "(check ", .says = &.{
+        "\n  case 1 of 10\n    qty = -100\n  shrunk from\n    qty = -2147483648\n  fully minimal\n",
+        "  false: (> qty -100)\n  qty = -100\n",
     } },
     .{ .spec = "undecodable", .kind = "await-timeout", .form = "(await ", .says = &.{
         "after 2000 ms 0 of 1 records match on amqp\n" ++
@@ -253,6 +259,8 @@ pub fn main(init: std.process.Init) !u8 {
     r.expect("--cases 1", one.stderr, "spec qty-below-100: passed\n  cases 1, seed 7\n");
 
     const source = try std.Io.Dir.cwd().readFileAlloc(init.io, package ++ "/specs/failing.dfl", arena, .unlimited);
+    // One after the other, though each runs eleven times and two wait 10
+    // seconds each time: harnesses side by side may pick the same free port.
     for (failing) |f| {
         const got = try r.run(&.{ harness, "--spec", f.spec, "--seed", "7", "--sut", sut });
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.spec, got.term, got.stderr });
@@ -261,7 +269,7 @@ pub fn main(init: std.process.Init) !u8 {
         const defspec = std.mem.find(u8, source, try arena.print("(defspec {s} ", .{f.spec})).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  defspec at specs/failing.dfl:{d}\n", .{Runner.lineOf(source, defspec)}));
         const form = std.mem.findPos(u8, source, defspec, f.form).?;
-        r.expect(f.spec, got.stderr, try arena.print("\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
+        r.expect(f.spec, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
         for (f.says) |text| r.expect(f.spec, got.stderr, text);
         const named = std.mem.count(u8, got.stderr, "comes after this form");
         if (named != @intFromBool(f.later != null)) r.wrong("{s}: {d} `on`s are named as coming after in\n{s}", .{ f.spec, named, got.stderr });

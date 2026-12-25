@@ -36,6 +36,12 @@
   "Says that a u32 is below 100."
   (check (< qty 100)))
 
+(defspec none-of-0 ((qty i32)) ()
+  "Says that an i32 is above -100, and of 0 what no await finds."
+  (when (= qty 0)
+    (await (some amqp (priced-p raw) :timeout (ms 50))))
+  (check (> qty -100)))
+
 (defspec undecodable () ()
   "Awaits a priced order as a type with a slot the publish lacks."
   (on http-client (price-p raw)

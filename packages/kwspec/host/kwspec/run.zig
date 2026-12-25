@@ -15,7 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! What the body forms mean (KWSPEC design §6): the window, handlers,
-//! settling, trace scoping, and the report of a failure (§12).
+//! settling, trace scoping, and what a report says of a failure (§12), which
+//! `search.zig` prints.
 //!
 //! A `Run` is used by one thread, the spec's. It takes what the reading
 //! tasks put in the inbox (`process.zig`) only while a form waits.
@@ -135,7 +136,7 @@ pub const Run = struct {
     /// The `FILE:LINE` of the spec's defspec.
     site: []const u8,
     seed: u64,
-    /// The lines of the report that give the case and its generated inputs.
+    /// The lines of the report that give its generated inputs.
     inputs: []const u8 = "",
     channels: []const process.ChannelSpec = &.{},
     quiet_ms: i64 = 500,
@@ -665,11 +666,6 @@ pub const Run = struct {
             }
             if (left.items.len > 0) return run.fail(.@"closed-violation", c.site, "  {d} records on {s} were matched by no on and no await:\n{s}", .{ left.items.len, c.channel, try run.listed(left.items) });
         }
-    }
-
-    /// The report (§12.1), once the SUT is stopped.
-    pub fn report(run: *const Run, f: Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\n{s}at {s}\n{s}", .{ run.name, f.kind, run.doc, run.site, run.seed, run.inputs, f.site, f.text });
     }
 };
 
@@ -1212,21 +1208,9 @@ test "a form after a failure fails with it, and the first is the one reported" {
     defer f.deinit();
     try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    f.run.inputs = "  case 2 of 10\n    qty = 5\n";
-    try f.run.report(f.run.failure.?, &w);
-    try testing.expectEqualStrings(
-        \\spec a-spec: failed: environment
-        \\  A spec.
-        \\  defspec at specs/x.dfl:9
-        \\  seed 0
-        \\  case 2 of 10
-        \\    qty = 5
-        \\at specs/x.dfl:1: (on nope)
-        \\  the suite has no channel nope
-        \\
-    , w.buffered());
+    try testing.expectEqual(.environment, f.run.failure.?.kind);
+    try testing.expectEqualStrings("specs/x.dfl:1: (on nope)", f.run.failure.?.site);
+    try testing.expectEqualStrings("  the suite has no channel nope\n", f.run.failure.?.text);
 }
 
 test "a form that times out names the later `on`s of the channels a request waits on" {

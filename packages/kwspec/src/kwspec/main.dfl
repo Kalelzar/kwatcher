@@ -22,7 +22,9 @@
 ;;;
 ;;; A spec with arguments runs once for each of N cases, each with generated
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
-;;; runs once.
+;;; runs once. Of a case that failed the smallest inputs are looked for that
+;;; fail as it did (design §7.3), and it runs again with them, to tell how
+;;; often it fails (§7.4), each time with a SUT of its own too.
 ;;;
 ;;; Exit status: 0 when the spec passed, 1 when it failed or had no inputs, 2
 ;;; when no spec is named or there is none of that name.
@@ -69,6 +71,9 @@
   (index u64 "Which of its cases it is, from 0.")
   (count u64 "How many it has.")
   (inputs string "Its generated arguments, a line of the report for each."))
+
+(defalias outcome (or kwspec:host:outcome nil)
+  "What became of a run: nil of one whose CONFIG raised, for which no SUT was started.")
 
 (defstruct entry
   "A spec of the registry."
@@ -151,9 +156,11 @@
     (#t nil)))
 
 ;;; A case. The extension makes a function for each spec, the `run` of its
-;;; entry (ext/kwspec/registry.zig, gen.zig): it generates the arguments, gives them
-;;; to `with-input`, and calls `run-case` with the spec's functions, closed
-;;; over them.
+;;; entry (ext/kwspec/registry.zig, gen.zig). For a spec without arguments it is
+;;; `run-once`. Else it generates the arguments, and runs the case with a
+;;; second function, which gives arguments to `with-input` and calls `run-case`
+;;; with the spec's functions, closed over them; then `begin`, `shrunk` of each
+;;; argument for as many rounds as there are, and `end`.
 
 (defun case-seed ((c case))
   "The seed of the generator of C's inputs."
@@ -169,11 +176,11 @@
     (setf (.inputs out) (format "~A    ~A = ~A~%" (.inputs c) name (kwspec:cut printed)))
     out))
 
-(defun given ((c case))
-  "The lines of a report that say which case C is, and its inputs; none for a spec without arguments."
+(defun numbered ((c case))
+  "The line of a report that says which case C is; \"\" for a spec without arguments."
   (if (= (.inputs c) "")
       ""
-      (format "  case ~D of ~D~%~A" (+| u64 (.index c) 1) (.count c) (.inputs c))))
+      (format "  case ~D of ~D~%" (+| u64 (.index c) 1) (.count c))))
 
 (defun ungenerated ((c case)) :returns u8
   "The exit status of C, for which a generator found no value: that is no failure of the SUT, which is not started."
@@ -185,16 +192,66 @@
   "What runs a case until the extension knows its spec's types."
   (ungenerated c))
 
-(defun run-case ((c case) (config configure) (body spec-run)) :returns u8
-  "Runs BODY against a SUT of its own, with the suite's CONFIG and then CONFIG's. The exit status."
+(defun run-case ((c case) (config configure) (body spec-run)) :returns outcome
+  "Runs BODY against a SUT of its own, with the suite's CONFIG and then CONFIG's. Says nothing."
   (let ((own (or (list kwspec:host:setting) nil) (funcall config)))
     (typecase own
-      (nil (say (format "harness: the CONFIG of the spec '~A' raised an error" (.spec c)))
-        (unless (= (.inputs c) "") (say (format "~A  seed ~D" (given c) (.seed c))))
-        1)
-      ((let ((sut kwspec:host:sut (kwspec:host:start (.sut c) (.spec c) (.doc c) (.site c) (.seed c) (given c) (.channels c) (joined (.settings c) own)))
+      (nil nil)
+      ((let ((sut kwspec:host:sut (kwspec:host:start (.sut c) (.spec c) (.doc c) (.site c) (.seed c) (.inputs c) (.channels c) (joined (.settings c) own)))
              (ended bool (funcall body (kwspec:make sut))))
          (kwspec:host:finish sut ended))))))
+
+(defconstant re-runs u64 10
+  "How often a case that failed runs again.")
+
+(defun begin ((c case) (got outcome))
+  "The search for smaller inputs than C's, whose run became GOT. Says at once that C failed, as the report comes only after many more runs."
+  (let ((s kwspec:host:search (kwspec:host:follow got)))
+    (typecase got
+      (nil (say (format "harness: the CONFIG of the spec '~A' raised an error" (.spec c)))
+        (unless (= (.inputs c) "") (say (format "~A~A  seed ~D" (numbered c) (.inputs c) (.seed c)))))
+      ((when (kwspec:host:failed-p s)
+         (if (= (.inputs c) "")
+             (say (format "harness: the spec '~A' failed: running it again ~D times" (.spec c) re-runs))
+             (say (format "harness: the spec '~A' failed in its case ~D of ~D, seed ~D: looking for smaller inputs, then running it again ~D times"
+                          (.spec c) (+| u64 (.index c) 1) (.count c) (.seed c) re-runs))))))
+    s))
+
+(defun shrunk [[t type]] ((s kwspec:host:search) (value t) (scalars bool)
+                          (smaller (fn (t bool) (list t) :effects (alloc)))
+                          (run (fn (t) outcome :effects (alloc io fs-read fs-write fs-create net proc random time mutable))))
+  "VALUE, an argument of the case of S, or the smallest value found from it with which RUN fails as the case did: of its candidates, SMALLER's (of its SCALARS or of its parts), the first that does takes its place, until none does."
+  (let ((best t value)
+        (refused (list t) nil)
+        (taken bool #t))
+    (while taken
+      (setf taken #f)
+      (foreach (funcall smaller best scalars)
+        (let ((x t it))
+          (when (and (not taken) (not (kwspec:gen:member-p x refused)) (kwspec:host:may-p s))
+            (if (kwspec:host:take s (funcall run x))
+                (progn (setf best x) (setf taken #t))
+                (push-back refused x))))))
+    best))
+
+(defun end ((c case) (s kwspec:host:search) (got outcome)
+            (run (fn nil outcome :effects (alloc io fs-read fs-write fs-create net proc random time mutable)))) :returns u8
+  "The exit status of C, whose run became GOT. When it failed, RUN runs it again with the inputs S found, and the report is printed."
+  (typecase got
+    (nil 1)
+    ((if (kwspec:host:failed-p s)
+         (progn
+           (foreach (range 0 re-runs)
+             (declare (ignore it))
+             (kwspec:host:again s (funcall run)))
+           (kwspec:host:report s (numbered c)))
+         0))))
+
+(defun run-once ((c case) (config configure) (body spec-run)) :returns u8
+  "Runs a spec without arguments: the exit status."
+  (let ((got outcome (run-case c config body))
+        (s kwspec:host:search (begin c got)))
+    (end c s got $(() (run-case c config body)))))
 
 (defun number-of ((text string))
   "The u64 TEXT is, nil when it is none."
@@ -242,4 +299,4 @@
               status))))))))
 
 (export configure spec-run case entry no-entries with-entry json-text json-bool json-i128 json-u128 json-f32 json-f64
-        no-settings with-setting case-seed argument with-input ungenerated no-case run-case run)
+        no-settings with-setting case-seed argument with-input ungenerated no-case outcome run-case begin shrunk end run-once run)

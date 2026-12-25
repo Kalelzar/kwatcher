@@ -55,6 +55,22 @@ string, an enum, a struct, a version of a Zettel schema, a list, a refinement
 of one of these, or an `(or T nil)`. The report gives the inputs of the case
 that failed, and the seed: `--seed` with it makes the same inputs again.
 
+Before the report the harness looks for smaller inputs of their types that
+fail the same way, at most 256 of them, each with a SUT of its own. The
+report has the smallest, and those of the case:
+
+```
+  case 2 of 10
+    qty = 100
+  shrunk from
+    qty = 4294967295
+  fully minimal
+  failed 10 of 10 re-runs
+```
+
+Any spec that failed, with arguments or without, then runs again ten times:
+one that does not fail each time is called a likely race.
+
 | Where | What |
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
@@ -62,8 +78,8 @@ that failed, and the seed: `--seed` with it makes the same inputs again.
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
-| `src/kwspec/gen.dfl` | what the generators of the specs' arguments are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, the generators of the specs' arguments, and what `kwspec:diff` compares each struct, enum and union by |
+| `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, the generators and the shrinkers of the specs' arguments, and what `kwspec:diff` compares each struct, enum and union by |
 | `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |

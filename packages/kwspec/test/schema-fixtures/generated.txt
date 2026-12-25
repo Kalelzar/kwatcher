@@ -26,12 +26,17 @@ spec versions: passed
 #S(kwspec-schemas:envelope:v1 :schema_name "kwspec.envelope" :schema_version 1 :sent 5746676334372798801 :payload #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 62)) #S(kwspec-schemas:batch :last #S(kwspec-schemas:ordered:v2 :schema_name "kwspec.ordered" :schema_version 2 :kinds nil :qty 38 :name "`TE" :boxes 22265) :others (#S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 64) #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 56) #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 75) #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 6))) nil
 spec holders: passed
   cases 12, seed 7
+harness: the spec 'below-50' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 spec below-50: failed: check
   Fails for an input, which the report has.
   defspec at src/schemas.dfl:71
   seed 7
   case 1 of 12
+    line = #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 50)
+  shrunk from
     line = #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 99)
+  fully minimal
+  failed 10 of 10 re-runs
 at src/schemas.dfl:73: (check (< (.qty line) 50))
   false: (< (.qty line) 50)
-  (.qty line) = 99
+  (.qty line) = 50

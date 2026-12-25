@@ -1,0 +1,151 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that fail, and whose inputs are made smaller (design §7.3). Each
+;;; writes what it is given, a line for a run: the case that fails, each
+;;; smaller input that is tried, and the ten runs again. zig/ext_test.zig
+;;; holds the lines and the reports to shrunk.txt, for one seed.
+
+(module kwspec-fixtures:shrunk)
+(require kwspec)
+(require std:io)
+
+(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+(deftrait odd-qty (it small-qty) "An odd one, which only its test says." (= (logand it 1) 1))
+(deftrait far (it i16) "Not within 20 of 0." (or (< it -20) (> it 20)))
+(deftrait part (it f64) "Above 0, up to 1." (and (> it 0.0) (<= it 1.0)))
+(deftrait warmth (it f32) "From 2.5 on." (>= it 2.5))
+(deftrait short-name (it string) "3 to 12 bytes." (and (>= (length it) 3) (<= (length it) 12)))
+(deftrait slug (it string) "Words with a - between them." (string:match "[a-z]+(-[a-z0-9]+)*" it))
+(deftrait some-lines (it (list odd-qty)) "Two or more." (>= (length it) 2))
+
+(defenum color u8 "A color." red green blue)
+(deftrait cold (it color) "Not red." (not (= it red)))
+
+(defstruct line
+  "A line of an order."
+  (item short-name "What.")
+  (qty odd-qty "How many.")
+  (note (or slug nil) "What else."))
+
+(defstruct order
+  "Lines, and who they are for."
+  (name string "Who.")
+  (lines (list line) "What.")
+  (gift (or line nil) "What comes with it.")
+  (paid bool "Whether it is."))
+
+(defstruct holder [t type] "Holds something." (it t "What.") (more (list t) "More of it."))
+(defstruct tree "Holds its own kind." (n bool "What.") (kids (list tree) "Those in it."))
+
+;; The least odd number that is not below 10, and never an even one.
+(defspec shrinks-in-its-trait ((odd odd-qty)) ()
+  "Says that an odd quantity is below 10."
+  (std:io:format-line std:io:err "~S" odd)
+  (kwspec:check (< odd 10)))
+
+(defspec shrinks-integers ((below far) (top u128) (low i128) (but (not small-qty))) ()
+  "Says of four numbers what does not hold of numbers far from 0."
+  (std:io:format-line std:io:err "~S ~S ~S ~S" below top low but)
+  (kwspec:check (or (> below -100) (< top 70000) (> low -5) (< but 51))))
+
+(defspec shrinks-floats ((any f64) (part part) (warmth warmth)) ()
+  "Says of three floats what does not hold of large ones."
+  (std:io:format-line std:io:err "~S ~S ~S" any part warmth)
+  (kwspec:check (or (< any 5.5) (< part 0.2) (< warmth 7.0))))
+
+(defspec shrinks-strings ((any string) (short short-name) (words slug)) ()
+  "Says of three strings what does not hold of long ones."
+  (std:io:format-line std:io:err "~S ~S ~S" any short words)
+  (kwspec:check (or (< (length any) 2) (< (length short) 5) (< (length words) 4))))
+
+(defspec shrinks-members ((shade color) (cold cold) (flag bool) (maybe (or color nil)) (known (or bool nil))) ()
+  "Fails for any."
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S" shade cold flag maybe known)
+  (kwspec:check (and (= shade red) (= cold red))))
+
+;; Members with the names of a shrinker's variables.
+(defenum word u8 "A word." near before v out given scalars)
+
+(defspec shrinks-words ((word word) (other word)) ()
+  "Fails for any."
+  (std:io:format-line std:io:err "~S ~S" word other)
+  (kwspec:check (and (= word near) (not (= other other)))))
+
+;; The shortest list that fails, of the smallest numbers.
+(defspec shrinks-a-list ((bytes (list u16))) ()
+  "Says that a list has less than three elements."
+  (std:io:format-line std:io:err "~S" bytes)
+  (kwspec:check (< (length bytes) 3)))
+
+;; The empty list is no nil, though both are printed so.
+(defspec shrinks-to-an-empty-list ((some (or (list u16) nil))) ()
+  "Says that there is no list."
+  (std:io:format-line std:io:err "~A ~S" (if (= some nil) "none" "a list") some)
+  (kwspec:check (= some nil)))
+
+;; It may have no less than two elements, each odd.
+(defspec shrinks-a-refined-list ((lines some-lines)) ()
+  "Fails for any."
+  (std:io:format-line std:io:err "~S" lines)
+  (kwspec:check (< (length lines) 2)))
+
+(defspec shrinks-structs ((order order)) ()
+  "Says that no line of an order has more than 8."
+  (std:io:format-line std:io:err "~S" order)
+  (let ((most u32 0))
+    (foreach (.lines order) (when (> (.qty it) most) (setf most (.qty it))))
+    (kwspec:check (<= most 8))))
+
+(defspec shrinks-parts-in-parts ((held (holder small-qty)) (tree tree) (rows (list (list (or odd-qty nil))))) ()
+  "Says that a tree or a list of lists is empty."
+  (std:io:format-line std:io:err "~S ~S ~S" held tree rows)
+  (kwspec:check (or (= (length (.kids tree)) 0) (= (length rows) 0))))
+
+;; What DFL infers that a body takes of its argument's type is all that is
+;; tried.
+(defun hundreds ((n (and (min 2 u16) (max 9 u16))))
+  "N times 100."
+  (* n 100))
+
+(defun halved ((x (and (min 2.0 f64) (max 8.0 f64))))
+  "Half of X."
+  (/ x 2.0))
+
+(defspec shrinks-what-it-takes ((n u16) (x f64)) ((driver.upstream.timeout_ms (hundreds n)))
+  "Its CONFIG takes few of N's numbers, and its body few of X's."
+  (std:io:format-line std:io:err "~S ~S" n x)
+  (kwspec:check (< (halved x) 0.5)))
+
+;; A smaller input whose CONFIG raises did not fail as the case did.
+(deferrors not-low-error "What not-low raises." :low)
+
+(defun not-low ((n u8))
+  "N, unless it is from 1 to 19."
+  (declare (raises :low))
+  (if (and (> n 0) (< n 20)) (raise :low) n))
+
+(defspec shrinks-to-its-config ((n u8)) ((driver.upstream.timeout_ms (not-low n)))
+  "Fails for any that its CONFIG takes but 0."
+  (std:io:format-line std:io:err "~S" n)
+  (kwspec:check (= n 0)))
+
+;; Half of each fails too, for more inputs than are tried: it writes none.
+(defspec shrinks-without-end ((x f64)) ()
+  "Says that a float is 0."
+  (kwspec:check (= x 0.0)))
+
+(export shrinks-a-list)
