@@ -30,7 +30,8 @@
 //! - `invariant.zig` gives the body forms their meaning in a `definvariant`
 //!   (§6.9).
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
-//!   program by (§12.2).
+//!   program by (§12.2), `check.zig` writes what gives the report of a
+//!   `kwspec:check` its values.
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec and an invariant may have (§3.2).
 //!
@@ -48,6 +49,7 @@
 const std = @import("std");
 const dfl = @import("dfl");
 const channels = @import("channels.zig");
+const check = @import("check.zig");
 const diff = @import("diff.zig");
 const form = @import("form.zig");
 const handlers = @import("handlers.zig");
@@ -71,6 +73,7 @@ pub const extension: Extension.Extension = .{
     .lowerStage1 = lower,
     .lowerStage2 = lowerTyped,
     .checkEffects = checkSpecEffects,
+    .prepareEmit = showValues,
 };
 
 /// The effect context of a spec: its body is the user's code (§3.2).
@@ -307,8 +310,8 @@ fn defineValues(pipeline: *Extension.Pipeline, module: *Resolver.PreparedModule,
 }
 
 /// Give the provisional functions their bodies, now that the types are
-/// checked. This runs on a program with no errors, so every form has had its
-/// functions defined.
+/// checked, and define what compares the structs of the checks. This runs on
+/// a program with no errors, so every form has had its functions defined.
 fn lowerTyped(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const resolver = pipeline.resolver orelse return;
@@ -398,6 +401,11 @@ fn encode(pipeline: *Extension.Pipeline, module: *Resolver.PreparedModule, resol
             try pipeline.finalise(node, p.name, try registry.encoded(a, module, p, k, setting, try encoderOf(checker, value)));
         }
     }
+    try check.defineDifferences(pipeline);
+}
+
+fn showValues(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
+    try check.instrument(pipeline);
 }
 
 const Environment = Resolver.Resolver.Environment;

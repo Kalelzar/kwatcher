@@ -38,5 +38,7 @@ spec below-50: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/schemas.dfl:73: (check (< (.qty line) 50))
-  false: (< (.qty line) 50)
-  (.qty line) = 50
+  (< (.qty line) 50)
+     |     |
+     |     #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 50)
+     50

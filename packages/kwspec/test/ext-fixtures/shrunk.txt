@@ -30,8 +30,9 @@ spec shrinks-in-its-trait: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:61: (check (< odd 10))
-  false: (< odd 10)
-  odd = 11
+  (< odd 10)
+     |
+     11
 -32768 340282366920938463463374607431768211455 -170141183460469231731687303715884105728 51
 harness: the spec 'shrinks-integers' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 -21 340282366920938463463374607431768211455 -170141183460469231731687303715884105728 51
@@ -197,7 +198,7 @@ spec shrinks-integers: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:66: (check (or (> below -100) (< top 70000) (> low -5) (< but 51)))
-  false: (or (> below -100) (< top 70000) (> low -5) (< but 51))
+  (or (> below -100) (< top 70000) (> low -5) (< but 51))
 -9007199254740992 1 2.5
 -1 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005 4607075600000000
 0 0.5 128118180000000
@@ -263,7 +264,7 @@ spec shrinks-floats: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:71: (check (or (< any 5.5) (< part 0.2) (< warmth 7.0)))
-  false: (or (< any 5.5) (< part 0.2) (< warmth 7.0))
+  (or (< any 5.5) (< part 0.2) (< warmth 7.0))
 "" "aaaaaaaaaaaa" "a"
 "a" "aaa" "a-a"
 " " "aaaaaaa" "a-a-a-a"
@@ -321,7 +322,7 @@ spec shrinks-strings: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:76: (check (or (< (length any) 2) (< (length short) 5) (< (length words) 4)))
-  false: (or (< (length any) 2) (< (length short) 5) (< (length words) 4))
+  (or (< (length any) 2) (< (length short) 5) (< (length words) 4))
 red blue #t green #t
 harness: the spec 'shrinks-members' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 red blue #t nil #t
@@ -357,7 +358,7 @@ spec shrinks-members: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:81: (check (and (= shade red) (= cold red)))
-  false: (and (= shade red) (= cold red))
+  (and (= shade red) (= cold red))
 nil
 (0)
 (65535 1 32767)
@@ -392,8 +393,10 @@ spec shrinks-a-list: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:95: (check (< (length bytes) 3))
-  false: (< (length bytes) 3)
-  (length bytes) = 3
+  (< (length bytes) 3)
+     |       |
+     |       (0 0 0)
+     3
 a list nil
 harness: the spec 'shrinks-to-an-empty-list' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 none nil
@@ -416,8 +419,9 @@ spec shrinks-to-an-empty-list: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:101: (check (= some nil))
-  false: (= some nil)
-  some = nil
+  (= some nil)
+     |
+     nil
 (25 29 37)
 harness: the spec 'shrinks-a-refined-list' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 (29 37)
@@ -444,8 +448,10 @@ spec shrinks-a-refined-list: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:107: (check (< (length lines) 2))
-  false: (< (length lines) 2)
-  (length lines) = 2
+  (< (length lines) 2)
+     |       |
+     |       (1 1)
+     2
 #S(kwspec-fixtures:shrunk:order :name "" :lines nil :gift #S(kwspec-fixtures:shrunk:line :item "aaa" :qty 25 :note "a") :paid #f)
 #S(kwspec-fixtures:shrunk:order :name "a" :lines (#S(kwspec-fixtures:shrunk:line :item "aaaaaaaaaaaa" :qty 1 :note "a-a")) :gift nil :paid #t)
 #S(kwspec-fixtures:shrunk:order :name " " :lines (#S(kwspec-fixtures:shrunk:line :item "aaa" :qty 25 :note nil) #S(kwspec-fixtures:shrunk:line :item "aaaaaaa" :qty 9 :note nil) #S(kwspec-fixtures:shrunk:line :item "E3EvTZ !" :qty 41 :note nil)) :gift nil :paid #t)
@@ -490,8 +496,9 @@ spec shrinks-structs: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:114: (check (<= most 8))
-  false: (<= most 8)
-  most = 9
+  (<= most 8)
+      |
+      9
 #S(kwspec-fixtures:shrunk:holder :it 1 :more nil) #S(kwspec-fixtures:shrunk:tree :n #f :kids nil) nil
 #S(kwspec-fixtures:shrunk:holder :it 50 :more (50)) #S(kwspec-fixtures:shrunk:tree :n #t :kids (#S(kwspec-fixtures:shrunk:tree :n #t :kids nil))) (nil)
 harness: the spec 'shrinks-parts-in-parts' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
@@ -528,7 +535,7 @@ spec shrinks-parts-in-parts: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:119: (check (or (= (length (.kids tree)) 0) (= (length rows) 0)))
-  false: (or (= (length (.kids tree)) 0) (= (length rows) 0))
+  (or (= (length (.kids tree)) 0) (= (length rows) 0))
 2 8
 harness: the spec 'shrinks-what-it-takes' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 2 2
@@ -555,8 +562,10 @@ spec shrinks-what-it-takes: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:134: (check (< (halved x) 0.5))
-  false: (< (halved x) 0.5)
-  (halved x) = 1
+  (< (halved x) 0.5)
+     |       |
+     |       2
+     1
 0
 255
 harness: the spec 'shrinks-to-its-config' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
@@ -589,8 +598,9 @@ spec shrinks-to-its-config: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:147: (check (= n 0))
-  false: (= n 0)
-  n = 20
+  (= n 0)
+     |
+     20
 harness: the spec 'shrinks-without-end' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 spec shrinks-without-end: failed: check
   Says that a float is 0.
@@ -603,8 +613,9 @@ spec shrinks-without-end: failed: check
   not fully minimal: 256 smaller inputs were tried, and there are more
   failed 10 of 10 re-runs
 at src/shrunk.dfl:152: (check (= x 0.0))
-  false: (= x 0.0)
-  x = -0.000000000000000000000000000000000000000000000000000000000000000000000000017686873200833423
+  (= x 0.0)
+     |
+     -0.000000000000000000000000000000000000000000000000000000000000000000000000017686873200833423
 near before
 harness: the spec 'shrinks-words' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
 near near
@@ -631,7 +642,7 @@ spec shrinks-words: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:89: (check (and (= word near) (not (= other other))))
-  false: (and (= word near) (not (= other other)))
+  (and (= word near) (not (= other other)))
 0
 255
 harness: the spec 'shrinks-in-a-macro' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
@@ -690,7 +701,7 @@ spec shrinks-in-a-macro: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:159: (check #f)
-  false: #f
+  #f
 0
 255
 harness: the spec 'shrinks-in-functions' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
@@ -749,7 +760,7 @@ spec shrinks-in-functions: failed: check
   fully minimal
   failed 10 of 10 re-runs
 at src/shrunk.dfl:161: (check #f)
-  false: #f
+  #f
 0
 255
 harness: the spec 'shrinks-one-error' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times

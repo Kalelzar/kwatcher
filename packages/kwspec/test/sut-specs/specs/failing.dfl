@@ -77,6 +77,11 @@
   (await (exactly-once amqp priced-order (priced-p raw))
     (check (= (.item it) "cup"))))
 
+(defspec wrong-status () ((driver.upstream.timeout_ms 300))
+  "Checks a status the SUT does not give, as nothing answers its upstream's request."
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 201))))
+
 (defspec unmatched-request () ((driver.upstream.timeout_ms (* 3 100)))
   "Leaves the upstream's request unanswered, on a closed channel. The SUT gives up on it (its config)."
   (closed http-client)

@@ -161,13 +161,14 @@ fn verdictOf(v: anytype) run_.Verdict {
     return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
 }
 
-pub fn checkFailed(sut: Sut, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {
-    return sut.run.fail(.check, site, "  false: {s}\n{s}", .{ expression, values });
+pub fn checkFailed(ctx: anytype, sut: Sut, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {
+    return invariantCheckFailed(ctx, sut, null, site, expression, values, differences);
 }
 
-pub fn invariantCheckFailed(sut: Sut, about: ?Record, site: []const u8, expression: []const u8, values: []const u8) error{ SpecFailed, OutOfMemory }!void {
-    const r = about orelse return checkFailed(sut, site, expression, values);
-    return sut.run.fail(.check, site, "  false: {s}\n{s}  of the record\n    {f}\n", .{ expression, values, r.r });
+pub fn invariantCheckFailed(ctx: anytype, sut: Sut, about: ?Record, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {
+    const subexpressions = try ctx.allocator.alloc(run_.Subexpression, values.len);
+    for (subexpressions, values) |*to, from| to.* = .{ .at = from.at, .place = from.place, .text = from.text, .value = from.value };
+    return sut.run.checkFailed(about, site, expression, subexpressions, differences);
 }
 
 pub fn judge(ctx: anytype, sut: Sut, name: []const u8, doc: []const u8, site: []const u8) !bool {

@@ -35,7 +35,7 @@ const Reader = dfl.Reader;
 const Resolver = dfl.Resolver;
 
 /// The generic, as the program names it.
-const generic = "kwspec:diff-at";
+pub const generic = "kwspec:diff-at";
 
 /// The program's methods, and one for each of its types that has slots,
 /// members or variants to compare; the program's alone in one without kwspec.

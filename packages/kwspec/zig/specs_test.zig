@@ -77,12 +77,12 @@ const failing = [_]Failing{
     .{ .spec = "qty-below-100", .kind = "check", .form = "(check ", .says = &.{
         "harness: the spec 'qty-below-100' failed in its case 2 of 10, seed 7: looking for smaller inputs",
         "\n  seed 7\n  case 2 of 10\n    qty = 100\n  shrunk from\n    qty = 4294967295\n  fully minimal\n",
-        "  false: (< qty 100)\n  qty = 100\n",
+        "\n  (< qty 100)\n     |\n     100\n",
     } },
     // 0, the first smaller quantity that is tried, fails as an await does.
     .{ .spec = "none-of-0", .kind = "check", .form = "(check ", .says = &.{
         "\n  case 1 of 10\n    qty = -100\n  shrunk from\n    qty = -2147483648\n  fully minimal\n",
-        "  false: (> qty -100)\n  qty = -100\n",
+        "\n  (> qty -100)\n     |\n     -100\n",
     } },
     // The first of the two checks on the line is the one that fails from 100 on.
     .{ .spec = "checks-of-a-line", .kind = "check", .form = "(check ", .says = &.{
@@ -103,13 +103,25 @@ const failing = [_]Failing{
             "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
     } },
     .{ .spec = "wrong-total", .kind = "check", .form = "(check ", .says = &.{
-        "false: (= (.total it) 9999)",
-        "(.total it) = 3750",
+        "  (= (.total it) 9999)\n" ++
+            "     |       |\n" ++
+            "     |       #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
+            "     3750\n",
     } },
-    // A string operand is reported as its bytes, without quotes.
     .{ .spec = "wrong-item", .kind = "check", .form = "(check ", .says = &.{
-        "false: (= (.item it) \"cup\")",
-        "(.item it) = mug",
+        "  (= (.item it) \"cup\")\n" ++
+            "     |      |\n" ++
+            "     |      #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
+            "     \"mug\"\n",
+    } },
+    // It names the request no handler answered (§6.5), which is why. A
+    // record has no printed form.
+    .{ .spec = "wrong-status", .kind = "check", .form = "(check ", .says = &.{
+        "  (= (kwspec:http:status raw) 201)\n" ++
+            "     |\n" ++
+            "     502\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler\n",
     } },
     // Its timeout_ms is (* 3 100): the SUT gives up after 300 ms, as with "300".
     .{ .spec = "unmatched-request", .kind = "closed-violation", .form = "(closed ", .says = &.{
@@ -168,8 +180,10 @@ const failing = [_]Failing{
     .{ .spec = "breaks-an-invariant", .kind = "invariant", .form = "(check ", .says = &.{
         "  the invariant orders-are-small does not hold, the definvariant at specs/failing.dfl:",
         ":\n    No priced order is of 60 or more.\n" ++
-            "  false: (< (.qty it) 60)\n" ++
-            "  (.qty it) = 60\n" ++
+            "  (< (.qty it) 60)\n" ++
+            "     |     |\n" ++
+            "     |     #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 60 :total 75000)\n" ++
+            "     60\n" ++
             "  of the record\n" ++
             "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":60,\"total\":75000}\n",
     } },

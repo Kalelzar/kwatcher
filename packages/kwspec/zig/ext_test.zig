@@ -21,6 +21,8 @@
 //! - its package, which depends on kwspec by path, builds, and a second
 //!   build makes no project compiler; its specs pass and fail against the
 //!   SUT as the defuns they stand for would;
+//! - `checks/`: a `kwspec:check` calls each function in it once, and tells
+//!   the host where each subexpression is written;
 //! - `invariants/`, a package too: its specs hold its suite's invariants, or
 //!   break the ones they must;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
@@ -98,6 +100,7 @@ pub fn main(init: std.process.Init) !u8 {
     r.compiler = command.items;
 
     try lowering(&r);
+    try once(&r);
     try laterOns(&r);
     try differences(&r);
     const refusals = try refused(&r);
@@ -132,7 +135,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8) !?[]const u8 {
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -157,6 +160,133 @@ fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
         const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
         r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
     }
+    // The end of each report of src/checks.dfl, after the form's line.
+    for ([_]struct { spec: []const u8, says: []const u8 }{
+        .{ .spec = "check-shows-arguments", .says = "  (= (concat (.name (.client order)) \"é\" (format \"~D\" (+% u8 1 (length (.tags order))))) (.item order))\n" ++
+            "     |       |      |        |           |            |        |       |      |          |      |\n" ++
+            "     |       |      |        |           |            |        |       |      |          |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      |        |           |            |        |       |      |          \"mug\"\n" ++
+            "     |       |      |        |           |            |        |       |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      |        |           |            |        |       (\"é\")\n" ++
+            "     |       |      |        |           |            |        1\n" ++
+            "     |       |      |        |           |            2\n" ++
+            "     |       |      |        |           \"2\"\n" ++
+            "     |       |      |        #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      #S(kwspec-fixtures:checks:client :name \"ann\" :age nil)\n" ++
+            "     |       \"ann\"\n" ++
+            "     \"anné2\"\n" },
+        .{ .spec = "check-shows-values-as-they-were", .says = "  (= (digits n (progn (setf n 1) 0) n (logand n 3)) 0)\n" ++
+            "     |       | |                    | |       |\n" ++
+            "     |       | |                    | |       1\n" ++
+            "     |       | |                    | 1\n" ++
+            "     |       | |                    1\n" ++
+            "     |       | 0\n" ++
+            "     |       6\n" ++
+            "     6011\n" },
+        .{ .spec = "check-shows-operands-as-they-were", .says = "  (= n (progn (setf n 1) n))\n" ++
+            "     | |\n" ++
+            "     | 1\n" ++
+            "     6\n" },
+        .{ .spec = "check-shows-lines-as-one", .says = "  (= (concat (guarded (parts-of \"a,b\")) \"!\") (guarded (no-parts)))\n" ++
+            "     |       |        |                      |        |\n" ++
+            "     |       |        |                      |        nil\n" ++
+            "     |       |        |                      \"\"\n" ++
+            "     |       |        (\"a\" \"b\")\n" ++
+            "     |       \"a\"\n" ++
+            "     \"a!\"\n" },
+        .{ .spec = "check-shows-a-form-whole", .says = "  (= (if (= (length none) 0) 1 2) (length none))\n" ++
+            "     |                            |       |\n" ++
+            "     |                            |       nil\n" ++
+            "     |                            0\n" ++
+            "     1\n" },
+        .{ .spec = "check-shows-what-is-printed", .says = "  (= (funcall (.f h) (.n h)) (* 2 3))\n" ++
+            "     |               |       |\n" ++
+            "     |               |       6\n" ++
+            "     |               3\n" ++
+            "     4\n" },
+        .{ .spec = "check-shows-arithmetic-of-literals", .says = "  (= half (* 0.25 (+ 1 2)))\n" ++
+            "     |    |       |\n" ++
+            "     |    |       3\n" ++
+            "     |    0.75\n" ++
+            "     0.5\n" },
+        .{ .spec = "check-shows-a-difference", .says = "  (= order (purchase-of \"bob\" (.tags order)))\n" ++
+            "     |     |                  |      |\n" ++
+            "     |     |                  |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-a-difference-from-one-that-may-be-nil", .says = "  (= (purchase-unless-9 1) (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |                     |                  |\n" ++
+            "     |                     |                  (\"x\")\n" ++
+            "     |                     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-what-an-equal-computed", .says = "  (= (progn (setf n 1) n) (nil-for-9 (more-of n)))\n" ++
+            "                          |          |        |\n" ++
+            "                          |          |        6\n" ++
+            "                          |          9\n" ++
+            "                          nil\n" },
+        .{ .spec = "check-shows-a-struct-that-is-nil", .says = "  (= (purchase-of \"bob\" (no-parts)) (purchase-unless-9 9))\n" ++
+            "                                    |\n" ++
+            "                                    nil\n" },
+        .{ .spec = "check-shows-what-is-not-nil", .says = "  (= (purchase-of \"ann\" (no-parts)) nil)\n" },
+        .{ .spec = "check-shows-an-optional", .says = "  (= x nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-a-keyword", .says = "  (= x nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-a-difference-from-an-optional", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |     |                  |\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-a-difference-from-a-keyword", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
+            "     |                  |               |\n" ++
+            "     |                  |               #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "     |                  (\"x\")\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"bob\" ≠ \"ann\"\n" },
+        .{ .spec = "check-shows-an-optional-left-out", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |\n" ++
+            "     nil\n" },
+        .{ .spec = "check-shows-a-keyword-left-out", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
+            "                                        |\n" ++
+            "                                        nil\n" },
+        .{ .spec = "check-shows-a-nil-that-is-there", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |     |                  |\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     nil\n" ++
+            "  the two differ:\n" ++
+            "    nil ≠ #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" },
+        .{ .spec = "check-shows-a-nil-that-is-left-out", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |\n" ++
+            "     nil\n" },
+        .{ .spec = "check-shows-a-first-that-is-nil", .says = "  (= (first-is-nil) (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |              |                  |\n" ++
+            "     |              |                  (\"x\")\n" ++
+            "     |              #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     nil\n" ++
+            "  the two differ:\n" ++
+            "    nil ≠ #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" },
+        .{ .spec = "check-shows-a-refined-optional", .says = "  (= n nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-an-expression", .says = "  (or (= n 1) (small-p n))\n" },
+    }) |case| {
+        const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ case.spec, got.term, got.stderr });
+        r.expect(case.spec, got.stderr, try r.arena.print("spec {s}: failed: check\n", .{case.spec}));
+        if (!std.mem.endsWith(u8, got.stderr, try r.arena.print(")\n{s}", .{case.says})))
+            r.wrong("{s}: the report does not end in\n{s}but is\n{s}", .{ case.spec, case.says, got.stderr });
+    }
     try generated(r, harness, sut);
 }
 
@@ -172,16 +302,28 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
     }
     for ([_]Broken{
-        .{ .spec = "order-is-priced", .invariant = "orders-are-refused", .form = "(kwspec:check ", .says = "  false: (= (kwspec:http:status raw) 502)\n  (kwspec:http:status raw) = 201\n" ++
+        .{ .spec = "order-is-priced", .invariant = "orders-are-refused", .form = "(kwspec:check ", .says = "  (= (kwspec:http:status raw) 502)\n" ++
+            "     |\n" ++
+            "     201\n" ++
             "  of the record\n    public response 201 {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" },
-        .{ .spec = "order-then-error", .invariant = "orders-are-refused", .form = "(kwspec:check ", .says = "  false: (= (kwspec:http:status raw) 502)\n  (kwspec:http:status raw) = 201\n" ++
+        .{ .spec = "order-then-error", .invariant = "orders-are-refused", .form = "(kwspec:check ", .says = "  (= (kwspec:http:status raw) 502)\n" ++
+            "     |\n" ++
+            "     201\n" ++
             "  of the record\n    public response 201 {\"item\":\"mug\",\"qty\":1,\"total\":1250}\n" },
         // The count is of the run, not of a window.
         .{ .spec = "four-ticks", .invariant = "no-fourth-heartbeat", .form = "(kwspec:await ", .says = "  1 records of the run match, and 0 may:\n    amqp publish amq.direct/sut.heartbeat {\"n\":4}\n" },
         // The BODY runs for every record: the first two hold.
-        .{ .spec = "three-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  false: (< (.n it) 3)\n  (.n it) = 3\n  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n" },
+        .{ .spec = "three-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  (< (.n it) 3)\n" ++
+            "     |   |\n" ++
+            "     |   #S(kwspec-invariants:beat :n 3)\n" ++
+            "     3\n" ++
+            "  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n" },
         // Each case is held to them: the first holds.
-        .{ .spec = "some-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  false: (< (.n it) 3)\n  (.n it) = 3\n  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n", .inputs = "  case 2 of 10\n    n = 3\n  fully minimal\n" },
+        .{ .spec = "some-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  (< (.n it) 3)\n" ++
+            "     |   |\n" ++
+            "     |   #S(kwspec-invariants:beat :n 3)\n" ++
+            "     3\n" ++
+            "  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n", .inputs = "  case 2 of 10\n    n = 3\n  fully minimal\n" },
         // Of two it raises the same error, but at another place.
         .{ .spec = "orders-of-glasses", .invariant = "no-glass-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n", .inputs = "  case 2 of 10\n    qty = 3\n  fully minimal\n" },
         .{ .spec = "order-of-a-cup", .invariant = "no-cup-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n" },
@@ -267,6 +409,37 @@ fn schemas(r: *Runner, sut: []const u8) !void {
     try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders" }, &.{"below-50"});
 }
 
+/// The calls of the program's functions in the Zig of `checks/once.dfl`'s
+/// spec are those it writes: a `check` repeats none for its report. The host
+/// is told where the file has each subexpression, on its own line.
+fn once(r: *Runner) !void {
+    const out = work ++ "/once.zig";
+    const file = fixtures ++ "/checks/once.dfl";
+    const got = try r.compile(&.{ "-o", out }, file);
+    if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+    const all = try r.read(out);
+    const start = std.mem.find(u8, all, "fn calledOnce(") orelse return r.wrong("{s} has no calledOnce", .{out});
+    const body = all[start .. std.mem.findPos(u8, all, start, "\n        }\n") orelse all.len];
+    for ([_]struct { call: []const u8, times: usize }{ .{ .call = ".fOf(", .times = 1 }, .{ .call = ".gOf(", .times = 2 } }) |want| {
+        const times = std.mem.count(u8, body, want.call);
+        if (times != want.times) r.wrong("{s}: {d} calls {s}...), not {d}, in\n{s}", .{ file, times, want.call, want.times, body });
+    }
+    const source = try r.read(file);
+    const spec = std.mem.find(u8, source, "(defspec places ").?;
+    // As the file has it, where in the expression's one line, and the text.
+    for ([_]struct { written: []const u8, at: usize, text: []const u8 }{
+        .{ .written = "(f-of\n", .at = 3, .text = "(f-of (logand x 3))" },
+        .{ .written = "(logand x 3)", .at = 9, .text = "(logand x 3)" },
+        .{ .written = "x 3)", .at = 17, .text = "x" },
+        .{ .written = "(g-of x)", .at = 23, .text = "(g-of x)" },
+    }) |want| {
+        const written = std.mem.findPos(u8, source, spec, want.written).?;
+        const line = std.mem.countScalar(u8, source[0..written], '\n') + 1;
+        const column = written - std.mem.findScalarLast(u8, source[0..written], '\n').?;
+        r.expect("the places of a check", all, try r.arena.print("{d}, \"{s}:{d}:{d}\", \"{s}\", ", .{ want.at, file, line, column, want.text }));
+    }
+}
+
 /// A defspec adds nothing to the defun a spec was before there was one: the
 /// Zig of the program's own module is the same. (Outside it, a CONFIG brings
 /// the encoders of its values.)
@@ -283,8 +456,17 @@ fn lowering(r: *Runner) !void {
         const end = std.mem.findPos(u8, all, start + 1, "\n};") orelse all.len;
         // The sites of the forms name the file, and have what tells two of
         // one place and text apart: a body in a `kwspec:body` has other
-        // columns, and one with a threaded form written out other numbers.
-        zig.* = try std.mem.replaceOwned(u8, r.arena, try withoutNumbers(r, all[start..end]), try r.arena.print("{s}.dfl:", .{name}), "FILE:");
+        // columns, those in a `check` too, and one with a threaded form
+        // written out other numbers.
+        var parts = std.mem.splitSequence(u8, try withoutNumbers(r, all[start..end]), try r.arena.print("{s}.dfl:", .{name}));
+        var same: std.ArrayList(u8) = .empty;
+        try same.appendSlice(r.arena, parts.first());
+        while (parts.next()) |part| {
+            const line = std.mem.findNone(u8, part, "0123456789") orelse part.len;
+            const column = if (std.mem.startsWith(u8, part[line..], ":")) std.mem.findNonePos(u8, part, line + 1, "0123456789") orelse part.len else line;
+            try same.print(r.arena, "FILE:{s}{s}", .{ part[0..line], part[if (column > line + 1) column else line..] });
+        }
+        zig.* = same.items;
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});

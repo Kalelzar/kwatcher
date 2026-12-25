@@ -93,6 +93,13 @@
   (quantifier quantifier "How many of them it wants.")
   (count u32 "The N of `(count N)`; 0 for another quantifier."))
 
+(defstruct subexpression
+  "A subexpression of a `check`'s expression."
+  (at u32 "Where it starts in the expression's text, in bytes from 0.")
+  (place string "Where it is written, `specs/orders.dfl:42:7`: its file, line and column.")
+  (text string "It, as text.")
+  (value string "Its value, for the report."))
+
 (extern :function start ((path string) (name string) (doc string) (site string) (seed u64) (inputs string) (channels (list channel)) (config (list setting))) sut
   "Starts the SUT binary PATH for the spec NAME (docstring DOC, defined at SITE), whose generated arguments the report gives as the lines INPUTS (none when \"\"): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
   :effects (alloc io fs-read fs-write fs-create net proc random time))
@@ -118,9 +125,9 @@
   "Waits until each of CLAUSES holds in the window, as `await` does for one, for TIMEOUT milliseconds (the default when nil) at most. PREDICATE says what the clause of a number (from 0) makes of a record. For each clause the first record that matched it, an empty one when none did."
   :effects (alloc io time) :context :raises (:spec-failed))
 
-(extern :function check-failed ((s sut) (site string) (expression string) (values string)) nil
-  "Records the failure of a `check` whose EXPRESSION is false; VALUES says what its operands were."
-  :effects (io) :raises (:spec-failed))
+(extern :function check-failed ((s sut) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
+  "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
+  :effects (alloc io time) :context :raises (:spec-failed))
 
 ;;; What a body form of an invariant calls (design §6.9). They read a run that
 ;;; is over and wait for nothing, so they have no effect but `alloc`.
@@ -129,9 +136,9 @@
   "The records of CHANNEL, of the whole run, that PREDICATE says match. They must be as many as QUANTIFIER says; `some` takes any number, none too. They are not matched for `closed`."
   :effects (alloc) :context :raises (:spec-failed))
 
-(extern :function invariant-check-failed ((s sut) (about (or record nil)) (site string) (expression string) (values string)) nil
-  "`check-failed` in an invariant, ABOUT the record of the `await` it is in."
-  :effects (alloc) :raises (:spec-failed))
+(extern :function invariant-check-failed ((s sut) (about (or record nil)) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
+  "`check-failed` in an invariant, ABOUT the record of the `await` it is in. It names no request: the run is over."
+  :effects (alloc) :context :raises (:spec-failed))
 
 (extern :function judge ((s sut) (name string) (doc string) (site string)) bool
   "Holds the run of S, which has ended, to the invariant NAME (docstring DOC, defined at SITE) until `judged`: what fails is the invariant's. #f, and nothing is held to it, when the run has failed."
@@ -205,7 +212,7 @@
 (extern :function body ((r record)) string
   "The body of R.")
 
-(export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause
+(export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged raised
         follow failed-p round-p may-p take again report

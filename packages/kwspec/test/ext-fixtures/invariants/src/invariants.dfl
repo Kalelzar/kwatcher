@@ -98,8 +98,10 @@
   (kwspec:await (exactly-once amqp (beat-p raw))))
 
 (defspec names-in-a-spec () ()
-  "The names in an await's predicate are what they are around it, as in an invariant."
-  (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8))
+  "The names in an await's predicate and in a check are what they are around it, as in an invariant."
+  (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8) (values% u64 7) (values%% u64 6) (differences% u64 5)
+        (kwspec-value%1 u64 4))
+    (kwspec:check (= values% 7) (= values%% 6) (= (+% u64 values% differences%) 12) (= (+% u64 (+% u64 values% 1) kwspec-value%1) 12) (= (.n value%3) 42))
     (kwspec:send cron (kwspec:cron:tick "heartbeat"))
     (kwspec:await (exactly-once amqp beat (and (beat-p raw) (= (.n it) 1) (= decoded%2 9) (= (.n value%3) 42))))
     (kwspec:send cron (kwspec:cron:tick "heartbeat"))
@@ -189,7 +191,9 @@
   "The names in an await are what they are around it, those that look like kwspec's own too."
   (let ((matching% u64 1) (at% u64 2) (about% u64 3)
         (matching%0 u64 4) (at%0 u64 5) (about%0 u64 6) (at-1 u64 7)
-        (used% u64 8) (decoded% u64 9) (value% u64 10))
+        (used% u64 8) (decoded% u64 9) (value% u64 10)
+        (values% u64 11) (differences% u64 12))
+    (kwspec:check (= values% 11) (= differences% 12))
     ;; What the predicates say of the names is false: a `some` that matches
     ;; nothing would hold.
     (kwspec:await (none amqp (and (beat-p raw) (not (= used% 8)))))
