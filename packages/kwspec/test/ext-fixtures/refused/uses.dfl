@@ -71,30 +71,9 @@
   "Has one in a lambda, where its handlers would end nowhere."
   (let ((f (fn (u8) bool)
            $(((n u8))
-             (kwspec:use used :item "") ;! a `use` in a lambda, of the spec 'used' — the handlers of the spec end with the form its `use` is in
+             (kwspec:use used :item "") ;! a `use` in a lambda, of the spec 'used' — the handlers of the spec are in force from then to the end of the one its `use` is in
              (= n 1))))
     (kwspec:check (funcall f 1))))
-
-(defspec has-steps () ()
-  "Has one in an argument of a step that loops."
-  (let ((ns (list u32) nil))
-    (push-back ns 1)
-    (-some-> ns (fold-left (kwspec:use used :item "") (+| u32 acc it))))) ;! a `use` in an argument of a step that may loop, of the spec 'used'
-
-(defun more ((n u64) (m u64))
-  "M, if N is more than none."
-  (if (> n 0) m nil))
-
-(defun reads ((ex kwspec:executor) (n (or u64 nil)))
-  "How many handlers EX has, and N."
-  (+| u64 (length (.ids ex)) (or n 0)))
-
-(defspec has-a-value-after-it () ()
-  "What is threaded to the end of the body is to have the handlers of the spec."
-  (-some-> (more 1 2)
-           (->> (reads ex)
-                (foreach (range 0 2) (declare (ignore it)) (kwspec:use used :item "")))) ;! a `use` in the body of a step, before what is threaded to its end, of the spec 'used'
-  nil)
 
 (defsuite suite
     ((public :real :driver http)

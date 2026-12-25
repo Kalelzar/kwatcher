@@ -93,20 +93,20 @@ pub fn install(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFaile
     return sut.run.install(site, channel);
 }
 
-pub fn use(sut: Sut, site: []const u8, spec: []const u8) u32 {
-    return sut.run.use(site, spec) catch @panic("OOM");
+pub fn use(sut: Sut, site: []const u8, spec: []const u8, depth: u32) u32 {
+    return sut.run.use(site, spec, depth) catch @panic("OOM");
 }
 
-pub fn hand(sut: Sut, ids: []const u32, handlers: anytype) void {
-    sut.run.hand(ids, handlers) catch @panic("OOM");
+pub fn leave(sut: Sut, ids: []const u32, handlers: anytype, depth: u32) void {
+    sut.run.leave(ids, handlers, depth);
 }
 
-pub fn handedIds(sut: Sut, own: []const u32) []const u32 {
-    return sut.run.handedIds(own);
+pub fn inForce(sut: Sut, own: []const u32) []const u32 {
+    return sut.run.inForce(own) catch @panic("OOM");
 }
 
-pub fn handed(sut: Sut, own: anytype) @TypeOf(own) {
-    return sut.run.handedFunctions(own);
+pub fn functionsOf(sut: Sut, ids: []const u32, own: []const u32, handlers: anytype) @TypeOf(handlers) {
+    return sut.run.functionsOf(ids, own, handlers) catch @panic("OOM");
 }
 
 pub fn used(sut: Sut, outer: u32) void {

@@ -62,7 +62,9 @@ const passing = [_][]const u8{
     "uses-priced",
     "uses-priced-of-any",
     "hands-on-what-is-at-the-top",
-    "used-handlers-end-with-the-form",
+    "used-handlers-last-to-the-end",
+    "used-in-a-step",
+    "used-in-a-called",
     "goes-on-with-the-responses",
     "takes-what-it-is-given",
     "uses-what-uses",
@@ -72,6 +74,7 @@ const passing = [_][]const u8{
     "uses-one-that-uses-another-module",
     "uses-one-its-module-does-not-export",
     "uses-a-spec-by-its-bare-name",
+    "gives-its-own-it",
 };
 /// Those of `passing` that have inputs, their own or a used spec's.
 const generated = [_][]const u8{
@@ -83,6 +86,7 @@ const generated = [_][]const u8{
     "sets-what-is-generated",
     "uses-one-that-uses-another-module",
     "uses-one-its-module-does-not-export",
+    "gives-its-own-it",
 };
 const rounds = 3;
 

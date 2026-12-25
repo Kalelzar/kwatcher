@@ -593,10 +593,13 @@ fn report(resolver: *Resolver.Resolver, stage: Extension.ResolveStage) anyerror!
             },
             .after_types => {},
             .after_functions => {
-                if (!p.defined or p.refused_early.len == 0) continue;
+                if (!p.defined or p.refused_early.len + p.refused_late.len == 0) continue;
                 const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
                 for (p.refused_early, 1..) |r, number| {
                     if (handlers.endsEarly(function.function.body.items, @intCast(number))) try reportAt(resolver, r);
+                }
+                for (p.refused_late) |late| {
+                    if (handlers.readsLocal(function.function.body.items, late.given)) try reportAt(resolver, late.refused);
                 }
             },
         }

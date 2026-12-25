@@ -14,8 +14,7 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; Specs that use others (KWSPEC design §14). `(length (.ids ex))` is how
-;;; many handlers are in force.
+;;; Specs that use others (KWSPEC design §14).
 
 (module kwspec-sut-specs:uses)
 (require kwspec :use)
@@ -28,6 +27,10 @@
 (defun asks-for-p ((r record) (item string))
   "Whether R asks the upstream for the price of ITEM."
   (and (price-p r) (= (http-client:query r) (concat "item=" item))))
+
+(defun handlers ((ex executor))
+  "The numbers of the handlers that are in force."
+  (.ids (kwspec::in-force ex)))
 
 (defspec priced ((qty small-qty)) ()
   "An order of mugs is priced: how many."
@@ -42,7 +45,7 @@
 (defspec uses-priced () ()
   "The value of the used spec comes back, and its handler answers the order after it."
   (let ((q u32 (use priced :qty 3)))
-    (check (= q 3) (= (length (.ids ex)) 1))
+    (check (= q 3) (= (length (handlers ex)) 1))
     (send public (order "mug" (+| u32 q 1))
       (check (= (http:status raw) 201)))
     (await (exactly-once amqp priced-order (priced-p raw))
@@ -75,10 +78,10 @@
   (on http-client (asks-for-p raw "pan")
     (respond 200 "{\"price\":500}"))
   (use installs-some)
-  (check (= (length (.ids ex)) 3) (= (nth 0 (.ids ex)) 0) (= (nth 1 (.ids ex)) 1))
+  (check (= (length (handlers ex)) 3) (= (nth 0 (handlers ex)) 0) (= (nth 1 (handlers ex)) 1) (= (nth 2 (handlers ex)) 4))
   (on http-client #t
     (respond 200 "{\"price\":600}"))
-  (check (= (length (.ids ex)) 4))
+  (check (= (length (handlers ex)) 4))
   (await (some amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")))
   (foreach (range 0 5)
     (send public (order (or (nth it (split "," "mug,jar,pan,cup,pot")) "") 1)
@@ -87,24 +90,63 @@
       ;; mug has the first of the two for it; no handler of cup and of pot is left.
       (check (= (.total it) (cond ((= (.item it) "mug") 100) ((= (.item it) "jar") 400) ((= (.item it) "pan") 500) (#t 600)))))))
 
-(defspec used-handlers-end-with-the-form () ((driver.upstream.timeout_ms 1000))
-  "The handlers of a used spec end with the form the use is in, as one installed there would."
+(defspec used-handlers-last-to-the-end () ((driver.upstream.timeout_ms 1000))
+  "The handlers of a used spec are the caller's to the end of its body, past the form the use is in, which ends those installed there."
   (let ((q (use priced :qty 1)))
-    (check (= q 1) (= (length (.ids ex)) 1)))
-  (check (= (length (.ids ex)) 0))
-  (when (= (length (.ids ex)) 0)
-    (use priced :qty 2)
-    (check (= (length (.ids ex)) 1)))
-  (foreach (range 0 2)
-    (declare (ignore it))
-    (check (= (length (.ids ex)) 0))
-    (use priced :qty 3)
-    (check (= (length (.ids ex)) 1)))
-  (check (= (length (.ids ex)) 0))
+    (on http-client (asks-for-p raw "cup")
+      (respond 200 "{\"price\":70}"))
+    (check (= q 1) (= (length (handlers ex)) 2)))
+  (check (= (length (handlers ex)) 1))
   (send public (order "mug" 2)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.item it) "mug") (= (.total it) 2500)))
+  (send public (order "cup" 1)
     (check (= (http:status raw) 502)))
-  (use priced :qty 4)
-  (check (= (length (.ids ex)) 1)))
+  (when (= (length (handlers ex)) 1)
+    (use priced :qty 2)
+    (check (= (length (handlers ex)) 2)))
+  (check (= (length (handlers ex)) 2))
+  (foreach (range 0 2)
+    (check (= (length (handlers ex)) (+| u64 2 it)))
+    (use priced :qty 3))
+  (check (= (length (handlers ex)) 4))
+  (send cron (cron:tick "heartbeat")
+    (use priced :qty 4))
+  (check (= (length (handlers ex)) 5))
+  (catch (let ((q (use priced :qty 5)))
+           (check (= q 5))
+           (raise :out-of-memory))
+    (#t nil))
+  (check (= (length (handlers ex)) 6)))
+
+(defun told ((ex executor) (ns (list u32)))
+  "How many NS there are, and handlers in force."
+  (+| u64 (length ns) (length (handlers ex))))
+
+(defspec used-in-a-step () ()
+  "In a step, where no on may be: before a loop, and in one whose end is what is threaded."
+  (let ((ns (list u32) nil))
+    (push-back ns 1)
+    (let ((sum (or u32 nil) (-some-> ns (fold-left (use priced :qty 3) (+| u32 acc it)))))
+      (check (= sum 4) (= (length (handlers ex)) 1)))
+    (let ((counts (or (list u64) nil) (-some-> ns (->> (told ex) (map ns (declare (ignore it)) (use priced :qty 4))))))
+      (typecase counts
+        (nil (check #f))
+        ((check (= (nth 0 counts) 3))))))
+  (check (= (length (handlers ex)) 2)))
+
+(defspec used-in-a-called () ()
+  "What a spec that is called as a function is handed ends with that."
+  (used-in-a-step ex)
+  (check (= (length (handlers ex)) 0))
+  (use priced :qty 1)
+  (hands-on-one ex)
+  (check (= (length (handlers ex)) 1)))
+
+(defspec hands-on-one () ()
+  "Hands on a handler too."
+  (use priced :qty 1))
 
 (defspec fails-once () ()
   "The upstream fails the first order, and will take the second and the third, each with its price."
@@ -144,9 +186,9 @@
                    :n (progn (setf log (+| u64 (*| u64 log 10) 2)) 10))))
     (check (= said "a!") (= log 12)))
   (let ((said (use returns-early :n 10 :item "b")))
-    (check (= said "b!") (= (length (.ids ex)) 1)))
+    (check (= said "b!") (= (length (handlers ex)) 2)))
   (let ((said (use returns-early :n 9 :item "c")))
-    (check (= said "nine at most") (= (length (.ids ex)) 1))))
+    (check (= said "nine at most") (= (length (handlers ex)) 3))))
 
 (defspec used-in-a-used ((n small-qty)) ()
   "Uses two specs."
@@ -156,11 +198,17 @@
 (defspec uses-what-uses () ()
   "Handlers go through each use, and so do values."
   (let ((q (use used-in-a-used :n 5)))
-    (check (= q 6) (= (length (.ids ex)) 2))))
+    (check (= q 6) (= (length (handlers ex)) 2)))
+  (check (= (length (handlers ex)) 2)))
 
 (defspec gives-up ((qty small-qty)) ((driver.upstream.timeout_ms (+| u32 300 qty)))
   "The SUT gives up on the upstream before the send does on the SUT."
   (send public (order "mug" qty)
     (check (= (http:status raw) 502))))
+
+(defspec gives-its-own-it ((it small-qty)) ()
+  "Its argument, to a CONFIG too: the loop over the value binds another."
+  (foreach (split "," (progn (use gives-up :qty it) "a,b"))
+    (check (= (length it) 1))))
 
 (export priced gives-up)

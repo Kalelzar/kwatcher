@@ -23,14 +23,15 @@
 //! spec has does not compile. Here it becomes
 //!
 //!   (let ((GIVEN TYPE (kwspec::given [TYPE] VALUE))...)
-//!     (with OUTER u32 (kwspec::using ex SITE "SPEC") :all (setf ex (kwspec::after-use ex OUTER))
+//!     (with OUTER u32 (kwspec::using ex SITE "SPEC") :all (kwspec::after-use ex OUTER)
 //!       (catch (SPEC ex ARG...)
 //!         (#t (progn (kwspec::raised ex) (kwspec::use-raised ex) (raise :spec-failed))))))
 //!
 //! a call of SPEC's function, whose value is the form's. The VALUEs are
 //! evaluated as they are written, before the `use` begins: what fails in one
 //! is no failure of SPEC. GIVEN and OUTER are names the program does not
-//! have.
+//! have. The handlers of SPEC are then in force to the end of the spec the
+//! `use` is in, whatever forms are around it (src/kwspec.dfl).
 //!
 //! - An argument that is not given becomes one of the spec the `use` is in,
 //!   `SPEC.ARG`, and so is generated and made smaller with its own. One of
@@ -146,6 +147,7 @@ const Uses = struct {
         try w.all(p.function.function_definition.body);
         if (w.generated.items.len > 0) try w.addArguments();
         if (w.refused.items.len > 0) p.refused = try std.mem.concat(u.a, form.Refused, &.{ p.refused, w.refused.items });
+        p.refused_late = w.late.items;
         _ = u.open.pop();
         u.states[i] = .done;
     }
@@ -226,15 +228,19 @@ const Uses = struct {
 
     fn let(u: *Uses, loc: SrcLoc, bindings: []const Parser.LetBindingNode, body: Node) Error!Node {
         if (bindings.len == 0) return body;
-        return .{ .let = .{ .loc = loc, .bindings = try u.a.dupe(Parser.LetBindingNode, bindings), .body = try u.a.dupe(Node, &.{body}) } };
+        const ignore = try u.a.alloc(Parser.IgnoreNode, bindings.len);
+        for (ignore, bindings) |*item, b| item.* = .{ .loc = loc, .name = b.name, .ignorable = true };
+        return .{ .let = .{ .loc = loc, .bindings = try u.a.dupe(Parser.LetBindingNode, bindings), .body = try u.a.dupe(Node, &.{body}), .ignore = ignore } };
     }
 };
 
-/// Whether `name` is what a loop, or a threading form that names the value,
-/// binds in what it is given.
-fn isImplicit(name: []const u8) bool {
-    const last = dfl.Resolver.lastComponent(name);
-    return std.mem.eql(u8, last, "it") or std.mem.eql(u8, last, "acc");
+/// Add to `bound` what `call` binds in its argument `i`. `threaded`: whether
+/// it is a step that is written without its first argument.
+fn bindImplicit(a: std.mem.Allocator, module: *Module, bound: *std.ArrayList(u64), call: *const Parser.FunctionCallNode, i: usize, threaded: bool) error{OutOfMemory}!void {
+    const binds = handlers.binds(module.function_table.get(call.name)) orelse return;
+    if (i + @intFromBool(threaded) < binds.from) return;
+    try bound.append(a, try module.symbol_table.add("it"));
+    if (binds.acc) try bound.append(a, call.acc orelse try module.symbol_table.add("acc"));
 }
 
 /// Goes through the body of a spec, `p`, for its `use`s.
@@ -246,6 +252,8 @@ const Walk = struct {
     generated: std.ArrayList(Generated) = .empty,
     /// What is bound around the form the walk is at, in the body.
     locals: std.ArrayList(u64) = .empty,
+    /// `p.refused_late`.
+    late: std.ArrayList(form.Late) = .empty,
 
     const Error = Uses.Error;
     const Generated = struct { name: []const u8, component: Parser.ArglistComponent };
@@ -258,32 +266,17 @@ const Walk = struct {
         const a = w.u.a;
         const outer = w.locals.items.len;
         switch (node.*) {
-            .function_call => |*call| {
-                const name = w.u.module.function_table.get(call.name);
-                // A loop, or a threading form.
-                if (handlers.bindsIt(name)) for (w.arglist().*) |component| {
-                    if (isImplicit(w.u.module.symbol_table.get(component.value.arg.name))) try w.locals.append(a, component.value.arg.name);
-                };
-                var step_refused = false;
-                for (call.params, 0..) |*param, i| {
-                    if (i > 0 and param.* == .function_call and isUse(w.u.module, &param.function_call) and handlers.stopsAtNil(name)) {
-                        const used = &param.function_call;
-                        try w.refuse(used.loc, kinds.malformed_use, specName(w.u.module, used), "it is a step of a threading form, whose value a `use` takes for no argument: name it, as in `(-|> VALUE (use SPEC :ARG it))`");
-                        step_refused = true;
-                    } else try w.walk(param);
-                }
-                w.locals.shrinkRetainingCapacity(outer);
-                // Only a call may be a step.
-                if (step_refused) {
-                    node.* = try instead(a, w.u.module, call.loc, call.params[0..1]);
-                } else if (isUse(w.u.module, call)) node.* = try w.use(call.*);
-            },
+            .function_call => try w.callForm(node, false),
             .let => |*let| {
+                // The first form of the body of a `var` is its value when the
+                // form before is its type, and does not see the name then.
+                const maybe_value = @intFromBool(let.var_form and let.body.len > 0);
                 for (let.bindings) |b| {
                     try w.walk(b.value);
+                    try w.all(let.body[0..maybe_value]);
                     try w.locals.append(a, b.name);
                 }
-                try w.all(let.body);
+                try w.all(let.body[maybe_value..]);
                 for (let.cleanups) |cleanup| try w.walk(cleanup.value);
                 w.locals.shrinkRetainingCapacity(outer);
             },
@@ -315,8 +308,30 @@ const Walk = struct {
         }
     }
 
-    fn arglist(w: *Walk) *[]Parser.ArglistComponent {
-        return &w.p.function.function_definition.arglist.arg;
+    /// Walk `node`, a call. `threaded`: whether it is a step that is written
+    /// without its first argument.
+    fn callForm(w: *Walk, node: *Node, threaded: bool) Error!void {
+        const a = w.u.a;
+        const module = w.u.module;
+        const call = &node.function_call;
+        const name = module.function_table.get(call.name);
+        const outer = w.locals.items.len;
+        var step_refused = false;
+        for (call.params, 0..) |*param, i| {
+            defer w.locals.shrinkRetainingCapacity(outer);
+            try bindImplicit(a, module, &w.locals, call, i, threaded);
+            if (i == 0 or param.* != .function_call) {
+                try w.walk(param);
+            } else if (isUse(module, &param.function_call) and handlers.stopsAtNil(name)) {
+                const used = &param.function_call;
+                try w.refuse(used.loc, kinds.malformed_use, specName(module, used), "it is a step of a threading form, whose value a `use` takes for no argument: name it, as in `(-|> VALUE (use SPEC :ARG it))`");
+                step_refused = true;
+            } else try w.callForm(param, handlers.givesFirst(name));
+        }
+        // Only a call may be a step.
+        if (step_refused) {
+            node.* = try instead(a, module, call.loc, call.params[0..1]);
+        } else if (isUse(module, call)) node.* = try w.use(call.*);
     }
 
     fn specName(module: *const Module, call: *const Parser.FunctionCallNode) []const u8 {
@@ -430,7 +445,7 @@ const Walk = struct {
             .with_form = true,
             .bindings = try a.dupe(Parser.LetBindingNode, &.{try u.binding(loc, outer, try u.one(u32_), begun)}),
             .body = try a.dupe(Node, &.{body}),
-            .cleanups = try a.dupe(Parser.CleanupNode, &.{.{ .loc = loc, .kind = .all, .value = try u.one(try u.call(loc, "setf", &.{ ex, after })) }}),
+            .cleanups = try a.dupe(Parser.CleanupNode, &.{.{ .loc = loc, .kind = .all, .value = try u.one(after) }}),
         } });
     }
 
@@ -540,7 +555,7 @@ const Walk = struct {
         const params = used.function.function_definition.arglist.arg[1..];
         const ids = try a.alloc(u64, params.len);
         for (ids, params) |*id, param| id.* = param.value.arg.name;
-        return namedOf(a, setting.value, ids);
+        return namedOf(a, w.u.module, setting.value, ids, .may);
     }
 
     /// The VALUE of `setting` where the arguments of `p` are known, before
@@ -550,7 +565,8 @@ const Walk = struct {
     ///     (let ((ARG TYPE GIVEN)...) VALUE))
     ///
     /// WRITTEN is evaluated here besides in the body, so it may have no
-    /// effect. Null when it cannot be: it names what the body binds.
+    /// effect. Null when it cannot be: it reads what the body binds around the
+    /// `use`. Where only DFL can tell, that is refused later (`form.Late`).
     fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *const form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node) Error!?Node {
         const u = w.u;
         const a = u.a;
@@ -559,15 +575,17 @@ const Walk = struct {
         var known = true;
         for (used.function.function_definition.arglist.arg[1..], used.what.spec.args, types, given, values) |param, arg, t, g, value| {
             const own = param.value.arg;
-            if (try namedOf(a, setting.value, &.{own.name}) == null) continue;
+            if (try namedOf(a, u.module, setting.value, &.{own.name}, .may) == null) continue;
             if (g) |is| {
-                if (try namedOf(a, is.value, w.locals.items)) |late| {
+                if (try namedOf(a, u.module, is.value, w.locals.items, .does)) |late| {
                     known = false;
-                    try w.refuse(is.at, kinds.late_argument, arg.name, try a.print("the CONFIG of `{s}`, which the SUT starts with, sets `{s}` by it, and `{s}` has its value only then: give a value made of the arguments of `{s}`", .{
-                        name, setting.path, dfl.Resolver.lastComponent(u.module.symbol_table.get(late)), w.p.name,
-                    }));
+                    try w.refuse(is.at, kinds.late_argument, arg.name, try w.whyLate(name, setting, try a.print("`{s}`", .{dfl.Resolver.lastComponent(u.module.symbol_table.get(late))})));
                     continue;
                 }
+                try w.late.append(a, .{ .given = is.id, .refused = .{
+                    .loc = is.at,
+                    .problem = .{ .kind = kinds.late_argument, .name = arg.name, .detail = try w.whyLate(name, setting, "what it reads of the body") },
+                } });
                 const body = try a.dupe(Node, &.{is.value});
                 try outer.append(a, try u.binding(is.at, is.id, t, .{ .progn = .{ .loc = is.at, .body = body, .effects = .{ .alloc = true } } }));
             }
@@ -575,6 +593,11 @@ const Walk = struct {
         }
         if (!known) return null;
         return try u.let(loc, outer.items, try u.let(loc, inner.items, setting.value));
+    }
+
+    /// Why the CONFIG of the spec `name` cannot have a value that reads `what`.
+    fn whyLate(w: *Walk, name: []const u8, setting: *const form.Setting, what: []const u8) Error![]const u8 {
+        return w.u.a.print("the CONFIG of `{s}`, which the SUT starts with, sets `{s}` by it, and {s} has its value only then: give a value made of the arguments of `{s}`", .{ name, setting.path, what, w.p.name });
     }
 
     // -- Arguments --------------------------------------------------------
@@ -609,49 +632,81 @@ const Walk = struct {
 
 /// A name of `names` that `node` has and does not bind itself around it, or
 /// null.
-fn namedOf(a: std.mem.Allocator, node: Node, names: []const u64) error{OutOfMemory}!?u64 {
-    var bound: std.ArrayList(u64) = .empty;
-    return inPart(a, node, names, &bound);
+fn namedOf(a: std.mem.Allocator, module: *Module, node: Node, names: []const u64, sure: Names.Sure) error{OutOfMemory}!?u64 {
+    var n: Names = .{ .a = a, .module = module, .names = names, .sure = sure };
+    return n.in(node);
 }
 
-fn inPart(a: std.mem.Allocator, part: anytype, names: []const u64, bound: *std.ArrayList(u64)) error{OutOfMemory}!?u64 {
-    const Part = @TypeOf(part);
-    const outer = bound.items.len;
-    defer bound.shrinkRetainingCapacity(outer);
-    switch (Part) {
-        Parser.RefNode => return if (std.mem.findScalar(u64, names, part.symbol_id) != null and std.mem.findScalar(u64, bound.items, part.symbol_id) == null) part.symbol_id else null,
-        Parser.LetNode => {
-            for (part.bindings) |b| {
-                if (b.type) |t| if (try inPart(a, t.*, names, bound)) |found| return found;
-                if (try inPart(a, b.value.*, names, bound)) |found| return found;
-                try bound.append(a, b.name);
-            }
-            return try inPart(a, part.body, names, bound) orelse inPart(a, part.cleanups, names, bound);
-        },
-        Parser.LambdaNode => {
-            for (part.arglist.arg) |component| if (component.tag == .arg) try bound.append(a, component.value.arg.name);
-            return inPart(a, part.body, names, bound);
-        },
-        // What no expression has in it, or no name.
-        Parser.ExtensionNode, Parser.ArglistNode, Parser.SrcLoc, Parser.IgnoreNode => return null,
-        else => {},
-    }
-    switch (@typeInfo(Part)) {
-        .@"struct" => |s| inline for (s.field_names) |field| {
-            if (try inPart(a, @field(part, field), names, bound)) |found| return found;
-        },
-        .@"union" => |u| if (u.tag_type != null) switch (part) {
-            inline else => |payload| return inPart(a, payload, names, bound),
-        },
-        .optional => if (part) |payload| return inPart(a, payload, names, bound),
-        .pointer => |pointer| switch (pointer.size) {
-            .one => if (@typeInfo(pointer.child) != .@"opaque" and @typeInfo(pointer.child) != .@"fn") return inPart(a, part.*, names, bound),
-            .slice => if (pointer.child != u8) for (part) |item| {
-                if (try inPart(a, item, names, bound)) |found| return found;
+const Names = struct {
+    a: std.mem.Allocator,
+    module: *Module,
+    names: []const u64,
+    sure: Sure,
+    bound: std.ArrayList(u64) = .empty,
+
+    /// Whether a name counts that the `node` only `may` have, or one it
+    /// `does`: a `var` binds its name in the first form of its body or not
+    /// (`form.Late`).
+    const Sure = enum { may, does };
+    const Error = error{OutOfMemory};
+
+    fn in(n: *Names, part: anytype) Error!?u64 {
+        const Part = @TypeOf(part);
+        const outer = n.bound.items.len;
+        defer n.bound.shrinkRetainingCapacity(outer);
+        switch (Part) {
+            Parser.RefNode => return if (std.mem.findScalar(u64, n.names, part.symbol_id) != null and std.mem.findScalar(u64, n.bound.items, part.symbol_id) == null) part.symbol_id else null,
+            Parser.FunctionCallNode => return n.inCall(part, false),
+            Parser.LetNode => {
+                for (part.bindings) |b| {
+                    if (b.type) |t| if (try n.in(t.*)) |found| return found;
+                    if (try n.in(b.value.*)) |found| return found;
+                    if (part.var_form and part.body.len > 0 and n.sure == .may) if (try n.in(part.body[0])) |found| return found;
+                    try n.bound.append(n.a, b.name);
+                }
+                return try n.in(part.body) orelse n.in(part.cleanups);
+            },
+            Parser.LambdaNode => {
+                for (part.arglist.arg) |component| if (component.tag == .arg) try n.bound.append(n.a, component.value.arg.name);
+                return n.in(part.body);
+            },
+            // What no expression has in it, or no name.
+            Parser.ExtensionNode, Parser.ArglistNode, Parser.SrcLoc, Parser.IgnoreNode => return null,
+            else => {},
+        }
+        switch (@typeInfo(Part)) {
+            .@"struct" => |s| inline for (s.field_names) |field| {
+                if (try n.in(@field(part, field))) |found| return found;
+            },
+            .@"union" => |u| if (u.tag_type != null) switch (part) {
+                inline else => |payload| return n.in(payload),
+            },
+            .optional => if (part) |payload| return n.in(payload),
+            .pointer => |pointer| switch (pointer.size) {
+                .one => if (@typeInfo(pointer.child) != .@"opaque" and @typeInfo(pointer.child) != .@"fn") return n.in(part.*),
+                .slice => if (pointer.child != u8) for (part) |item| {
+                    if (try n.in(item)) |found| return found;
+                },
+                else => {},
             },
             else => {},
-        },
-        else => {},
+        }
+        return null;
     }
-    return null;
-}
+
+    /// `threaded`: whether `written` is a step that is written without its
+    /// first argument.
+    fn inCall(n: *Names, written: Parser.FunctionCallNode, threaded: bool) Error!?u64 {
+        const call = try handlers.unthreaded(n.a, n.module, written);
+        const given = handlers.givesFirst(n.module.function_table.get(call.name));
+        const outer = n.bound.items.len;
+        if (try n.in(call.instantiation)) |found| return found;
+        for (call.params, 0..) |param, i| {
+            defer n.bound.shrinkRetainingCapacity(outer);
+            try bindImplicit(n.a, n.module, &n.bound, &call, i, threaded);
+            const found = if (i > 0 and param == .function_call) try n.inCall(param.function_call, given) else try n.in(param);
+            if (found != null) return found;
+        }
+        return null;
+    }
+};

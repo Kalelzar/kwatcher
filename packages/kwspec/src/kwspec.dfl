@@ -66,12 +66,12 @@
   (kwspec:host:make-channel :name name :driver driver :mount mount))
 
 ;;; The executor. An extern keeps nothing it is given (DFL's spec, §4.9), so
-;;; the host never holds a closure: the handlers in force are in the
-;;; `executor` of the body they are in, and each call that waits is given
-;;; `dispatcher`'s function, which runs the one the host names, for as long
-;;; as the call lasts. `on` sets the nearest `ex`, so a handler ends where
-;;; that binding does: with the innermost `kwspec:body`, `send`, `await` or
-;;; `await-all` around it. In a `defspec` it ends with the innermost form of
+;;; the host never holds a closure (but for a `use`, below): the handlers in
+;;; force are in the `executor` of the body they are in, and each call that
+;;; waits is given `dispatcher`'s function, which runs the one the host names,
+;;; for as long as the call lasts. `on` sets the nearest `ex`, so a handler ends
+;;; where that binding does: with the innermost `kwspec:body`, `send`, `await`
+;;; or `await-all` around it. In a `defspec` it ends with the innermost form of
 ;;; DFL's own too, such as a `let` or a branch of an `if`: the extension
 ;;; (ext/kwspec/handlers.zig, which knows what `on` expands to) binds `ex`
 ;;; again there, `(let ((ex kwspec:executor ex)) ...)`. In a `defun` such a
@@ -81,7 +81,7 @@
   "An `on` form: the response to its Nth match (from 0) when the record is one, else nil.")
 
 (defstruct executor
-  "What a spec's `defun` takes: the SUT, and the handlers in force where the value is."
+  "What a spec's `defun` takes: the SUT, and the handlers installed where the value is, but for those a `use` handed on (`in-force`)."
   (sut kwspec:host:sut "The SUT, and what the harness heard of it.")
   (ids (list u32) "The number the host knows each handler by.")
   (handlers (list handler) "The handlers, in installation order.")
@@ -122,6 +122,11 @@
     (push-back handlers run)
     (make-executor :sut (.sut ex) :ids ids :handlers handlers :depth (.depth ex))))
 
+(defun in-force ((ex executor))
+  "EX with all the handlers that are in force there: its own, and those that each `use` before it in the spec handed on, in installation order."
+  (let ((ids (list u32) (kwspec:host:in-force (.sut ex) (.ids ex))))
+    (make-executor :sut (.sut ex) :ids ids :handlers (kwspec:host:functions-of (.sut ex) ids (.ids ex) (.handlers ex)) :depth (.depth ex))))
+
 ;;; LATER, of the calls below, is the `on`s that come after the form, a line
 ;;; `CHANNEL FILE:LINE` each, which the report of a request that waits names.
 ;;; The macros give "": a form does not see its siblings. The extension, which
@@ -130,34 +135,40 @@
 
 (defun send-message ((ex executor) (site string) (later string) (channel string) (m kwspec:host:message))
   "`send` in the body of EX."
-  (kwspec:host:send (.sut ex) site later channel m (.ids ex) (dispatcher ex)))
+  (let ((all executor (in-force ex)))
+    (kwspec:host:send (.sut ex) site later channel m (.ids all) (dispatcher all))))
 
 (defun await-records ((ex executor) (site string) (later string) (channel string) (q kwspec:host:quantifier) (n u32)
                       (timeout (or u64 nil)) (predicate (fn (record) kwspec:host:verdict)))
   "`await` in the body of EX."
-  (kwspec:host:await (.sut ex) site later channel q n timeout predicate (.ids ex) (dispatcher ex)))
+  (let ((all executor (in-force ex)))
+    (kwspec:host:await (.sut ex) site later channel q n timeout predicate (.ids all) (dispatcher all))))
 
 (defun await-all-records ((ex executor) (site string) (later string) (clauses (list kwspec:host:clause))
                           (timeout (or u64 nil)) (predicate (fn (u32 record) kwspec:host:verdict)))
   "`await-all` in the body of EX."
-  (kwspec:host:await-all (.sut ex) site later clauses timeout predicate (.ids ex) (dispatcher ex)))
+  (let ((all executor (in-force ex)))
+    (kwspec:host:await-all (.sut ex) site later clauses timeout predicate (.ids all) (dispatcher all))))
 
 (defun leave ((ex executor))
-  "The end of the body of EX: the end of the spec when it is the outermost. One that a `use` runs hands its handlers to the body the `use` is in."
+  "The end of the body of EX: the end of the spec when it is the outermost. That of one that a `use` runs hands its handlers on."
   (if (= (.depth ex) 1)
-      (kwspec:host:end (.sut ex) (.ids ex) (dispatcher ex))
-      (kwspec:host:hand (.sut ex) (.ids ex) (.handlers ex))))
+      (let ((all executor (in-force ex)))
+        (kwspec:host:end (.sut ex) (.ids all) (dispatcher all)))
+      (kwspec:host:leave (.sut ex) (.ids ex) (.handlers ex) (.depth ex))))
 
 ;;; What a `use` in the body of EX comes to (ext/kwspec/use.zig):
 ;;;
 ;;;   (let ((ARG TYPE (given [TYPE] VALUE))...)
-;;;     (with OUTER u32 (using ex SITE "SPEC") :all (setf ex (after-use ex OUTER))
+;;;     (with OUTER u32 (using ex SITE "SPEC") :all (after-use ex OUTER)
 ;;;       (catch (SPEC ex ARG...)
 ;;;         (#t (progn (raised ex) (use-raised ex) (raise :spec-failed))))))
 ;;;
-;;; SPEC's function starts with the handlers of `ex`, and its `leave` hands
-;;; back those and what the top of its body installed after them. They keep
-;;; their numbers, and so the host's count of their matches.
+;;; SPEC's function starts with the handlers of `ex`, and its `leave` gives the
+;;; host those the top of its body installed after them. They are in force to
+;;; the end of the body the `use` is in, past the forms around the `use`, so no
+;;; `ex` there has them: `in-force` adds them. They keep their numbers, and so
+;;; the host's count of their matches.
 
 (defun given [[t type]] ((value t))
   "VALUE, which a `use` gives for an argument of the type T. DFL holds no string to the type of a `let` binding; it does an argument."
@@ -165,14 +176,11 @@
 
 (defun using ((ex executor) (site string) (spec string))
   "Begins the `use` at SITE of SPEC in the body of EX: how many others it is in."
-  (kwspec:host:use (.sut ex) site spec))
+  (kwspec:host:use (.sut ex) site spec (.depth ex)))
 
 (defun after-use ((ex executor) (outer u32))
-  "EX after the `use` that is in OUTER others, with the handlers of the used spec."
-  (let ((out executor (make-executor :sut (.sut ex) :ids (kwspec:host:handed-ids (.sut ex) (.ids ex))
-                                     :handlers (kwspec:host:handed (.sut ex) (.handlers ex)) :depth (.depth ex))))
-    (kwspec:host:used (.sut ex) outer)
-    out))
+  "The end of the `use` in the body of EX that is in OUTER others."
+  (kwspec:host:used (.sut ex) outer))
 
 (defun use-raised ((ex executor))
   "The error `raised` was told of is the failure of the spec used in the body of EX."
@@ -611,7 +619,7 @@ top-level form has, as those one macro call makes have one column."
     `(progn ,@out nil)))
 
 (defmacro use (&whole form &rest forms)
-  "(use SPEC [:ARG VALUE]...): runs the body of the spec SPEC here, for its last form's value. An ARG not given is generated, as an argument of this spec is. The handlers at the top of SPEC's body stay in force as one installed here would. Only a `defspec` may have it."
+  "(use SPEC [:ARG VALUE]...): runs the body of the spec SPEC here, for its last form's value. An ARG not given is generated, as an argument of this spec is. The handlers at the top of SPEC's body stay in force to the end of this spec's body, past the form the `use` is in. Only a `defspec` may have it."
   (declare (transparent))
   (let ((site dfull:form (site-of "use" form forms))
         (spec dfull:form (item forms 0)))

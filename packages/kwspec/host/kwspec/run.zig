@@ -175,13 +175,16 @@ const Use = struct {
     site: []const u8,
     /// The spec it names.
     spec: []const u8,
-    /// The handlers in force at the end of that spec's body, once it is over.
-    handed: ?Handed = null,
+    /// How many bodies the body of that spec is in, itself too, and the number
+    /// of the first handler installed there.
+    depth: u32,
+    first: u32,
 };
 
-/// Handlers of DFL's, by their numbers and as the list of functions they are
-/// there, of the type `of` names.
-const Handed = struct { ids: []const u32, of: [*:0]const u8, functions: *const anyopaque, len: usize };
+/// A handler of DFL's that a `use` handed on: in force to the end of the body
+/// that is `depth` deep. `function` is an element of a list of functions there,
+/// of the type `of` names.
+const Handed = struct { depth: u32, of: [*:0]const u8, function: *const anyopaque };
 
 const Handler = struct {
     channel: []const u8,
@@ -189,6 +192,8 @@ const Handler = struct {
     from: usize,
     /// How many it has answered.
     used: u32 = 0,
+    /// Once a `use` has handed it on.
+    handed: ?Handed = null,
 };
 
 pub const Run = struct {
@@ -439,43 +444,75 @@ pub const Run = struct {
 
     // -- use (§14) ----------------------------------------------------------
 
-    /// Begins the `use` at `site` of the spec `spec`, whose body runs next.
-    /// How many it is in, for `used`.
-    pub fn use(run: *Run, site: []const u8, spec: []const u8) error{OutOfMemory}!u32 {
+    /// Begins the `use` at `site` of the spec `spec`, whose body runs next, in
+    /// a body that is `depth` deep. How many it is in, for `used`.
+    pub fn use(run: *Run, site: []const u8, spec: []const u8, depth: u32) error{OutOfMemory}!u32 {
         const arena = run.proc.arena.allocator();
-        try run.uses.append(run.gpa, .{ .site = try arena.dupe(u8, site), .spec = try arena.dupe(u8, spec) });
+        try run.uses.append(run.gpa, .{
+            .site = try arena.dupe(u8, site),
+            .spec = try arena.dupe(u8, spec),
+            .depth = depth +| 1,
+            .first = @intCast(run.handlers.items.len),
+        });
         return @intCast(run.uses.items.len - 1);
     }
 
-    /// The end of a used spec's body, in which the handlers `ids` were in
-    /// force: `functions` in DFL, which are the caller's after the `use`.
+    /// The end of a body that is `depth` deep and in another, at whose top the
+    /// handlers `ids` were in force: `functions` in DFL. When it is that of a
+    /// used spec, those installed there and those handed on to it are the
+    /// caller's from now on; else, of a spec that is called as a function, the
+    /// latter end.
     ///
-    /// This is the one place where the host has a closure of DFL's after the
-    /// call that gave it: until the `use` ends, which is what comes next. It
-    /// calls none. They are elements of a list of an `executor`, so DFL made
-    /// them, and the list, in the harness's arena, which lasts as long as it.
-    pub fn hand(run: *Run, ids: []const u32, functions: anytype) error{OutOfMemory}!void {
-        // A spec that another calls as a function is in no `use`.
-        if (run.uses.items.len == 0) return;
-        run.uses.items[run.uses.items.len - 1].handed = .{
-            .ids = try run.proc.arena.allocator().dupe(u32, ids),
-            .of = @typeName(@TypeOf(functions)),
-            .functions = @ptrCast(functions.ptr),
-            .len = functions.len,
+    /// This is the one place where the host keeps a closure of DFL's after the
+    /// call that gave it, to the end of the run. It calls none. They are
+    /// elements of a list of an `executor`, so DFL made them, and the list, in
+    /// the harness's arena, which lasts as long as it.
+    pub fn leave(run: *Run, ids: []const u32, functions: anytype, depth: u32) void {
+        const last: ?Use = run.uses.getLastOrNull();
+        const by: ?Use = if (last != null and last.?.depth == depth) last else null;
+        for (run.handlers.items) |*handler| if (handler.handed) |*handed| if (handed.depth == depth) {
+            if (by == null) handler.handed = null else handed.depth -= 1;
+        };
+        if (by) |b| for (ids, functions) |id, *function| if (id >= b.first) {
+            run.handlers.items[id].handed = .{ .depth = depth - 1, .of = @typeName(std.meta.Elem(@TypeOf(functions))), .function = @ptrCast(function) };
         };
     }
 
-    /// The numbers `hand` was given, or `own` when the used spec's body did
-    /// not run.
-    pub fn handedIds(run: *const Run, own: []const u32) []const u32 {
-        return if (run.uses.items[run.uses.items.len - 1].handed) |h| h.ids else own;
+    /// Whether a handler is in force that a `use` handed on.
+    fn anyHanded(run: *const Run) bool {
+        return for (run.handlers.items) |handler| {
+            if (handler.handed != null) break true;
+        } else false;
     }
 
-    /// The functions `hand` was given, or `own`, a list of the same type.
-    pub fn handedFunctions(run: *const Run, own: anytype) @TypeOf(own) {
-        const h = run.uses.items[run.uses.items.len - 1].handed orelse return own;
-        std.debug.assert(h.of == @as([*:0]const u8, @typeName(@TypeOf(own))));
-        return @as(@TypeOf(own.ptr), @ptrCast(@alignCast(h.functions)))[0..h.len];
+    /// The numbers of the handlers in force where those of the body are `own`:
+    /// these and what each `use` before has handed on, as they were installed.
+    pub fn inForce(run: *Run, own: []const u32) error{OutOfMemory}![]const u32 {
+        if (!run.anyHanded()) return own;
+        var out: std.ArrayList(u32) = .empty;
+        for (run.handlers.items, 0..) |handler, i| {
+            const id: u32 = @intCast(i);
+            if (handler.handed != null or std.mem.findScalar(u32, own, id) != null) try out.append(run.proc.arena.allocator(), id);
+        }
+        return out.items;
+    }
+
+    /// The functions of the handlers `ids`, which `inForce` gave for `own`,
+    /// those of the body, whose functions are `functions`.
+    pub fn functionsOf(run: *Run, ids: []const u32, own: []const u32, functions: anytype) error{OutOfMemory}!@TypeOf(functions) {
+        if (ids.ptr == own.ptr) return functions;
+        const Function = std.meta.Elem(@TypeOf(functions));
+        const out = try run.proc.arena.allocator().alloc(Function, ids.len);
+        for (out, ids) |*to, id| {
+            if (std.mem.findScalar(u32, own, id)) |i| {
+                to.* = functions[i];
+                continue;
+            }
+            const handed = run.handlers.items[id].handed.?;
+            std.debug.assert(handed.of == @as([*:0]const u8, @typeName(Function)));
+            to.* = @as(*const Function, @ptrCast(@alignCast(handed.function))).*;
+        }
+        return out;
     }
 
     /// The end of the `use` that is in `outer` others.
@@ -1492,10 +1529,10 @@ test "a failure in a `use` is a precondition that names the outermost used spec,
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
-    try testing.expectEqual(0, try f.run.use("specs/x.dfl:9: (use a)\n3", "a"));
-    try testing.expectEqual(1, try f.run.use("specs/x.dfl:5: (use b)\n3", "b"));
+    try testing.expectEqual(0, try f.run.use("specs/x.dfl:9: (use a)\n3", "a", 1));
+    try testing.expectEqual(1, try f.run.use("specs/x.dfl:5: (use b)\n3", "b", 2));
     f.run.used(1);
-    try testing.expectEqual(1, try f.run.use("specs/x.dfl:6: (use c)\n3", "c"));
+    try testing.expectEqual(1, try f.run.use("specs/x.dfl:6: (use c)\n3", "c", 2));
     try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
     try f.expectFailure(.precondition, "  precondition failed: `a` (in `c`): environment\n  used at specs/x.dfl:9: (use a)\n  the suite has no channel nope\n");
     try testing.expectEqualStrings("specs/x.dfl:1: (on nope)", f.run.failure.?.site);
@@ -1506,27 +1543,76 @@ test "a failure once a `use` has ended is no precondition" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
-    f.run.used(try f.run.use("s", "a"));
+    f.run.used(try f.run.use("s", "a", 1));
     try testing.expectError(error.SpecFailed, f.run.install("s", "nope"));
     try f.expectFailure(.environment, "  the suite has no channel nope\n");
 }
 
-test "the handlers in force at the end of a used spec are the caller's, those it had when that has none to say" {
+/// Checks which handlers are in force in a body whose own are `own`, as what
+/// `functions` has at the number of each.
+fn expectInForce(run: *Run, want: []const u32, own: []const u32, functions: []const *const u8) !void {
+    const of_own = try testing.allocator.alloc(*const u8, own.len);
+    defer testing.allocator.free(of_own);
+    for (of_own, own) |*to, id| to.* = functions[id];
+    const ids = try run.inForce(own);
+    try testing.expectEqualSlices(u32, want, ids);
+    const got = try run.functionsOf(ids, own, @as([]const *const u8, of_own));
+    for (ids, got) |id, function| try testing.expectEqual(functions[id], function);
+}
+
+fn installSome(run: *Run, n: usize) !void {
+    for (0..n) |_| try run.handlers.append(testing.allocator, .{ .channel = "http-client", .from = 0 });
+}
+
+test "a `use` hands on what is installed at the top of the used spec, to the end of the caller's body" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
-    const own: []const *const u8 = &.{&@as(u8, 1)};
-    const more: []const *const u8 = &.{ &@as(u8, 1), &@as(u8, 2) };
-    // A spec that is called as a function is in no `use`.
-    try f.run.hand(&.{ 4, 5 }, more);
-    const outer = try f.run.use("s", "a");
-    try testing.expectEqualSlices(u32, &.{4}, f.run.handedIds(&.{4}));
-    try testing.expectEqual(own.ptr, f.run.handedFunctions(own).ptr);
-    try f.run.hand(&.{ 4, 7 }, more);
-    try testing.expectEqualSlices(u32, &.{ 4, 7 }, f.run.handedIds(&.{4}));
-    try testing.expectEqualSlices(*const u8, more, f.run.handedFunctions(own));
+    const all: []const *const u8 = &.{ &@as(u8, 0), &@as(u8, 1), &@as(u8, 2), &@as(u8, 3), &@as(u8, 4), &@as(u8, 5) };
+    // Handler 0 is the caller's, 1 of a form in it, which the `use` is in.
+    try installSome(&f.run, 2);
+    try expectInForce(&f.run, &.{0}, &.{0}, all);
+    const outer = try f.run.use("s", "a", 1);
+    // The used spec installs 2, uses one that installs 3, and installs 4 in a
+    // form of its own and 5 at its top.
+    try installSome(&f.run, 1);
+    const inner = try f.run.use("s", "b", 2);
+    try installSome(&f.run, 1);
+    f.run.handlers.items[3].used = 7;
+    f.run.leave(&.{ 0, 1, 2, 3 }, all[0..4], 3);
+    f.run.used(inner);
+    try installSome(&f.run, 1);
+    try expectInForce(&f.run, &.{ 0, 1, 2, 3, 4 }, &.{ 0, 1, 2, 4 }, all);
+    try installSome(&f.run, 1);
+    f.run.leave(&.{ 0, 1, 2, 5 }, @as([]const *const u8, &.{ all[0], all[1], all[2], all[5] }), 2);
     f.run.used(outer);
-    try testing.expectEqual(0, f.run.uses.items.len);
+
+    // In the form of 1, after it, and in the end.
+    try expectInForce(&f.run, &.{ 0, 1, 2, 3, 5 }, &.{ 0, 1 }, all);
+    try expectInForce(&f.run, &.{ 0, 2, 3, 5 }, &.{0}, all);
+    try expectInForce(&f.run, &.{ 2, 3, 5 }, &.{}, all);
+    try testing.expectEqual(7, f.run.handlers.items[3].used);
+}
+
+test "what a `use` hands to a spec that is called as a function ends with that" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const all: []const *const u8 = &.{ &@as(u8, 0), &@as(u8, 1), &@as(u8, 2) };
+    // The caller uses one that installs 0, and calls one that installs 1 and
+    // uses one that installs 2.
+    const outer = try f.run.use("s", "a", 1);
+    try installSome(&f.run, 1);
+    f.run.leave(&.{0}, all[0..1], 2);
+    f.run.used(outer);
+    try installSome(&f.run, 1);
+    const inner = try f.run.use("s", "b", 2);
+    try installSome(&f.run, 1);
+    f.run.leave(&.{ 1, 2 }, all[1..3], 3);
+    f.run.used(inner);
+    try expectInForce(&f.run, &.{ 0, 1, 2 }, &.{1}, all);
+    f.run.leave(&.{1}, all[1..2], 2);
+    try expectInForce(&f.run, &.{0}, &.{}, all);
 }
 
 test "a form that times out names the later `on`s of the channels a request waits on" {

@@ -68,6 +68,8 @@ pub const Payload = struct {
     refused: []const Refused = &.{},
     /// What is refused only if `handlers.endsEarly`, by number, from 1.
     refused_early: []const Refused = &.{},
+    /// What its `use`s give a CONFIG and may not (use.zig).
+    refused_late: []const Late = &.{},
     /// The specs its `use`s name (use.zig).
     uses: []const *Payload = &.{},
     defined: bool = false,
@@ -90,6 +92,11 @@ pub const Problem = struct {
 pub const Refused = struct { loc: dfl.Parser.SrcLoc, problem: Problem };
 
 pub const Spec = struct { config: []Setting, args: []const Arg };
+
+/// What is refused only if the value of the binding `given`, in the function,
+/// reads what is bound there (`handlers.readsLocal`): whether the form after
+/// the name of a `var` is its type or its value, only DFL can tell.
+pub const Late = struct { given: u64, refused: Refused };
 
 /// An argument of a spec, `(NAME TYPE)`; its type is that of the parameter
 /// of `Payload.function` after `ex`.

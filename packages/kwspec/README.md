@@ -92,10 +92,11 @@ A spec may use another of the program, whose body then runs in its place:
 ```
 
 `use` returns the used spec's value. The handlers at the top of its body answer
-until the form the `use` is in ends, as an `on` written there would. An argument
-that is not given is generated, and is in the report as `priced.qty`. Its CONFIG
-joins that of the spec that uses it: two that set one path do not compile. When
-the used spec fails, the report says "precondition failed: `priced`".
+until the end of the spec that uses it, also after the form the `use` is in has
+ended. An argument that is not given is generated, and is in the report as
+`priced.qty`. Its CONFIG joins that of the spec that uses it: two that set one
+path do not compile. When the used spec fails, the report says "precondition
+failed: `priced`".
 
 A `definvariant` is about every run of every spec of the program. It is looked
 at once the spec has ended, over all its records, and waits for nothing: the

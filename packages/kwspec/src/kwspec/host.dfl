@@ -132,21 +132,21 @@
 ;;; What stands around the call of a used spec's function (design §14), which
 ;;; the extension writes for a `use` (ext/kwspec/use.zig).
 
-(extern :function use ((s sut) (site string) (spec string)) u32
-  "Begins the `use` at SITE of the spec SPEC: until `used`, what fails is a precondition. How many others it is in."
+(extern :function use ((s sut) (site string) (spec string) (depth u32)) u32
+  "Begins the `use` at SITE of the spec SPEC, in a body that is DEPTH deep: until `used`, what fails is a precondition. How many others it is in."
   :effects (io))
 
-(extern :function hand ((s sut) (ids (list u32)) (handlers (list (fn (u32 record) (or response nil))))) nil
-  "The end of the body of a used spec, with the handlers in force there: IDS, and HANDLERS, their functions. They are kept until `used`; no other extern keeps what it is given."
+(extern :function leave ((s sut) (ids (list u32)) (handlers (list (fn (u32 record) (or response nil)))) (depth u32)) nil
+  "The end of a body that is DEPTH deep and in another, with the handlers in force at its top: IDS, and HANDLERS, their functions. Those of a used spec are kept, to the end of the run; no other extern keeps what it is given."
   :effects (io))
 
-(extern :function handed-ids ((s sut) (own (list u32))) (list u32)
-  "The IDS `hand` was given in the `use`, or OWN when it was given none."
-  :effects (io))
+(extern :function in-force ((s sut) (own (list u32))) (list u32)
+  "The handlers in force where those of the body are OWN: these, and what each `use` before has handed on."
+  :effects (alloc))
 
-(extern :function handed ((s sut) (own (list (fn (u32 record) (or response nil))))) (list (fn (u32 record) (or response nil)))
-  "The HANDLERS `hand` was given in the `use`, or OWN when it was given none."
-  :effects (io))
+(extern :function functions-of ((s sut) (ids (list u32)) (own (list u32)) (handlers (list (fn (u32 record) (or response nil))))) (list (fn (u32 record) (or response nil)))
+  "The functions of IDS, which `in-force` gave for OWN, whose functions are HANDLERS."
+  :effects (alloc))
 
 (extern :function used ((s sut) (outer u32)) nil
   "The end of the `use` that is in OUTER others."
@@ -244,7 +244,7 @@
   "The body of R.")
 
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
-        start install use hand handed-ids handed used use-raised send await await-all check-failed closed end kill finish
+        start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
         follow failed-p round-p may-p take again report
         field record-header status body)

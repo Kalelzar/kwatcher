@@ -80,6 +80,73 @@
   "Gives it what is made of an argument: no error."
   (kwspec:use timed :ms (let ((more u32 1)) (+| u32 ms more))))
 
+;;; `it`, `acc` and the name of a `var` are an argument's where the form that
+;;; binds them does not, and its own in a value that binds them.
+
+(defspec words ((ms u32)) ((driver.upstream.timeout_ms ms))
+  "Has a value to loop over."
+  (concat "a" "b"))
+
+(defspec gives-it-before-a-loop ((it u32) (acc u32)) ()
+  "What is looped over does not see what the loop binds."
+  (foreach (kwspec:use words :ms (+| u32 it acc))
+    (kwspec:check (> it 0))))
+
+(defspec gives-it-before-a-fold ((it u32) (acc u32)) ()
+  "Nor does what a fold starts with."
+  (let ((sum u32 (fold-left (range 0 3) (progn (kwspec:use timed :ms (+| u32 it acc)) (clamp u32 1)) (+| u32 acc it))))
+    (kwspec:check (> sum 0))))
+
+(defspec gives-it-before-a-step ((it u32)) ()
+  "Nor the value a thread starts with."
+  (-|> (kwspec:use words :ms it) (kwspec:check (= it "ab"))))
+
+(defspec gives-it-in-a-while ((it u32)) ()
+  "A while binds nothing."
+  (while (> it 9)
+    (kwspec:use timed :ms it)))
+
+(defspec gives-it-a-fold ((it u32)) ()
+  "The value binds its own, in a loop too."
+  (kwspec:check (> it 0))
+  (foreach (range 0 2)
+    (declare (ignore it))
+    (kwspec:use timed :ms (fold-left (range 1 3) (clamp u32 0) (+| u32 acc it)))))
+
+(defspec gives-it-threads () ()
+  "The value of a thread that ends in a loop is in it."
+  (foreach (range 0 2)
+    (declare (ignore it))
+    (kwspec:use timed :ms (-|> (->> (+| u32 acc it) (fold-left (range 1 3) (clamp u32 0))) (+| u32 it 1)))))
+
+(defspec gives-it-a-shadowed ((ms u32)) ()
+  "What a var is bound to does not see it."
+  (var ms u32 (progn (kwspec:use timed :ms ms) 3)
+    (kwspec:check (= ms 3))))
+
+(defspec gives-it-of-a-loop ((it u32) (acc u32)) ()
+  "Each gives what a loop binds, not the argument of the name."
+  (kwspec:check (> it 0) (> acc 0))
+  (foreach (range 1 4)
+    (kwspec:use timed :ms (clamp u32 it))) ;! a CONFIG takes a value that is known only as the spec runs, of the argument 'ms' — the CONFIG of `timed`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and `it` has its value only then
+  (foreach (range 1 4)
+    (kwspec:use timed :ms (fold-left (range 0 3) (clamp u32 it) (+| u32 acc it)))) ;! sets `driver.upstream.timeout_ms` by it, and `it` has its value only then
+  (let ((sum u32 (fold-left (range 0 3) (clamp u32 1) (progn (kwspec:use timed :ms acc) (+| u32 acc it))))) ;! sets `driver.upstream.timeout_ms` by it, and `acc` has its value only then
+    (kwspec:check (> sum 0)))
+  (-|> (clamp u32 3) (kwspec:use timed :ms it))) ;! sets `driver.upstream.timeout_ms` by it, and `it` has its value only then
+
+(defspec gives-it-of-a-step ((it u32) (ns (list u32))) ()
+  "The loop that is a step has what is before it to loop over."
+  (kwspec:check (> it 0))
+  (-some-> ns (foreach (kwspec:use timed :ms it)))) ;! sets `driver.upstream.timeout_ms` by it, and `it` has its value only then
+
+(defspec gives-it-a-var ((ms u32)) ()
+  "The var binds a value of no written type, so the use is in its body."
+  (kwspec:check (> ms 0))
+  (var ms (clamp u32 3)
+    (kwspec:use timed :ms ms) ;! a CONFIG takes a value that is known only as the spec runs, of the argument 'ms' — the CONFIG of `timed`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and what it reads of the body has its value only then
+    (kwspec:check (= ms 3))))
+
 (defsuite suite
     ((public :real :driver http)
      (idp :inverted :driver http-client)
