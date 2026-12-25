@@ -404,29 +404,66 @@ fn names(nodes: []const *IrNode, object: *const EnvObject) bool {
     return false;
 }
 
-/// Whether what the binding `name` holds, in `nodes`, forms of a spec as DFL
-/// resolved them, reads a local that is bound around it. Nothing else in the
-/// spec has that name.
-pub fn readsLocal(nodes: []const *IrNode, name: u64) bool {
+/// Whether what the binding `name` holds, in the body `spec` as DFL resolved
+/// it, reads what only the body knows: a local that is bound around it, or
+/// which type a value of a union has. Nothing else in the spec has that name.
+pub fn readsLocal(spec: []const *IrNode, name: u64) bool {
+    return bindingReads(spec, .{ .spec = spec, .name = name });
+}
+
+fn bindingReads(nodes: []const *IrNode, sought: struct { spec: []const *IrNode, name: u64 }) bool {
     for (nodes) |node| {
         if (node.* == .let) for (node.let.bindings.items) |binding| {
-            if (binding.object.local.name == name) return readsOutside(&.{binding.init}, binding.init);
+            if (binding.object.local.name == sought.name) return readsOutside(&.{binding.init}, .{ .spec = sought.spec, .whole = binding.init });
         };
-        if (anyPart(node, name, readsLocal)) return true;
+        if (anyPart(node, sought, bindingReads)) return true;
     }
     return false;
 }
 
-/// Whether `nodes`, parts of `whole`, read a local that `whole` does not bind.
-fn readsOutside(nodes: []const *IrNode, whole: *IrNode) bool {
+/// Whether `nodes`, parts of `in.whole`, which is in `in.spec`, read a local
+/// that `in.whole` does not bind, or an argument of a union's type that a
+/// `typecase` around `in.whole` has narrowed: the CONFIG, which has no such
+/// `typecase`, would have the union. One that is narrowed to a trait has its
+/// type there too.
+fn readsOutside(nodes: []const *IrNode, in: struct { spec: []const *IrNode, whole: *IrNode }) bool {
     for (nodes) |node| {
         const read: ?*const EnvObject = switch (node.*) {
             .ref => |ref| ref.target,
             .assign => |assign| assign.target,
             else => null,
         };
-        if (read) |object| if (object.* == .local and !bindsObject(&.{whole}, object)) return true;
-        if (anyPart(node, whole, readsOutside)) return true;
+        if (read) |target| {
+            var object = target;
+            while (narrows(&.{in.whole}, &object)) {}
+            const own = object;
+            while (narrows(in.spec, &object)) {}
+            switch (object.*) {
+                .local => if (!bindsObject(&.{in.whole}, object)) return true,
+                .argument => |argument| if (object != own and (argument.atype.* == .type_union or argument.atype.* == .@"union")) return true,
+                else => {},
+            }
+        }
+        if (anyPart(node, in, readsOutside)) return true;
+    }
+    return false;
+}
+
+/// Whether `object` is what a clause of a `typecase` in `nodes` has for the
+/// name it tests (a test for nil is one too), and then make it what that name
+/// is bound to around the `typecase`.
+fn narrows(nodes: []const *IrNode, object: **const EnvObject) bool {
+    for (nodes) |node| {
+        if (node.* == .typecase) if (node.typecase.subject_obj) |subject| {
+            const shadowed = node.typecase.default_shadow == object.* or for (node.typecase.clauses.items) |clause| {
+                if (clause.shadow == object.*) break true;
+            } else false;
+            if (shadowed) {
+                object.* = subject;
+                return true;
+            }
+        };
+        if (anyPart(node, object, narrows)) return true;
     }
     return false;
 }

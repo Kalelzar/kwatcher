@@ -144,8 +144,58 @@
   "The var binds a value of no written type, so the use is in its body."
   (kwspec:check (> ms 0))
   (var ms (clamp u32 3)
-    (kwspec:use timed :ms ms) ;! a CONFIG takes a value that is known only as the spec runs, of the argument 'ms' — the CONFIG of `timed`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and what it reads of the body has its value only then
+    (kwspec:use timed :ms ms) ;! a CONFIG takes a value that is known only as the spec runs, of the argument 'ms' — the CONFIG of `timed`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and what it reads, as the body binds or narrows it, has its value only then
     (kwspec:check (= ms 3))))
+
+;;; What a test narrows is still the argument, or what the body binds.
+
+(defspec gives-it-narrowed ((ms (or nil u32))) ()
+  "The value narrows an argument of the spec."
+  (kwspec:use timed :ms (typecase ms (nil (clamp u32 100)) (ms))))
+
+(defspec gives-it-tested ((ms (or nil u32))) ()
+  "A test for nil narrows it too."
+  (kwspec:use timed :ms (if (= ms nil) (clamp u32 100) (+| u32 ms 1))))
+
+(defspec gives-it-its-own-narrowed ((ms (or nil u32))) ()
+  "The value narrows what it binds itself."
+  (kwspec:use timed :ms (let ((own (or nil u32) ms)) (typecase own (nil (clamp u32 100)) (own)))))
+
+(deftrait not-7 (it u32) "Any but 7." (not (= it 7)))
+
+(defspec gives-it-in-a-clause ((ms u32)) ()
+  "The body narrows an argument, twice, around the use: it is a u32 before that."
+  (typecase ms
+    ((min 5 u32) (typecase ms
+                   (not-7 (kwspec:use timed :ms (typecase ms ((max 9 u32) ms) ((clamp u32 9)))))
+                   (nil)))
+    (nil)))
+
+(defspec gives-it-in-a-clause-of-nil ((ms (or nil u32))) ()
+  "That it is a u32 is known in the clause only."
+  (typecase ms
+    (nil nil)
+    ((kwspec:use timed :ms (+| u32 ms 1))))) ;! sets `driver.upstream.timeout_ms` by it, and what it reads, as the body binds or narrows it, has its value only then
+
+(defspec gives-it-a-var-narrowed ((ms (or nil u32))) ()
+  "The value narrows what the body binds."
+  (var ms ms
+    (kwspec:use timed :ms (typecase ms (nil (clamp u32 100)) (ms))))) ;! sets `driver.upstream.timeout_ms` by it, and what it reads, as the body binds or narrows it, has its value only then
+
+(defspec gives-it-a-var-in-a-clause ((ms u32)) ()
+  "The body narrows, twice, what it binds."
+  (kwspec:check (> ms 0))
+  (var ms (clamp u32 3)
+    (typecase ms
+      ((min 5 u32) (typecase ms
+                     (not-7 (kwspec:use timed :ms ms)) ;! sets `driver.upstream.timeout_ms` by it, and what it reads, as the body binds or narrows it, has its value only then
+                     (nil)))
+      (nil))))
+
+(defspec gives-it-a-let-narrowed ((ms (or nil u32))) ()
+  "The value narrows what a let binds."
+  (let ((own (or nil u32) ms))
+    (kwspec:use timed :ms (typecase own (nil (clamp u32 100)) (own))))) ;! sets `driver.upstream.timeout_ms` by it, and `own` has its value only then
 
 (defsuite suite
     ((public :real :driver http)

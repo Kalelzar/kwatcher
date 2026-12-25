@@ -226,4 +226,14 @@
   (foreach (split "," (progn (use gives-up :qty it) "a,b"))
     (check (= (length it) 1))))
 
+(defspec gives-what-it-narrows ((n (or nil small-qty))) ()
+  "A value that tests an argument goes to a CONFIG too."
+  (use gives-up :qty (typecase n (nil (clamp u32 7)) (n))))
+
+(defspec gives-in-a-clause ((n u32)) ()
+  "So does an argument that a trait is known of there."
+  (typecase n
+    ((max 20 u32) (use gives-up :qty (if (or (< n 1) (> n 9)) 9 n)))
+    (nil)))
+
 (export priced gives-up)

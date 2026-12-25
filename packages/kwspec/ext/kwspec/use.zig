@@ -566,7 +566,8 @@ const Walk = struct {
     ///
     /// WRITTEN is evaluated here besides in the body, so it may have no
     /// effect. Null when it cannot be: it reads what the body binds around the
-    /// `use`. Where only DFL can tell, that is refused later (`form.Late`).
+    /// `use`. Where only DFL can tell, that is refused later (`form.Late`), as
+    /// is what the body narrows there.
     fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *const form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node) Error!?Node {
         const u = w.u;
         const a = u.a;
@@ -584,7 +585,7 @@ const Walk = struct {
                 }
                 try w.late.append(a, .{ .given = is.id, .refused = .{
                     .loc = is.at,
-                    .problem = .{ .kind = kinds.late_argument, .name = arg.name, .detail = try w.whyLate(name, setting, "what it reads of the body") },
+                    .problem = .{ .kind = kinds.late_argument, .name = arg.name, .detail = try w.whyLate(name, setting, "what it reads, as the body binds or narrows it,") },
                 } });
                 const body = try a.dupe(Node, &.{is.value});
                 try outer.append(a, try u.binding(is.at, is.id, t, .{ .progn = .{ .loc = is.at, .body = body, .effects = .{ .alloc = true } } }));

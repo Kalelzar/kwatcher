@@ -76,6 +76,8 @@ const passing = [_][]const u8{
     "uses-one-its-module-does-not-export",
     "uses-a-spec-by-its-bare-name",
     "gives-its-own-it",
+    "gives-what-it-narrows",
+    "gives-in-a-clause",
 };
 /// Those of `passing` that have inputs, their own or a used spec's.
 const generated = [_][]const u8{
@@ -88,6 +90,8 @@ const generated = [_][]const u8{
     "uses-one-that-uses-another-module",
     "uses-one-its-module-does-not-export",
     "gives-its-own-it",
+    "gives-what-it-narrows",
+    "gives-in-a-clause",
 };
 const rounds = 3;
 
