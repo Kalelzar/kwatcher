@@ -181,16 +181,24 @@ pub fn DriverBuilder(
                                 const props = try inj.require(*EventProperties);
                                 const saved = props.*;
                                 defer props.* = saved;
+                                props.beginDirect(self.parent.io);
                                 // The stamp lands before the route runs
                                 // (inside dispatch), so a failing route still
                                 // gets its record — same as the queued path.
                                 const result = dispatch(data, inj, true);
-                                const ev = try self.callLater(data, .{ .inj = inj });
-                                const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate");
-                                const heap = try allocator.create(E);
-                                heap.* = ev;
+                                props.finish(self.parent.io, if (result) |_| null else |e| e);
                                 const shim = try inj.require(server.scheduler.InternalSchedulerShim);
-                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                // A copy: the recorder gets to it when the
+                                // caller's arguments may be gone.
+                                const owner = try server.owned.Record.create(try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate"));
+                                const heap = heap: {
+                                    errdefer owner.deinit();
+                                    const heap = try owner.arena.allocator().create(E);
+                                    heap.* = try self.callLater(try server.owned.clone(owner.arena.allocator(), data), .{ .inj = inj });
+                                    heap.properties = props.*;
+                                    break :heap heap;
+                                };
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = owner.allocator() });
                                 return result;
                             }
                         };
