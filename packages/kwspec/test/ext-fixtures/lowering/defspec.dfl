@@ -115,6 +115,12 @@
     (let ((ms (map ns (kwspec:on http-client (nth-p raw it) (respond 200 "{}")) it))
           (sum u64 (fold-left ns (nth-of 0) (kwspec:on http-client (nth-p raw it) (respond 200 "{}")) (+| u64 acc it))))
       (kwspec:check (= (length ms) sum))))
+  ;; What `->>` and `-->` put into a loop is in the loop, one form a line.
+  (->> (kwspec:on http-client (nth-p raw 22) (respond 200 "{}")) (foreach (range 0 2) (declare (ignore it)) (kwspec:check (branch-p ex 0))))
+  (thread-last (kwspec:check (branch-p ex 23)) (foreach (range 0 2) (kwspec:on http-client (nth-p raw it) (respond 200 "{}"))))
+  (->> (kwspec:on http-client (nth-p raw 24) (respond 200 "{}")) (foreach (range 0 2) (declare (ignore it)) (kwspec:check (branch-p ex 0))) (foreach (range 0 3) (declare (ignore it)) (kwspec:check (branch-p ex 0))))
+  (--> (range 0 (length (.ids (kwspec:on http-client (nth-p raw 25) (respond 200 "{}"))))) (foreach (declare (ignore it)) (kwspec:check (branch-p ex 0))))
+  (->> (kwspec:on http-client (nth-p raw 26) (respond 200 "{}")) (while (branch-p ex 26) (kwspec:check (branch-p ex 0))))
   ;; An `on` whose value is a form's, and one that is in no body of it.
   (let ((set kwspec:executor (kwspec:on http-client (nth-p raw 19) (respond 200 "{}"))))
     (kwspec:check (> (length (.handlers set)) 0)))

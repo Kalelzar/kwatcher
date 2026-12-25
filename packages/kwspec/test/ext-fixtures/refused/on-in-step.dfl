@@ -1,0 +1,64 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An `on` in an argument of a step of `-some->` or `-some>>` that loops, or
+;;; that threads it into another: a step is a call, which cannot be given an
+;;; executor (design §6.4).
+
+(module kwspec-fixtures:on-in-step)
+(require kwspec)
+(require kwspec:http)
+
+(defun some-of ((ns (list u64)))
+  "NS, or nil when it is empty."
+  (if (> (length ns) 0) ns nil))
+
+(defun more ((n u64) (m u64))
+  "M, if N is more than none."
+  (if (> n 0) m nil))
+
+(defspec in-an-argument-of-a-loop () ()
+  "The handler is to end with the loop."
+  (-some>> (more 1 2)
+           (foreach (range 0 (length (.ids (kwspec:on idp #t (respond 200 "{}"))))) (declare (ignore it)))) ;! an `on` in an argument of a step that may loop, for the channel 'idp' — the handler would not end with the form around it
+  nil)
+
+(defspec in-what-goes-into-a-loop () ()
+  "The handler is to end with the iteration."
+  (-some-> (more 1 2)
+           (->> (more (length (.ids (kwspec:on api #t (respond 200 "{}"))))) ;! an `on` in an argument of a step that may loop, for the channel 'api'
+                (foreach (range 0 2) (declare (ignore it)))))
+  nil)
+
+(defspec in-its-body () ()
+  "The body of a loop has an executor of its own, and a step that does not loop needs none: no error."
+  (let ((ns (list u64) nil))
+    (push-back ns 1)
+    (-some-> (some-of ns)
+             (foreach (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))
+    (-some-> (more 1 2)
+             (more (length (.ids (kwspec:on api #t (respond 200 "{}"))))))
+    nil))
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (api :inverted :driver http-client))
+  "Two channels that take answers.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

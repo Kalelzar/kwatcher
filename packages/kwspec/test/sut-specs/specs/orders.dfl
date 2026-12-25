@@ -164,6 +164,25 @@
   (send public (order "mug" 3)
     (check (= (http:status raw) 502))))
 
+(defspec a-threaded-handler-ends-with-its-iteration () ()
+  "What ->> puts at the end of a foreach is in each iteration, as if it were written there."
+  (foreach (range 1 3)
+    (declare (ignore it))
+    (check (= (length (.ids ex)) 0))
+    (on http-client #t (respond 200 "{}")))
+  (check (= (length (.ids ex)) 0))
+  (->> (on http-client #t (respond 200 "{}"))
+       (foreach (range 1 3)
+         (declare (ignore it))
+         (check (= (length (.ids ex)) 0))))
+  (check (= (length (.ids ex)) 0))
+  ;; The handler of the iteration does not end before it either.
+  (->> (check (= (length (.ids ex)) 1))
+       (foreach (range 1 3)
+         (declare (ignore it))
+         (on http-client #t (respond 200 "{}"))))
+  (check (= (length (.ids ex)) 0)))
+
 (defspec a-handler-ends-with-its-clause () ((driver.upstream.timeout_ms 1000))
   "A clause of a cond ends the handlers in it."
   (cond ((> (length (.ids ex)) 0)

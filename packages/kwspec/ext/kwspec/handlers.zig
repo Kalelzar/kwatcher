@@ -31,6 +31,9 @@
 //!
 //! An `on` that is in such a form but in none of its bodies (a test, what is
 //! looped over) ends with the form. One in a lambda is refused.
+//!
+//! `-->` and `->>` put each value into the next step, a loop's body too, so
+//! they are first made the nested calls DFL makes of them.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -41,6 +44,7 @@ const Node = Parser.Node;
 const Module = dfl.Resolver.PreparedModule;
 
 const in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_lambda", .description = "an `on` in a lambda, for the channel" } };
+const in_step: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_step", .description = "an `on` in an argument of a step that may loop, for the channel" } };
 
 /// DFL's loops, which it reads as calls, and where the body of each starts
 /// among its arguments.
@@ -49,11 +53,22 @@ const loops = std.StaticStringMap(usize).initComptime(.{
     .{ "until", 1 },   .{ "reduce", 1 }, .{ "fold-left", 2 },
 });
 
-/// The threading forms that give each step its first argument, which is not
-/// among those written.
-const thread_first = std.StaticStringMap(void).initComptime(.{
-    .{ "-->", {} }, .{ "thread-first", {} }, .{ "-some->", {} }, .{ "thread-first-if", {} },
+/// The threading forms that put the value before each step into its call, and
+/// whether that is as its first argument (or its last).
+const threads = std.StaticStringMap(bool).initComptime(.{
+    .{ "-->", true },  .{ "thread-first", true },
+    .{ "->>", false }, .{ "thread-last", false },
 });
+
+/// Those that stop at nil: the value is bound before the step, whose call is
+/// given the binding.
+const nil_threads = std.StaticStringMap(bool).initComptime(.{
+    .{ "-some->", true },  .{ "thread-first-if", true },
+    .{ "-some>>", false }, .{ "thread-last-if", false },
+});
+
+/// What an `on` expands to: the `ex` it sets, and what a refusal names.
+const On = struct { ex: Parser.RefNode, loc: Parser.SrcLoc, channel: []const u8 };
 
 const Walk = struct {
     a: std.mem.Allocator,
@@ -62,8 +77,8 @@ const Walk = struct {
     lambda_depth: usize = 0,
 
     const Error = error{OutOfMemory};
-    /// The `ex` an `on` sets, when no form the walk has left ends it.
-    const Open = ?Parser.RefNode;
+    /// An `on` that no form the walk has left ends.
+    const Open = ?On;
 
     fn all(w: *Walk, nodes: []Node) Error!Open {
         var found: Open = null;
@@ -73,6 +88,7 @@ const Walk = struct {
 
     /// Walk `node`, a form of a body, and end in it what is to end in it.
     fn walk(w: *Walk, node: *Node) Error!Open {
+        while (try w.nest(node)) {}
         const found: Open = switch (node.*) {
             .function_call => |*call| found: {
                 var found = try w.callForm(call, false);
@@ -114,8 +130,50 @@ const Walk = struct {
             .keyword_ref => |*keyword| return w.walk(keyword.value),
             else => return null,
         };
-        if (found) |ex| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), ex);
+        if (found) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on);
         return null;
+    }
+
+    /// Make `node`, a `-->` or a `->>`, the calls it stands for, as DFL does
+    /// (`threadStepAst` in its resolver.zig); false when it is none, or has
+    /// only a value and a step that is no call, which is left to DFL.
+    fn nest(w: *Walk, node: *Node) Error!bool {
+        if (node.* != .function_call) return false;
+        const thread = node.function_call;
+        const first = threads.get(w.module.function_table.get(thread.name)) orelse return false;
+        const written = thread.params;
+        if (written.len < 2 or (written.len == 2 and written[1] != .function_call)) return false;
+        var value = written[0];
+        var value_loc = argLoc(&thread, 0);
+        for (written[1..], 1..) |step, i| {
+            const step_loc = argLoc(&thread, i);
+            var call: Parser.FunctionCallNode = .{ .loc = thread.loc, .name = thread.name, .params = undefined };
+            if (step == .function_call) {
+                call = step.function_call;
+                const at = if (first) 0 else call.params.len;
+                // Where a fold's sequence is written, too, when that is `value`.
+                if (call.step_locs.len > 0 or (first and call.acc != null))
+                    call.step_locs = try std.mem.concat(w.a, Parser.SrcLoc, if (first) &.{ &.{value_loc}, call.step_locs } else &.{ call.step_locs, &.{value_loc} });
+                call.params = try std.mem.concat(w.a, Node, &.{ call.params[0..at], &.{value}, call.params[at..] });
+                call.ignore = try w.a.dupe(Parser.IgnoreNode, call.ignore);
+                if (first) for (call.ignore) |*item| {
+                    item.before_param += 1;
+                };
+            } else {
+                call.params = try w.a.dupe(Node, &.{ value, step });
+                call.step_locs = try w.a.dupe(Parser.SrcLoc, &.{ value_loc, step_loc });
+            }
+            value = .{ .function_call = call };
+            value_loc = step_loc;
+        }
+        node.* = value;
+        return true;
+    }
+
+    /// Where argument `i` of `thread` is written; a literal has no `loc`.
+    fn argLoc(thread: *const Parser.FunctionCallNode, i: usize) Parser.SrcLoc {
+        const loc = dfl.Resolver.nodeLoc(&thread.params[i]);
+        return if (loc.line == 0 and i < thread.step_locs.len) thread.step_locs[i] else loc;
     }
 
     /// The arguments of `call`, and its body when it is a loop. `threaded`: it
@@ -124,11 +182,23 @@ const Walk = struct {
         const name = w.module.function_table.get(call.name);
         const given = @intFromBool(threaded);
         const start = if (loops.get(name)) |at| @min(call.params.len, at - given) else call.params.len;
+        const first = nil_threads.get(name) orelse threads.get(name);
         var found: Open = null;
         for (call.params[0..start], 0..) |*param, i| {
-            const step = i + given > 0 and param.* == .function_call and thread_first.has(name);
-            // A step must stay a call.
-            keep(&found, if (step) try w.callForm(&param.function_call, true) else try w.walk(param));
+            if (first == null or i + given == 0 or param.* != .function_call) {
+                keep(&found, try w.walk(param));
+                continue;
+            }
+            // A step must stay a call, so it cannot be given an executor.
+            const step = &param.function_call;
+            const open = try w.callForm(step, first.?) orelse continue;
+            // One of a `-->` or a `->>` that is a step itself goes into the
+            // next, which may be a loop.
+            const goes_on = threads.has(name) and i + 1 < call.params.len;
+            if (goes_on or loops.has(w.module.function_table.get(step.name)))
+                try w.refuse(in_step, open, "the handler would not end with the form around it: write the `on` before the threading form")
+            else
+                keep(&found, open);
         }
         if (start < call.params.len) {
             const body_forms = try w.body(call.params[start..]);
@@ -153,35 +223,35 @@ const Walk = struct {
     }
 
     fn unbound(bindings: []const Parser.LetBindingNode, open: Open) Open {
-        const ex = open orelse return null;
-        for (bindings) |binding| if (binding.name == ex.symbol_id) return null;
-        return ex;
+        const on = open orelse return null;
+        for (bindings) |binding| if (binding.name == on.ex.symbol_id) return null;
+        return on;
     }
 
     /// A branch or a clause, one form.
     fn branch(w: *Walk, node: *Node) Error!void {
-        if (try w.walk(node)) |ex| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), ex);
+        if (try w.walk(node)) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on);
     }
 
     /// The forms of a body, in one with an executor of its own when an `on`
     /// among them needs it.
     fn body(w: *Walk, nodes: []Node) Error![]Node {
-        const ex = try w.all(nodes) orelse return nodes;
-        return w.a.dupe(Node, &.{try w.own(nodes, ex)});
+        const on = try w.all(nodes) orelse return nodes;
+        return w.a.dupe(Node, &.{try w.own(nodes, on)});
     }
 
     /// `(let ((ex kwspec:executor ex)) NODE...)`.
-    fn own(w: *Walk, nodes: []Node, ex: Parser.RefNode) Error!Node {
+    fn own(w: *Walk, nodes: []Node, on: On) Error!Node {
         const loc = dfl.Resolver.nodeLoc(&nodes[0]);
         const parts = try w.a.dupe(Node, &.{
             .{ .ref = .{ .loc = loc, .symbol_id = try w.module.symbol_table.add("kwspec:executor") } },
-            .{ .ref = .{ .loc = loc, .symbol_id = ex.symbol_id } },
+            .{ .ref = .{ .loc = loc, .symbol_id = on.ex.symbol_id } },
         });
-        const bindings = try w.a.dupe(Parser.LetBindingNode, &.{.{ .loc = loc, .at = loc, .name = ex.symbol_id, .type = &parts[0], .value = &parts[1] }});
+        const bindings = try w.a.dupe(Parser.LetBindingNode, &.{.{ .loc = loc, .at = loc, .name = on.ex.symbol_id, .type = &parts[0], .value = &parts[1] }});
         return .{ .let = .{ .loc = loc, .bindings = bindings, .body = nodes } };
     }
 
-    /// The `ex` `node` sets when it is what an `on` expands to. In a lambda it
+    /// `node` when it is what an `on` expands to. In a lambda it
     /// is refused, and only that `ex` is left of it: DFL has errors of its own
     /// for the rest (what it assigns, raises and does), which say less.
     fn installed(w: *Walk, node: *Node) Error!Open {
@@ -190,15 +260,19 @@ const Walk = struct {
         if (!std.mem.eql(u8, w.module.function_table.get(call.name), "setf")) return null;
         const handler = &call.params[1].function_call;
         if (!std.mem.eql(u8, channels.functionOf(w.module, handler) orelse return null, "with-handler")) return null;
-        if (w.lambda_depth == 0) return call.params[0].ref;
-        const channel = if (handler.params.len > 2 and handler.params[2] == .string) handler.params[2].string.value else "";
-        try w.refused.append(w.a, .{ .loc = handler.loc, .problem = .{
-            .kind = in_lambda,
-            .name = channel,
-            .detail = "a handler ends with the form of the spec its `on` is in, and a lambda is none, as it may run at any time: write the `on` outside of it",
-        } });
+        const on: On = .{
+            .ex = call.params[0].ref,
+            .loc = handler.loc,
+            .channel = if (handler.params.len > 2 and handler.params[2] == .string) handler.params[2].string.value else "",
+        };
+        if (w.lambda_depth == 0) return on;
+        try w.refuse(in_lambda, on, "a handler ends with the form of the spec its `on` is in, and a lambda is none, as it may run at any time: write the `on` outside of it");
         node.* = call.params[0];
         return null;
+    }
+
+    fn refuse(w: *Walk, kind: dfl.Resolver.Diagnostic.Kind, on: On, detail: []const u8) Error!void {
+        try w.refused.append(w.a, .{ .loc = on.loc, .problem = .{ .kind = kind, .name = on.channel, .detail = detail } });
     }
 };
 
