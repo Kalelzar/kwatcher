@@ -619,11 +619,17 @@ pub const Generators = struct {
     /// no lengths.
     fn matching(g: *Generators, model: StringModel, lengths: ?IntervalSet, out: *std.ArrayList([]const u8)) Error!void {
         switch (model) {
-            .regex => |ast| for (try g.shapesOf(ast, lengths orelse return), 0..) |shape, i| {
-                if (i == 3) break;
-                const text = try g.a.alloc(u8, shape.len);
-                for (shape, text) |class, *byte| byte.* = Regex.classRepresentative(class).?;
-                try out.append(g.a, text);
+            .regex => |ast| {
+                const set = lengths orelse return;
+                const ways = try g.waysOf(ast);
+                for (try g.spansOf(ways, set, ways.next.len)) |span| {
+                    try out.append(g.a, try g.firstOf(ways, span.least));
+                    if (span.greatest == span.least) continue;
+                    try out.append(g.a, try g.firstOf(ways, span.greatest));
+                    var middle = span.least + (span.greatest - span.least) / 2;
+                    while (!ways.may(middle, 0)) middle += 1;
+                    if (middle != span.least and middle != span.greatest) try out.append(g.a, try g.firstOf(ways, middle));
+                }
             },
             .all => |parts| for (parts) |part| try g.matching(part, try g.lengthsBeside(parts, lengths), out),
             .any => |parts| for (parts) |part| try g.matching(part, lengths, out),
@@ -637,20 +643,43 @@ pub const Generators = struct {
         return if (lengths) |set| try set.intersect(g.a, parts[0].length) else parts[0].length;
     }
 
-    /// For each byte of a string, the class of a pattern that takes it.
-    const Shape = []const Regex.Class;
+    /// The ways through a pattern, by the places in it: 0 is before the first
+    /// byte, and each other is after a byte that a class of the pattern took.
+    const Ways = struct {
+        /// The class of each place but 0.
+        classes: []const Regex.Class,
+        /// The places the next byte may lead to from each.
+        next: []const []const usize,
+        /// For each number of bytes still to come, whether so many may end
+        /// the string from each place. After the last of them, those from
+        /// `turn` on come again.
+        ends: []const []const bool,
+        turn: usize,
 
-    /// Shapes of strings that match `ast`, each of another length in
-    /// `lengths`: of the lengths of an interval that some string has, the
-    /// least, the greatest and one in the middle, then up to six others. None
-    /// is above `max_length`. An interval without an end is searched as far
-    /// as its least may be: each state of the pattern once.
-    fn shapesOf(g: *Generators, ast: *const Regex.Node, lengths: IntervalSet) Error![]const Shape {
+        fn may(w: Ways, count: usize, place: usize) bool {
+            const n = if (count < w.ends.len) count else w.turn + (count - w.turn) % (w.ends.len - w.turn);
+            return w.ends[n][place];
+        }
+    };
+
+    /// The ways through `ast`, for strings of up to `max_length` bytes.
+    fn waysOf(g: *Generators, ast: *const Regex.Node) Error!Ways {
         const program = try Regex.compile(g.a, ast);
-        // From each place in the program, the classes that take the next byte.
-        const next = try g.a.alloc([]const usize, program.len);
-        const ends = try g.a.alloc(bool, program.len);
-        for (next, ends, 0..) |*classes, *end, start| {
+        // The place after each class that takes some byte.
+        const places = try g.a.alloc(usize, program.len);
+        var starts: std.ArrayList(usize) = .empty;
+        var classes: std.ArrayList(Regex.Class) = .empty;
+        try starts.append(g.a, 0);
+        try classes.append(g.a, Regex.classEmpty());
+        for (program, places, 0..) |inst, *place, at| {
+            if (inst != .class or Regex.classRepresentative(inst.class) == null) continue;
+            place.* = starts.items.len;
+            try starts.append(g.a, at + 1);
+            try classes.append(g.a, inst.class);
+        }
+        const next = try g.a.alloc([]const usize, starts.items.len);
+        var row = try g.a.alloc(bool, starts.items.len);
+        for (starts.items, next, row) |start, *follow, *end| {
             const seen = try g.a.alloc(bool, program.len);
             @memset(seen, false);
             var found: std.ArrayList(usize) = .empty;
@@ -660,58 +689,75 @@ pub const Generators = struct {
                 if (seen[at]) continue;
                 seen[at] = true;
                 switch (program[at]) {
-                    .class => |class| if (Regex.classRepresentative(class) != null) try found.append(g.a, at),
+                    .class => |class| if (Regex.classRepresentative(class) != null) try found.append(g.a, places[at]),
                     .split => |split| try open.appendSlice(g.a, &.{ split.b, split.a }),
                     .jmp => |to| try open.append(g.a, to),
                     .match => {},
                 }
             }
-            classes.* = found.items;
+            follow.* = found.items;
             end.* = seen[program.len - 1];
         }
-        // For each number of bytes, the places after which so many may end
-        // the string.
-        var left: std.ArrayList([]const bool) = .empty;
-        try left.append(g.a, ends);
+        // A row depends on the one before it alone, so one that was there
+        // before has the same after it.
+        var ends: std.ArrayList([]const bool) = .empty;
+        var known: std.StringHashMapUnmanaged(usize) = .empty;
+        var turn: usize = 0;
+        while (ends.items.len <= dfl.StringModel.max_length) {
+            const entry = try known.getOrPut(g.a, std.mem.sliceAsBytes(row));
+            if (entry.found_existing) {
+                turn = entry.value_ptr.*;
+                break;
+            }
+            entry.value_ptr.* = ends.items.len;
+            try ends.append(g.a, row);
+            const fewer = row;
+            row = try g.a.alloc(bool, fewer.len);
+            for (next, row) |follow, *may| may.* = for (follow) |place| {
+                if (fewer[place]) break true;
+            } else false;
+        }
+        return .{ .classes = classes.items, .next = next, .ends = ends.items, .turn = turn };
+    }
 
-        var out: std.ArrayList(Shape) = .empty;
+    /// Of an interval of lengths, the least and the greatest that some string
+    /// of a pattern has; not every length between them need be one.
+    const Span = struct { least: usize, greatest: usize };
+
+    /// For each interval of `lengths`, the least and the greatest of it that
+    /// strings of `ways` have, when some do; none is above `max_length`. An
+    /// interval without an end goes on for `more` bytes: the least length is
+    /// within as many as there are places, as a longer way comes to one of
+    /// them twice.
+    fn spansOf(g: *Generators, ways: Ways, lengths: IntervalSet, more: usize) Error![]const Span {
+        const most = dfl.StringModel.max_length;
+        var out: std.ArrayList(Span) = .empty;
         for (lengths.intervals) |interval| {
-            const most = dfl.StringModel.max_length;
             const lo = @max(0, wholeAt(interval.lo, true) orelse 0);
             if (lo > most) break;
-            const hi: usize = @intCast(@min(most, wholeAt(interval.hi, false) orelse lo + @as(i129, @intCast(program.len))));
-            while (left.items.len <= hi) {
-                const fewer = left.items[left.items.len - 1];
-                const now = try g.a.alloc(bool, program.len);
-                for (next, now) |classes, *may| may.* = for (classes) |at| {
-                    if (fewer[at + 1]) break true;
-                } else false;
-                try left.append(g.a, now);
-            }
+            const hi: usize = @intCast(@min(most, wholeAt(interval.hi, false) orelse lo + @as(i129, @intCast(more))));
             var least: usize = @intCast(lo);
-            while (least <= hi and !left.items[least][0]) least += 1;
+            while (least <= hi and !ways.may(least, 0)) least += 1;
             if (least > hi) continue;
             var greatest = hi;
-            while (!left.items[greatest][0]) greatest -= 1;
-            var taken: std.ArrayList(usize) = .empty;
-            for ([_]usize{ 0, 8, 4, 1, 2, 3, 5, 6, 7 }) |eighths| {
-                var length = least + (greatest - least) * eighths / 8;
-                while (!left.items[length][0]) length += 1;
-                if (std.mem.findScalar(usize, taken.items, length) != null) continue;
-                try taken.append(g.a, length);
-                const shape = try g.a.alloc(Regex.Class, length);
-                var place: usize = 0;
-                for (shape, 1..) |*class, n| {
-                    const at = for (next[place]) |at| {
-                        if (left.items[length - n][at + 1]) break at;
-                    } else unreachable;
-                    class.* = program[at].class;
-                    place = at + 1;
-                }
-                try out.append(g.a, shape);
-            }
+            while (!ways.may(greatest, 0)) greatest -= 1;
+            try out.append(g.a, .{ .least = least, .greatest = greatest });
         }
         return out.items;
+    }
+
+    /// The string of `length` bytes, which some of `ways` has, that goes the
+    /// first way there is at each place.
+    fn firstOf(g: *Generators, ways: Ways, length: usize) Error![]const u8 {
+        const text = try g.a.alloc(u8, length);
+        var place: usize = 0;
+        for (text, 1..) |*byte, n| {
+            place = for (ways.next[place]) |to| {
+                if (ways.may(length - n, to)) break to;
+            } else unreachable;
+            byte.* = Regex.classRepresentative(ways.classes[place]).?;
+        }
+        return text;
     }
 
     /// `s` as an expression: a long run of one byte is made as it runs.
@@ -726,24 +772,16 @@ pub const Generators = struct {
 
     /// An expression whose value is a random string of `model`, a `combined`
     /// one, as `StringModel.sampleModel` draws one, and of the `lengths`
-    /// beside it where it is a pattern; the generator tests it.
+    /// beside it; the generator tests it.
     fn sample(g: *Generators, model: StringModel, lengths: ?IntervalSet) Error![]const u8 {
         const any_text = "(kwspec:gen:text! r 0 7)";
         switch (model) {
-            .always, .never, .opaque_model => return any_text,
+            .always, .never, .opaque_model => return if (lengths) |set| g.sample(.{ .length = set }, null) else any_text,
             // They are the first candidates.
             .one_of => return "(kwspec:gen:any! r candidates)",
-            .regex => |ast| {
-                const set = lengths orelse return g.pattern(ast, 4);
-                // One half goes any way the pattern does, and may miss the
-                // lengths; the other is of lengths that it can have.
-                const least = if (set.isEmpty()) 0 else wholeAt(set.intervals[0].lo, true) orelse 0;
-                const free = try g.pattern(ast, @intCast(std.math.clamp(least +| @divTrunc(least, 2), 4, 64)));
-                var draws: std.ArrayList([]const u8) = .empty;
-                for (try g.shapesOf(ast, set)) |shape| try draws.append(g.a, try g.drawn(shape) orelse continue);
-                return if (draws.items.len == 0) free else g.choice(&.{ free, try g.choice(draws.items) });
-            },
-            .length => |set| {
+            .regex => |ast| return if (lengths) |set| g.walked(ast, set) else g.pattern(ast),
+            .length => |own| {
+                const set = if (lengths) |beside| try own.intersect(g.a, beside) else own;
                 var draws: std.ArrayList([]const u8) = .empty;
                 for (set.intervals) |interval| {
                     const most = dfl.StringModel.max_length;
@@ -768,8 +806,8 @@ pub const Generators = struct {
                 return g.sample(best, try g.lengthsBeside(parts, lengths));
             },
             .not => |inner| return g.choice(&.{
-                try g.a.print("(concat {s} \"!\")", .{try g.sample(inner.*, null)}),
-                any_text,
+                try g.a.print("(concat {s} \"!\")", .{try g.sample(inner.*, lengths)}),
+                try g.sample(.always, lengths),
             }),
         }
     }
@@ -784,23 +822,37 @@ pub const Generators = struct {
         return best;
     }
 
-    /// An expression whose value is a random string of the shape `shape`;
-    /// null for one of too many runs of a class to write.
-    fn drawn(g: *Generators, shape: Shape) Error!?[]const u8 {
-        var out: Text = .empty;
-        var runs: usize = 0;
-        var at: usize = 0;
-        while (at < shape.len) : (runs += 1) {
-            if (runs == 32) return null;
-            const start = at;
-            while (at < shape.len and std.mem.eql(u64, &shape[at], &shape[start])) at += 1;
-            try out.print(g.a, " (kwspec:gen:bytes! r {s} {d})", .{ try g.literal(try g.membersOf(shape[start])), at - start });
+    /// An expression whose value is a random string that matches `ast`, of a
+    /// length in `lengths`: any that there is up to `max_length`, or, where
+    /// `lengths` has no end, up to `more_lengths` past its last start.
+    fn walked(g: *Generators, ast: *const Regex.Node, lengths: IntervalSet) Error![]const u8 {
+        const ways = try g.waysOf(ast);
+        const spans = try g.spansOf(ways, lengths, @max(more_lengths, ways.next.len));
+        // No string does, and what is drawn is refused.
+        if (spans.len == 0) return g.pattern(ast);
+        const places = try g.variable("places");
+        const ends = try g.variable("ends");
+        var push: Text = .empty;
+        for (ways.classes, ways.next) |class, next| {
+            const leads = try g.a.alloc(bool, ways.next.len);
+            @memset(leads, false);
+            for (next) |to| leads[to] = true;
+            try push.print(g.a, " (push-back {s} (kwspec:gen:make-place :members {s} :next {s}))", .{ places, try g.literal(try g.membersOf(class)), try g.flags(leads) });
         }
-        return switch (runs) {
-            0 => "\"\"",
-            1 => out.items[1..],
-            else => try g.a.print("(concat{s})", .{out.items}),
-        };
+        // Those that the longest string needs.
+        for (ways.ends[0..@min(ways.ends.len, spans[spans.len - 1].greatest + 1)]) |row| try push.print(g.a, " (push-back {s} {s})", .{ ends, try g.flags(row) });
+        const draws = try g.a.alloc([]const u8, spans.len);
+        for (spans, draws) |span, *draw| draw.* = try g.a.print("(kwspec:gen:matching! r {d} {d} {s} {s} {d})", .{ span.least, span.greatest, places, ends, ways.turn });
+        return g.a.print("(let (({s} (list kwspec:gen:place) nil) ({s} (list string) nil)){s} {s})", .{ places, ends, push.items, try g.choice(draws) });
+    }
+
+    const more_lengths = 64;
+
+    /// A literal with a 1 for each true one of `all`, and a 0 for the others.
+    fn flags(g: *Generators, all: []const bool) Error![]const u8 {
+        const text = try g.a.alloc(u8, all.len);
+        for (all, text) |flag, *byte| byte.* = if (flag) '1' else '0';
+        return g.literal(text);
     }
 
     /// The bytes of `class`: the printable ones, where it has some, as a
@@ -815,25 +867,25 @@ pub const Generators = struct {
     }
 
     /// An expression whose value is a random string that matches `ast`,
-    /// whose every `*` or `+` repeats at most `repeats` times.
-    fn pattern(g: *Generators, ast: *const Regex.Node, repeats: u64) Error![]const u8 {
+    /// whose every `*` or `+` repeats at most 4 times.
+    fn pattern(g: *Generators, ast: *const Regex.Node) Error![]const u8 {
         switch (ast.*) {
             .empty => return "\"\"",
             .class => |class| {
                 const members = try g.membersOf(class);
                 if (members.len < 2) return g.literal(members);
-                return g.a.print("(kwspec:gen:bytes! r {s} 1)", .{try g.literal(members)});
+                return g.a.print("(kwspec:gen:repeated (kwspec:gen:byte! r {s}) 1)", .{try g.literal(members)});
             },
             .concat => |parts| {
                 // One after the other, as each draws.
                 const out = try g.variable("out");
                 var body: Text = .empty;
-                for (parts) |part| try body.print(g.a, " (setf {0s} (concat {0s} {1s}))", .{ out, try g.pattern(part, repeats) });
+                for (parts) |part| try body.print(g.a, " (setf {0s} (concat {0s} {1s}))", .{ out, try g.pattern(part) });
                 return g.a.print("(let (({0s} string \"\")){1s} {0s})", .{ out, body.items });
             },
             .alt => |branches| {
                 const draws = try g.a.alloc([]const u8, branches.len);
-                for (branches, draws) |branch, *draw| draw.* = try g.pattern(branch, repeats);
+                for (branches, draws) |branch, *draw| draw.* = try g.pattern(branch);
                 return g.choice(draws);
             },
             .repeat => |r| {
@@ -841,7 +893,7 @@ pub const Generators = struct {
                 const left = try g.variable("left");
                 return g.a.print(
                     "(let (({0s} string \"\") ({1s} u64 (kwspec:gen:between! r {2d} {3d}))) (while (> {1s} 0) (setf {0s} (concat {0s} {4s})) (setf {1s} (-| u64 {1s} 1))) {0s})",
-                    .{ out, left, @as(u64, if (r.optional) 0 else 1), if (r.many) repeats else 1, try g.pattern(r.node, repeats) },
+                    .{ out, left, @as(u64, if (r.optional) 0 else 1), @as(u64, if (r.many) 4 else 1), try g.pattern(r.node) },
                 );
             },
         }

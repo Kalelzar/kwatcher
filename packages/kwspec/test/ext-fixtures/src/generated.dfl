@@ -38,6 +38,16 @@
 (deftrait either (it string) "One of two patterns, 6 to 8 long." (and (or (string:match "[A-Z]+" it) (string:match "[0-9]+(,[0-9]+)*" it)) (> (length it) 5) (< (length it) 9)))
 (deftrait endless (it string) "Words, 300 bytes at least." (and (string:match "([A-Z]+ )+" it) (>= (length it) 300)))
 (deftrait odd-pairs (it string) "None, as three bytes are no pairs." (and (string:match "([0-9][A-F])+" it) (= (length it) 3)))
+;; Longer than any random string of the pattern alone.
+(deftrait alternating (it string) "300 to 310 letters and digits by turns." (and (string:match "([A-Z][0-9])+" it) (>= (length it) 300) (<= (length it) 310)))
+(deftrait starts-with-z (it alternating) "Starts with Z, which only its test says." (= (or (nth 0 it) 0) 90))
+(deftrait second-way (it string) "100 long, and starts as the second of two may, which only its test says."
+  (and (string:match "([A-Z][0-9]|-[a-z][a-z])+" it) (= (length it) 100) (= (or (nth 0 it) 0) 45)))
+(deftrait two-bands (it string) "Of a pattern, 3 to 5 or 200 to 203 long."
+  (and (string:match "[a-z]+(,[a-z]+)*" it) (or (and (>= (length it) 3) (<= (length it) 5)) (and (>= (length it) 200) (<= (length it) 203)))))
+(deftrait long-either (it string) "300 to 310 long: any that starts with a digit, which only its test says, as a pattern has none so long."
+  (and (or (string:match "[a-z]" it) (< (length it) 1000)) (>= (length it) 300) (<= (length it) 310)
+       (>= (or (nth 0 it) 0) 48) (<= (or (nth 0 it) 0) 57)))
 
 (deftrait natural (it i16) "Not below 0." (>= it 0))
 (deftrait tiny (it i8) "From 5." (>= it 5))
@@ -91,6 +101,16 @@
                 (or (string:match "[A-Z]+" one) (string:match "[0-9]+(,[0-9]+)*" one)) (>= (length one) 6) (<= (length one) 8)
                 (string:match "([A-Z]+ )+" long) (>= (length long) 300))
   (std:io:format-line std:io:err "~S ~S ~S ~S ~S" shout hex even one (length long)))
+
+(defspec long-patterns ((turns alternating) (z starts-with-z) (second second-way) (bands two-bands) (any long-either)) ()
+  "Strings of a pattern whose random ones are too short."
+  (kwspec:check (string:match "([A-Z][0-9])+" turns) (>= (length turns) 300) (<= (length turns) 310)
+                (string:match "Z[0-9]([A-Z][0-9])+" z) (>= (length z) 300) (<= (length z) 310)
+                (string:match "-([A-Z][0-9]|-[a-z][a-z]|[a-z])+" second) (= (length second) 100)
+                (string:match "[a-z]+(,[a-z]+)*" bands)
+                (or (and (>= (length bands) 3) (<= (length bands) 5)) (and (>= (length bands) 200) (<= (length bands) 203)))
+                (string:match "[0-9].*" any) (>= (length any) 300) (<= (length any) 310))
+  (std:io:format-line std:io:err "~D ~S ~S ~S ~S ~S" (length turns) turns z second bands any))
 
 (defspec widths ((low (and u8 natural)) (high (and u8 tiny)) (three (and i8 natural odd)) (nested (and i128 (max 5 (min 1 u8)) odd))
                  (same (and odd-qty (max 40 u32))) (but (and u16 (not tiny))) (wide (and f64 unit))) ()

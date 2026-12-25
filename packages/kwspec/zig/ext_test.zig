@@ -157,7 +157,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
 /// The inputs of the specs of src/generated.dfl: for a seed those of
 /// generated.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    try inputs(r, harness, sut, fixtures, &.{ "numbers", "floats", "texts", "patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures, &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
 
     // Without --seed each run has its own, and as many cases as the
     // suite's :cases says.

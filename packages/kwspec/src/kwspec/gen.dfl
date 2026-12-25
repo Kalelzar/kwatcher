@@ -31,8 +31,8 @@
   "A type of which a generator found no value; it has said so."
   :no-candidate)
 
-(defconstant attempts u64 64
-  "How many random candidates a generator draws for one value.")
+(defconstant attempts u64 1024
+  "How many random candidates a generator draws for one value: enough for a test that takes one of a hundred.")
 
 (defun case-seed ((seed u64) (index u64))
   "The seed of the case INDEX (from 0) of a run with SEED: that draw of SEED's generator."
@@ -160,15 +160,57 @@
       (push-back out (wrap u8 (between! r 32 126))))
     out))
 
-(defun bytes! ((r std:random:rng) (members string) (count u64))
-  "A string of COUNT bytes, each one of MEMBERS, which has some."
-  (let ((out string ""))
-    (foreach (range 0 count)
-      (declare (ignore it))
-      (let ((byte u8 (or (nth (between! r 0 (-| u64 (length members) 1)) members) 0)))
-        (push-back out byte)))
+(defun byte! ((r std:random:rng) (members string))
+  "One of the bytes of MEMBERS, which has some."
+  (wrap u8 (or (nth (between! r 0 (-| u64 (length members) 1)) members) 0)))
+
+;;; Strings of a pattern and a length.
+
+(defstruct place
+  "A place in a pattern: before the first byte, or after one that a class of it took."
+  (members string "The bytes of the class.")
+  (next string "For each place, a 1 where the next byte may lead to it."))
+
+(defun flag-p ((flags string) (i u64))
+  "Whether FLAGS has a 1 at I."
+  (= (or (nth i flags) 48) 49))
+
+(defun ends-after ((ends (list string)) (turn u64) (count u64))
+  "The row of ENDS for COUNT bytes: after the last of them, those from TURN on come again."
+  (let ((rows u64 (length ends))
+        (past u64 (-| u64 count turn))
+        (cycle u64 (-| u64 rows turn)))
+    (if (< count rows)
+        (at count ends)
+        (at (+| u64 turn (-| u64 past (wrap u64 (* (/ past cycle) cycle)))) ends))))
+
+(defun matching! ((r std:random:rng) (least u64) (greatest u64) (places (list place)) (ends (list string)) (turn u64))
+  "A string of LEAST to GREATEST bytes of the pattern that PLACES are of, the first of them its start. ENDS has, for each number of bytes still to come, a 1 for each place from which so many may end the string (`ends-after`). There is a string of GREATEST bytes. Each byte goes any way from which the length can still be had."
+  (let ((left u64 (between! r least greatest))
+        (here u64 0)
+        (out string ""))
+    (until (or (>= left greatest) (flag-p (ends-after ends turn left) 0))
+      (setf left (+| u64 left 1)))
+    (while (> left 0)
+      (setf left (-| u64 left 1))
+      (let ((from place (at here places))
+            (row string (ends-after ends turn left))
+            (ways u64 0))
+        (foreach (range 0 (length places))
+          (let ((to u64 (wrap u64 it)))
+            (when (and (flag-p (.next from) to) (flag-p row to)) (setf ways (+| u64 ways 1)))))
+        ;; Of so many, the one with as many after it as this draws.
+        (let ((after u64 (between! r 0 (-| u64 ways 1))))
+          (foreach (range 0 (length places))
+            (let ((to u64 (wrap u64 it)))
+              (when (and (flag-p (.next from) to) (flag-p row to))
+                (setf ways (-| u64 ways 1))
+                (when (= ways after) (setf here to)))))))
+      (let ((to place (at here places)))
+        (push-back out (byte! r (.members to)))))
     out))
 
 (export generation-error attempts case-seed
         walk argument slot again present element walks-p pick
-        between! offset! float! any! absent! length! repeated text! bytes!)
+        between! offset! float! any! absent! length! repeated text! byte!
+        place matching!)
