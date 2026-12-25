@@ -212,4 +212,33 @@
   (std:io:format-line std:io:err "~S" n)
   (when (> n 4) (sink n)))
 
+;; Through more calls than Zig's own trace has room for, the outer ones, which
+;; tell the two places apart, are still known.
+(defun raise-at ((n u8) (depth u32))
+  "Raises an error DEPTH calls deep, unless N is 0."
+  (declare (raises :large))
+  (if (= depth 0) (when (> n 0) (raise :large)) (raise-at n (-| u32 depth 1))))
+
+(defun one-side ((n u8) (depth u32))
+  "Calls `raise-at`."
+  (declare (raises :large))
+  (raise-at n depth))
+
+(defun other-side ((n u8) (depth u32))
+  "Calls `raise-at` too."
+  (declare (raises :large))
+  (raise-at n depth))
+
+(defspec shrinks-in-deep-calls ((n u8)) ()
+  "Raises one error by two ways, 40 calls deep."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (if (>= n 100) (one-side n 40) (other-side n 40))))
+
+;; Through more calls than the harness has room for they are not: no smaller
+;; input is tried, and no run again is said to fail the same way.
+(defspec shrinks-no-deeper-calls ((n u8)) ()
+  "Raises one error by two ways, 5000 calls deep."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (if (>= n 100) (one-side n 5000) (other-side n 5000))))
+
 (export shrinks-a-list)

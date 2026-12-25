@@ -1029,3 +1029,86 @@ spec shrinks-a-depth: failed: error
   failed 10 of 10 re-runs
 at the body of the spec
   it raised an error that is not the harness's
+0
+255
+harness: the spec 'shrinks-in-deep-calls' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+0
+128
+64
+96
+112
+56
+84
+98
+105
+53
+79
+92
+99
+102
+51
+77
+90
+101
+76
+89
+95
+100
+50
+75
+88
+94
+97
+0
+50
+75
+88
+94
+97
+99
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+spec shrinks-in-deep-calls: failed: error
+  Raises one error by two ways, 40 calls deep.
+  defspec at src/shrunk.dfl:232
+  seed 7
+  case 2 of 12
+    n = 100
+  shrunk from
+    n = 255
+  fully minimal
+  failed 10 of 10 re-runs
+at the body of the spec
+  it raised an error that is not the harness's
+0
+255
+harness: the spec 'shrinks-no-deeper-calls' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+255
+255
+255
+255
+255
+255
+255
+255
+255
+255
+spec shrinks-no-deeper-calls: failed: error
+  Raises one error by two ways, 5000 calls deep.
+  defspec at src/shrunk.dfl:239
+  seed 7
+  case 2 of 12
+    n = 255
+  not fully minimal: no smaller input was tried, as it is not known where the error was raised
+  raised an error in 10 of 10 re-runs, not known to be the same one
+  (a debug build knows where an error was raised, unless it came through thousands of calls)
+at the body of the spec
+  it raised an error that is not the harness's

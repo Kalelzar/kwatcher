@@ -137,7 +137,7 @@ const Failure = struct {
     /// The name of the invariant that does not hold, of the kind `invariant`.
     invariant: []const u8 = "",
     /// Whether `site` tells it from a failure elsewhere: not of an error that
-    /// a body raised, in a build that does not say where.
+    /// a body raised, when it is not known where (`Run.raised`).
     placed: bool = true,
 };
 
@@ -195,8 +195,8 @@ pub const Run = struct {
     failure: ?Failure = null,
     /// The invariant the run is being held to (`judge`): a failure is its.
     invariant: ?Invariant = null,
-    /// Where the last error came from that a body raised, null when the build
-    /// does not say (`raised`).
+    /// Where the last error came from that a body raised, null when that is
+    /// not known (`raised`).
     raised_at: ?[]const u8 = null,
     /// The `on`s that come after the form that waits, a line `CHANNEL
     /// FILE:LINE` each; its caller's, for as long as it waits.
@@ -231,12 +231,15 @@ pub const Run = struct {
     /// Notes where the error came from that a body raised, from its `trace`:
     /// the addresses, in this process, of the forms that raised it and passed
     /// it on. Each is there once, so that how deep a function called itself
-    /// makes no other place; Zig keeps the first 30 or so.
+    /// makes no other place. Without a trace, or with one that had no room
+    /// for them all, that is not known: two errors may differ in the rest.
     pub fn raised(run: *Run, trace: ?*const std.builtin.StackTrace) error{OutOfMemory}!void {
         run.raised_at = null;
         const t = trace orelse return;
+        // Zig counts those it has no room for, too.
+        if (t.index > t.instruction_addresses.len) return;
         const arena = run.proc.arena.allocator();
-        const addresses = t.instruction_addresses[0..@min(t.index, t.instruction_addresses.len)];
+        const addresses = t.instruction_addresses[0..t.index];
         var out: std.ArrayList(u8) = .empty;
         for (addresses, 0..) |address, i| {
             if (std.mem.findScalar(usize, addresses[0..i], address) == null) try out.print(arena, "{x} ", .{address});
@@ -1528,13 +1531,12 @@ test "an invariant whose count does not hold in the run fails, naming it, and th
     try testing.expectEqualStrings(says ++ "  it raised an error that is not the harness's\n", f.run.failure.?.text);
 }
 
-test "an error a body raised is told by the forms it came through, however often, and not at all without a trace" {
+test "an error a body raised is told by the forms it came through, however often, and not at all without all of them" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
     var addresses = [_]usize{ 0xa, 0xb, 0xb, 0xc, 0xb };
-    // Zig counts those it has no place for, too.
-    for ([_]struct { usize, []const u8 }{ .{ 1, "s\na " }, .{ 3, "s\na b " }, .{ 4, "s\na b c " }, .{ 9, "s\na b c " } }) |case| {
+    for ([_]struct { usize, []const u8 }{ .{ 1, "s\na " }, .{ 3, "s\na b " }, .{ 4, "s\na b c " }, .{ 5, "s\na b c " } }) |case| {
         const index, const site = case;
         f.run.failure = null;
         try f.run.raised(&.{ .index = index, .instruction_addresses = &addresses });
@@ -1542,11 +1544,14 @@ test "an error a body raised is told by the forms it came through, however often
         try testing.expectEqualStrings(site, f.run.failure.?.site);
         try testing.expect(f.run.failure.?.placed);
     }
-    f.run.failure = null;
-    try f.run.raised(null);
-    f.run.failRaised("s");
-    try testing.expectEqualStrings("s", f.run.failure.?.site);
-    try testing.expect(!f.run.failure.?.placed);
+    // One more than there is room for.
+    for ([_]?*const std.builtin.StackTrace{ null, &.{ .index = 6, .instruction_addresses = &addresses } }) |t| {
+        f.run.failure = null;
+        try f.run.raised(t);
+        f.run.failRaised("s");
+        try testing.expectEqualStrings("s", f.run.failure.?.site);
+        try testing.expect(!f.run.failure.?.placed);
+    }
 }
 
 test "more than the harness holds is harness-backpressure" {

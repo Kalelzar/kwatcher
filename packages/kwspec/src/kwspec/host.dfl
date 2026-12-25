@@ -148,6 +148,10 @@
   "The end of the invariant `judge` began, which raised nothing when ENDED."
   :effects (alloc))
 
+(extern :function traced () nil
+  "Makes room for the trace of an error that the function this is called in catches later, more than Zig itself does. Called only before the body whose error `raised` is told of."
+  :effects ())
+
 (extern :function raised ((s sut)) nil
   "Notes where the error came from that the body of a spec or of an invariant raised. Called only where that error is caught: the host reads the trace Zig keeps for the function that catches it."
   :effects (alloc))
@@ -214,6 +218,6 @@
 
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install send await await-all check-failed closed end kill finish
-        matching invariant-check-failed judge judged raised
+        matching invariant-check-failed judge judged traced raised
         follow failed-p round-p may-p take again report
         field record-header status body)

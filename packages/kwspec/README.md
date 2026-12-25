@@ -69,7 +69,8 @@ report has the smallest, and those of the case:
 ```
 
 Where a body raised an error of its own only a debug build knows, which
-`dfl build` makes by default: another tries no smaller input for one.
+`dfl build` makes by default: another tries no smaller input for one, and does
+not say that a re-run failed the same way.
 
 Any spec that failed, with arguments or without, then runs again ten times:
 one that does not fail each time is called a likely race.

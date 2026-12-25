@@ -180,6 +180,20 @@ pub fn judged(sut: Sut, ended: bool) void {
     sut.run.judged(ended);
 }
 
+/// The trace of an error a body raised, for one run at a time. Zig's own has
+/// room for some 30 calls, and leaves out the outer ones.
+var trace: [4096]usize = undefined;
+
+/// Inline, as `raised` is.
+pub inline fn traced() void {
+    if (builtin.mode != .debug) return;
+    // Zig gives a function its trace with the first call that may fail.
+    mayFail() catch {};
+    if (@errorReturnTrace()) |t| t.instruction_addresses = &trace;
+}
+
+fn mayFail() error{Never}!void {}
+
 /// Inline, as an error's trace is that of the function that catches it. Only
 /// in a debug build does it tell one form from another: an optimizer makes one
 /// `return` of two.

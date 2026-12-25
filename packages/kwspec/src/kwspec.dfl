@@ -147,6 +147,11 @@
   (when (= (.depth ex) 1)
     (kwspec:host:end (.sut ex) (.ids ex) (dispatcher ex))))
 
+(defun traced ()
+  "Makes room for the trace of an error that what follows raises: called where the extension's code catches it, before the body, and inline, as `raised` is."
+  (declare (inline #t))
+  (kwspec:host:traced))
+
 (defun raised ((ex executor))
   "Notes where the error came from that the body of EX raised: called where the extension's code catches it, and inline, as the host reads what Zig keeps for the function that does (host/kwspec/host.zig)."
   (declare (inline #t))

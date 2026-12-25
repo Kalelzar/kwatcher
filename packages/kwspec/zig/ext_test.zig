@@ -25,6 +25,8 @@
 //!   the host where each subexpression is written;
 //! - `invariants/`, a package too: its specs hold its suite's invariants, or
 //!   break the ones they must;
+//! - both packages again, optimized: what such a harness does not know of an
+//!   error a body raised, its report does not say;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
 //!   take the versions of schemas;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
@@ -85,8 +87,9 @@ pub fn main(init: std.process.Init) !u8 {
     try cwd.deleteTree(init.io, work);
     try cwd.createDirPath(init.io, work);
 
-    try specs(&r, try build(&r, fixtures, "fixtures") orelse return 1, args[2]);
-    try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants") orelse return 1, args[2]);
+    try specs(&r, try build(&r, fixtures, "fixtures", &.{}) orelse return 1, args[2]);
+    try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
+    try optimized(&r, args[2]);
     try schemas(&r, args[2]);
 
     const found = try r.run(&.{ r.dfl, "compiler" }, ".");
@@ -113,12 +116,12 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-/// Build the package in `package`, twice; its harness, the executable
-/// `name`, or null when it does not build.
-fn build(r: *Runner, package: []const u8, name: []const u8) !?[]const u8 {
+/// Build the package in `package` with `options`, twice; its harness, the
+/// executable `name`, or null when it does not build.
+fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []const u8) !?[]const u8 {
     var harness: []const u8 = "";
     for (0..2) |i| {
-        const built = try r.run(&.{ r.dfl, "build" }, package);
+        const built = try r.run(try std.mem.concat(r.arena, []const u8, &.{ &.{ r.dfl, "build" }, options }), package);
         const said = try r.arena.print("executable '{s}' (", .{name});
         const at = std.mem.find(u8, built.stderr, said);
         if (!built.term.success() or at == null) {
@@ -344,6 +347,27 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     r.expect(spec, got.stderr, "spec heartbeat-left: failed: closed-violation\n");
 }
 
+/// An optimized harness does not know where an error was raised, in a body or
+/// in an invariant's: it tries no smaller input, and says of no run again that
+/// it failed the same way. Of a form that failed it knows, as any other does.
+fn optimized(r: *Runner, sut: []const u8) !void {
+    const options = &.{ "--optimize", "release-safe" };
+    const main_harness = try build(r, fixtures, "fixtures", options) orelse return r.wrong("no optimized harness", .{});
+    const invariants_harness = try build(r, fixtures ++ "/invariants", "invariants", options) orelse return r.wrong("no optimized harness", .{});
+    const unknown = "  not fully minimal: no smaller input was tried, as it is not known where the error was raised\n" ++
+        "  raised an error in 10 of 10 re-runs, not known to be the same one\n";
+    for ([_]struct { harness: []const u8, spec: []const u8, says: []const u8 }{
+        .{ .harness = main_harness, .spec = "shrinks-at-one-raise", .says = "  case 2 of 12\n    n = 255\n" ++ unknown },
+        .{ .harness = main_harness, .spec = "shrinks-at-one-call", .says = "  case 2 of 12\n    n = 255\n" ++ unknown },
+        .{ .harness = invariants_harness, .spec = "orders-of-glasses", .says = "  case 2 of 12\n    qty = 3\n" ++ unknown },
+        .{ .harness = main_harness, .spec = "shrinks-in-functions", .says = "  case 2 of 12\n    n = 100\n  shrunk from\n    n = 255\n  fully minimal\n  failed 10 of 10 re-runs\n" },
+    }) |case| {
+        const got = try r.run(&.{ case.harness, "--spec", case.spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("optimized {s}: {f}\n{s}", .{ case.spec, got.term, got.stderr });
+        r.expect(case.spec, got.stderr, case.says);
+    }
+}
+
 /// The line of the byte `at` of `source`.
 fn lineOf(source: []const u8, at: usize) usize {
     return std.mem.countScalar(u8, source[0..at], '\n') + 1;
@@ -358,6 +382,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
         "shrinks-without-end",      "shrinks-words",          "shrinks-in-a-macro", "shrinks-in-functions",
         "shrinks-one-error",        "shrinks-at-one-raise",   "shrinks-at-one-call", "shrinks-in-one-call",   "shrinks-a-depth",
+        "shrinks-in-deep-calls",    "shrinks-no-deeper-calls",
     });
 
     // Without --seed each run has its own, and as many cases as the

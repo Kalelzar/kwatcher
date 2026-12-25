@@ -75,9 +75,11 @@ pub const Failed = struct {
     }
 
     /// Whether `f` and `other` failed the same way: another way is another
-    /// fault, whatever else they have in common.
-    fn sameWay(f: *const Failed, other: *const Failed) bool {
-        return f.kind == other.kind and std.mem.eql(u8, f.site, other.site) and std.mem.eql(u8, f.invariant, other.invariant);
+    /// fault, whatever else they have in common. Of two whose place is not
+    /// known nobody can say.
+    fn sameWay(f: *const Failed, other: *const Failed) enum { yes, no, unknown } {
+        if (f.kind != other.kind or !std.mem.eql(u8, f.site, other.site) or !std.mem.eql(u8, f.invariant, other.invariant)) return .no;
+        return if (f.placed and other.placed) .yes else .unknown;
     }
 };
 
@@ -95,9 +97,10 @@ pub const Search = struct {
     /// A candidate was left out for want of tries.
     cut_short: bool = false,
     /// Of the re-runs, how many failed as `best` does, how many another way,
-    /// and how many there were.
+    /// of how many nobody can say which, and how many there were.
     same: u32 = 0,
     other: u32 = 0,
+    unknown: u32 = 0,
     runs: u32 = 0,
 
     /// How many candidates are run at most, as in DFL's own property tests.
@@ -135,7 +138,7 @@ pub const Search = struct {
     pub fn take(s: *Search, got: ?*Failed) bool {
         s.tries += 1;
         const failed = got orelse return false;
-        if (!failed.sameWay(s.first)) {
+        if (failed.sameWay(s.first) != .yes) {
             failed.destroy(s.gpa);
             return false;
         }
@@ -150,7 +153,11 @@ pub const Search = struct {
         s.runs += 1;
         const failed = got orelse return;
         defer failed.destroy(s.gpa);
-        if (failed.sameWay(s.first)) s.same += 1 else s.other += 1;
+        switch (failed.sameWay(s.first)) {
+            .yes => s.same += 1,
+            .no => s.other += 1,
+            .unknown => s.unknown += 1,
+        }
     }
 
     /// The report (§12.1). `case` is its line that says which case it is, ""
@@ -163,7 +170,7 @@ pub const Search = struct {
             // Not told by their text: `kwspec:cut` leaves out some of it.
             if (s.best != s.first) try w.print("  shrunk from\n{s}", .{s.first.inputs});
             if (!s.first.placed)
-                try w.writeAll("  not fully minimal: no smaller input was tried, as only a debug build says where an error was raised\n")
+                try w.writeAll("  not fully minimal: no smaller input was tried, as it is not known where the error was raised\n")
             else if (s.cut_short)
                 try w.print("  not fully minimal: {d} smaller inputs were tried, and there are more\n", .{s.tries})
             else
@@ -173,12 +180,16 @@ pub const Search = struct {
         try w.print("at {s}\n{s}", .{ f.site[0 .. std.mem.findScalar(u8, f.site, '\n') orelse f.site.len], f.text });
     }
 
-    /// How often the case failed when it ran again (§7.4).
+    /// How often the case failed when it ran again (§7.4). An error whose
+    /// place is not known is not said to be the case's.
     fn ratio(s: *const Search, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("  failed {d} of {d} re-runs", .{ s.same, s.runs });
-        if (!s.first.placed) try w.writeAll(", by an error raised anywhere");
+        if (s.first.placed)
+            try w.print("  failed {d} of {d} re-runs", .{ s.same, s.runs })
+        else
+            try w.print("  raised an error in {d} of {d} re-runs, not known to be the same one", .{ s.unknown, s.runs });
         if (s.other > 0) try w.print(", and {d} another way", .{s.other});
-        try w.writeAll(if (s.same < s.runs) ": likely race\n" else "\n");
+        try w.writeAll(if (s.same + s.unknown < s.runs) ": likely race\n" else "\n");
+        if (!s.first.placed) try w.writeAll("  (a debug build knows where an error was raised, unless it came through thousands of calls)\n");
     }
 };
 
@@ -269,12 +280,20 @@ test "a form is told from another at its place and with its text, and the report
     );
 }
 
-test "of an error whose place is not known no smaller input is looked for, and the report says so" {
-    var s: Search = .init(testing.allocator, try failing("255", .@"error", "the body of the spec"));
+/// As `failing`, by an error whose place is not known.
+fn raising(qty: []const u8) !*Failed {
+    const failed = try failing(qty, .@"error", "the body of the spec");
+    failed.placed = false;
+    return failed;
+}
+
+test "of an error whose place is not known no smaller input is looked for, and no re-run is said to fail the same way" {
+    var s: Search = .init(testing.allocator, try raising("255"));
     defer s.deinit();
-    s.first.placed = false;
     try testing.expect(!s.round());
-    for (0..10) |_| s.again(try failing("255", .@"error", "the body of the spec"));
+    try testing.expect(!s.take(try raising("1")));
+    for (0..10) |_| s.again(try raising("255"));
+    try testing.expectEqual(0, s.same);
     try expectReport(&s, "  case 2 of 10\n",
         \\spec a-spec: failed: error
         \\  A spec.
@@ -282,12 +301,36 @@ test "of an error whose place is not known no smaller input is looked for, and t
         \\  seed 7
         \\  case 2 of 10
         \\    qty = 255
-        \\  not fully minimal: no smaller input was tried, as only a debug build says where an error was raised
-        \\  failed 10 of 10 re-runs, by an error raised anywhere
+        \\  not fully minimal: no smaller input was tried, as it is not known where the error was raised
+        \\  raised an error in 10 of 10 re-runs, not known to be the same one
+        \\  (a debug build knows where an error was raised, unless it came through thousands of calls)
         \\at the body of the spec
         \\  what
         \\
     );
+}
+
+test "of an error whose place is not known a re-run that passes or fails another way still makes a likely race" {
+    var s: Search = .init(testing.allocator, try raising("255"));
+    defer s.deinit();
+    for (0..7) |_| s.again(try raising("255"));
+    s.again(null);
+    s.again(null);
+    s.again(try failing("255", .check, "x.dfl:1: (check #f)"));
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try s.ratio(&w);
+    try testing.expectStringStartsWith(w.buffered(), "  raised an error in 7 of 10 re-runs, not known to be the same one, and 1 another way: likely race\n");
+}
+
+test "a candidate whose error came from a place that is not known is not taken for one that is" {
+    var s: Search = .init(testing.allocator, try failing("255", .@"error", "the body of the spec\na b "));
+    defer s.deinit();
+    try testing.expect(s.round());
+    try testing.expect(!s.take(try raising("1")));
+    s.again(try raising("255"));
+    try testing.expectEqual(0, s.same);
+    try testing.expectEqual(1, s.other);
 }
 
 test "a candidate that breaks another invariant is not taken" {
