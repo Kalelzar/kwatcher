@@ -154,8 +154,13 @@ pub fn build(b: *std.Build) !void {
     gen.addArg("--zettel:lockfile");
     gen.addFileArg(b.path("zettel.lock"));
     gen.addArg("-o");
+    // A copy, as Zig refuses a file that is in two modules of one program: an
+    // executable dfl builds of a package that depends on Zettel links Zettel's
+    // own file as a module (its package.dfl's runtime-host), and may link
+    // kw-core too, as a KWSPEC harness does.
+    const dfl_host_source = b.path(if (sibling_zettel) "../zettel/src/dfl_host.zig" else "vendor/zettel/src/dfl_host.zig");
     const dfl_host = b.addModule("dfl_host", .{
-        .root_source_file = b.path(if (sibling_zettel) "../zettel/src/dfl_host.zig" else "vendor/zettel/src/dfl_host.zig"),
+        .root_source_file = b.addWriteFiles().addCopyFile(dfl_host_source, "dfl_host.zig"),
         .target = target,
         .optimize = optimize,
     });
