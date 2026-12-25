@@ -240,6 +240,18 @@
     (check (= (length (.ids ex)) 2)))
   (check (= (length (.ids ex)) 1)))
 
+(defspec a-threaded-form-with-an-ex-of-its-own () ()
+  "What ->> puts at the end of a loop may bind ex to something else: the handler of the iteration ends before it, and with the iteration."
+  (let ((sum u64 0))
+    (-some-> (some-of 2)
+             (->> (marked (let ((ex u64 3)) (setf sum (+| u64 sum ex)) ex))
+                  (foreach (range 0 2)
+                    (declare (ignore it))
+                    (check (= (length (.ids ex)) 0))
+                    (on http-client #t (respond 200 "{}"))
+                    (check (= (length (.ids ex)) 1)))))
+    (check (= sum 6) (= (length (.ids ex)) 0))))
+
 (defspec a-handler-ends-with-its-clause () ((driver.upstream.timeout_ms 1000))
   "A clause of a cond ends the handlers in it."
   (cond ((> (length (.ids ex)) 0)

@@ -83,7 +83,10 @@ const Walk = struct {
     module: *Module,
     refused: std.ArrayList(form.Refused) = .empty,
     lambda_depth: usize = 0,
-    /// How many times what is walked so far names the executor.
+    /// The symbol `ex` of the spec's module, which `on`s set.
+    ex: u64,
+    /// How many times what is walked so far names the executor in force: `ex`,
+    /// but for what an inner form binds as `ex`, once the walk has left it.
     reads: usize = 0,
 
     const Error = error{OutOfMemory};
@@ -130,7 +133,12 @@ const Walk = struct {
             .lambda => |*lambda| {
                 w.lambda_depth += 1;
                 defer w.lambda_depth -= 1;
-                return w.all(lambda.body);
+                const reads = w.reads;
+                const found = try w.all(lambda.body);
+                for (lambda.arglist.arg) |arg| {
+                    if (arg.tag == .arg and arg.value.arg.name == w.ex) w.reads = reads;
+                }
+                return found;
             },
             .cons => |*cons| {
                 var found = try w.walk(cons.left);
@@ -139,8 +147,7 @@ const Walk = struct {
             },
             .keyword_ref => |*keyword| return w.walk(keyword.value),
             .ref => |ref| {
-                const name = w.module.symbol_table.get(ref.symbol_id);
-                if (std.mem.eql(u8, name, "ex") or std.mem.endsWith(u8, name, ":ex")) w.reads += 1;
+                if (ref.symbol_id == w.ex) w.reads += 1;
                 return null;
             },
             else => return null,
@@ -247,15 +254,58 @@ const Walk = struct {
     /// handlers of what comes after that binding.
     fn letForm(w: *Walk, let: *Parser.LetNode) Error!Open {
         var found: Open = null;
-        for (let.bindings, 0..) |binding, i| keep(&found, unbound(let.bindings[0..i], try w.walk(binding.value)));
+        // The reads up to where the form binds `ex`: those after are of that.
+        var outside: ?usize = null;
+        for (let.bindings, 0..) |binding, i| {
+            keep(&found, unbound(let.bindings[0..i], try w.walk(binding.value)));
+            if (binding.name == w.ex) outside = outside orelse w.reads;
+        }
+        // The body of a `var` may start with what it binds the name to.
+        const start = @intFromBool(outside != null and let.var_form and let.body.len > 0 and w.isType(let.bindings[0].value));
+        var inner = try w.all(let.body[0..start]);
+        if (start > 0) outside = w.reads;
         // One that is all of the body ends with it: one executor does for
         // both, but for a cleanup, which runs between the two ends.
-        const nested = let.cleanups.len == 0 and let.body.len == 1 and let.body[0] == .let;
-        var inner = if (nested) try w.letForm(&let.body[0].let) else try w.all(let.body);
+        const rest = let.body[start..];
+        const nested = let.cleanups.len == 0 and rest.len == 1 and rest[0] == .let;
+        keep(&inner, if (nested) try w.letForm(&rest[0].let) else try w.all(rest));
         for (let.cleanups) |cleanup| keep(&inner, try w.walk(cleanup.value));
-        // The body of a `var` may start with what it binds the name to.
+        if (outside) |reads| w.reads = reads;
         keep(&found, if (let.var_form) inner else unbound(let.bindings, inner));
         return found;
+    }
+
+    /// Whether `node`, the form after a `var`'s name, is its type and not what
+    /// it is bound to. DFL tells by what the names mean (`looksLikeType` in its
+    /// resolver.zig), which is not known yet; a type written as a call, `(or
+    /// u64 nil)`, ends with one, and `(or a 0)` and `(+| u64 a b)` do not.
+    fn isType(w: *Walk, node: *const Node) bool {
+        switch (node.*) {
+            .ref => |ref| {
+                const name = w.module.symbol_table.get(ref.symbol_id);
+                return dfl.Builtins.PrimitiveType.parse(name) != null or w.namesType(name);
+            },
+            .function_call => |call| {
+                if (w.namesType(w.module.function_table.get(call.name))) return true;
+                var i = call.params.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (call.params[i] != .nil) return w.isType(&call.params[i]);
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// Whether the program has a type `name`, whichever module's it is.
+    fn namesType(w: *Walk, name: []const u8) bool {
+        const last = dfl.Resolver.lastComponent(name);
+        inline for (.{ "structs", "traits", "enums", "unions", "aliases" }) |types| {
+            for (@field(w.module, types)) |t|
+                if (std.mem.eql(u8, dfl.Resolver.lastComponent(w.module.symbol_table.get(t.name)), last)) return true;
+        }
+        return false;
     }
 
     fn unbound(bindings: []const Parser.LetBindingNode, open: Open) Open {
@@ -319,8 +369,10 @@ fn keep(found: *Walk.Open, more: Walk.Open) void {
 /// Give each form of `spec` that ends a handler an executor of its own. What
 /// is refused.
 pub fn scope(a: std.mem.Allocator, module: *Module, spec: *form.Payload) ![]const form.Refused {
-    var w: Walk = .{ .a = a, .module = module };
-    // Its body is the `let` form.zig makes, which binds `ex`.
-    _ = try w.all(spec.function.function_definition.body);
+    // Its first parameter is `ex`, and its body the `let` form.zig makes, which
+    // binds that again.
+    const function = &spec.function.function_definition;
+    var w: Walk = .{ .a = a, .module = module, .ex = function.arglist.arg[0].value.arg.name };
+    _ = try w.all(function.body);
     return w.refused.items;
 }
