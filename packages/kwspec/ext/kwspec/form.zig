@@ -487,12 +487,12 @@ const Reading = struct {
     }
 
     /// What the registry calls, `names` the ARGs that `params` has:
-    /// `(defun NAME%run PARAMS (catch (progn (NAME ex ARG...) #t) (#t #f)))`.
+    /// `(defun NAME%run PARAMS (catch (progn (NAME ex ARG...) #t) (#t (progn (kwspec::raised ex) #f))))`.
     fn runs(r: *Reading, b: Builder, params: Form, names: []const Form, doc: *const Form) Error!Node {
         const run = try b.list(&.{
             b.symbol("catch"),
             try b.list(&.{ b.symbol("progn"), try b.list(try std.mem.concat(b.a, Form, &.{ &.{ r.items[1], b.symbol("ex") }, names })), b.boolean(true) }),
-            try b.list(&.{ b.boolean(true), b.boolean(false) }),
+            try b.list(&.{ b.boolean(true), try b.list(&.{ b.symbol("progn"), try b.list(&.{ b.symbol("kwspec::raised"), b.symbol("ex") }), b.boolean(false) }) }),
         });
         return r.named(try b.a.print("{s}%run", .{r.name}), params, doc, null, run);
     }

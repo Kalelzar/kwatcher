@@ -141,6 +141,10 @@
   "The end of the invariant `judge` began, which raised nothing when ENDED."
   :effects (alloc))
 
+(extern :function raised ((s sut)) nil
+  "Notes where the error came from that the body of a spec or of an invariant raised. Called only where that error is caught: the host reads the trace Zig keeps for the function that catches it."
+  :effects (alloc))
+
 (extern :function closed ((s sut) (site string) (channel string)) nil
   "At the end of the spec, each record of CHANNEL in the spec's traces must have been matched."
   :effects (io) :raises (:spec-failed))
@@ -203,6 +207,6 @@
 
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause
         start install send await await-all check-failed closed end kill finish
-        matching invariant-check-failed judge judged
+        matching invariant-check-failed judge judged raised
         follow failed-p round-p may-p take again report
         field record-header status body)

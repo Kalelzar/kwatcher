@@ -182,6 +182,8 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
         .{ .spec = "three-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  false: (< (.n it) 3)\n  (.n it) = 3\n  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n" },
         // Each case is held to them: the first holds.
         .{ .spec = "some-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  false: (< (.n it) 3)\n  (.n it) = 3\n  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n", .inputs = "  case 2 of 10\n    n = 3\n  fully minimal\n" },
+        // Of two it raises the same error, but at another place.
+        .{ .spec = "orders-of-glasses", .invariant = "no-glass-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n", .inputs = "  case 2 of 10\n    qty = 3\n  fully minimal\n" },
         .{ .spec = "order-of-a-cup", .invariant = "no-cup-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n" },
     }) |b| {
         const got = try r.run(&.{ harness, "--spec", b.spec, "--seed", "7", "--sut", sut }, ".");
@@ -213,6 +215,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
         "shrinks-without-end",      "shrinks-words",          "shrinks-in-a-macro", "shrinks-in-functions",
+        "shrinks-one-error",        "shrinks-at-one-raise",   "shrinks-at-one-call", "shrinks-in-one-call",   "shrinks-a-depth",
     });
 
     // Without --seed each run has its own, and as many cases as the

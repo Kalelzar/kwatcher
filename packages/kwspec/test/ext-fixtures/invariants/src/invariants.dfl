@@ -139,6 +139,12 @@
     (respond 500 "{}"))
   (kwspec:send public (order "cup" 1)))
 
+(defspec orders-of-glasses ((qty few)) ()
+  "Orders what an invariant raises an error for, of 3 at one place and of 2 at another."
+  (kwspec:on http-client (price-p raw)
+    (respond 500 "{}"))
+  (kwspec:send public (order (cond ((= qty 3) "glasses") ((= qty 2) "glass") (#t "mug")) qty)))
+
 (defspec heartbeat-left () ()
   "Leaves a heartbeat that only invariants match on a closed channel."
   (kwspec:closed amqp)
@@ -162,6 +168,12 @@
   "Raises an error that is none of the harness's."
   (kwspec:await (some http-client (= (kwspec:http-client:query raw) "item=cup"))
     (raise :no-cups)))
+
+(definvariant no-glass-is-asked-for
+  "Raises one error at two places."
+  (kwspec:await (some http-client (price-p raw))
+    (when (= (kwspec:http-client:query raw) "item=glasses") (raise :no-cups))
+    (when (= (kwspec:http-client:query raw) "item=glass") (raise :no-cups))))
 
 (definvariant awaits-in-an-await
   "In the BODY of an await without a type, `it` is what it is around it, and `raw` its own record."

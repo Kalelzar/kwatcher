@@ -68,6 +68,9 @@ report has the smallest, and those of the case:
   failed 10 of 10 re-runs
 ```
 
+Where a body raised an error of its own only a debug build knows, which
+`dfl build` makes by default: another tries no smaller input for one.
+
 Any spec that failed, with arguments or without, then runs again ten times:
 one that does not fail each time is called a likely race.
 

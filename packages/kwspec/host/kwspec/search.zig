@@ -43,6 +43,8 @@ pub const Failed = struct {
     /// The invariant that does not hold, "" for another kind. Two may fail at
     /// one form, of a function both call.
     invariant: []const u8,
+    /// Whether `site` tells the form from any other (`Failure.placed`).
+    placed: bool,
 
     /// The failure of `run`, null when it has none.
     pub fn of(gpa: std.mem.Allocator, run: *const run_.Run) error{OutOfMemory}!?*Failed {
@@ -62,6 +64,7 @@ pub const Failed = struct {
             .site = try a.dupe(u8, failure.site),
             .text = try a.dupe(u8, failure.text),
             .invariant = try a.dupe(u8, failure.invariant),
+            .placed = failure.placed,
         };
         f.arena = arena.state;
         return f;
@@ -112,9 +115,10 @@ pub const Search = struct {
 
     /// Whether to go through the candidates once more. After the last round
     /// none of the candidates of `best` fails, unless the search was cut
-    /// short.
+    /// short. There is no round when no candidate could be told to fail as
+    /// the case did.
     pub fn round(s: *Search) bool {
-        if (!s.taken or s.cut_short) return false;
+        if (!s.taken or s.cut_short or !s.first.placed) return false;
         s.taken = false;
         return true;
     }
@@ -158,7 +162,9 @@ pub const Search = struct {
             try w.print("{s}{s}", .{ case, f.inputs });
             // Not told by their text: `kwspec:cut` leaves out some of it.
             if (s.best != s.first) try w.print("  shrunk from\n{s}", .{s.first.inputs});
-            if (s.cut_short)
+            if (!s.first.placed)
+                try w.writeAll("  not fully minimal: no smaller input was tried, as only a debug build says where an error was raised\n")
+            else if (s.cut_short)
                 try w.print("  not fully minimal: {d} smaller inputs were tried, and there are more\n", .{s.tries})
             else
                 try w.writeAll("  fully minimal\n");
@@ -170,6 +176,7 @@ pub const Search = struct {
     /// How often the case failed when it ran again (§7.4).
     fn ratio(s: *const Search, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("  failed {d} of {d} re-runs", .{ s.same, s.runs });
+        if (!s.first.placed) try w.writeAll(", by an error raised anywhere");
         if (s.other > 0) try w.print(", and {d} another way", .{s.other});
         try w.writeAll(if (s.same < s.runs) ": likely race\n" else "\n");
     }
@@ -257,6 +264,27 @@ test "a form is told from another at its place and with its text, and the report
         \\  seed 7
         \\  failed 9 of 10 re-runs, and 1 another way: likely race
         \\at x.dfl:3: (check #f)
+        \\  what
+        \\
+    );
+}
+
+test "of an error whose place is not known no smaller input is looked for, and the report says so" {
+    var s: Search = .init(testing.allocator, try failing("255", .@"error", "the body of the spec"));
+    defer s.deinit();
+    s.first.placed = false;
+    try testing.expect(!s.round());
+    for (0..10) |_| s.again(try failing("255", .@"error", "the body of the spec"));
+    try expectReport(&s, "  case 2 of 10\n",
+        \\spec a-spec: failed: error
+        \\  A spec.
+        \\  defspec at specs/x.dfl:9
+        \\  seed 7
+        \\  case 2 of 10
+        \\    qty = 255
+        \\  not fully minimal: no smaller input was tried, as only a debug build says where an error was raised
+        \\  failed 10 of 10 re-runs, by an error raised anywhere
+        \\at the body of the spec
         \\  what
         \\
     );

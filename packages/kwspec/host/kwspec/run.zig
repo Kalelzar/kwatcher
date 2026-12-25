@@ -121,6 +121,9 @@ const Failure = struct {
     text: []const u8,
     /// The name of the invariant that does not hold, of the kind `invariant`.
     invariant: []const u8 = "",
+    /// Whether `site` tells it from a failure elsewhere: not of an error that
+    /// a body raised, in a build that does not say where.
+    placed: bool = true,
 };
 
 pub const Error = error{ SpecFailed, OutOfMemory };
@@ -177,6 +180,9 @@ pub const Run = struct {
     failure: ?Failure = null,
     /// The invariant the run is being held to (`judge`): a failure is its.
     invariant: ?Invariant = null,
+    /// Where the last error came from that a body raised, null when the build
+    /// does not say (`raised`).
+    raised_at: ?[]const u8 = null,
     /// The `on`s that come after the form that waits, a line `CHANNEL
     /// FILE:LINE` each; its caller's, for as long as it waits.
     later: []const u8 = "",
@@ -205,6 +211,31 @@ pub const Run = struct {
             }
         }
         return error.SpecFailed;
+    }
+
+    /// Notes where the error came from that a body raised, from its `trace`:
+    /// the addresses, in this process, of the forms that raised it and passed
+    /// it on. Each is there once, so that how deep a function called itself
+    /// makes no other place; Zig keeps the first 30 or so.
+    pub fn raised(run: *Run, trace: ?*const std.builtin.StackTrace) error{OutOfMemory}!void {
+        run.raised_at = null;
+        const t = trace orelse return;
+        const arena = run.proc.arena.allocator();
+        const addresses = t.instruction_addresses[0..@min(t.index, t.instruction_addresses.len)];
+        var out: std.ArrayList(u8) = .empty;
+        for (addresses, 0..) |address, i| {
+            if (std.mem.findScalar(usize, addresses[0..i], address) == null) try out.print(arena, "{x} ", .{address});
+        }
+        run.raised_at = out.items;
+    }
+
+    /// The run's failure, unless it has one, is the error `raised` was told
+    /// of, which is not the harness's. A report has only `site` of its place.
+    pub fn failRaised(run: *Run, site: []const u8) void {
+        if (run.failure != null) return;
+        const place = if (run.raised_at) |at| run.proc.arena.allocator().print("{s}\n{s}", .{ site, at }) catch @panic("OOM") else site;
+        run.fail(.@"error", place, "  it raised an error that is not the harness's\n", .{}) catch {};
+        if (run.failure) |*failure| failure.placed = run.raised_at != null;
     }
 
     /// A form starts: not when the run has failed.
@@ -702,7 +733,7 @@ pub const Run = struct {
     /// nothing.
     pub fn judged(run: *Run, ended: bool) void {
         const invariant = run.invariant.?;
-        if (!ended) run.fail(.@"error", invariant.site, "  it raised an error that is not the harness's\n", .{}) catch {};
+        if (!ended) run.failRaised(invariant.site);
         run.invariant = null;
     }
 
@@ -1415,12 +1446,36 @@ test "an invariant whose count does not hold in the run fails, naming it, and th
     // The run has failed: no other invariant is judged.
     try testing.expect(!try f.run.judge(.{ .name = "j", .doc = "J.", .site = "x.dfl:2" }));
 
-    // One that raises an error of its own.
+    // One that raises an error of its own, after the spec did.
     f.run.failure = null;
+    var addresses = [_]usize{ 0xa, 0xb };
+    try f.run.raised(&.{ .index = 1, .instruction_addresses = &addresses });
     try testing.expect(try f.run.judge(.{ .name = "i", .doc = "I.", .site = "x.dfl:1" }));
+    try f.run.raised(&.{ .index = 2, .instruction_addresses = &addresses });
     f.run.judged(false);
-    try testing.expectEqualStrings("x.dfl:1", f.run.failure.?.site);
+    try testing.expectEqualStrings("x.dfl:1\na b ", f.run.failure.?.site);
     try testing.expectEqualStrings(says ++ "  it raised an error that is not the harness's\n", f.run.failure.?.text);
+}
+
+test "an error a body raised is told by the forms it came through, however often, and not at all without a trace" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var addresses = [_]usize{ 0xa, 0xb, 0xb, 0xc, 0xb };
+    // Zig counts those it has no place for, too.
+    for ([_]struct { usize, []const u8 }{ .{ 1, "s\na " }, .{ 3, "s\na b " }, .{ 4, "s\na b c " }, .{ 9, "s\na b c " } }) |case| {
+        const index, const site = case;
+        f.run.failure = null;
+        try f.run.raised(&.{ .index = index, .instruction_addresses = &addresses });
+        f.run.failRaised("s");
+        try testing.expectEqualStrings(site, f.run.failure.?.site);
+        try testing.expect(f.run.failure.?.placed);
+    }
+    f.run.failure = null;
+    try f.run.raised(null);
+    f.run.failRaised("s");
+    try testing.expectEqualStrings("s", f.run.failure.?.site);
+    try testing.expect(!f.run.failure.?.placed);
 }
 
 test "more than the harness holds is harness-backpressure" {

@@ -21,6 +21,8 @@
 
 (module kwspec-fixtures:shrunk)
 (require kwspec)
+(require kwspec:amqp)
+(require kwspec:cron)
 (require kwspec-fixtures:made)
 (require std:io)
 
@@ -162,5 +164,52 @@
   "Fails for any but 0."
   (std:io:format-line std:io:err "~S" n)
   (when (> n 0) (if (>= n 100) (fails-high ex) (fails-low ex))))
+
+;; An error of the body's own is told by the form that raises it, and by those
+;; it comes through: below 100 each of these raises one elsewhere.
+(deferrors own-error "What the specs below raise." :large :small)
+
+(defspec shrinks-one-error ((n u8)) ()
+  "Raises an error of its own from 100 on, and another below."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (if (>= n 100) (raise :large) (raise :small))))
+
+(defspec shrinks-at-one-raise ((n u8)) ()
+  "Raises the same error at two places, after the SUT did something."
+  (std:io:format-line std:io:err "~S" n)
+  (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+  (kwspec:await (some amqp (kwspec:amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+  (when (> n 0) (if (>= n 100) (raise :large) (raise :large))))
+
+(defun refuse ((n u8))
+  "Raises an error."
+  (declare (raises :large))
+  (when (> n 0) (raise :large)))
+
+(defspec shrinks-at-one-call ((n u8)) ()
+  "Calls what raises an error at two places."
+  (std:io:format-line std:io:err "~S" n)
+  (if (>= n 100) (refuse n) (refuse n)))
+
+(defun two-raises ((n u8))
+  "Raises an error, from 100 on at a place of its own."
+  (declare (raises :large))
+  (when (> n 0) (if (>= n 100) (raise :large) (raise :large))))
+
+(defspec shrinks-in-one-call ((n u8)) ()
+  "Calls at one place what raises an error at two."
+  (std:io:format-line std:io:err "~S" n)
+  (two-raises n))
+
+;; However deep it is raised, it is raised at one place.
+(defun sink ((n u8))
+  "Raises an error, N calls deep."
+  (declare (raises :large))
+  (cond ((= n 0) nil) ((= n 1) (raise :large)) (#t (sink (-| u8 n 1)))))
+
+(defspec shrinks-a-depth ((n (and (min 2 u8) (max 20 u8)))) ()
+  "Raises an error at a depth."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 4) (sink n)))
 
 (export shrinks-a-list)

@@ -19,6 +19,7 @@
 //! closures, whose types this module cannot name, so they come as `anytype`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const process = @import("process.zig");
 const records = @import("records.zig");
 const run_ = @import("run.zig");
@@ -178,6 +179,13 @@ pub fn judged(sut: Sut, ended: bool) void {
     sut.run.judged(ended);
 }
 
+/// Inline, as an error's trace is that of the function that catches it. Only
+/// in a debug build does it tell one form from another: an optimizer makes one
+/// `return` of two.
+pub inline fn raised(sut: Sut) void {
+    sut.run.raised(if (builtin.mode == .debug) @errorReturnTrace() else null) catch @panic("OOM");
+}
+
 pub fn closed(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!void {
     return sut.run.closed(site, channel);
 }
@@ -200,7 +208,7 @@ pub fn finish(sut: Sut, ended: bool) Outcome {
         error.SpecFailed => {}, // the report says so
         error.OutOfMemory => @panic("OOM"),
     };
-    if (!ended) run.fail(.@"error", "the body of the spec", "  it raised an error that is not the harness's\n", .{}) catch {};
+    if (!ended) run.failRaised("the body of the spec");
     run.proc.stop();
     const failed = search.Failed.of(gpa, run) catch @panic("OOM");
     const threaded = run.proc.threaded;
