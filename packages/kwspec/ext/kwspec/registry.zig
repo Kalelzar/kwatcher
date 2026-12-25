@@ -30,10 +30,12 @@
 //! literal, `(if C 1 2)`): so `NAME%json-K` is provisional until the
 //! VALUE's type is checked (`encoded`). A suite's `main` is
 //!
-//!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES)
+//!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES INVARIANTS)
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
-//! "FILE:LINE" #'NAME%config #'NAME%run)` over `(kwspec:main:no-entries)`.
+//! "FILE:LINE" #'NAME%config #'NAME%run)` over `(kwspec:main:no-entries)`, and
+//! INVARIANTS one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
+//! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -47,7 +49,7 @@ const Module = dfl.Resolver.PreparedModule;
 /// is in may not require.
 pub const needed = [_][]const u8{ "kwspec:main", "std:json" };
 
-/// A spec of the registry, and where its defspec is.
+/// A spec or an invariant of the registry, and where its form is.
 pub const Spec = struct { payload: *const form.Payload, loc: SrcLoc };
 
 const Code = struct {
@@ -143,9 +145,9 @@ pub fn settings(a: std.mem.Allocator, module: *Module, payload: *const form.Payl
     return c.thunk(payload, try a.print("{s}%settings", .{c.nameOf(payload.function)}), chain, loc);
 }
 
-/// The `main` of the program whose suite is `suite` and whose specs are
-/// `specs`.
-pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, specs: []const Spec, loc: SrcLoc) !Parser.FunctionDefinitionNode {
+/// The `main` of the program whose suite is `suite`, whose specs are `specs`
+/// and whose invariants are `invariants`.
+pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, specs: []const Spec, invariants: []const Spec, loc: SrcLoc) !Parser.FunctionDefinitionNode {
     const c: Code = .{ .a = a, .module = module };
     var entries = try c.call(loc, "kwspec:main:no-entries", &.{});
     for (specs) |spec| {
@@ -159,6 +161,17 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             try c.reference(spec.loc, p.function, "%run"),
         });
     }
+    var held = try c.call(loc, "kwspec:main:no-invariants", &.{});
+    for (invariants) |invariant| {
+        const p = invariant.payload;
+        held = try c.call(invariant.loc, "kwspec:main:with-invariant", &.{
+            held,
+            Code.string(invariant.loc, p.name),
+            Code.string(invariant.loc, p.function.function_definition.docstring),
+            Code.string(invariant.loc, try a.print("{s}:{d}", .{ p.file, invariant.loc.line })),
+            try c.reference(invariant.loc, p.function, "%run"),
+        });
+    }
     var out = suite.entry.function_definition;
     out.loc = loc;
     // The body it was parsed with is its parameter alone.
@@ -167,6 +180,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
         try c.call(loc, c.nameOf(suite.function), &.{}),
         try c.reference(loc, suite.function, "%config"),
         entries,
+        held,
     })});
     return out;
 }

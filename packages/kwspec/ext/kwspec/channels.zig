@@ -19,7 +19,8 @@
 //! (src/kwspec.dfl), which is a contract between the two.
 //!
 //! - Each channel a form names must be bound by the suite, and that of an
-//!   `on` by a driver that takes an answer.
+//!   `on` by a driver that takes an answer. This holds for an invariant's
+//!   forms too, as invariant.zig writes them.
 //! - Each `send`, `await` and `await-all` is given the `on`s that come after
 //!   it in its body or in one around it, for the report of a request that
 //!   waits. A body is what binds `ex`, which is what ends a handler (§6.4).
@@ -131,7 +132,7 @@ const Walk = struct {
         if (!std.mem.eql(u8, std.mem.trimEnd(u8, written[0..colon], ":"), "kwspec")) return;
         const name = written[colon + 1 ..];
         for (waiting_calls) |waits| if (std.mem.eql(u8, name, waits)) try w.waiting.append(w.a, .{ .call = call });
-        const at: usize = if (std.mem.eql(u8, name, "with-handler") or std.mem.eql(u8, name, "closed-channel"))
+        const at: usize = if (std.mem.eql(u8, name, "with-handler") or std.mem.eql(u8, name, "closed-channel") or std.mem.eql(u8, name, "matching"))
             2
         else if (std.mem.eql(u8, name, "send-message") or std.mem.eql(u8, name, "await-records"))
             3
@@ -172,8 +173,9 @@ const Walk = struct {
     }
 };
 
-/// Check the channels `spec` names against those of `suite`, and give each
-/// of its forms that wait the `on`s after it. What is refused.
+/// Check the channels `spec`, or an invariant, names against those of
+/// `suite`, and give each of its forms that wait the `on`s after it. What is
+/// refused.
 pub fn check(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, spec: *form.Payload) ![]const form.Refused {
     var w: Walk = .{ .a = a, .module = module, .suite = suite };
     try w.all(spec.function.function_definition.body);

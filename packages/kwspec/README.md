@@ -37,6 +37,17 @@ config takes the suite's `:config`, then the spec's, each VALUE as
 `std:json:encode` writes it. The body forms are bare with
 `(require kwspec :use)`. `test/sut-specs/` is such a package.
 
+A `definvariant` is about every run of every spec of the program. It is looked
+at once the spec has ended, over all its records, and waits for nothing: the
+body of its `await` runs for each record that matches, none too.
+
+```lisp
+(definvariant an-order-is-priced-or-refused
+  "Every order is answered 201 or 502."
+  (await (some public (http:post-p raw "/orders"))
+    (check (or (= (http:status raw) 201) (= (http:status raw) 502)))))
+```
+
 | Where | What |
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
@@ -44,9 +55,9 @@ config takes the suite's `:config`, then the spec's, each VALUE as
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs and the arguments |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, and what `kwspec:diff` compares each struct, enum and union by |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant` and the generated `main`, and what `kwspec:diff` compares each struct, enum and union by |
 | `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, and programs it must refuse |
 | `zig/` | the tests that run the specs and the fixtures |
 
 ## Building and running

@@ -152,6 +152,18 @@
   "`closed` in the body of EX."
   (kwspec:host:closed (.sut ex) site channel))
 
+;;; What the extension makes of `await` and of `check` in a `definvariant`
+;;; (ext/kwspec/invariant.zig).
+
+(defun matching ((ex executor) (site string) (channel string) (q kwspec:host:quantifier) (n u32)
+                 (predicate (fn (record) kwspec:host:verdict)))
+  "The records of the whole run that an `await` in an invariant is about."
+  (kwspec:host:matching (.sut ex) site channel q n predicate))
+
+(defun invariant-check-failed ((ex executor) (about (or record nil)) (site string) (expression string) (values string))
+  "The failure of a `check` in an invariant, ABOUT the record of the `await` it is in."
+  (kwspec:host:invariant-check-failed (.sut ex) about site expression values))
+
 (defun answer ((status u16) (body string))
   "What `(respond STATUS BODY)` answers: BODY as JSON."
   (let ((headers (list kwspec:host:header) nil))
@@ -180,7 +192,7 @@
   (kwspec:host:make-clause :text text :channel channel :quantifier quantifier :count n))
 
 (defun held ((records (list record)) (i u64))
-  "The record the clause I of an `await-all` matched, of RECORDS."
+  "The record the clause I of an `await-all` matched, of RECORDS; or the match I of an invariant's `await`."
   (declare (raises :spec-failed))
   (or (nth i records) (raise :spec-failed)))
 
@@ -568,7 +580,7 @@
                (with-effects (alloc) (if ,matcher (cond ,@clauses) nil)))))))
 
 (defmacro closed (&whole form &rest forms)
-  "(closed CHANNEL...): when the spec ends, every record of its traces on each CHANNEL must have been matched, by an `on` or an `await`."
+  "(closed CHANNEL...): when the spec ends, every record of its traces on each CHANNEL must have been matched, by an `on` or an `await` of the spec."
   (declare (transparent))
   (let ((site dfull:form (site-of "closed" form forms))
         (out (list dfull:form) nil))

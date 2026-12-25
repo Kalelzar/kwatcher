@@ -70,6 +70,34 @@
     (push-back out (make-entry :name name :doc doc :site site :config config :run run))
     out))
 
+;;; The invariants of the suite (design §6.9). The extension holds one to its
+;;; effects too: it only looks at the run.
+
+(defstruct invariant
+  "An invariant of the registry."
+  (name string "Its name.")
+  (doc string "Its docstring.")
+  (site string "The FILE:LINE of its definvariant.")
+  (run spec-run "Looks at the run: whether it raised nothing."))
+
+(defun no-invariants ()
+  "No invariant."
+  (let ((out (list invariant) nil))
+    out))
+
+(defun with-invariant ((invariants (list invariant)) (name string) (doc string) (site string) (run spec-run))
+  "INVARIANTS, then the invariant NAME."
+  (let ((out (list invariant) nil))
+    (foreach invariants (push-back out it))
+    (push-back out (make-invariant :name name :doc doc :site site :run run))
+    out))
+
+(defun hold ((sut kwspec:host:sut) (invariants (list invariant)))
+  "Holds the run of SUT, whose spec has ended, to INVARIANTS, up to the first that does not hold."
+  (foreach invariants
+    (when (kwspec:host:judge sut (.name it) (.doc it) (.site it))
+      (kwspec:host:judged sut (funcall (.run it) (kwspec:make sut))))))
+
 (defun json-text ((text string))
   "TEXT: the JSON of a CONFIG's VALUE."
   text)
@@ -123,8 +151,8 @@
       (when (= (.name it) name) (setf out it)))
     out))
 
-(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)))
-  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own."
+(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (invariants (list invariant)))
+  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. The run is held to INVARIANTS."
   (let ((parsed cli (cli:parse args))
         (name string (.spec parsed))
         (found (or entry nil) (entry-named entries name)))
@@ -143,6 +171,7 @@
                 (clamp u8 1))
               ((let ((sut kwspec:host:sut (kwspec:host:start (.sut parsed) name (.doc found) (.site found) (.seed parsed) channels (joined shared own)))
                      (ended bool (funcall (.run found) (kwspec:make sut))))
+                 (hold sut invariants)
                  (kwspec:host:finish sut ended)))))))))))
 
-(export configure spec-run entry no-entries with-entry json-text json-bool json-i128 json-u128 json-f32 json-f64 no-settings with-setting run)
+(export configure spec-run entry no-entries with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64 no-settings with-setting run)

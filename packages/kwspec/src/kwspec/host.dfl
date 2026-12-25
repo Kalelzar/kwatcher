@@ -116,12 +116,31 @@
   "Records the failure of a `check` whose EXPRESSION is false; VALUES says what its operands were."
   :effects (io) :raises (:spec-failed))
 
+;;; What a body form of an invariant calls (design §6.9). They read a run that
+;;; is over and wait for nothing, so they have no effect but `alloc`.
+
+(extern :function matching ((s sut) (site string) (channel string) (quantifier quantifier) (count u32) (predicate (fn (record) verdict))) (list record)
+  "The records of CHANNEL, of the whole run, that PREDICATE says match. They must be as many as QUANTIFIER says; `some` takes any number, none too. They are not matched for `closed`."
+  :effects (alloc) :context :raises (:spec-failed))
+
+(extern :function invariant-check-failed ((s sut) (about (or record nil)) (site string) (expression string) (values string)) nil
+  "`check-failed` in an invariant, ABOUT the record of the `await` it is in."
+  :effects (alloc) :raises (:spec-failed))
+
+(extern :function judge ((s sut) (name string) (doc string) (site string)) bool
+  "Holds the run of S, which has ended, to the invariant NAME (docstring DOC, defined at SITE) until `judged`: what fails is the invariant's. #f, and nothing is held to it, when the run has failed."
+  :effects (alloc) :context)
+
+(extern :function judged ((s sut) (ended bool)) nil
+  "The end of the invariant `judge` began, which raised nothing when ENDED."
+  :effects (alloc))
+
 (extern :function closed ((s sut) (site string) (channel string)) nil
   "At the end of the spec, each record of CHANNEL in the spec's traces must have been matched."
   :effects (io) :raises (:spec-failed))
 
 (extern :function end ((s sut) (ids (list u32)) (dispatch (fn (u32 u32 record) (or response nil)))) nil
-  "The end of a spec that has not failed: waits until nothing more comes, running the handlers IDS, then checks the closed channels. What it finds is the spec's failure; it does not raise it."
+  "The end of a spec that has not failed: waits until nothing more comes, running the handlers IDS. What it finds is the spec's failure; it does not raise it."
   :effects (alloc io time) :context)
 
 (extern :function kill ((s sut)) nil
@@ -129,7 +148,7 @@
   :effects (io))
 
 (extern :function finish ((s sut) (ended bool)) u8
-  "Stops the SUT, removes its directory, and prints what became of the spec, whose body raised nothing when ENDED. The exit status: 0 when it passed. S is no more."
+  "Checks the closed channels, stops the SUT, removes its directory, and prints what became of the spec, whose body raised nothing when ENDED. The exit status: 0 when it passed. S is no more."
   :effects (alloc io fs-read fs-write fs-create proc))
 
 ;;; What the driver modules read a record with.
@@ -148,4 +167,5 @@
 
 (export spec-error sut record channel setting header message-kind message response quantifier verdict clause
         start install send await await-all check-failed closed end kill finish
+        matching invariant-check-failed judge judged
         field record-header status body)
