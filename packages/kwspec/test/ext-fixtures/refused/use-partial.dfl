@@ -113,6 +113,12 @@
     (tiny (kwspec:use timed :timeout (if flag n (clamp u8 1)))) ;! DFL does not know it to be of the type tiny then
     (nil)))
 
+(defspec for-a-call-by-a-flag ((n u8) (flag bool)) ()
+  "What is called needs it for some of the flags."
+  (typecase n
+    (tiny (kwspec:use wide :ms (if flag (plus-one n) (clamp u32 1)))) ;! it is not right for some values of `n`
+    (nil)))
+
 (defspec by-a-call ((n u8)) ()
   "A trait that DFL has no set for."
   (typecase n
