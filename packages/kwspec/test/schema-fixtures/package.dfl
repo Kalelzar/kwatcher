@@ -16,9 +16,7 @@
 
 ;;; Specs whose arguments are of the versions of Zettel schemas, in a package
 ;;; that Zettel's compiler extension compiles beside kwspec's.
-;;; zig/ext_test.zig copies Zettel's package to zettel/, as pkgdfl takes one
-;;; from this package's tree and one that kw-core does not build with too, locks
-;;; the package, builds it and runs the specs.
+;;; zig/ext_test.zig locks the package, builds it and runs the specs.
 
 (module kwspec-schemas:package)
 (require pkgdfl)
@@ -32,7 +30,10 @@
 
 ;; Lazy, as only such a path may leave this package's directory.
 (defdependency kwspec local "../.." :lazy)
-(defdependency zettel local "zettel")
+
+;; The Zettel that kw-core, below, builds with.
+(defdependency sibling-zettel local "../../../zettel" :lazy)
+(defdependency zettel local "../../vendor/zettel" :lazy)
 
 ;; What kwspec's host files import, chosen as kwspec's package file does.
 (defdependency kw-workspace local "../../../../.kw-workspace" :lazy)
@@ -48,7 +49,8 @@
   (let ((siblings bool (and (std:fs:exists-p "../../../../.kw-workspace")
                             (std:fs:exists-p "../../../core/build.zig.zon")
                             (std:fs:exists-p "../../../kwev/build.zig.zon"))))
-    (pkgdfl:executable (pkgdfl:compile (sources) kwspec zettel
+    (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                       (if (and siblings (std:fs:exists-p "../../../zettel/package.dfl")) sibling-zettel zettel)
                                        (if siblings sibling-core kw-core)
                                        (if siblings sibling-kwev kw-kwev))
                        :main "kwspec-schemas:main"

@@ -192,22 +192,10 @@ fn inputs(r: *Runner, harness: []const u8, sut: []const u8, package: []const u8,
         r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, package });
 }
 
-/// The package whose specs take the versions of schemas, with a copy of the
-/// Zettel that kw-core builds with (package.dfl says why a copy).
+/// The package whose specs take the versions of schemas. Its harness links the
+/// Zettel that kw-core builds with.
 fn schemas(r: *Runner, sut: []const u8) !void {
     const package = "test/schema-fixtures";
-    const cwd = std.Io.Dir.cwd();
-    const from = if (cwd.access(r.io, "../zettel/package.dfl", .{})) |_| "../zettel" else |_| "vendor/zettel";
-    const to = package ++ "/zettel";
-    try cwd.deleteTree(r.io, to);
-    var source = try cwd.openDir(r.io, try r.arena.print("{s}/src", .{from}), .{ .iterate = true });
-    defer source.close(r.io);
-    var files = try source.walk(r.arena);
-    while (try files.next(r.io)) |entry| if (entry.kind == .file)
-        try source.copyFile(entry.path, cwd, try r.arena.print("{s}/src/{s}", .{ to, entry.path }), r.io, .{ .make_path = true });
-    for ([_][]const u8{ "package.dfl", "LICENSE" }) |file|
-        try cwd.copyFile(try r.arena.print("{s}/{s}", .{ from, file }), cwd, try r.arena.print("{s}/{s}", .{ to, file }), r.io, .{});
-
     var harness: []const u8 = "";
     for ([_][]const u8{ "lock", "build" }) |command| {
         const got = try r.run(&.{ r.dfl, command }, package);
