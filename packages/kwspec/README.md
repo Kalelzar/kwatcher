@@ -77,6 +77,26 @@ the report says that it could not be told.
 Any spec that failed, with arguments or without, then runs again ten times:
 one that does not fail each time is called a likely race.
 
+A spec may use another of the program, whose body then runs in its place:
+
+```lisp
+(defspec priced ((qty small-qty)) ()
+  "An order of mugs is priced: how many."
+  ...
+  qty)
+
+(defspec uses-priced () ()
+  "A second order is priced too."
+  (let ((q u32 (use priced :qty 3)))
+    ...))
+```
+
+`use` returns the used spec's value. The handlers at the top of its body answer
+until the form the `use` is in ends, as an `on` written there would. An argument
+that is not given is generated, and is in the report as `priced.qty`. Its CONFIG
+joins that of the spec that uses it: two that set one path do not compile. When
+the used spec fails, the report says "precondition failed: `priced`".
+
 A `definvariant` is about every run of every spec of the program. It is looked
 at once the spec has ended, over all its records, and waits for nothing: the
 body of its `await` runs for each record that matches, none too. Each case of a

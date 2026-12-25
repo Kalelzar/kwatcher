@@ -68,6 +68,8 @@ pub const Payload = struct {
     refused: []const Refused = &.{},
     /// What is refused only if `handlers.endsEarly`, by number, from 1.
     refused_early: []const Refused = &.{},
+    /// The specs its `use`s name (use.zig).
+    uses: []const *Payload = &.{},
     defined: bool = false,
 
     pub fn config(p: *Payload) []Setting {
@@ -91,7 +93,12 @@ pub const Spec = struct { config: []Setting, args: []const Arg };
 
 /// An argument of a spec, `(NAME TYPE)`; its type is that of the parameter
 /// of `Payload.function` after `ex`.
-pub const Arg = struct { name: []const u8, loc: dfl.Parser.SrcLoc };
+pub const Arg = struct {
+    name: []const u8,
+    loc: dfl.Parser.SrcLoc,
+    /// One of a used spec, `SPEC.ARG`, that the `use` does not give.
+    of_use: bool = false,
+};
 
 pub const Suite = struct {
     channels: []const Channel = &.{},
@@ -116,6 +123,11 @@ pub const Setting = struct {
     value: Node,
     /// Where VALUE is written: an error about it is there.
     loc: dfl.Parser.SrcLoc,
+    /// Of a setting a `use` brings (use.zig): the spec whose CONFIG has it,
+    /// the VALUE there, and whether that takes an argument.
+    of: []const u8 = "",
+    origin: ?*const Node = null,
+    of_arguments: bool = false,
 };
 
 /// A channel a suite binds (§4.3).
@@ -726,6 +738,14 @@ const Reading = struct {
         try r.wrong(FormParser.headSpan(option), "`:{s}` comes with KWSPEC's phase 2d", .{option.data.keyword});
     }
 };
+
+/// The calls in the functions of `spec` that give on its arguments: that of
+/// NAME%settings in `configure`, and that of NAME in `runs`.
+pub fn givesArguments(spec: *Payload) [2]*dfl.Parser.FunctionCallNode {
+    const configured = spec.configure.function_definition.body[0].catch_form.expr;
+    const run = spec.entry.function_definition.body[0].catch_form.expr;
+    return .{ &configured.function_call, &run.progn.body[1].function_call };
+}
 
 /// Makes the forms a lowering adds, each at `at`.
 pub const Builder = struct {

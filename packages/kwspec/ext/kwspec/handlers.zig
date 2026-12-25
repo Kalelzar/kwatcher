@@ -37,20 +37,37 @@
 //! `-some->` or a `-some>>` has to stay a call, so one whose handler could end
 //! where it is to only in another shape is refused. What reads the executor is
 //! told by what its names are bound to, once DFL has bound them (`endsEarly`).
+//!
+//! A `use` (use.zig) installs the handlers of the spec it runs, and all of
+//! this holds for it as for an `on`.
 
 const std = @import("std");
 const dfl = @import("dfl");
 const channels = @import("channels.zig");
 const form = @import("form.zig");
+const use = @import("use.zig");
 const Parser = dfl.Parser;
 const Node = Parser.Node;
 const Module = dfl.Resolver.PreparedModule;
 const IrNode = dfl.Ir.IrNode;
 const EnvObject = dfl.Resolver.Resolver.Environment.EnvObject;
 
-const in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_lambda", .description = "an `on` in a lambda, for the channel" } };
-const in_step: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_step", .description = "an `on` in an argument of a step that may loop, for the channel" } };
-const before_value: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_before_value", .description = "an `on` in the body of a step, before what is threaded to its end, for the channel" } };
+const Kind = dfl.Resolver.Diagnostic.Kind;
+/// The errors of an `on`, and of a `use`.
+const Kinds = struct { on: Kind, use: Kind };
+
+const in_lambda: Kinds = .{
+    .on = .{ .extension = &.{ .name = "on_in_lambda", .description = "an `on` in a lambda, for the channel" } },
+    .use = .{ .extension = &.{ .name = "use_in_lambda", .description = "a `use` in a lambda, of the spec" } },
+};
+const in_step: Kinds = .{
+    .on = .{ .extension = &.{ .name = "on_in_step", .description = "an `on` in an argument of a step that may loop, for the channel" } },
+    .use = .{ .extension = &.{ .name = "use_in_step", .description = "a `use` in an argument of a step that may loop, of the spec" } },
+};
+const before_value: Kinds = .{
+    .on = .{ .extension = &.{ .name = "on_before_value", .description = "an `on` in the body of a step, before what is threaded to its end, for the channel" } },
+    .use = .{ .extension = &.{ .name = "use_before_value", .description = "a `use` in the body of a step, before what is threaded to its end, of the spec" } },
+};
 
 /// DFL's loops, which it reads as calls, and where the body of each starts
 /// among its arguments.
@@ -73,8 +90,22 @@ const nil_threads = std.StaticStringMap(bool).initComptime(.{
     .{ "-some>>", false }, .{ "thread-last-if", false },
 });
 
-/// What an `on` expands to: the `ex` it sets, and what a refusal names.
-const On = struct { ex: Parser.RefNode, loc: Parser.SrcLoc, channel: []const u8 };
+/// The threading form that names the value, `it`.
+const names_it = std.StaticStringMap(void).initComptime(.{ .{"-|>"}, .{"thread-with"} });
+
+/// Whether the call `name` binds `it`, or `acc`, in some of its arguments.
+pub fn bindsIt(name: []const u8) bool {
+    return loops.has(name) or names_it.has(name);
+}
+
+/// Whether `name` is a threading form that stops at nil.
+pub fn stopsAtNil(name: []const u8) bool {
+    return nil_threads.has(name);
+}
+
+/// What an `on` or a `use` expands to: the `ex` it sets, and what a refusal
+/// names, its channel or its spec.
+const On = struct { ex: Parser.RefNode, loc: Parser.SrcLoc, name: []const u8, is_use: bool = false };
 
 const Walk = struct {
     a: std.mem.Allocator,
@@ -205,7 +236,7 @@ const Walk = struct {
                     if (w.loopsOver(later, first.?)) break true;
                 } else false);
             if (looped)
-                try w.refuse(in_step, open, "the handler would not end with the form around it: write the `on` before the threading form")
+                try w.refuse(in_step, open, "the handler would not end with the form around it: write it before the threading form")
             else
                 keep(&found, open);
         }
@@ -285,11 +316,18 @@ const Walk = struct {
         return .{ .let = .{ .loc = loc, .bindings = bindings, .body = nodes } };
     }
 
-    /// `node` when it is what an `on` expands to. In a lambda it
+    /// `node` when it is what an `on` or a `use` expands to. In a lambda it
     /// is refused, and only that `ex` is left of it: DFL has errors of its own
     /// for the rest (what it assigns, raises and does), which say less.
     fn installed(w: *Walk, node: *Node) Error!Open {
         const call = &node.function_call;
+        if (use.read(w.module, call)) |used| {
+            const on: On = .{ .ex = used.ex, .loc = call.loc, .name = used.name(w.module), .is_use = true };
+            if (w.lambda_depth == 0) return on;
+            try w.refuse(in_lambda, on, "the handlers of the spec end with the form its `use` is in, and a lambda is none, as it may run at any time: write the `use` outside of it");
+            node.* = try use.instead(w.a, w.module, call.loc, call.params);
+            return null;
+        }
         if (call.params.len != 2 or call.params[0] != .ref or call.params[1] != .function_call) return null;
         if (!std.mem.eql(u8, w.module.function_table.get(call.name), "setf")) return null;
         const handler = &call.params[1].function_call;
@@ -297,7 +335,7 @@ const Walk = struct {
         const on: On = .{
             .ex = call.params[0].ref,
             .loc = handler.loc,
-            .channel = if (handler.params.len > 2 and handler.params[2] == .string) handler.params[2].string.value else "",
+            .name = if (handler.params.len > 2 and handler.params[2] == .string) handler.params[2].string.value else "",
         };
         if (w.lambda_depth == 0) return on;
         try w.refuse(in_lambda, on, "a handler ends with the form of the spec its `on` is in, and a lambda is none, as it may run at any time: write the `on` outside of it");
@@ -305,13 +343,13 @@ const Walk = struct {
         return null;
     }
 
-    fn refuse(w: *Walk, kind: dfl.Resolver.Diagnostic.Kind, on: On, detail: []const u8) Error!void {
-        try w.refused.append(w.a, refusal(kind, on, detail));
+    fn refuse(w: *Walk, kinds: Kinds, on: On, detail: []const u8) Error!void {
+        try w.refused.append(w.a, refusal(kinds, on, detail));
     }
 };
 
-fn refusal(kind: dfl.Resolver.Diagnostic.Kind, on: On, detail: []const u8) form.Refused {
-    return .{ .loc = on.loc, .problem = .{ .kind = kind, .name = on.channel, .detail = detail } };
+fn refusal(kinds: Kinds, on: On, detail: []const u8) form.Refused {
+    return .{ .loc = on.loc, .problem = .{ .kind = if (on.is_use) kinds.use else kinds.on, .name = on.name, .detail = detail } };
 }
 
 fn keep(found: *Walk.Open, more: Walk.Open) void {

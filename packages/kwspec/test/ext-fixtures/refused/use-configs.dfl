@@ -1,0 +1,91 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; CONFIGs that a `use` cannot join (KWSPEC design §14.2).
+
+(module kwspec-fixtures:use-configs)
+(require kwspec)
+(require kwspec:http)
+
+(defspec slow ((ms u32)) ((driver.upstream.timeout_ms 100)
+                          (workers 1))
+  "Has a CONFIG that takes nothing."
+  (kwspec:check (> ms 0)))
+
+(defspec timed ((ms u32)) ((driver.upstream.timeout_ms ms))
+  "Has a CONFIG that takes its argument."
+  (kwspec:closed amqp))
+
+(defspec whole () ((driver.upstream "x"))
+  "Sets all of what others set a part of."
+  (kwspec:closed amqp))
+
+(defspec used ((ms u32)) ()
+  "Has none."
+  (kwspec:check (> ms 0)))
+
+(defspec slows () ()
+  "Has the CONFIG of another."
+  (kwspec:use slow :ms 1))
+
+(defspec sets-it-too () ((driver.upstream.timeout_ms 100))
+  "Sets what the used spec sets."
+  (kwspec:use slow :ms 1)) ;! a `use` joins two CONFIGs that set the path 'driver.upstream.timeout_ms' — the CONFIG of `slow` sets it at use-configs.dfl:23, and that of `sets-it-too` sets it at use-configs.dfl:44
+
+(defspec uses-two () ()
+  "Uses two that set it."
+  (kwspec:use slow :ms 1)
+  (kwspec:use timed :ms 100)) ;! a `use` joins two CONFIGs that set the path 'driver.upstream.timeout_ms' — the CONFIG of `timed` sets it at use-configs.dfl:28, and that of `slow` sets it at use-configs.dfl:23
+
+(defspec by-another () ((workers 2))
+  "Sets what a spec sets that the used one uses."
+  (kwspec:use slows)) ;! a `use` joins two CONFIGs that set the path 'workers' — the CONFIG of `slow` sets it at use-configs.dfl:24, and that of `by-another` sets it at use-configs.dfl:53
+
+(defspec sets-a-part () ((driver.upstream.timeout_ms 100))
+  "Sets a part of what the used spec sets."
+  (kwspec:use whole)) ;! a `use` joins two CONFIGs that set the path 'driver.upstream' — the CONFIG of `whole` sets `driver.upstream` at use-configs.dfl:32, and that of `sets-a-part` sets `driver.upstream.timeout_ms` at use-configs.dfl:57
+
+(defspec one-twice () ()
+  "The two may be given two values."
+  (kwspec:use timed :ms 100)
+  (kwspec:use timed :ms 100)) ;! a `use` joins two CONFIGs that set the path 'driver.upstream.timeout_ms' — the CONFIG of `timed` sets it at use-configs.dfl:28, and that of `timed` sets it at use-configs.dfl:28
+
+(defspec one-by-two () ()
+  "One setting, by two uses: no conflict."
+  (kwspec:use slow :ms 1)
+  (kwspec:use slows)
+  (kwspec:use slow :ms 2))
+
+(defspec gives-it-late ((ms u32)) ()
+  "Gives a CONFIG what is known only once the SUT runs."
+  (kwspec:send public (kwspec:http:get "/")
+    (let ((ms u32 (kwspec:http:status raw)))
+      (kwspec:use used :ms ms)
+      (kwspec:use timed :ms (+| u32 ms 1))))) ;! a CONFIG takes a value that is known only as the spec runs, of the argument 'ms' — the CONFIG of `timed`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and `ms` has its value only then
+
+(defspec gives-it-its-own ((ms u32)) ()
+  "Gives it what is made of an argument: no error."
+  (kwspec:use timed :ms (let ((more u32 1)) (+| u32 ms more))))
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

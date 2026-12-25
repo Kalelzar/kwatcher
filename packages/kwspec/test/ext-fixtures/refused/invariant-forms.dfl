@@ -41,6 +41,7 @@
   (kwspec:await (some amqp #t)
     (kwspec:on idp #t (respond 200 "{}")) ;! in definvariant every-other: an invariant looks at a run that is over: it has no `on`
     (kwspec:closed amqp) ;! it has no `closed`
+    (kwspec:use sends-nothing) ;! it has no `use`
     (let ((n u32 1))
       (kwspec:await-all ((some amqp (= n 1))))) ;! it has no `await-all`; write an `await` for each clause
     (kwspec:await (some amqp #t :timeout (kwspec:ms 5))) ;! its `await` waits for nothing, and takes no :timeout

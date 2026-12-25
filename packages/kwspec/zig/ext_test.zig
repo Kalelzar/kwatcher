@@ -359,6 +359,7 @@ fn optimized(r: *Runner, sut: []const u8) !void {
     for ([_]struct { harness: []const u8, spec: []const u8, says: []const u8 }{
         .{ .harness = main_harness, .spec = "shrinks-at-one-raise", .says = "  case 2 of 12\n    n = 255\n" ++ unknown },
         .{ .harness = main_harness, .spec = "shrinks-at-one-call", .says = "  case 2 of 12\n    n = 255\n" ++ unknown },
+        .{ .harness = main_harness, .spec = "shrinks-in-a-use", .says = "  case 2 of 12\n    uses-raise.n = 255\n" ++ unknown },
         .{ .harness = invariants_harness, .spec = "orders-of-glasses", .says = "  case 2 of 12\n    qty = 3\n" ++ unknown },
         .{ .harness = main_harness, .spec = "shrinks-in-functions", .says = "  case 2 of 12\n    n = 100\n  shrunk from\n    n = 255\n  fully minimal\n  failed 10 of 10 re-runs\n" },
     }) |case| {
@@ -383,6 +384,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-without-end",      "shrinks-words",          "shrinks-in-a-macro", "shrinks-in-functions",
         "shrinks-one-error",        "shrinks-at-one-raise",   "shrinks-at-one-call", "shrinks-in-one-call",   "shrinks-a-depth",
         "shrinks-in-deep-calls",    "shrinks-no-deeper-calls", "shrinks-beside-deeper-calls", "shrinks-beside-deep-calls",
+        "shrinks-in-a-use",         "shrinks-at-one-use",     "shrinks-at-a-check-of-a-use",
     });
 
     // Without --seed each run has its own, and as many cases as the

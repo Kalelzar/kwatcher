@@ -58,6 +58,28 @@ const passing = [_][]const u8{
     "each-handler-ends-with-its-own-form",
     "a-handler-that-is-a-value",
     "tick-publishes-one-heartbeat",
+    "priced",
+    "uses-priced",
+    "uses-priced-of-any",
+    "hands-on-what-is-at-the-top",
+    "used-handlers-end-with-the-form",
+    "goes-on-with-the-responses",
+    "takes-what-it-is-given",
+    "uses-what-uses",
+    "uses-one-of-another-module",
+    "sets-what-another-module-says",
+    "sets-what-is-generated",
+    "uses-one-that-uses-another-module",
+};
+/// Those of `passing` that have inputs, their own or a used spec's.
+const generated = [_][]const u8{
+    "any-order-is-priced",
+    "priced",
+    "uses-priced-of-any",
+    "uses-one-of-another-module",
+    "sets-what-another-module-says",
+    "sets-what-is-generated",
+    "uses-one-that-uses-another-module",
 };
 const rounds = 3;
 
@@ -71,6 +93,10 @@ const Failing = struct {
     /// The channel of the `on` after `form`, which the report names with its
     /// place; no report names another `on`.
     later: ?[]const u8 = null,
+    /// The used spec that `form` is in, not the spec that runs, and how its
+    /// `use` starts there, the first of that text.
+    in: ?[]const u8 = null,
+    use: ?[]const u8 = null,
 };
 
 const failing = [_]Failing{
@@ -187,6 +213,33 @@ const failing = [_]Failing{
             "  of the record\n" ++
             "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":60,\"total\":75000}\n",
     } },
+    // A used spec's failure (§14.3), with the form that failed there.
+    .{ .spec = "precondition-fails", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20 :qty 30)", .says = &.{
+        "\n  precondition failed: `below-20`: check\n",
+        "\n  (< qty 20)\n     |\n     30\n",
+    } },
+    // What the second `use` does not give is an input, and made smaller; the
+    // one of the first is not.
+    .{ .spec = "precondition-of-a-generated", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20)", .says = &.{
+        "\n  case 1 of 10\n    qty = 1\n    below-20.qty = 20\n  shrunk from\n    qty = 1\n    below-20.qty = 50\n  fully minimal\n",
+        "\n  precondition failed: `below-20`: check\n",
+    } },
+    // D17: the outermost used spec, and those it is in.
+    .{ .spec = "precondition-in-a-used", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use uses-below-20 :qty 7)", .says = &.{
+        "\n    uses-below-20.below-20.qty = 20\n  shrunk from\n    uses-below-20.below-20.qty = 50\n",
+        "\n  precondition failed: `uses-below-20` (in `below-20`): check\n",
+    } },
+    .{ .spec = "precondition-times-out", .kind = "precondition", .form = "(await ", .in = "awaits-an-order", .use = "(use awaits-an-order)", .says = &.{
+        "\n  precondition failed: `awaits-an-order`: await-timeout\n",
+        "\n  after 300 ms 0 of 1 records match on amqp\n",
+    } },
+    // D17: a used spec's `closed` is of the whole run, and so no precondition.
+    .{ .spec = "closed-by-a-used", .kind = "closed-violation", .form = "(closed ", .in = "closes-amqp", .says = &.{
+        "\n  1 records on amqp were matched by no on and no await:\n    amqp publish amq.direct/sut.heartbeat ",
+    } },
+    // Negative: before and after a `use` a failure is the spec's own.
+    .{ .spec = "fails-after-a-use", .kind = "check", .form = "(check ", .says = &.{} },
+    .{ .spec = "fails-in-what-it-gives", .kind = "check", .form = "(check ", .says = &.{} },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",
         "its last KWEV record: event ",
@@ -287,8 +340,10 @@ pub fn main(init: std.process.Init) !u8 {
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try arena.print("spec {s}: passed\n", .{spec}));
         // Nothing is said of the cases of a spec that has none.
-        const generated = std.mem.eql(u8, spec, "any-order-is-priced");
-        if (generated != (std.mem.find(u8, got.stderr, "\n  cases 10, seed ") != null)) r.wrong("{s}: how many cases?\n{s}", .{ spec, got.stderr });
+        const has_cases = for (generated) |g| {
+            if (std.mem.eql(u8, g, spec)) break true;
+        } else false;
+        if (has_cases != (std.mem.find(u8, got.stderr, "\n  cases 10, seed ") != null)) r.wrong("{s}: how many cases?\n{s}", .{ spec, got.stderr });
     };
 
     // The case that fails is the second.
@@ -306,9 +361,15 @@ pub fn main(init: std.process.Init) !u8 {
         r.expect(f.spec, got.stderr, "\n  seed 7\n");
         const defspec = std.mem.find(u8, source, try arena.print("(defspec {s} ", .{f.spec})).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  defspec at specs/failing.dfl:{d}\n", .{Runner.lineOf(source, defspec)}));
-        const form = std.mem.findPos(u8, source, defspec, f.form).?;
+        const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})).? else defspec;
+        const form = std.mem.findPos(u8, source, around, f.form).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
         for (f.says) |text| r.expect(f.spec, got.stderr, text);
+        if (f.use) |use| {
+            const line = Runner.lineOf(source, std.mem.findPos(u8, source, defspec, use).?);
+            r.expect(f.spec, got.stderr, try arena.print("\n  used at specs/failing.dfl:{d}: {s}\n", .{ line, use }));
+        } else if (std.mem.find(u8, got.stderr, "precondition") != null and std.mem.find(u8, f.spec, "precondition") == null)
+            r.wrong("{s}: a precondition is told of in\n{s}", .{ f.spec, got.stderr });
         const named = std.mem.count(u8, got.stderr, "comes after this form");
         if (named != @intFromBool(f.later != null)) r.wrong("{s}: {d} `on`s are named as coming after in\n{s}", .{ f.spec, named, got.stderr });
         if (f.later) |channel| {

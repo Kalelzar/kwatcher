@@ -93,6 +93,32 @@ pub fn install(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFaile
     return sut.run.install(site, channel);
 }
 
+pub fn use(sut: Sut, site: []const u8, spec: []const u8) u32 {
+    return sut.run.use(site, spec) catch @panic("OOM");
+}
+
+pub fn hand(sut: Sut, ids: []const u32, handlers: anytype) void {
+    sut.run.hand(ids, handlers) catch @panic("OOM");
+}
+
+pub fn handedIds(sut: Sut, own: []const u32) []const u32 {
+    return sut.run.handedIds(own);
+}
+
+pub fn handed(sut: Sut, own: anytype) @TypeOf(own) {
+    return sut.run.handedFunctions(own);
+}
+
+pub fn used(sut: Sut, outer: u32) void {
+    sut.run.used(outer);
+}
+
+pub fn useRaised(sut: Sut) void {
+    const run = sut.run;
+    const spec = run.uses.items[run.uses.items.len - 1].spec;
+    run.failRaised(run.proc.arena.allocator().print("the body of the spec {s}", .{spec}) catch @panic("OOM"));
+}
+
 pub fn send(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, m: anytype, ids: []const u32, dispatch: anytype) !Record {
     const headers = try ctx.allocator.alloc(records.Pair, m.headers.len);
     for (headers, m.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };

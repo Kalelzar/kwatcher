@@ -43,6 +43,8 @@ pub const Failed = struct {
     /// The invariant that does not hold, "" for another kind. Two may fail at
     /// one form, of a function both call.
     invariant: []const u8,
+    /// What failed in a used spec, and by which `use`s (`Failure.within`).
+    within: []const u8,
     /// Whether `site` tells the form from any other (`Failure.placed`).
     placed: bool,
 
@@ -64,6 +66,7 @@ pub const Failed = struct {
             .site = try a.dupe(u8, failure.site),
             .text = try a.dupe(u8, failure.text),
             .invariant = try a.dupe(u8, failure.invariant),
+            .within = try a.dupe(u8, failure.within),
             .placed = failure.placed,
         };
         f.arena = arena.state;
@@ -78,14 +81,14 @@ pub const Failed = struct {
     /// fault, whatever else they have in common. Of two errors of one body
     /// nobody can say, when the place of either is not known.
     fn sameWay(f: *const Failed, other: *const Failed) enum { yes, no, unknown } {
-        if (f.kind != other.kind or !std.mem.eql(u8, f.invariant, other.invariant)) return .no;
+        if (f.kind != other.kind or !std.mem.eql(u8, f.invariant, other.invariant) or !std.mem.eql(u8, f.within, other.within)) return .no;
         if (f.placed and other.placed) return if (std.mem.eql(u8, f.site, other.site)) .yes else .no;
         return if (std.mem.eql(u8, f.shown(), other.shown())) .unknown else .no;
     }
 
     /// What the report has of `site`.
     fn shown(f: *const Failed) []const u8 {
-        return f.site[0 .. std.mem.findScalar(u8, f.site, '\n') orelse f.site.len];
+        return run_.shownSite(f.site);
     }
 };
 

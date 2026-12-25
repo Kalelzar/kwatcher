@@ -23,6 +23,7 @@
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
 //! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
+//! - `use.zig` writes out each `use` of another spec (§14).
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
 //!   case with their values (§7.1).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
@@ -55,6 +56,7 @@ const form = @import("form.zig");
 const handlers = @import("handlers.zig");
 const gen = @import("gen.zig");
 const registry = @import("registry.zig");
+const use = @import("use.zig");
 const Expansion = dfl.Expansion;
 const Extension = dfl.Extension;
 const Parser = dfl.Parser;
@@ -205,20 +207,31 @@ const kinds = struct {
     const ungeneratable_argument = kind("ungeneratable_argument", "no value is generated for the argument");
 };
 
-/// End the handlers of each spec where they are to end (design §6.4), and
-/// hold its body forms and those of each invariant to the channels of the
+/// End the handlers of each spec where they are to end (design §6.4), write
+/// out its `use`s (§14), and hold its body forms and those of each invariant to the channels of the
 /// suite (§4.3): the first, as a second is refused. Without one, `judge`
 /// says so.
 fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
+    const a = pipeline.allocator;
+    var specs: std.ArrayList(*form.Payload) = .empty;
+    for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what != .spec) continue;
+        if (pipeline.errors == 0) try handlers.scope(a, module, p);
+        try specs.append(a, p);
+    }
+    // After an error too, or DFL would report each `use` besides.
+    try use.lower(a, module, specs.items, pipeline.errors == 0);
+    // What a used spec's arguments and CONFIG are made of is then in the
+    // functions of the spec that uses it.
+    for (specs.items) |p| for (p.uses) |used| {
+        try require(a, module, p.module, &.{used.module});
+        try require(a, module, p.module, try requiredBy(a, module, used.module));
+    };
     // After an error in a file the defsuite may be what was refused, and the
     // first of those left is not the program's.
     if (pipeline.errors > 0) return;
-    const a = pipeline.allocator;
-    for (module.extension_forms) |node| {
-        const p = payloadOf(node) orelse continue;
-        if (p.what == .spec) try handlers.scope(a, module, p);
-    }
     const suite = for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         if (p.what == .suite) break p;

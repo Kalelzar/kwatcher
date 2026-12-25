@@ -254,4 +254,29 @@
   (std:io:format-line std:io:err "~S" n)
   (when (> n 0) (raise-at n (if (>= n 100) 40 60))))
 
+;; A failure in a used spec is another one for each `use` it is in, and an
+;; error of its own is told as one of the spec that runs is.
+(defspec uses-raise ((n u8)) ()
+  "Raises an error of its own from 100 on at a place of its own."
+  (std:io:format-line std:io:err "~S" n)
+  (two-raises n))
+
+(defspec shrinks-in-a-use () ()
+  "Uses it, with all that it takes generated."
+  (kwspec:use uses-raise))
+
+(defspec shrinks-at-one-use ((n u8)) ()
+  "Uses it with the same at two places."
+  (std:io:format-line std:io:err "~S" n)
+  (if (>= n 100) (kwspec:use uses-raise :n 7) (when (> n 0) (kwspec:use uses-raise :n 7) nil)))
+
+(defspec checks-nothing-of ((n u8)) ()
+  "Fails for any but 0."
+  (std:io:format-line std:io:err "~S" n)
+  (kwspec:check (= n 0)))
+
+(defspec shrinks-at-a-check-of-a-use ((n u8)) ()
+  "Uses it with the same at two places."
+  (if (>= n 100) (kwspec:use checks-nothing-of :n n) (kwspec:use checks-nothing-of :n n)))
+
 (export shrinks-a-list)

@@ -143,9 +143,40 @@
   (kwspec:host:await-all (.sut ex) site later clauses timeout predicate (.ids ex) (dispatcher ex)))
 
 (defun leave ((ex executor))
-  "The end of the body of EX: the end of the spec when it is the outermost."
-  (when (= (.depth ex) 1)
-    (kwspec:host:end (.sut ex) (.ids ex) (dispatcher ex))))
+  "The end of the body of EX: the end of the spec when it is the outermost. One that a `use` runs hands its handlers to the body the `use` is in."
+  (if (= (.depth ex) 1)
+      (kwspec:host:end (.sut ex) (.ids ex) (dispatcher ex))
+      (kwspec:host:hand (.sut ex) (.ids ex) (.handlers ex))))
+
+;;; What a `use` in the body of EX comes to (ext/kwspec/use.zig):
+;;;
+;;;   (let ((ARG TYPE (given [TYPE] VALUE))...)
+;;;     (with OUTER u32 (using ex SITE "SPEC") :all (setf ex (after-use ex OUTER))
+;;;       (catch (SPEC ex ARG...)
+;;;         (#t (progn (raised ex) (use-raised ex) (raise :spec-failed))))))
+;;;
+;;; SPEC's function starts with the handlers of `ex`, and its `leave` hands
+;;; back those and what the top of its body installed after them. They keep
+;;; their numbers, and so the host's count of their matches.
+
+(defun given [[t type]] ((value t))
+  "VALUE, which a `use` gives for an argument of the type T. DFL holds no string to the type of a `let` binding; it does an argument."
+  value)
+
+(defun using ((ex executor) (site string) (spec string))
+  "Begins the `use` at SITE of SPEC in the body of EX: how many others it is in."
+  (kwspec:host:use (.sut ex) site spec))
+
+(defun after-use ((ex executor) (outer u32))
+  "EX after the `use` that is in OUTER others, with the handlers of the used spec."
+  (let ((out executor (make-executor :sut (.sut ex) :ids (kwspec:host:handed-ids (.sut ex) (.ids ex))
+                                     :handlers (kwspec:host:handed (.sut ex) (.handlers ex)) :depth (.depth ex))))
+    (kwspec:host:used (.sut ex) outer)
+    out))
+
+(defun use-raised ((ex executor))
+  "The error `raised` was told of is the failure of the spec used in the body of EX."
+  (kwspec:host:use-raised (.sut ex)))
 
 (defun traced ()
   "Makes room for the trace of an error that what follows raises: called where the extension's code catches it, before the body, and inline, as `raised` is."
@@ -579,6 +610,15 @@ top-level form has, as those one macro call makes have one column."
       (push-back out `(closed-channel ,(symbol-form "ex") ,site ,(string-form (name-of it)))))
     `(progn ,@out nil)))
 
+(defmacro use (&whole form &rest forms)
+  "(use SPEC [:ARG VALUE]...): runs the body of the spec SPEC here, for its last form's value. An ARG not given is generated, as an argument of this spec is. The handlers at the top of SPEC's body stay in force as one installed here would. Only a `defspec` may have it."
+  (declare (transparent))
+  (let ((site dfull:form (site-of "use" form forms))
+        (spec dfull:form (item forms 0)))
+    (when (= (name-of spec) "") (raise :malformed-form))
+    ;; No function: the extension puts the call of SPEC's in its place.
+    `(kwspec::%use ,(symbol-form "ex") ,site #',spec ,@(from forms 1))))
+
 (defmacro verify (&rest forms)
   "(verify CONTRACT ...): comes with the design's phase 2d."
   (declare (ignore forms))
@@ -587,4 +627,4 @@ top-level form has, as those one macro call makes have one column."
 (export form-error ms seconds record clause channel make-channel executor make decode-body json-or-nil
         verdict untyped-verdict verdict-of unread clause-of held
         some-or-exactly-once-clause await-all-clause refused
-        body send await await-all on closed verify)
+        body send await await-all on closed use verify)

@@ -403,4 +403,4 @@
   (send public (order "mug" 3)
     (check (= (http:status raw) 502))))
 
-(export priced-order price-p priced-p order)
+(export priced-order price-p priced-p order small-qty)

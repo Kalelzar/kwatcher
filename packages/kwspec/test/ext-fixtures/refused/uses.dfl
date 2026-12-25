@@ -1,0 +1,107 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `use` names and gives (KWSPEC design §14).
+
+(module kwspec-fixtures:uses)
+(require kwspec)
+
+(defspec used ((qty u32) (item string)) ()
+  "Is used."
+  (kwspec:check (> qty 0) (= item ""))
+  qty)
+
+(defspec bare () ()
+  "Is used, and takes nothing."
+  (kwspec:closed amqp))
+
+(defun no-spec ((qty u32))
+  "Is a function."
+  qty)
+
+(defspec names-no-spec () ()
+  "What is used is nothing, or a function."
+  (kwspec:use nowhere) ;! a `use` of what is no spec of the program: 'nowhere'
+  (let ((q u32 (kwspec:use no-spec :qty 3))) ;! a `use` of what is no spec of the program: 'no-spec' — a `use` runs the body of a `defspec` of the same program
+    (kwspec:check (= q 3))))
+
+(defspec names-no-argument () ()
+  "Gives what is not taken, in a use of a line, and of several."
+  (let ((n u32 3))
+    (kwspec:use used :quantity n)) ;! a `use` gives an argument that the spec does not have: 'quantity' — the spec `used` has :qty and :item
+  (kwspec:use used
+              :item ""
+              :amount 3) ;! a `use` gives an argument that the spec does not have: 'amount'
+  (kwspec:use bare :qty 3)) ;! a `use` gives an argument that the spec does not have: 'qty' — the spec `bare` has none
+
+(defspec names-one-of-a-use () ()
+  "What a used spec leaves out in a use of its own is no name of this one."
+  (kwspec:use leaves-out :qty 3)) ;! a `use` gives an argument that the spec does not have: 'qty' — the spec `leaves-out` has none
+
+(defspec leaves-out () ()
+  "Leaves one out."
+  (kwspec:use used :item ""))
+
+(defspec gives-one-twice () ()
+  "Gives an argument twice."
+  (kwspec:use used :qty 3 :item "" :qty 4)) ;! a `use` gives an argument twice: 'qty'
+
+(defspec gives-without-a-name () ()
+  "Gives an argument without its name."
+  (kwspec:use used 3) ;! a `use` that is written wrong, of the spec 'used' — each argument has its name before it
+  (--> 3 (kwspec:use used :item "")) ;! a `use` that is written wrong, of the spec 'used' — it is a step of a threading form, whose value a `use` takes for no argument
+  (->> 3 (kwspec:use used :item "")) ;! a `use` that is written wrong, of the spec 'used' — each argument has its name before it
+  (-some-> 3 (kwspec:use used :item "")) ;! a `use` that is written wrong, of the spec 'used' — it is a step of a threading form, whose value a `use` takes for no argument
+  (-|> 3 (kwspec:use used :qty it)))
+
+(defspec has-lambdas () ()
+  "Has one in a lambda, where its handlers would end nowhere."
+  (let ((f (fn (u8) bool)
+           $(((n u8))
+             (kwspec:use used :item "") ;! a `use` in a lambda, of the spec 'used' — the handlers of the spec end with the form its `use` is in
+             (= n 1))))
+    (kwspec:check (funcall f 1))))
+
+(defspec has-steps () ()
+  "Has one in an argument of a step that loops."
+  (let ((ns (list u32) nil))
+    (push-back ns 1)
+    (-some-> ns (fold-left (kwspec:use used :item "") (+| u32 acc it))))) ;! a `use` in an argument of a step that may loop, of the spec 'used'
+
+(defun more ((n u64) (m u64))
+  "M, if N is more than none."
+  (if (> n 0) m nil))
+
+(defun reads ((ex kwspec:executor) (n (or u64 nil)))
+  "How many handlers EX has, and N."
+  (+| u64 (length (.ids ex)) (or n 0)))
+
+(defspec has-a-value-after-it () ()
+  "What is threaded to the end of the body is to have the handlers of the spec."
+  (-some-> (more 1 2)
+           (->> (reads ex)
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:use used :item "")))) ;! a `use` in the body of a step, before what is threaded to its end, of the spec 'used'
+  nil)
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

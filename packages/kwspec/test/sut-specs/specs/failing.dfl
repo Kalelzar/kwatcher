@@ -36,6 +36,10 @@
   "Says that a u32 is below 100."
   (check (< qty 100)))
 
+(defun min-of ((x small-qty) (most small-qty))
+  "The least of the two."
+  (if (< x most) x most))
+
 (defspec none-of-0 ((qty i32)) ()
   "Says that an i32 is above -100, and of 0 what no await finds."
   (when (= qty 0)
@@ -169,6 +173,58 @@
   "No priced order is of 60 or more."
   (await (some amqp priced-order (priced-p raw))
     (check (< (.qty it) 60))))
+
+;; What fails in a used spec is a precondition of the one that runs, and the
+;; report has its form.
+(defspec below-20 ((qty small-qty)) ()
+  "Says that a quantity is below 20."
+  (check (< qty 20)))
+
+(defspec precondition-fails () ()
+  "Uses it with 30."
+  (use below-20 :qty 30))
+
+(defspec precondition-of-a-generated ((qty small-qty)) ()
+  "Uses it with what is generated, beside an argument of its own of the same name."
+  (use below-20 :qty (min-of qty 19))
+  (use below-20))
+
+(defspec uses-below-20 ((qty small-qty)) ()
+  "Uses it too."
+  (use below-20 :qty 1)
+  (use below-20)
+  (check (> qty 0)))
+
+(defspec precondition-in-a-used () ()
+  "Uses what uses it: that is what it needs."
+  (use uses-below-20 :qty 7))
+
+(defspec awaits-an-order () ()
+  "Awaits an order that nothing sends."
+  (await (some amqp (priced-p raw) :timeout (ms 300))))
+
+(defspec precondition-times-out () ()
+  "Uses it."
+  (send cron (cron:tick "heartbeat"))
+  (use awaits-an-order))
+
+(defspec closes-amqp () ()
+  "Closes a channel, and publishes nothing."
+  (closed amqp))
+
+(defspec closed-by-a-used () ()
+  "Publishes after a used spec what no form matches: its closed is of the whole run."
+  (use closes-amqp)
+  (send cron (cron:tick "heartbeat")))
+
+(defspec fails-after-a-use () ()
+  "Its own check fails, once the use is over."
+  (use below-20 :qty 19)
+  (check (= (length (.ids ex)) 1)))
+
+(defspec fails-in-what-it-gives () ()
+  "A check in what it gives fails, before the use begins."
+  (use below-20 :qty (progn (check (= (length (.ids ex)) 2)) 19)))
 
 (defspec crash () ()
   "The SUT ends while an await waits."

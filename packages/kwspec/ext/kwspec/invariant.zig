@@ -22,7 +22,7 @@
 //! - an `await` waits for nothing, and its BODY runs for every record that
 //!   matches (`eachMatch`);
 //! - a `check` fails as the invariant's, of the record it is about;
-//! - `send`, `on`, `closed` and `await-all` are refused, and an `await`'s
+//! - `send`, `on`, `closed`, `use` and `await-all` are refused, and an `await`'s
 //!   `:timeout`.
 //!
 //! None of the calls written here has an effect but `alloc`, and those they
@@ -46,6 +46,7 @@ const refusals = [_]Refusal{
     .{ .call = "send-message", .why = "it has no `send`" },
     .{ .call = "with-handler", .why = "it has no `on`" },
     .{ .call = "closed-channel", .why = "it has no `closed`" },
+    .{ .call = "%use", .why = "it has no `use`" },
     .{ .call = "await-all-records", .why = "it has no `await-all`; write an `await` for each clause" },
 };
 

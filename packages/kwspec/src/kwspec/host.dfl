@@ -129,6 +129,33 @@
   "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
   :effects (alloc io time) :context :raises (:spec-failed))
 
+;;; What stands around the call of a used spec's function (design §14), which
+;;; the extension writes for a `use` (ext/kwspec/use.zig).
+
+(extern :function use ((s sut) (site string) (spec string)) u32
+  "Begins the `use` at SITE of the spec SPEC: until `used`, what fails is a precondition. How many others it is in."
+  :effects (io))
+
+(extern :function hand ((s sut) (ids (list u32)) (handlers (list (fn (u32 record) (or response nil))))) nil
+  "The end of the body of a used spec, with the handlers in force there: IDS, and HANDLERS, their functions. They are kept until `used`; no other extern keeps what it is given."
+  :effects (io))
+
+(extern :function handed-ids ((s sut) (own (list u32))) (list u32)
+  "The IDS `hand` was given in the `use`, or OWN when it was given none."
+  :effects (io))
+
+(extern :function handed ((s sut) (own (list (fn (u32 record) (or response nil))))) (list (fn (u32 record) (or response nil)))
+  "The HANDLERS `hand` was given in the `use`, or OWN when it was given none."
+  :effects (io))
+
+(extern :function used ((s sut) (outer u32)) nil
+  "The end of the `use` that is in OUTER others."
+  :effects (io))
+
+(extern :function use-raised ((s sut)) nil
+  "The body of the used spec raised the error `raised` was told of: a failure, unless the run has one."
+  :effects (io))
+
 ;;; What a body form of an invariant calls (design §6.9). They read a run that
 ;;; is over and wait for nothing, so they have no effect but `alloc`.
 
@@ -217,7 +244,7 @@
   "The body of R.")
 
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
-        start install send await await-all check-failed closed end kill finish
+        start install use hand handed-ids handed used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
         follow failed-p round-p may-p take again report
         field record-header status body)

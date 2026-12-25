@@ -124,6 +124,8 @@ pub const Kind = enum {
     environment,
     /// An invariant of the suite does not hold (§6.9).
     invariant,
+    /// A spec that the one that runs uses failed (§14.3).
+    precondition,
     /// The body raised an error that is none of the harness's.
     @"error",
 };
@@ -136,10 +138,18 @@ const Failure = struct {
     text: []const u8,
     /// The name of the invariant that does not hold, of the kind `invariant`.
     invariant: []const u8 = "",
+    /// Of the kind `precondition`, what failed in the used spec, and the
+    /// `use`s it was in: their sites, the outermost first.
+    within: []const u8 = "",
     /// Whether `site` tells it from a failure elsewhere: not of an error that
     /// a body raised, when it is not known where (`Run.raised`).
     placed: bool = true,
 };
+
+/// What a report has of a site: its place and text.
+pub fn shownSite(site: []const u8) []const u8 {
+    return site[0 .. std.mem.findScalar(u8, site, '\n') orelse site.len];
+}
 
 pub const Error = error{ SpecFailed, OutOfMemory };
 
@@ -158,6 +168,20 @@ pub const Invariant = struct {
     /// The `FILE:LINE` of its definvariant.
     site: []const u8,
 };
+
+/// A `use` that has begun and not ended (§14).
+const Use = struct {
+    /// Where it is, as `site-of` writes it.
+    site: []const u8,
+    /// The spec it names.
+    spec: []const u8,
+    /// The handlers in force at the end of that spec's body, once it is over.
+    handed: ?Handed = null,
+};
+
+/// Handlers of DFL's, by their numbers and as the list of functions they are
+/// there, of the type `of` names.
+const Handed = struct { ids: []const u32, of: [*:0]const u8, functions: *const anyopaque, len: usize };
 
 const Handler = struct {
     channel: []const u8,
@@ -191,6 +215,8 @@ pub const Run = struct {
     /// When the last record of the spec's traces arrived.
     last_ms: i64 = 0,
     handlers: std.ArrayList(Handler) = .empty,
+    /// The `use`s that the form that runs is in, the outermost first.
+    uses: std.ArrayList(Use) = .empty,
     closed_channels: std.ArrayList(struct { site: []const u8, channel: []const u8 }) = .empty,
     failure: ?Failure = null,
     /// The invariant the run is being held to (`judge`): a failure is its.
@@ -206,6 +232,7 @@ pub const Run = struct {
         run.seen.deinit(run.gpa);
         run.logged.deinit(run.gpa);
         run.handlers.deinit(run.gpa);
+        run.uses.deinit(run.gpa);
         run.closed_channels.deinit(run.gpa);
         run.proc.deinit();
     }
@@ -223,9 +250,28 @@ pub const Run = struct {
                 run.failure.?.kind = .invariant;
                 run.failure.?.invariant = i.name;
                 run.failure.?.text = try arena.print("  the invariant {s} does not hold, the definvariant at {s}:\n    {s}\n{s}", .{ i.name, i.site, i.doc, text });
-            }
+            } else if (run.uses.items.len > 0) try run.inUse(&run.failure.?);
         }
         return error.SpecFailed;
+    }
+
+    /// Makes `failure`, of a form of a used spec, that of the `use`: the
+    /// outermost, whose spec is what the one that runs wants to hold before
+    /// it goes on (§14.3).
+    fn inUse(run: *Run, failure: *Failure) error{OutOfMemory}!void {
+        const arena = run.proc.arena.allocator();
+        const uses = run.uses.items;
+        var chain: std.ArrayList(u8) = .empty;
+        var within: std.ArrayList(u8) = .empty;
+        try within.print(arena, "{t}", .{failure.kind});
+        for (uses, 0..) |use_, i| {
+            if (i > 0) try chain.print(arena, "{s}in `{s}`", .{ if (i == 1) " (" else ", ", use_.spec });
+            try within.print(arena, "\n{s}", .{use_.site});
+        }
+        if (uses.len > 1) try chain.append(arena, ')');
+        failure.text = try arena.print("  precondition failed: `{s}`{s}: {t}\n  used at {s}\n{s}", .{ uses[0].spec, chain.items, failure.kind, shownSite(uses[0].site), failure.text });
+        failure.kind = .precondition;
+        failure.within = within.items;
     }
 
     /// Notes where the error came from that a body raised, from its `trace`:
@@ -389,6 +435,52 @@ pub const Run = struct {
             error.WriteFailed => {}, // the SUT is gone, which `take` reports
             else => return run.fail(.environment, site, "  {f} cannot be answered: {t}\n", .{ r, err }),
         };
+    }
+
+    // -- use (§14) ----------------------------------------------------------
+
+    /// Begins the `use` at `site` of the spec `spec`, whose body runs next.
+    /// How many it is in, for `used`.
+    pub fn use(run: *Run, site: []const u8, spec: []const u8) error{OutOfMemory}!u32 {
+        const arena = run.proc.arena.allocator();
+        try run.uses.append(run.gpa, .{ .site = try arena.dupe(u8, site), .spec = try arena.dupe(u8, spec) });
+        return @intCast(run.uses.items.len - 1);
+    }
+
+    /// The end of a used spec's body, in which the handlers `ids` were in
+    /// force: `functions` in DFL, which are the caller's after the `use`.
+    ///
+    /// This is the one place where the host has a closure of DFL's after the
+    /// call that gave it: until the `use` ends, which is what comes next. It
+    /// calls none. They are elements of a list of an `executor`, so DFL made
+    /// them, and the list, in the harness's arena, which lasts as long as it.
+    pub fn hand(run: *Run, ids: []const u32, functions: anytype) error{OutOfMemory}!void {
+        // A spec that another calls as a function is in no `use`.
+        if (run.uses.items.len == 0) return;
+        run.uses.items[run.uses.items.len - 1].handed = .{
+            .ids = try run.proc.arena.allocator().dupe(u32, ids),
+            .of = @typeName(@TypeOf(functions)),
+            .functions = @ptrCast(functions.ptr),
+            .len = functions.len,
+        };
+    }
+
+    /// The numbers `hand` was given, or `own` when the used spec's body did
+    /// not run.
+    pub fn handedIds(run: *const Run, own: []const u32) []const u32 {
+        return if (run.uses.items[run.uses.items.len - 1].handed) |h| h.ids else own;
+    }
+
+    /// The functions `hand` was given, or `own`, a list of the same type.
+    pub fn handedFunctions(run: *const Run, own: anytype) @TypeOf(own) {
+        const h = run.uses.items[run.uses.items.len - 1].handed orelse return own;
+        std.debug.assert(h.of == @as([*:0]const u8, @typeName(@TypeOf(own))));
+        return @as(@TypeOf(own.ptr), @ptrCast(@alignCast(h.functions)))[0..h.len];
+    }
+
+    /// The end of the `use` that is in `outer` others.
+    pub fn used(run: *Run, outer: u32) void {
+        run.uses.shrinkRetainingCapacity(outer);
     }
 
     // -- send -------------------------------------------------------------

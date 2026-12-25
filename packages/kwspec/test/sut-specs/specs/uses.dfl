@@ -1,0 +1,166 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that use others (KWSPEC design §14). `(length (.ids ex))` is how
+;;; many handlers are in force.
+
+(module kwspec-sut-specs:uses)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:cron :as cron)
+(require kwspec:http :as http)
+(require kwspec:http-client :as http-client)
+(require kwspec-sut-specs:orders :use)
+
+(defun asks-for-p ((r record) (item string))
+  "Whether R asks the upstream for the price of ITEM."
+  (and (price-p r) (= (http-client:query r) (concat "item=" item))))
+
+(defspec priced ((qty small-qty)) ()
+  "An order of mugs is priced: how many."
+  (on http-client (asks-for-p raw "mug")
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.qty it) qty)))
+  qty)
+
+(defspec uses-priced () ()
+  "The value of the used spec comes back, and its handler answers the order after it."
+  (let ((q u32 (use priced :qty 3)))
+    (check (= q 3) (= (length (.ids ex)) 1))
+    (send public (order "mug" (+| u32 q 1))
+      (check (= (http:status raw) 201)))
+    (await (exactly-once amqp priced-order (priced-p raw))
+      (check (= (.qty it) 4) (= (.total it) 5000)))))
+
+(defspec uses-priced-of-any ((extra small-qty)) ()
+  "What the use does not give is generated, as what the spec itself takes is."
+  (let ((q (use priced)))
+    (check (>= q 1) (<= q 50))
+    (send public (order "mug" extra)
+      (check (= (http:status raw) 201)))))
+
+;;; Which handlers a used spec hands on, and when they end.
+
+(defspec installs-some () ((driver.upstream.timeout_ms 1000))
+  "Installs a handler at its top, one in a let and one in a send, and another at its top."
+  (on http-client (asks-for-p raw "mug")
+    (respond 200 "{\"price\":100}"))
+  (let ((item string "cup"))
+    (on http-client (asks-for-p raw item)
+      (respond 200 "{\"price\":200}")))
+  (send cron (cron:tick "heartbeat")
+    (on http-client (asks-for-p raw "pot")
+      (respond 200 "{\"price\":300}")))
+  (on http-client (or (asks-for-p raw "mug") (asks-for-p raw "jar"))
+    (respond 200 "{\"price\":400}")))
+
+(defspec hands-on-what-is-at-the-top () ()
+  "Only the handlers at the top of the used spec are the caller's, after its own and in the order they were installed. The CONFIG is the used spec's."
+  (on http-client (asks-for-p raw "pan")
+    (respond 200 "{\"price\":500}"))
+  (use installs-some)
+  (check (= (length (.ids ex)) 3) (= (nth 0 (.ids ex)) 0) (= (nth 1 (.ids ex)) 1))
+  (on http-client #t
+    (respond 200 "{\"price\":600}"))
+  (check (= (length (.ids ex)) 4))
+  (await (some amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+  (foreach (range 0 5)
+    (send public (order (or (nth it (split "," "mug,jar,pan,cup,pot")) "") 1)
+      (check (= (http:status raw) 201)))
+    (await (exactly-once amqp priced-order (priced-p raw))
+      ;; mug has the first of the two for it; no handler of cup and of pot is left.
+      (check (= (.total it) (cond ((= (.item it) "mug") 100) ((= (.item it) "jar") 400) ((= (.item it) "pan") 500) (#t 600)))))))
+
+(defspec used-handlers-end-with-the-form () ((driver.upstream.timeout_ms 1000))
+  "The handlers of a used spec end with the form the use is in, as one installed there would."
+  (let ((q (use priced :qty 1)))
+    (check (= q 1) (= (length (.ids ex)) 1)))
+  (check (= (length (.ids ex)) 0))
+  (when (= (length (.ids ex)) 0)
+    (use priced :qty 2)
+    (check (= (length (.ids ex)) 1)))
+  (foreach (range 0 2)
+    (declare (ignore it))
+    (check (= (length (.ids ex)) 0))
+    (use priced :qty 3)
+    (check (= (length (.ids ex)) 1)))
+  (check (= (length (.ids ex)) 0))
+  (send public (order "mug" 2)
+    (check (= (http:status raw) 502)))
+  (use priced :qty 4)
+  (check (= (length (.ids ex)) 1)))
+
+(defspec fails-once () ()
+  "The upstream fails the first order, and will take the second and the third, each with its price."
+  (on http-client (price-p raw)
+    (respond 503 "{}")
+    (respond 200 "{\"price\":200}")
+    (respond 200 "{\"price\":300}"))
+  (send public (order "mug" 1)
+    (check (= (http:status raw) 502))))
+
+(defspec goes-on-with-the-responses () ()
+  "A handler that a used spec hands on goes on with its next response."
+  (use fails-once)
+  (foreach (range 0 3)
+    (let ((price u64 (if (= it 0) 200 300)))
+      (send public (order "mug" 1)
+        (check (= (http:status raw) 201)))
+      (await (exactly-once amqp priced-order (priced-p raw))
+        (check (= (.total it) price))))))
+
+;;; What a use gives and takes.
+
+(defspec returns-early ((n u8) (item string)) ()
+  "Returns from inside a let, whose handler ends."
+  (on http-client #t (respond 200 "{}"))
+  (let ((said string (concat item "!")))
+    (on http-client (= (http-client:query raw) said) (respond 200 "{}"))
+    (when (> n 9) (return said)))
+  "nine at most")
+
+(defspec takes-what-it-is-given () ()
+  "The arguments are by name, in any order, evaluated as written; the value is what the spec returns, a return's too."
+  (let ((log u64 0)
+        (item string "a")
+        (said (use returns-early
+                   :item (progn (setf log (+| u64 (*| u64 log 10) 1)) item)
+                   :n (progn (setf log (+| u64 (*| u64 log 10) 2)) 10))))
+    (check (= said "a!") (= log 12)))
+  (let ((said (use returns-early :n 10 :item "b")))
+    (check (= said "b!") (= (length (.ids ex)) 1)))
+  (let ((said (use returns-early :n 9 :item "c")))
+    (check (= said "nine at most") (= (length (.ids ex)) 1))))
+
+(defspec used-in-a-used ((n small-qty)) ()
+  "Uses two specs."
+  (use fails-once)
+  (+| u32 (use priced :qty n) 1))
+
+(defspec uses-what-uses () ()
+  "Handlers go through each use, and so do values."
+  (let ((q (use used-in-a-used :n 5)))
+    (check (= q 6) (= (length (.ids ex)) 2))))
+
+(defspec gives-up ((qty small-qty)) ((driver.upstream.timeout_ms (+| u32 300 qty)))
+  "The SUT gives up on the upstream before the send does on the SUT."
+  (send public (order "mug" qty)
+    (check (= (http:status raw) 502))))
+
+(export priced gives-up)
