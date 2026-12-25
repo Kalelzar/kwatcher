@@ -63,9 +63,11 @@ pub const Payload = struct {
     what: union(enum) { spec: Spec, suite: Suite, invariant },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
-    /// What its body forms may not say of the suite's channels
-    /// (channels.zig).
+    /// What its body forms may not say: an `on` in a lambda (handlers.zig),
+    /// what is not of the suite's channels (channels.zig).
     refused: []const Refused = &.{},
+    /// What is refused only if `handlers.endsEarly`, by number, from 1.
+    refused_early: []const Refused = &.{},
     defined: bool = false,
 
     pub fn config(p: *Payload) []Setting {

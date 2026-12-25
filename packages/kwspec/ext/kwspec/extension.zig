@@ -22,6 +22,7 @@
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
+//! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
 //!   case with their values (§7.1).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
@@ -51,6 +52,7 @@ const channels = @import("channels.zig");
 const check = @import("check.zig");
 const diff = @import("diff.zig");
 const form = @import("form.zig");
+const handlers = @import("handlers.zig");
 const gen = @import("gen.zig");
 const registry = @import("registry.zig");
 const Expansion = dfl.Expansion;
@@ -67,7 +69,7 @@ pub const extension: Extension.Extension = .{
     .forms = registerForms,
     .expanders = &expanders,
     .effectContexts = declareContexts,
-    .staticCheck = checkChannels,
+    .staticCheck = checkBodies,
     .lowerStage1 = lower,
     .lowerStage2 = lowerTyped,
     .checkEffects = checkSpecEffects,
@@ -203,21 +205,27 @@ const kinds = struct {
     const ungeneratable_argument = kind("ungeneratable_argument", "no value is generated for the argument");
 };
 
-/// Hold the body forms of each spec and invariant to the channels of the
-/// suite (design §4.3): the first, as a second is refused. Without one,
-/// `judge` says so.
-fn checkChannels(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
+/// End the handlers of each spec where they are to end (design §6.4), and
+/// hold its body forms and those of each invariant to the channels of the
+/// suite (§4.3): the first, as a second is refused. Without one, `judge`
+/// says so.
+fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     // After an error in a file the defsuite may be what was refused, and the
     // first of those left is not the program's.
     if (pipeline.errors > 0) return;
+    const a = pipeline.allocator;
+    for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what == .spec) try handlers.scope(a, module, p);
+    }
     const suite = for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         if (p.what == .suite) break p;
     } else return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what != .suite) p.refused = try channels.check(pipeline.allocator, module, suite, p);
+        if (p.what != .suite) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
     }
 }
 
@@ -560,14 +568,30 @@ const hooks: Extension.ResolveHooks = .{
     .explainUnresolved = explainNothing,
 };
 
-/// Report what `lower` found wrong: there is no one to report to before.
+/// Report what `lower` found wrong: there is no one to report to before. What
+/// takes the names of a spec bound is reported once they are.
 fn report(resolver: *Resolver.Resolver, stage: Extension.ResolveStage) anyerror!void {
-    if (stage != .before_types) return;
     for (resolver.source.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.problem) |problem| try resolver.ctx.diagFullAt(problem.kind, .err, node.loc, problem.name, "", problem.detail);
-        for (p.refused) |r| try resolver.ctx.diagFullAt(r.problem.kind, .err, r.loc, r.problem.name, "", r.problem.detail);
+        switch (stage) {
+            .before_types => {
+                if (p.problem) |problem| try resolver.ctx.diagFullAt(problem.kind, .err, node.loc, problem.name, "", problem.detail);
+                for (p.refused) |r| try reportAt(resolver, r);
+            },
+            .after_types => {},
+            .after_functions => {
+                if (!p.defined or p.refused_early.len == 0) continue;
+                const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
+                for (p.refused_early, 1..) |r, number| {
+                    if (handlers.endsEarly(function.function.body.items, @intCast(number))) try reportAt(resolver, r);
+                }
+            },
+        }
     }
+}
+
+fn reportAt(resolver: *Resolver.Resolver, r: form.Refused) !void {
+    try resolver.ctx.diagFullAt(r.problem.kind, .err, r.loc, r.problem.name, "", r.problem.detail);
 }
 
 fn definesNothing(_: *Resolver.Resolver, _: u64) bool {
