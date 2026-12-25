@@ -171,16 +171,24 @@ pub fn DriverBuilder(
                                 const props = try inj.require(*EventProperties);
                                 const saved = props.*;
                                 defer props.* = saved;
+                                props.beginDirect(self.parent.io);
                                 // The stamp lands before the route runs
                                 // (inside dispatch), so a failing route still
                                 // gets its record — same as the queued path.
                                 const result = self.parent.dispatch(data, inj, true);
-                                const ev = try self.callLater(data, .{ .inj = inj });
-                                const allocator = try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate");
-                                const heap = try allocator.create(E);
-                                heap.* = ev;
+                                props.finish(self.parent.io, if (result) |_| null else |e| e);
                                 const shim = try inj.require(server.scheduler.InternalSchedulerShim);
-                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
+                                // A copy: the recorder gets to it when the
+                                // caller's arguments may be gone.
+                                const owner = try server.owned.Record.create(try (try inj.require(TaggedAllocator)).allocatorFor("callImmediate"));
+                                const heap = heap: {
+                                    errdefer owner.deinit();
+                                    const heap = try owner.arena.allocator().create(E);
+                                    heap.* = try self.callLater(try server.owned.clone(owner.arena.allocator(), data), .{ .inj = inj });
+                                    heap.properties = props.*;
+                                    break :heap heap;
+                                };
+                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = owner.allocator() });
                                 return result;
                             }
                         };
@@ -605,5 +613,75 @@ test "action dispatch accepts a downstream metric without a driver-specific hook
     } else {
         try std.testing.expectEqual(null, h.snapshotRouteMetrics());
         try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(handlers[1], "route_metric_state")));
+    }
+}
+
+const ImmediateRoutes = struct {
+    pub fn greet(ctx: struct { []const u8 }) !void {
+        if (std.mem.eql(u8, ctx[0], "nobody")) return error.NobodyThere;
+    }
+};
+
+test "callImmediate: the record has its own copy of the arguments and how the call went" {
+    const driver = comptime Driver.new(.action).listen(false).jobs(0).routes(From(ImmediateRoutes)).build();
+    const registry = comptime server.DriverRegistry.new().client(.{ .name = "test" }).registerHandler(driver);
+    const ET = registry.EventList();
+    const EV = registry.EventValues();
+    const E = Event(ET, EV);
+    const io = std.testing.io;
+
+    var buf: [4]E = undefined;
+    var occ: [4]MPMCQueue(E).Occupancy = undefined;
+    var q = MPMCQueue(E).init(&buf, &occ);
+    const handlers = registry.Handlers(ET, EV);
+    var internal = handlers[0].init(io);
+    internal.bind(&q);
+    var h = handlers[1].init(io);
+    var bridge = server.scheduler.SchedulerBridge(@TypeOf(internal.scheduler())){ .real = internal.scheduler() };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Ctx = struct {
+        props: EventProperties = .{},
+        shim: server.scheduler.InternalSchedulerShim,
+        persistent: server.mem.PersistentAllocator,
+        user: server.schema.UserInfo,
+        io: std.Io,
+
+        pub fn routeAllocator(self: *@This()) !TaggedAllocator {
+            return self.persistent.suballocator("test:route");
+        }
+    };
+    var ctx = Ctx{
+        .shim = bridge.toShim(),
+        .persistent = .init(io, std.testing.allocator),
+        .user = .{ .hostname = "test", .username = "test", .id = "test", .allocator = std.testing.allocator },
+        .io = io,
+    };
+    defer ctx.persistent.deinit();
+    var hub_owner = server.mem.PersistentAllocator.init(io, arena.allocator());
+    var hub = dep.DependencyContainer(struct {}).newBlank(io, registry, try hub_owner.suballocator("test")).static(.all, &ctx);
+    var inj = try hub.compile(.action, .scoped, arena.allocator());
+    try hub.prepare(&inj, .action, .scoped, arena.allocator());
+    try hub.actualize(.action, .scoped, &inj);
+
+    inline for (.{ .{ "somebody", null }, .{ "nobody", "NobodyThere" } }) |case| {
+        const name, const err: ?[]const u8 = case;
+        var arg: [name.len]u8 = name.*;
+        const result = h.scheduler().callImmediate(.{ .greet = .{&arg} }, &inj);
+        try std.testing.expectEqual(err != null, std.meta.isError(result));
+        // The caller is done with it before the recorder comes round.
+        @memset(&arg, '#');
+
+        const payload = (try q.pop(io)).event_data.internal.record;
+        const carried: *E = @ptrCast(@alignCast(payload.ptr));
+        defer payload.allocator.destroy(carried);
+        try std.testing.expectEqualStrings(name, carried.event_data.action.call.greet[0]);
+        try std.testing.expect(carried.properties.timing.durationUs() != null);
+        if (err) |e|
+            try std.testing.expectEqualStrings(e, carried.properties.err.?)
+        else
+            try std.testing.expectEqual(null, carried.properties.err);
+        try std.testing.expectEqual(null, ctx.props.err);
     }
 }
