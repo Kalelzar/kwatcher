@@ -90,6 +90,8 @@
 (defstruct subexpression
   "A subexpression of a `check`'s expression."
   (at u32 "Where it starts in the expression's text, in bytes from 0.")
+  (place string "Where it is written, `specs/orders.dfl:42:7`: its file, line and column.")
+  (text string "It, as text.")
   (value string "Its value, for the report."))
 
 (extern :function start ((path string) (name string) (doc string) (site string) (seed u64) (channels (list channel)) (config (list setting))) sut

@@ -11,5 +11,5 @@
 (lazy kw-workspace :registry local :path "../../.kw-workspace")
 (lazy sibling-core :registry zig :path "../core")
 (lazy sibling-kwev :registry zig :path "../kwev")
-(extension kwspec :package kwspec :module "ext/kwspec/extension.zig" :api 2 :hash "8f0ba93184f27c90ce6c02a16d4d9e4c")
+(extension kwspec :package kwspec :module "ext/kwspec/extension.zig" :api 2 :hash "72a72a4616b2bb8502482a5b0aee5733")
 (expander dfull :packages (kwspec std:args))

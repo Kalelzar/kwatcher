@@ -14,67 +14,1014 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! What a `check`'s report says of a value by its type (KWSPEC design §12.2):
-//! the methods of the generics of src/kwspec/check.dfl that do something.
+//! The values a failed `check` shows (KWSPEC design §12.2). DFL checks the
+//! expression of a `check` as the user wrote it, with the marks of
+//! src/kwspec/check.dfl beside it: a statement for each subexpression to
+//! show, which names it by the way there. Once the program is checked and is
+//! to be emitted, `instrument` moves each mark to its subexpression X:
 //!
-//! A `check` may have a value in it that `~S` does not print (a record), or
-//! that `kwspec:diff` does not compare, and must compile all the same. No
-//! type of DFL's says which: the extension registers two kinds, which a
-//! method's variable is of, and DFL asks here whether a type is in one. A
-//! type that is in none is left to the generic's own method, which does
-//! nothing.
+//!     (let ((v X)) (setf values% (note values% ... (format "~S" v))) v)
+//!
+//! So X is computed once, where it stands, and what DFL found of the
+//! expression (its types, what it proved, what it refuses) is that of the
+//! plain one. A name stays, with its mark before it. A constant is not
+//! computed.
+//!
+//! DFL's Zig gives a binding a type, so `v` needs one: the parameter's X is
+//! passed for (`v` is then converted as the argument was), else what X gives
+//! (`Types`). A value with no printed form, or of which that is not known,
+//! is not shown, and nothing changes there.
+//!
+//! Two structs that are not `=` are compared by `kwspec:diff`, whose methods
+//! DFL makes for the calls it checks: `defineDifferences` adds a function
+//! that calls it for each type a `check` compares, in stage 2, when the types
+//! are known.
 
 const std = @import("std");
 const dfl = @import("dfl");
 const diff = @import("diff.zig");
-const Extension = dfl.Extension;
 const Checker = dfl.Typecheck.Checker;
-const Environment = dfl.Resolver.Resolver.Environment;
-const EnvType = Environment.EnvType;
+const Env = dfl.Resolver.Resolver.Environment;
+const EnvObject = Env.EnvObject;
+const EnvType = Env.EnvType;
 const IrNode = dfl.Ir.IrNode;
+const Node = dfl.Parser.Node;
+const Pipeline = dfl.Extension.Pipeline;
 
-/// No file has a kind of these names: `%` is what the extension's have.
-const printed = "kwspec-printed%";
-const compared = "kwspec-compared%";
+const max_depth = Env.intrinsic_depth;
 
-pub fn registerKinds(pipeline: *Extension.Pipeline, extension: []const u8) !void {
-    for ([_]Extension.Kind{
-        .{ .name = printed, .extension = extension, .satisfies = hasPrintedForm },
-        .{ .name = compared, .extension = extension, .satisfies = isComparedStruct },
-    }) |kind| try pipeline.forms.registerKind(pipeline.allocator, kind);
-}
+/// The functions of a `check`'s expansion.
+const note_name = "kwspec:note";
+const unshown_name = "kwspec:unshown";
+const uncompared_name = "kwspec:uncompared";
+/// `MODULE:kwspec-differences%N`, of two values of a type.
+const differences_name = ":kwspec-differences%";
 
-/// The program's methods, and the two of these kinds, where the program has
-/// their generics.
-pub fn withMethods(a: std.mem.Allocator, module: *dfl.Resolver.PreparedModule, forms: *const Extension.FormRegistry) ![]dfl.Parser.MethodDefinitionNode {
-    var methods: std.ArrayList(dfl.Parser.MethodDefinitionNode) = .empty;
-    try methods.appendSlice(a, module.methods);
-    for (module.generics) |g| {
-        const name = module.function_table.get(g.name);
-        const text = if (std.mem.eql(u8, name, "kwspec:printed-at"))
-            "(defmethod kwspec:printed-at [[check--t " ++ printed ++ "]] ((m string) (x check--t))\n" ++
-                "  \"X as `~S` prints it.\" (declare (ignore m)) (format \"~S\" x))"
-        else if (std.mem.eql(u8, name, "kwspec:differences-at"))
-            "(defmethod kwspec:differences-at [[check--t " ++ compared ++ "]] ((m string) (x check--t) (y check--t))\n" ++
-                "  \"The lines of `diff`.\" (declare (ignore m)) (kwspec:diff x y))"
-        else
-            continue;
-        try diff.appendMethods(a, module, &methods, text, "kwspec", g.loc, &.{}, forms);
+// -- The checks of a program --------------------------------------------------
+
+/// The expansion of an EXPR of a `check`.
+const Check = struct {
+    /// The function it is in.
+    function: *EnvObject,
+    /// The forms of the `let` of `values%`: the marks, then the test.
+    body: *std.ArrayList(*IrNode),
+    /// Where the EXPR is.
+    expression: **IrNode,
+    root: Mark,
+    /// `(setf differences% (uncompared))`, for an `=`.
+    compared: ?*IrNode,
+};
+
+/// A subexpression, by the arguments from the EXPR to it.
+const Mark = struct {
+    /// The `setf`; null for the EXPR, and for a `+%`'s arithmetic.
+    set: ?*IrNode = null,
+    /// How many arguments the call has, and those with a mark.
+    count: usize = 0,
+    arguments: std.AutoArrayHashMapUnmanaged(usize, *Mark) = .empty,
+};
+
+const Finder = struct {
+    a: std.mem.Allocator,
+    checker: *Checker,
+    function: *EnvObject,
+    found: std.ArrayList(Check) = .empty,
+
+    fn nodes(f: *Finder, items: []const *IrNode) anyerror!void {
+        for (items) |n| try f.node(n);
     }
-    return methods.items;
+
+    fn node(f: *Finder, n: *IrNode) anyerror!void {
+        switch (n.*) {
+            .call => |c| try f.nodes(c.arguments.items),
+            .keyword_arg => |k| try f.node(k.value),
+            .narrow => |x| try f.node(x.value),
+            .trait_test => |t| try f.node(t.value),
+            .typecase => |tc| {
+                try f.node(tc.subject);
+                for (tc.clauses.items) |clause| try f.nodes(clause.body.items);
+                if (tc.default_body) |d| try f.node(d);
+            },
+            .let => |*l| {
+                for (l.bindings.items) |b| try f.node(b.init);
+                try f.nodes(l.body.items);
+                try f.nodes(l.cleanups.forms);
+                try f.check(&l.body);
+            },
+            .foreach => |x| {
+                try f.node(x.sequence);
+                try f.nodes(x.body.items);
+            },
+            .@"while" => |w| {
+                try f.node(w.condition);
+                try f.nodes(w.body.items);
+            },
+            .cond => |c| for (c.clauses.items) |clause| {
+                try f.node(clause.condition);
+                try f.node(clause.value);
+            },
+            .@"catch" => |c| {
+                try f.node(c.body);
+                for (c.clauses.items) |clause| try f.node(clause.value);
+            },
+            .lambda => |l| try f.nodes(l.body.items),
+            .block, .list => |b| try f.nodes(b.items),
+            .assign => |x| try f.node(x.value),
+            .struct_literal => |l| try f.nodes(l.fields.items),
+            .ref, .func_ref, .anyint, .anyfloat, .string, .boolean, .nil => {},
+        }
+    }
+
+    /// Add the check whose marks `body` starts with, when it is one's.
+    fn check(f: *Finder, body: *std.ArrayList(*IrNode)) !void {
+        var root: Mark = .{};
+        var compared: ?*IrNode = null;
+        for (body.items, 0..) |n, i| {
+            if (n.* == .assign) {
+                const value = n.assign.value;
+                if (f.isCall(value, uncompared_name)) {
+                    compared = n;
+                    continue;
+                }
+                if (f.isCall(value, note_name)) {
+                    const shown = value.call.arguments.items[4];
+                    if (f.isCall(shown, unshown_name) and shown.call.arguments.items[0].* == .string) {
+                        try f.add(&root, shown.call.arguments.items[0].string, n);
+                        continue;
+                    }
+                }
+            }
+            if (i == 0) return;
+            const expression = f.bounded(n) orelse return;
+            try f.found.append(f.a, .{ .function = f.function, .body = body, .expression = expression, .root = root, .compared = compared });
+            return;
+        }
+    }
+
+    /// Note the mark `set` of the subexpression at `path`.
+    fn add(f: *Finder, root: *Mark, path: []const u8, set: *IrNode) !void {
+        var at = root;
+        var steps = std.mem.tokenizeScalar(u8, path, ' ');
+        while (steps.next()) |step| {
+            const index, const count = std.mem.cutScalar(u8, step, '/').?;
+            at.count = try std.fmt.parseInt(usize, count, 10);
+            const gop = try at.arguments.getOrPut(f.a, try std.fmt.parseInt(usize, index, 10));
+            if (!gop.found_existing) {
+                gop.value_ptr.* = try f.a.create(Mark);
+                gop.value_ptr.*.* = .{};
+            }
+            at = gop.value_ptr.*;
+        }
+        at.set = set;
+    }
+
+    fn isCall(f: *Finder, n: *const IrNode, name: []const u8) bool {
+        return n.* == .call and n.call.target.* == .function and std.mem.eql(u8, f.checker.functionName(n.call.target), name);
+    }
+
+    /// The EXPR in the test `n`: that of its `with-effects`.
+    fn bounded(f: *Finder, n: *IrNode) ?**IrNode {
+        switch (n.*) {
+            .block => |b| {
+                if (b.items.len == 1 and f.checker.ctx.effect_bounds.contains(@intFromPtr(n))) return &b.items[0];
+                for (b.items) |x| if (f.bounded(x)) |found| return found;
+            },
+            .cond => |c| for (c.clauses.items) |clause| {
+                if (f.bounded(clause.condition)) |found| return found;
+                if (f.bounded(clause.value)) |found| return found;
+            },
+            .call => |c| for (c.arguments.items) |x| if (f.bounded(x)) |found| return found,
+            else => {},
+        }
+        return null;
+    }
+};
+
+/// The checks of the program's functions.
+fn checksOf(a: std.mem.Allocator, checker: *Checker) ![]Check {
+    var finder: Finder = .{ .a = a, .checker = checker, .function = undefined };
+    var seen: std.AutoHashMapUnmanaged(*EnvObject, void) = .empty;
+    for (checker.root.functions.items) |o| if (o.* == .function) try seen.put(a, o, {});
+    for (checker.root.functions.items) |o| if (o.* == .function) {
+        finder.function = o;
+        try finder.nodes(o.function.body.items);
+    };
+    for (checker.root.methods.items) |m| {
+        if ((try seen.getOrPut(a, m.function)).found_existing) continue;
+        finder.function = m.function;
+        try finder.nodes(m.function.function.body.items);
+    }
+    return finder.found.items;
 }
 
-/// Whether `~S` prints a value of `t`.
-fn hasPrintedForm(_: ?*anyopaque, checker: *Checker, _: []const *EnvType, t: *EnvType) anyerror!bool {
-    return try checker.root.unprintedPart(t) == null;
+// -- Types ----------------------------------------------------------------------
+
+/// What the forms of a checked program give, by the types DFL's Zig has for
+/// them: null where that is not known here. An integer or a float of no type
+/// is `.anyint` or `.anyfloat`.
+const Types = struct {
+    a: std.mem.Allocator,
+    checker: *Checker,
+    /// The functions whose body is being read.
+    reading: std.AutoHashMapUnmanaged(*EnvObject, void) = .empty,
+
+    fn root(t: *const Types) *Env {
+        return t.checker.root;
+    }
+
+    fn primitive(t: *const Types, name: []const u8) !*EnvType {
+        return t.root().bindType(try t.root().source.symbol_table.add(name));
+    }
+
+    fn integer(t: *const Types, int: dfl.Builtins.PrimitiveType.Int) !*EnvType {
+        return t.primitive(try t.a.print("{c}{d}", .{ @as(u8, if (int.signed) 'i' else 'u'), int.bits }));
+    }
+
+    /// `(or T nil)`; T when it holds nil.
+    fn nilable(t: *const Types, x: *EnvType) !*EnvType {
+        if (isNil(x) or try t.root().withoutNil(x) != null) return x;
+        var parts: std.ArrayList(*EnvType) = .empty;
+        try parts.appendSlice(t.a, &.{ x, try t.primitive("nil") });
+        return t.root().makeType(.{ .type_union = .{ .parts = parts } });
+    }
+
+    fn present(t: *const Types, x: *EnvType) !*EnvType {
+        return try t.root().withoutNil(x) orelse x;
+    }
+
+    fn mayBeNil(t: *const Types, x: *EnvType) !bool {
+        return isNil(x) or try t.root().withoutNil(x) != null;
+    }
+
+    fn last(t: *Types, nodes: []const *IrNode) anyerror!?*EnvType {
+        return if (nodes.len == 0) null else t.of(nodes[nodes.len - 1]);
+    }
+
+    fn of(t: *Types, node: *IrNode) anyerror!?*EnvType {
+        if (t.checker.refined_calls.get(node)) |refined| return refined.call_type;
+        switch (node.*) {
+            .anyint => return try t.root().makeType(.anyint),
+            .anyfloat => return try t.root().makeType(.anyfloat),
+            .keyword_arg => |k| return t.of(k.value),
+            .let => |l| return t.last(l.body.items),
+            .block => |b| return t.last(b.items),
+            .cond => {
+                var all: Join = .{ .types = t };
+                for (t.checker.loweredClauses(node)) |clause| {
+                    try all.add(clause.value);
+                    if (clause.condition.* == .boolean and clause.condition.boolean) break;
+                }
+                return all.type;
+            },
+            .typecase => |tc| {
+                var all: Join = .{ .types = t };
+                for (tc.clauses.items) |clause| if (clause.body.items.len > 0) try all.add(clause.body.items[clause.body.items.len - 1]);
+                if (tc.default_body) |d| try all.add(d);
+                return all.type;
+            },
+            .@"catch" => |c| {
+                var all: Join = .{ .types = t };
+                try all.add(c.body);
+                for (c.clauses.items) |clause| try all.add(clause.value);
+                return all.type;
+            },
+            .call => |c| switch (c.target.*) {
+                .function => return t.returned(c.target),
+                .intrinsic => |i| return t.computed(node, i.kind, c.arguments.items),
+                else => {},
+            },
+            else => {},
+        }
+        return try t.checker.staticType(node) orelse try t.root().knownType(node, max_depth);
+    }
+
+    /// What a call of `function` gives: what its `:returns` says, else what
+    /// its body does, which its signature may have the first branch of only
+    /// (DFL's `ZigBackend.fnReturnType`).
+    fn returned(t: *Types, function: *EnvObject) anyerror!?*EnvType {
+        if (Env.literalOf(function)) |s| return s;
+        const f = function.function;
+        const signature: ?*EnvType = if (settled(f.signature.function.return_type)) f.signature.function.return_type else null;
+        if (t.checker.returnsPresent(function)) return if (signature) |s| try t.present(s) else null;
+        const value = IrNode.bodyValue(f.body.items, f.result);
+        if (f.extern_effects != null or value == null) return signature;
+        const said = if (t.checker.ctx.defun_returns.contains(function)) signature else null;
+        if ((try t.reading.getOrPut(t.a, function)).found_existing) return said;
+        defer _ = t.reading.remove(function);
+        const body = try t.of(value.?) orelse return said;
+        const nil = try t.mayBeNil(body) or (signature != null and try t.mayBeNil(signature.?));
+        if (isNil(body)) return if (signature) |s| s else body;
+        const given = switch ((try t.present(body)).*) {
+            // A call is no constant.
+            .anyint => try t.primitive("i64"),
+            .anyfloat => try t.primitive("f64"),
+            else => try t.present(body),
+        };
+        var of_value = if (signature) |s| if (isNil(s)) given else wider(try t.present(s), given) else given;
+        if (numberOf(of_value)) |number| if (number == .int) if (t.checker.narrowedReturn(function)) |int| {
+            of_value = try t.integer(int);
+        };
+        return if (nil) try t.nilable(of_value) else of_value;
+    }
+
+    /// `signature`, or `body` where that is of numbers `signature` does not
+    /// hold.
+    fn wider(signature: *EnvType, body: *EnvType) *EnvType {
+        const want = numberOf(signature) orelse return signature;
+        const have = numberOf(body) orelse return signature;
+        return switch (want) {
+            .int => |int| if (have == .int and within(have.int, int)) signature else body,
+            .float => |width| if (have == .float and have.float > width) body else signature,
+        };
+    }
+
+    /// What the call `node` of the intrinsic `kind` gives.
+    fn computed(t: *Types, node: *IrNode, kind: dfl.Builtins.Intrinsic, arguments: []const *IrNode) anyerror!?*EnvType {
+        switch (kind) {
+            .eq, .lt, .gt, .le, .ge, .@"and", .not, .alist_has_key, .string_match => return try t.primitive("bool"),
+            .format, .concat => return try t.primitive("string"),
+            .string_to_u128 => return try t.nilable(try t.primitive("u128")),
+            .id, .nothrow => if (arguments.len == 1) return t.of(arguments[0]),
+            .nth => if (arguments.len == 2) {
+                const sequence = try t.root().sequenceOf(try t.of(arguments[1]) orelse return null) orelse return null;
+                return if (t.checker.indicesProved(node)) sequence.element else try t.nilable(sequence.element);
+            },
+            .alist_get => if (arguments.len >= 2) {
+                const map = try t.root().sequenceOf(try t.of(arguments[1]) orelse return null) orelse return null;
+                if (map.kind != .alist) return null;
+                const value = map.element.apply.args.items[1];
+                return if (arguments.len == 3 or node.call.key_bound) value else try t.nilable(value);
+            },
+            .@"or" => return t.either(arguments),
+            .logand, .logior, .logxor, .lognot, .shl, .shr, .logcount => return t.bits(kind, arguments),
+            .add, .sub, .mul, .div, .floor_div => {
+                if (node.constIntValue() != null) return try t.root().makeType(.anyint);
+                if (try t.checker.floatKind(node)) |float| return switch (float) {
+                    .f32 => try t.primitive("f32"),
+                    .f64 => try t.primitive("f64"),
+                    .comptime_float => try t.root().makeType(.anyfloat),
+                    .unknown => t.widestFloat(arguments),
+                };
+                const int = t.checker.arithInt(arguments) orelse return null;
+                return try t.integer(int);
+            },
+            else => {},
+        }
+        if (try t.checker.staticType(node) orelse try t.root().knownType(node, max_depth)) |known| return known;
+        return try t.integer(t.checker.intTypeOf(node) orelse return null);
+    }
+
+    /// An `or`: a bool, or the first of `arguments` that is not nil.
+    fn either(t: *Types, arguments: []const *IrNode) !?*EnvType {
+        var all: Join = .{ .types = t };
+        for (arguments, 0..) |argument, i| {
+            const one = try t.of(argument) orelse return null;
+            if (i == 0 and one.* == .primitive and one.primitive.kind == .bool) return one;
+            const always = !try t.mayBeNil(one);
+            try all.join(if (always or i + 1 == arguments.len) one else try t.present(one));
+            if (always) break;
+        }
+        return all.type;
+    }
+
+    /// The type of arithmetic of floats: the widest of those `arguments`
+    /// have; null when that of one is not known, or none has one.
+    fn widestFloat(t: *Types, arguments: []const *IrNode) !?*EnvType {
+        var widest: ?u16 = null;
+        for (arguments) |argument| {
+            const one = try t.of(argument) orelse return null;
+            if (one.* == .anyint or one.* == .anyfloat) continue;
+            switch (numberOf(one) orelse return null) {
+                .float => |width| widest = @max(widest orelse 0, width),
+                .int => {},
+            }
+        }
+        return try t.primitive(if ((widest orelse return null) == 32) "f32" else "f64");
+    }
+
+    fn bits(t: *Types, kind: dfl.Builtins.Intrinsic, arguments: []const *IrNode) !?*EnvType {
+        const ranges = try t.a.alloc(dfl.BitOps.Range, arguments.len);
+        for (arguments, ranges) |argument, *range| {
+            range.* = if (argument.constIntValue()) |v| .{ .lo = v, .hi = v } else range: {
+                const number = numberOf(try t.of(argument) orelse return null) orelse return null;
+                if (number != .int) return null;
+                break :range rangeOf(number.int);
+            };
+        }
+        const result = dfl.BitOps.resultRange(kind, ranges) orelse return null;
+        for ([_]dfl.Builtins.PrimitiveType.Int{ .{ .bits = 128, .signed = true }, .{ .bits = 128, .signed = false } }) |int| {
+            const all = rangeOf(int);
+            if (all.lo <= result.lo and result.hi <= all.hi) return try t.integer(int);
+        }
+        return null;
+    }
+};
+
+/// What one of several forms gives.
+const Join = struct {
+    types: *Types,
+    type: ?*EnvType = null,
+    unknown: bool = false,
+
+    fn add(j: *Join, value: *IrNode) !void {
+        if (Env.neverYields(value)) return;
+        // What a function gives by calling itself its other branches do.
+        if (value.* == .call and value.call.target.* == .function and j.types.reading.contains(value.call.target)) return;
+        try j.join(try j.types.of(value));
+    }
+
+    fn join(j: *Join, other: ?*EnvType) !void {
+        const t = j.types;
+        const all = j.type;
+        j.type = null;
+        if (j.unknown) return;
+        j.unknown = true;
+        const y = other orelse return;
+        j.type = if (all) |x| both: {
+            const nil = try t.mayBeNil(x) or try t.mayBeNil(y);
+            const value = if (isNil(x)) y else if (isNil(y)) x else try j.values(try t.present(x), try t.present(y)) orelse return;
+            if (!nil) break :both value;
+            break :both try t.nilable(if (value.* == .anyfloat) try t.primitive("f64") else value);
+        } else y;
+        j.unknown = false;
+    }
+
+    /// The type that holds the values of `x` and of `y`.
+    fn values(j: *Join, x: *EnvType, y: *EnvType) !?*EnvType {
+        const t = j.types;
+        if (Env.sameType(x, y)) return x;
+        if (x.* == .anyint and y.* == .anyint) return x;
+        const float = x.* == .anyfloat or y.* == .anyfloat;
+        if (float) return if ((x.* == .anyfloat or x.* == .anyint or numberOf(x) != null) and (y.* == .anyfloat or y.* == .anyint or numberOf(y) != null)) try t.primitive("f64") else null;
+        const any: dfl.Builtins.PrimitiveType.Int = .{ .bits = 64, .signed = true };
+        const a = numberOf(x) orelse if (x.* == .anyint) Number{ .int = any } else return null;
+        const b = numberOf(y) orelse if (y.* == .anyint) Number{ .int = any } else return null;
+        if (a == .int and b == .int) {
+            if (x.* != .anyint and y.* != .anyint) {
+                if (within(a.int, b.int)) return y;
+                if (within(b.int, a.int)) return x;
+            }
+            const wide: dfl.Builtins.PrimitiveType.Int = .{ .bits = 128, .signed = true };
+            return if (within(a.int, wide) and within(b.int, wide)) try t.integer(wide) else null;
+        }
+        return try t.primitive(if ((a == .float and a.float > 32) or (b == .float and b.float > 32)) "f64" else "f32");
+    }
+};
+
+const Number = union(enum) { int: dfl.Builtins.PrimitiveType.Int, float: u16 };
+
+/// The numbers of type `t`, a refinement's too.
+fn numberOf(t: *const EnvType) ?Number {
+    const of = base(@constCast(t));
+    if (of.* != .primitive) return null;
+    return switch (of.primitive.kind) {
+        .int => |int| .{ .int = int },
+        .float => |float| .{ .float = if (float == .f32) 32 else 64 },
+        else => null,
+    };
 }
 
-/// Whether `t` is a struct, or one that may be nil, that `kwspec:diff` takes.
-fn isComparedStruct(_: ?*anyopaque, checker: *Checker, _: []const *EnvType, t: *EnvType) anyerror!bool {
-    const whole = (try checker.root.withoutNil(t)) orelse t;
-    if (whole.* != .@"struct") return false;
+fn rangeOf(int: dfl.Builtins.PrimitiveType.Int) dfl.BitOps.Range {
+    const one: i130 = 1;
+    return if (int.signed)
+        .{ .lo = @intCast(-(one << @intCast(int.bits - 1))), .hi = @intCast((one << @intCast(int.bits - 1)) - 1) }
+    else
+        .{ .lo = 0, .hi = @intCast((one << @intCast(int.bits)) - 1) };
+}
+
+fn within(inner: dfl.Builtins.PrimitiveType.Int, outer: dfl.Builtins.PrimitiveType.Int) bool {
+    const a = rangeOf(inner);
+    const b = rangeOf(outer);
+    return b.lo <= a.lo and a.hi <= b.hi;
+}
+
+fn isNil(t: *const EnvType) bool {
+    return t.* == .primitive and t.primitive.kind == .nil;
+}
+
+/// `t` without what refines it. A binding of a type that states something of
+/// its values would vouch for them.
+fn base(t: *EnvType) *EnvType {
+    var out = t;
+    while (true) out = switch (out.*) {
+        .trait => |r| r.arg_type,
+        .intersection => Env.opaqueInner(out) orelse return out,
+        else => return out,
+    };
+}
+
+/// Whether `t` is a type all of which is known.
+fn settled(t: *const EnvType) bool {
+    return switch (t.*) {
+        .byname, .infer_fn, .unknown, .intrinsic_result, .type_param, .anyint, .anyfloat => false,
+        .apply => |x| settled(x.constructor) and allSettled(x.args.items),
+        .@"struct" => |s| if (s.instance) |instance| allSettled(instance.args) else true,
+        .intersection => |x| allSettled(x.parts.items),
+        .type_union => |x| allSettled(x.parts.items),
+        .complement => |x| settled(x.inner),
+        .trait => |x| settled(x.arg_type),
+        .function => |x| settled(x.return_type),
+        else => true,
+    };
+}
+
+fn allSettled(types: []const *EnvType) bool {
+    for (types) |t| if (!settled(t)) return false;
+    return true;
+}
+
+// -- The values -----------------------------------------------------------------
+
+/// Where an argument of a call is.
+const Argument = struct {
+    /// Each place that has it: DFL makes a call of a generic it dispatches as
+    /// the program runs one call for each method.
+    at: []const **IrNode,
+    /// The parameter it is passed for, when the call is a function's.
+    formal: ?Env.FnArg = null,
+    /// It is a name the call reads first, by which DFL tells its method.
+    first: bool = false,
+};
+
+/// The arguments of `node`; null when it is no call.
+fn argumentsOf(a: std.mem.Allocator, checker: *Checker, node: *IrNode) !?[]Argument {
+    switch (node.*) {
+        .call => |c| {
+            const out = try a.alloc(Argument, c.arguments.items.len);
+            const formals: []const Env.FnArg = if (c.target.* == .function) c.target.function.signature.function.args.items else &.{};
+            var position: usize = 0;
+            for (c.arguments.items, out) |*argument, *to| {
+                if (argument.*.* == .keyword_arg) {
+                    const k = &argument.*.keyword_arg;
+                    to.* = .{ .at = try a.dupe(**IrNode, &.{&k.value}), .formal = for (formals) |f| {
+                        if (f.kind == .keyword and sameName(checker, f.arg_name, k.keyword)) break f;
+                    } else null };
+                    continue;
+                }
+                while (position < formals.len and formals[position].kind == .keyword) position += 1;
+                to.* = .{ .at = try a.dupe(**IrNode, &.{argument}), .formal = if (position < formals.len) formals[position] else null };
+                if (position < formals.len and formals[position].kind != .rest) position += 1;
+            }
+            return out;
+        },
+        .narrow => |*n| return try a.dupe(Argument, &.{.{ .at = try a.dupe(**IrNode, &.{&n.value}) }}),
+        .trait_test => |*t| return try a.dupe(Argument, &.{.{ .at = try a.dupe(**IrNode, &.{&t.value}) }}),
+        .let => |*l| {
+            if (!checker.refined_calls.contains(node)) return null;
+            return dispatched(a, l.body.items[0], .{ .at = try a.dupe(**IrNode, &.{&l.bindings.items[0].init}) }, checker);
+        },
+        .typecase => |*tc| {
+            if (!checker.refined_calls.contains(node)) return null;
+            return dispatched(a, node, .{ .at = try a.dupe(**IrNode, &.{&tc.subject}), .first = true }, checker);
+        },
+        else => return null,
+    }
+}
+
+/// The arguments of the call `typecase` stands for, of which `subject` is the
+/// one that says the method.
+fn dispatched(a: std.mem.Allocator, typecase: *IrNode, subject: Argument, checker: *Checker) anyerror!?[]Argument {
+    if (typecase.* != .typecase) return null;
+    var out: ?[]Argument = null;
+    for (typecase.typecase.clauses.items) |clause| {
+        if (clause.body.items.len != 1) return null;
+        const one = try argumentsOf(a, checker, clause.body.items[0]) orelse return null;
+        const all = out orelse {
+            out = one;
+            continue;
+        };
+        if (all.len != one.len) return null;
+        for (all, one) |*to, from| to.at = try std.mem.concat(a, **IrNode, &.{ to.at, from.at });
+    }
+    // Each clause has the others, and the subject by a name of its own.
+    for (out orelse return null) |*argument| {
+        argument.formal = null;
+        for (argument.at[1..]) |at| if (at.* != argument.at[0].*) {
+            argument.* = subject;
+            break;
+        };
+    }
+    return out;
+}
+
+fn sameName(checker: *const Checker, x: u64, y: u64) bool {
+    return x == y or std.mem.eql(u8, dfl.Resolver.lastComponent(checker.symName(x)), dfl.Resolver.lastComponent(checker.symName(y)));
+}
+
+/// What becomes of a subexpression, decided before any is changed.
+const Plan = struct {
+    at: []const **IrNode,
+    node: *IrNode,
+    set: *IrNode,
+    how: union(enum) {
+        /// A name: it stays, after its mark.
+        name,
+        /// A name the call `node` reads first: its mark comes before that.
+        before: *IrNode,
+        /// A value known now, printed so: it stays, after its mark.
+        constant: []const u8,
+        /// Bound to a name of this type.
+        bind: *EnvType,
+    },
+    /// The `=` whose operands are bound before it (`bindOperands`).
+    lifted: ?*IrNode = null,
+};
+
+const Writer = struct {
+    a: std.mem.Allocator,
+    checker: *Checker,
+    types: Types,
+    plans: std.ArrayList(Plan) = .empty,
+    names: usize = 0,
+    /// The EXPR, when it is an `=` of two structs: what notes their
+    /// differences, and the function that tells them.
+    compared: ?struct { equal: *IrNode, set: *IrNode, function: *EnvObject } = null,
+
+    fn ir(w: *Writer, value: IrNode) !*IrNode {
+        return w.checker.root.makeIr(value);
+    }
+
+    fn ref(w: *Writer, target: *EnvObject) !*IrNode {
+        return w.ir(.{ .ref = .{ .target = target } });
+    }
+
+    fn list(w: *Writer, nodes: []const *IrNode) !std.ArrayList(*IrNode) {
+        var out: std.ArrayList(*IrNode) = .empty;
+        try out.appendSlice(w.a, nodes);
+        return out;
+    }
+
+    fn intrinsic(w: *Writer, name: []const u8, arguments: []const *IrNode) !*IrNode {
+        const root = w.checker.root;
+        return w.ir(.{ .call = .{ .target = root.lookupFn(try root.source.function_table.add(name)).?, .arguments = try w.list(arguments) } });
+    }
+
+    /// A new local of type `t`.
+    fn local(w: *Writer, env: *Env, t: *EnvType) !*EnvObject {
+        w.names += 1;
+        const out = try env.makeObject(.{ .local = .{
+            .name = try w.checker.root.source.symbol_table.add(try w.a.print("kwspec-value%{d}", .{w.names})),
+            .ltype = t,
+            .inferred = true,
+        } });
+        try env.objects.append(w.a, out);
+        return out;
+    }
+
+    /// Decide what becomes of the arguments of `node` that `mark` has marks
+    /// for, and of those in them.
+    fn plan(w: *Writer, node: *IrNode, mark: *const Mark) anyerror!void {
+        const arguments = try argumentsOf(w.a, w.checker, node) orelse return;
+        // Not the call the macro read: DFL made it another.
+        if (arguments.len != mark.count) return;
+        const start = w.plans.items.len;
+        for (mark.arguments.keys(), mark.arguments.values()) |index, inner| {
+            const argument = arguments[index];
+            const value = argument.at[0].*;
+            if (w.checker.unreached_nils.contains(value)) continue;
+            try w.plan(value, inner);
+            const set = inner.set orelse continue;
+            // It is computed as part of the conversion, exactly, and has no
+            // type of its own to hold every value of it.
+            if (node.* == .narrow and Checker.fixedTypeArith(node.narrow.policy, value)) continue;
+            const how = try w.howShown(node, argument, value) orelse continue;
+            try w.plans.append(w.a, .{ .at = argument.at, .node = value, .set = set, .how = how });
+        }
+        if (!try w.bindsOperands(node)) return;
+        for (node.call.arguments.items) |*operand| {
+            const p = w.operandPlan(start, operand) orelse continue;
+            p.lifted = node;
+            if (p.how == .name) p.how = .{ .bind = try w.whole((try w.types.of(p.node)).?) };
+        }
+    }
+
+    /// The plan, of those from `start` on, for the operand at `operand`.
+    fn operandPlan(w: *Writer, start: usize, operand: **IrNode) ?*Plan {
+        for (w.plans.items[start..]) |*p| if (p.at[0] == operand) return p;
+        return null;
+    }
+
+    /// Whether the operands of `node` are bound before it: it is an `=`
+    /// whose Zig may evaluate one of them only, or none, as one is nil or may
+    /// be, or whose operands are needed after it. Each has to have a plan, or
+    /// be a literal, for the order to stay.
+    fn bindsOperands(w: *Writer, node: *IrNode) !bool {
+        if (!isEqual(node)) return false;
+        var may_leave_out = false;
+        for (node.call.arguments.items) |*operand| {
+            switch (operand.*.*) {
+                .nil => may_leave_out = true,
+                .anyint, .anyfloat, .string, .boolean => {},
+                else => {
+                    if (w.operandPlan(0, operand) == null) return false;
+                    if (try w.types.mayBeNil((try w.types.of(operand.*)).?)) may_leave_out = true;
+                },
+            }
+        }
+        return may_leave_out or (w.compared != null and w.compared.?.equal == node);
+    }
+
+    /// How the value `value`, the argument `argument` of `call`, is shown;
+    /// null when it is not.
+    fn howShown(w: *Writer, call: *IrNode, argument: Argument, value: *IrNode) !?@FieldType(Plan, "how") {
+        const given = try w.types.of(value) orelse return null;
+        if (value.constIntValue()) |n| return .{ .constant = try w.a.print("{d}", .{n}) };
+        // DFL may have `nil` for a value of which that is one branch's.
+        if (isNil(given)) return if (try w.givesNil(value)) .{ .constant = "nil" } else null;
+        const shown = switch (given.*) {
+            .anyint => try w.types.primitive("i128"),
+            .anyfloat => try w.types.primitive("f64"),
+            else => given,
+        };
+        if (!settled(shown) or try w.checker.root.unprintedPart(shown) != null) return null;
+        if (value.* == .ref) return if (argument.first) .{ .before = call } else .name;
+        return .{ .bind = try w.typeFor(call, argument, value, shown) orelse return null };
+    }
+
+    /// Whether all `node` can give is nil.
+    fn givesNil(w: *Writer, node: *IrNode) anyerror!bool {
+        return switch (node.*) {
+            .nil => true,
+            .keyword_arg => |k| w.givesNil(k.value),
+            .let => |l| l.body.items.len > 0 and try w.givesNil(l.body.items[l.body.items.len - 1]),
+            .block => |b| b.items.len > 0 and try w.givesNil(b.items[b.items.len - 1]),
+            .cond => {
+                const clauses = w.checker.loweredClauses(node);
+                for (clauses) |clause| if (!try w.givesNil(clause.value)) return false;
+                return clauses.len > 0;
+            },
+            .call => |c| {
+                const value = if (c.target.* == .function) IrNode.bodyValue(c.target.function.body.items, c.target.function.result) else null;
+                // A function's own calls are in a branch, which are no nil.
+                const seen = try w.types.reading.getOrPut(w.a, c.target);
+                if (seen.found_existing) return false;
+                defer _ = w.types.reading.remove(c.target);
+                return value != null and try w.givesNil(value.?);
+            },
+            else => false,
+        };
+    }
+
+    /// `t` without its refinements, nil kept.
+    fn whole(w: *Writer, t: *EnvType) !*EnvType {
+        return if (try w.checker.root.withoutNil(t)) |some| try w.types.nilable(base(some)) else base(t);
+    }
+
+    /// The type of the binding of `value`, which gives a `given`.
+    fn typeFor(w: *Writer, call: *IrNode, argument: Argument, value: *IrNode, given: *EnvType) !?*EnvType {
+        const root = w.checker.root;
+        if (argument.formal) |formal| if (settled(formal.arg_type)) {
+            // As the argument is converted. An omitted `&optional` or
+            // `&keyword` one is nil, so one that is passed may be.
+            const t = base(formal.arg_type);
+            if (try root.unprintedPart(t) != null) return null;
+            const optional = formal.kind == .optional or formal.kind == .keyword;
+            return if (optional and try w.types.mayBeNil(given)) try w.types.nilable(t) else t;
+        };
+        const all = try w.whole(given);
+        if (call.* != .call or call.call.target.* != .intrinsic) return if (isPair(value)) null else all;
+        const kind = call.call.target.intrinsic.kind;
+        switch (kind) {
+            // Arithmetic computes in the type of its first operand that has
+            // one, which this may not have.
+            .add, .sub, .mul, .div, .floor_div => {
+                const number = numberOf(all) orelse return all;
+                if (number != .int or try w.checker.floatKind(call) != null) return all;
+                return try w.types.integer(w.checker.intTypeOf(value) orelse w.checker.arithInt(call.call.arguments.items) orelse return null);
+            },
+            .eq, .car, .cdr, .pair_key, .pair_value => return all,
+            // The parts of a pair are converted to those of the type it goes
+            // to, which is not known here.
+            else => return if (isPair(value)) null else all,
+        }
+    }
+
+    // -- Changing the expression --------------------------------------------------
+
+    /// `set`, for the value `printed` prints.
+    fn note(set: *IrNode, printed: *IrNode) *IrNode {
+        set.assign.value.call.arguments.items[4] = printed;
+        return set;
+    }
+
+    fn print(w: *Writer, set: *IrNode, target: *EnvObject) !*IrNode {
+        return note(set, try w.intrinsic("format", &.{ try w.ir(.{ .string = "~S" }), try w.ref(target) }));
+    }
+
+    /// What the backend knows of the operand `from`, of `to`.
+    fn keepFacts(w: *Writer, from: *IrNode, to: *IrNode) !void {
+        const c = w.checker;
+        if (c.nonempty_operands.get(from)) |v| try c.nonempty_operands.put(c.allocator, to, v);
+        if (c.runtime_checks.get(from)) |v| try c.runtime_checks.put(c.allocator, to, v);
+        if (c.stored_lengths.get(from)) |v| try c.stored_lengths.put(c.allocator, to, v);
+    }
+
+    fn apply(w: *Writer, scope: *Env) !void {
+        // Those in an argument come before it.
+        for (w.plans.items) |p| if (p.lifted == null) {
+            const to = switch (p.how) {
+                .name => try w.ir(.{ .block = try w.list(&.{ try w.print(p.set, p.node.ref.target), p.node }) }),
+                .before => |call| {
+                    // DFL knows the call by its node.
+                    const c = w.checker;
+                    const moved = try w.ir(call.*);
+                    try c.refined_calls.put(c.allocator, moved, c.refined_calls.get(call).?);
+                    _ = c.refined_calls.remove(call);
+                    call.* = .{ .block = try w.list(&.{ try w.print(p.set, p.node.ref.target), moved }) };
+                    continue;
+                },
+                .constant => |text| try w.ir(.{ .block = try w.list(&.{ note(p.set, try w.ir(.{ .string = text })), p.node }) }),
+                .bind => |t| bound: {
+                    const env = try scope.childNamed("(check)");
+                    const v = try w.local(env, t);
+                    var bindings: std.ArrayList(IrNode.LetBinding) = .empty;
+                    try bindings.append(w.a, .{ .object = v, .init = p.node });
+                    break :bound try w.ir(.{ .let = .{ .env = env, .bindings = bindings, .body = try w.list(&.{ try w.print(p.set, v), try w.ref(v) }) } });
+                },
+            };
+            try w.keepFacts(p.node, to);
+            for (p.at) |at| at.* = to;
+        };
+        for (w.plans.items, 0..) |p, i| if (p.lifted) |equal| {
+            // Once for its operands, which are planned together.
+            for (w.plans.items[0..i]) |before| {
+                if (before.lifted == equal) break;
+            } else try w.bindOperands(scope, equal);
+        };
+    }
+
+    /// Bind the operands of the `=` `equal` before it, in order, and note
+    /// them. For two structs a check compares, what follows when they are not
+    /// equal notes their differences.
+    fn bindOperands(w: *Writer, scope: *Env, equal: *IrNode) !void {
+        const operands = try w.list(equal.call.arguments.items);
+        var values: [2]?*EnvObject = .{ null, null };
+        var envs: [2]*Env = undefined;
+        for (equal.call.arguments.items, operands.items, &values, &envs) |*operand, *to, *value, *env| {
+            const p = w.operandPlan(0, operand) orelse continue;
+            to.* = switch (p.how) {
+                .bind => |t| bound: {
+                    env.* = try scope.childNamed("(check)");
+                    value.* = try w.local(env.*, t);
+                    break :bound try w.ref(value.*.?);
+                },
+                .constant => if (operand.*.constIntValue() == null) try w.ir(.nil) else operand.*,
+                .name, .before => unreachable,
+            };
+        }
+        var body = try w.ir(.{ .call = .{ .target = equal.call.target, .arguments = operands } });
+        if (w.compared) |c| if (c.equal == equal) {
+            c.set.assign.value = try w.ir(.{ .call = .{ .target = c.function, .arguments = try w.list(&.{ try w.ref(values[0].?), try w.ref(values[1].?) }) } });
+            var clauses: std.ArrayList(IrNode.CondClause) = .empty;
+            try clauses.append(w.a, .{ .condition = body, .value = try w.ir(.{ .boolean = true }) });
+            try clauses.append(w.a, .{
+                .condition = try w.ir(.{ .boolean = true }),
+                .value = try w.ir(.{ .block = try w.list(&.{ c.set, try w.ir(.{ .boolean = false }) }) }),
+            });
+            body = try w.ir(.{ .cond = .{ .clauses = clauses } });
+        };
+        // From the last to the first: each is in the body of the one before.
+        var i = operands.items.len;
+        while (i > 0) {
+            i -= 1;
+            const operand = &equal.call.arguments.items[i];
+            const p = w.operandPlan(0, operand) orelse continue;
+            if (values[i]) |v| {
+                var bindings: std.ArrayList(IrNode.LetBinding) = .empty;
+                try bindings.append(w.a, .{ .object = v, .init = operand.* });
+                body = try w.ir(.{ .let = .{ .env = envs[i], .bindings = bindings, .body = try w.list(&.{ try w.print(p.set, v), body }) } });
+                continue;
+            }
+            const mark = note(p.set, try w.ir(.{ .string = p.how.constant }));
+            // A form that gives nil is evaluated all the same.
+            const evaluated = operand.*.* != .nil and operand.*.constIntValue() == null;
+            body = try w.ir(.{ .block = if (evaluated) try w.list(&.{ operand.*, mark, body }) else try w.list(&.{ mark, body }) });
+        }
+        equal.* = body.*;
+    }
+};
+
+fn isEqual(node: *const IrNode) bool {
+    return node.* == .call and node.call.target.* == .intrinsic and node.call.target.intrinsic.kind == .eq and node.call.arguments.items.len == 2;
+}
+
+/// Whether `node` gives the pair a `cons` makes.
+fn isPair(node: *IrNode) bool {
+    const tail = node.valueTail();
+    return tail.* == .call and tail.call.target.* == .intrinsic and tail.call.target.intrinsic.kind == .cons;
+}
+
+/// Write the values of the checks of the program in `pipeline`, which is
+/// checked and about to be emitted.
+pub fn instrument(pipeline: *Pipeline) !void {
+    const checker = pipeline.checker orelse return;
+    const a = pipeline.allocator;
+    for (try checksOf(a, checker)) |check| {
+        var w: Writer = .{ .a = a, .checker = checker, .types = .{ .a = a, .checker = checker } };
+        const expression = check.expression.*;
+        const structs = try comparedStructs(&w.types, check);
+        if (structs) |s| if (try differencesFunction(checker, s)) |function| {
+            w.compared = .{ .equal = expression, .set = check.compared.?, .function = function };
+        };
+        try w.plan(expression, &check.root);
+        // Each mark goes to its subexpression, or away.
+        check.body.items[0] = check.body.items[check.body.items.len - 1];
+        check.body.shrinkRetainingCapacity(1);
+        try w.apply(check.function.function.env);
+    }
+}
+
+// -- The differences of two structs ----------------------------------------------
+
+/// Two structs a `check` compares.
+const Compared = struct { module: []const u8, type: *EnvType };
+
+/// What the `=` that is the EXPR of `check` compares: two values of one
+/// struct, or that may be nil, that `kwspec:diff` takes; null for others.
+fn comparedStructs(types: *Types, check: Check) !?Compared {
+    if (check.compared == null or !isEqual(check.expression.*)) return null;
+    const operands = check.expression.*.call.arguments.items;
+    const x = try types.of(operands[0]) orelse return null;
+    const y = try types.of(operands[1]) orelse return null;
+    const s = base(try types.present(x));
+    if (s.* != .@"struct" or !Env.sameType(s, base(try types.present(y)))) return null;
     var seen: std.ArrayList(*const EnvType) = .empty;
-    return hasDiff(checker, whole, &seen);
+    if (!try hasDiff(types.checker, s, &seen)) return null;
+    return .{
+        .module = types.checker.definingModule(check.function),
+        .type = if (try types.mayBeNil(x) or try types.mayBeNil(y)) try types.nilable(s) else s,
+    };
+}
+
+/// The function `defineDifferences` added for `of`.
+fn differencesFunction(checker: *Checker, of: Compared) !?*EnvObject {
+    for (checker.root.functions.items) |o| {
+        if (o.* != .function) continue;
+        const name = checker.functionName(o);
+        if (!std.mem.startsWith(u8, name, of.module) or !std.mem.startsWith(u8, name[of.module.len..], differences_name)) continue;
+        if (Env.sameType(o.function.signature.function.args.items[0].arg_type, of.type)) return o;
+    }
+    return null;
+}
+
+/// Add, for each type of struct the checks of a module compare,
+///
+///     (defun MODULE:kwspec-differences%N ((x TYPE) (y TYPE)) (kwspec:diff x y))
+///
+/// This is stage 2: the program is checked, and has no error.
+pub fn defineDifferences(pipeline: *Pipeline) !void {
+    const checker = pipeline.checker orelse return;
+    const module = pipeline.module orelse return;
+    const a = pipeline.allocator;
+    var types: Types = .{ .a = a, .checker = checker };
+    var made: std.ArrayList(Compared) = .empty;
+    for (try checksOf(a, checker)) |check| {
+        const compared = try comparedStructs(&types, check) orelse continue;
+        for (made.items) |m| {
+            if (std.mem.eql(u8, m.module, compared.module) and Env.sameType(m.type, compared.type)) break;
+        } else {
+            try made.append(a, compared);
+            const loc = check.function.function.loc;
+            var parameters: [2]dfl.Parser.ArglistComponent = undefined;
+            var arguments: [2]Node = undefined;
+            for ([_][]const u8{ "x", "y" }, &parameters, &arguments) |name, *parameter, *argument| {
+                const id = try module.symbol_table.add(try a.print("{s}:{s}%", .{ compared.module, name }));
+                const written = try a.create(Node);
+                written.* = try typeNode(a, checker, module, compared.type, loc);
+                parameter.* = .{ .tag = .arg, .value = .{ .arg = .{ .loc = loc, .name = id, .type = written } } };
+                argument.* = .{ .ref = .{ .loc = loc, .symbol_id = id } };
+            }
+            const call: Node = .{ .function_call = .{ .loc = loc, .name = try module.function_table.add("kwspec:diff"), .params = try a.dupe(Node, &arguments) } };
+            try pipeline.emit(.{ .loc = loc, .head = "check", .extension = "kwspec", .payload = @ptrCast(checker) }, "", .{ .function_definition = .{
+                .loc = loc,
+                .name = try module.function_table.add(try a.print("{s}{s}{d}", .{ compared.module, differences_name, made.items.len })),
+                .docstring = "Where two values a `check` compares differ.",
+                .arglist = .{ .loc = loc, .arg = try a.dupe(dfl.Parser.ArglistComponent, &parameters) },
+                .body = try a.dupe(Node, &.{call}),
+            } });
+        }
+    }
+}
+
+/// `t`, a type `hasDiff` takes, as a type expression.
+fn typeNode(a: std.mem.Allocator, checker: *Checker, module: *dfl.Resolver.PreparedModule, t: *const EnvType, loc: dfl.Parser.SrcLoc) !Node {
+    const Call = struct {
+        fn of(b: std.mem.Allocator, c: *Checker, m: *dfl.Resolver.PreparedModule, head: []const u8, parts: []const *EnvType, at: dfl.Parser.SrcLoc) anyerror!Node {
+            const params = try b.alloc(Node, parts.len);
+            for (parts, params) |part, *param| param.* = try typeNode(b, c, m, part, at);
+            return .{ .function_call = .{ .loc = at, .name = try m.function_table.add(head), .params = params } };
+        }
+    };
+    switch (t.*) {
+        .type_union => |u| return Call.of(a, checker, module, "or", u.parts.items, loc),
+        .apply => |x| return Call.of(a, checker, module, checker.symName(Env.typeName(x.constructor).?), x.args.items, loc),
+        .@"struct" => |s| if (s.instance) |instance| return Call.of(a, checker, module, checker.symName(instance.template.name), instance.args, loc),
+        // What it refines has the same places to differ in.
+        .trait => |r| return typeNode(a, checker, module, r.arg_type, loc),
+        else => {},
+    }
+    if (isNil(t)) return .{ .nil = .{} };
+    return .{ .ref = .{ .loc = loc, .symbol_id = Env.typeName(t).? } };
 }
 
 /// Whether a method of `kwspec:diff-at` takes two values of `t`, and one each
@@ -153,139 +1100,4 @@ fn hasOwnMethod(checker: *Checker, t: *const EnvType) bool {
         }
     }
     return false;
-}
-
-/// How src/kwspec/check.dfl starts the names it binds the values of calls to.
-const bound_value = "kwspec-value%";
-
-/// Give the bindings a `check` makes of the calls in it the types DFL has no
-/// answer for: it wants one written where the function called returns what an
-/// operator gives, `(or (= x 1) (= x 2))`, and a macro cannot tell which do.
-pub fn typeBindings(resolver: *dfl.Resolver.Resolver) anyerror!void {
-    const root = resolver.root;
-    const pending = &resolver.ctx.pending_lets;
-    var kept: usize = 0;
-    for (pending.items) |let| {
-        const name = dfl.Resolver.lastComponent(resolver.source.symbol_table.get(let.local.local.name));
-        const type_given = if (std.mem.startsWith(u8, name, bound_value) and try root.knownType(let.init, Environment.intrinsic_depth) == null)
-            try given(resolver, root, let.init, Environment.intrinsic_depth)
-        else
-            null;
-        if (type_given) |g| if (g.type) |t| {
-            let.local.local.ltype.* = if (!g.nilable) t.* else optional: {
-                var parts: std.ArrayList(*EnvType) = .empty;
-                try parts.appendSlice(resolver.allocator, &.{ t, try primitive(resolver, "nil") });
-                break :optional .{ .type_union = .{ .parts = parts } };
-            };
-            continue;
-        };
-        pending.items[kept] = let;
-        kept += 1;
-    }
-    pending.shrinkRetainingCapacity(kept);
-}
-
-fn primitive(resolver: *dfl.Resolver.Resolver, name: []const u8) !*EnvType {
-    return resolver.root.makeType(.{ .primitive = .{
-        .name = try resolver.source.symbol_table.add(name),
-        .kind = dfl.Builtins.PrimitiveType.parse(name).?,
-    } });
-}
-
-/// What a form gives: a value of `type`, null when it is only ever nil, or
-/// nil too when `nilable`.
-const Given = struct {
-    type: ?*EnvType,
-    nilable: bool = false,
-
-    /// What one of two forms gives; null when that is of no one type. Of two
-    /// integers the widest, of which DFL proves what the binding holds.
-    fn join(resolver: *dfl.Resolver.Resolver, a: Given, b: Given) !?Given {
-        const nilable = a.nilable or b.nilable;
-        const x = a.type orelse return .{ .type = b.type, .nilable = nilable };
-        const y = b.type orelse return .{ .type = x, .nilable = nilable };
-        if (Environment.sameType(x, y)) return .{ .type = x, .nilable = nilable };
-        return if (isInteger(x) and isInteger(y)) .{ .type = try primitive(resolver, "i128"), .nilable = nilable } else null;
-    }
-
-    fn isInteger(t: *const EnvType) bool {
-        return t.* == .primitive and t.primitive.kind == .int;
-    }
-};
-
-/// What `node` gives, by the operators whose value it is; null for any other,
-/// whose binding is left to DFL.
-fn given(resolver: *dfl.Resolver.Resolver, root: *Environment, node: *IrNode, depth: usize) anyerror!?Given {
-    if (depth == 0) return null;
-    const tail = node.valueTail();
-    switch (tail.*) {
-        .boolean, .trait_test => return .{ .type = try primitive(resolver, "bool") },
-        .anyint => return .{ .type = try primitive(resolver, "i128") },
-        .anyfloat => return .{ .type = try primitive(resolver, "f64") },
-        .nil => return .{ .type = null, .nilable = true },
-        .cond => |c| {
-            var all: ?Given = null;
-            for (c.clauses.items) |clause| {
-                if (Environment.neverYields(clause.value)) continue;
-                const one = try given(resolver, root, clause.value, depth - 1) orelse return null;
-                all = if (all) |a| try Given.join(resolver, a, one) orelse return null else one;
-            }
-            return all;
-        },
-        .call => |c| switch (c.target.*) {
-            .function => |f| if (IrNode.bodyValue(f.body.items, f.result)) |value| {
-                if (try given(resolver, f.env, value, depth - 1)) |g| return g;
-                const last = value.valueTail();
-                if (last.* == .call and last.call.target.* == .intrinsic and last.call.target.intrinsic.kind == .nth)
-                    return found(f.env, last, depth - 1);
-            },
-            .intrinsic => |i| switch (i.kind) {
-                .eq, .lt, .gt, .le, .ge, .@"and", .not, .alist_has_key, .string_match => return .{ .type = try primitive(resolver, "bool") },
-                .logand, .logior, .logxor, .lognot, .shl, .shr, .logcount => return .{ .type = try primitive(resolver, "i128") },
-                // DFL tells the type of integers' itself.
-                .add, .sub, .mul, .div => {
-                    var literal: ?Given = null;
-                    for (c.arguments.items) |arg| {
-                        const one = try given(resolver, root, arg, depth - 1) orelse continue;
-                        const t = one.type orelse continue;
-                        if (t.* != .primitive or t.primitive.kind != .float) continue;
-                        if (arg.valueTail().* != .anyfloat) return one;
-                        literal = one;
-                    }
-                    if (literal) |l| return l;
-                },
-                .string_to_u128 => return .{ .type = try primitive(resolver, "u128"), .nilable = true },
-                // Its type is known where its key is known to be there.
-                .alist_get => if (try root.knownType(tail, depth) == null) return found(root, tail, depth),
-                .@"or" => {
-                    var all: ?Given = null;
-                    const args = c.arguments.items;
-                    for (args, 1..) |arg, n| {
-                        var one = try given(resolver, root, arg, depth - 1) orelse try found(root, arg, depth) orelse return null;
-                        if (n < args.len) one.nilable = false;
-                        all = if (all) |a| try Given.join(resolver, a, one) orelse return null else one;
-                    }
-                    return all;
-                },
-                else => {},
-            },
-            else => {},
-        },
-        else => {},
-    }
-    return ofType(root, try root.knownType(tail, depth) orelse return null);
-}
-
-/// What a lookup, `node`, that may find nothing gives.
-fn found(root: *Environment, node: *IrNode, depth: usize) !?Given {
-    var out = try ofType(root, try root.printedType(node, depth) orelse return null) orelse return null;
-    out.nilable = true;
-    return out;
-}
-
-/// A value of `t`.
-fn ofType(root: *Environment, t: *EnvType) !?Given {
-    const some = try root.withoutNil(t);
-    const of = some orelse t;
-    return if (of.* == .type_union or of.* == .intrinsic_result) null else .{ .type = of, .nilable = some != null };
 }

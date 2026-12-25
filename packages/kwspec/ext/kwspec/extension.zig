@@ -25,8 +25,8 @@
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
 //!   and the `on`s that come after each form that waits.
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
-//!   program by (§12.2), `check.zig` those that say what the report of a
-//!   `kwspec:check` has of a value.
+//!   program by (§12.2), `check.zig` writes what gives the report of a
+//!   `kwspec:check` its values.
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec may have (§3.2).
 //!
@@ -66,6 +66,7 @@ pub const extension: Extension.Extension = .{
     .lowerStage1 = lower,
     .lowerStage2 = encode,
     .checkEffects = checkSpecEffects,
+    .prepareEmit = showValues,
 };
 
 /// The effect context of a spec: its body is the user's code (§3.2).
@@ -84,7 +85,6 @@ fn registerForms(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         .top_level = true,
         .syntax = head.syntax,
     });
-    try check.registerKinds(pipeline, name);
 }
 
 fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
@@ -222,7 +222,6 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
     module.methods = try diff.withMethods(a, module);
-    module.methods = try check.withMethods(a, module, &pipeline.forms);
     // Defining a function makes `module.functions` anew, not this list.
     const nodes = module.extension_forms;
     var specs: std.ArrayList(registry.Spec) = .empty;
@@ -272,8 +271,9 @@ fn defineValues(pipeline: *Extension.Pipeline, module: *Resolver.PreparedModule,
 }
 
 /// Give each `NAME%json-K` its body, now that the type of its VALUE is
-/// checked. This runs on a program with no errors, so every form with a
-/// CONFIG has had its functions defined.
+/// checked, and define what compares the structs of the checks. This runs
+/// on a program with no errors, so every form with a CONFIG has had its
+/// functions defined.
 fn encode(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const resolver = pipeline.resolver orelse return;
@@ -289,6 +289,11 @@ fn encode(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
             try pipeline.finalise(node, p.name, try registry.encoded(a, module, p, k, setting, try encoderOf(checker, value)));
         }
     }
+    try check.defineDifferences(pipeline);
+}
+
+fn showValues(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
+    try check.instrument(pipeline);
 }
 
 const Environment = Resolver.Resolver.Environment;
@@ -432,7 +437,6 @@ const hooks: Extension.ResolveHooks = .{
     .defines = definesNothing,
     .reportDuplicates = noDuplicates,
     .explainUnresolved = explainNothing,
-    .afterLink = check.typeBindings,
 };
 
 /// Report what `lower` found wrong: there is no one to report to before.

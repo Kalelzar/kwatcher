@@ -88,6 +88,18 @@
   "A float literal."
   0.5)
 
+(defun half-or-nil ((n u32))
+  "A float literal, but nil for 9, which is its first branch."
+  (if (= n 9) nil 0.5))
+
+(defun guarded ((parts (list string)))
+  "A list's first, which is there where it is taken."
+  (if (= (length parts) 0) "" (nth 0 parts)))
+
+(defun digits ((a u32) (b u32) (c u32) (d u32))
+  "The digits A, B, C and D."
+  (+% u32 (*% u32 a 1000) (*% u32 b 100) (*% u32 c 10) d))
+
 (defun nothing-of ((n u32))
   "Nil, whatever N is."
   (if (> n 3) nil nil))
@@ -118,6 +130,10 @@
     (kwspec:check (= (number-of "a") 1) (= (number-of "b") nil) (= (alist-get "a" (numbered)) 1))
     (kwspec:check (= (first-of none) "none") (= (first-of two) (first-of (parts-of "a"))))
     (kwspec:check (= (or (nth 1 two) "z") "b"))
+    (kwspec:check (= (concat (guarded none) "!") "!") (= (concat (guarded two) "!") "a!"))
+    (kwspec:check (= (half-or-nil n) 0.5) (= (half-or-nil n) (half)) (= (half-or-nil 9) nil))
+    ;; Arithmetic no type holds, which a conversion takes.
+    (kwspec:check (= (clamp u8 (- n 500)) 0) (= (wrap u8 (+ n 255)) 5) (= (-| u32 n 7) 0))
     (kwspec:check (= (cons 1 n) (cons 1 6)) (= (car (cons n "x")) 6))
     ;; What has no printed form.
     (kwspec:check (= (.n (holder-of 3)) 3) (= (.n (if yes (holder-of 4) (holder-of 5))) 4))
@@ -133,6 +149,23 @@
   "The arguments of each call, in the order they are written."
   (let ((order purchase (purchase-of "ann" (parts-of "é"))))
     (kwspec:check (= (concat (.name (.client order)) "é" (format "~D" (+% u8 1 (length (.tags order))))) (.item order)))))
+
+(defspec check-shows-values-as-they-were () ()
+  "Of a name that an argument assigns, and of an operator over it, the values the call was given."
+  (let ((n u32 6))
+    (kwspec:check (= (digits n (progn (setf n 1) 0) n (logand n 3)) 0))))
+
+(defspec check-shows-operands-as-they-were () ()
+  "The operands of an `=`, the second of which assigns the first."
+  (let ((n u32 6))
+    (kwspec:check (= n (progn (setf n 1) n)))))
+
+(defspec check-shows-lines-as-one () ()
+  "An expression of several lines."
+  (kwspec:check (= (concat (guarded (parts-of "a,b"))
+                           "!")
+                   (guarded
+                     (no-parts)))))
 
 (defspec check-shows-a-form-whole () ()
   "Of a form that is no call, its value only."

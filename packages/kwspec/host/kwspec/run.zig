@@ -57,8 +57,12 @@ pub const Verdict = union(enum) {
 
 /// A subexpression of a `check`'s expression, with its value.
 pub const Subexpression = struct {
-    /// Where it starts in the expression's text, a byte.
+    /// Where it starts in the expression's text, a byte: the report has the
+    /// expression on one line, however it is written.
     at: u32,
+    /// Where it is written, `FILE:LINE:COLUMN`, and what.
+    place: []const u8 = "",
+    text: []const u8 = "",
     value: []const u8,
 
     fn before(_: void, a: Subexpression, b: Subexpression) bool {

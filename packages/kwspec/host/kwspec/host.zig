@@ -147,7 +147,7 @@ fn verdictOf(v: anytype) run_.Verdict {
 
 pub fn checkFailed(ctx: anytype, sut: Sut, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {
     const subexpressions = try ctx.allocator.alloc(run_.Subexpression, values.len);
-    for (subexpressions, values) |*to, from| to.* = .{ .at = from.at, .value = from.value };
+    for (subexpressions, values) |*to, from| to.* = .{ .at = from.at, .place = from.place, .text = from.text, .value = from.value };
     return sut.run.checkFailed(site, expression, subexpressions, differences);
 }
 

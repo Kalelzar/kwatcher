@@ -33,7 +33,14 @@
     (kwspec:check (= (f-of x) 3))
     (kwspec:check (= (g-of (clamp u32 (+ x 1))) (g-of x)))))
 
+(defspec places () ()
+  "Is written on several lines."
+  (let ((x u32 1))
+    (kwspec:check (= (f-of
+                       (logand x 3))
+                     (g-of x)))))
+
 (defsuite suite ((public :real :driver http))
   "One mount.")
 
-(export called-once f-of g-of)
+(export called-once places f-of g-of)

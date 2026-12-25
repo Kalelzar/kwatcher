@@ -21,7 +21,8 @@
 //! - its package, which depends on kwspec by path, builds, and a second
 //!   build makes no project compiler; its specs pass and fail against the
 //!   SUT as the defuns they stand for would;
-//! - `checks/`: a `kwspec:check` calls each function in it once;
+//! - `checks/`: a `kwspec:check` calls each function in it once, and tells
+//!   the host where each subexpression is written;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
 //! - `later/`: each form that waits is given the `on`s that come after it;
 //! - `diff/`: a program that prints values as a report does and compares them
@@ -164,6 +165,25 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             "     |       |      #S(kwspec-fixtures:checks:client :name \"ann\" :age nil)\n" ++
             "     |       \"ann\"\n" ++
             "     \"anné2\"\n" },
+        .{ .spec = "check-shows-values-as-they-were", .says = "  (= (digits n (progn (setf n 1) 0) n (logand n 3)) 0)\n" ++
+            "     |       | |                    | |       |\n" ++
+            "     |       | |                    | |       1\n" ++
+            "     |       | |                    | 1\n" ++
+            "     |       | |                    1\n" ++
+            "     |       | 0\n" ++
+            "     |       6\n" ++
+            "     6011\n" },
+        .{ .spec = "check-shows-operands-as-they-were", .says = "  (= n (progn (setf n 1) n))\n" ++
+            "     | |\n" ++
+            "     | 1\n" ++
+            "     6\n" },
+        .{ .spec = "check-shows-lines-as-one", .says = "  (= (concat (guarded (parts-of \"a,b\")) \"!\") (guarded (no-parts)))\n" ++
+            "     |       |        |                      |        |\n" ++
+            "     |       |        |                      |        nil\n" ++
+            "     |       |        |                      \"\"\n" ++
+            "     |       |        (\"a\" \"b\")\n" ++
+            "     |       \"a\"\n" ++
+            "     \"a!\"\n" },
         .{ .spec = "check-shows-a-form-whole", .says = "  (= (if (= (length none) 0) 1 2) (length none))\n" ++
             "     |                            |       |\n" ++
             "     |                            |       nil\n" ++
@@ -198,7 +218,8 @@ fn specs(r: *Runner, sut: []const u8) !bool {
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s
-/// spec are those it writes: a `check` repeats none for its report.
+/// spec are those it writes: a `check` repeats none for its report. The host
+/// is told where the file has each subexpression, on its own line.
 fn once(r: *Runner) !void {
     const out = work ++ "/once.zig";
     const file = fixtures ++ "/checks/once.dfl";
@@ -210,6 +231,20 @@ fn once(r: *Runner) !void {
     for ([_]struct { call: []const u8, times: usize }{ .{ .call = ".fOf(", .times = 1 }, .{ .call = ".gOf(", .times = 2 } }) |want| {
         const times = std.mem.count(u8, body, want.call);
         if (times != want.times) r.wrong("{s}: {d} calls {s}...), not {d}, in\n{s}", .{ file, times, want.call, want.times, body });
+    }
+    const source = try r.read(file);
+    const spec = std.mem.find(u8, source, "(defspec places ").?;
+    // As the file has it, where in the expression's one line, and the text.
+    for ([_]struct { written: []const u8, at: usize, text: []const u8 }{
+        .{ .written = "(f-of\n", .at = 3, .text = "(f-of (logand x 3))" },
+        .{ .written = "(logand x 3)", .at = 9, .text = "(logand x 3)" },
+        .{ .written = "x 3)", .at = 17, .text = "x" },
+        .{ .written = "(g-of x)", .at = 23, .text = "(g-of x)" },
+    }) |want| {
+        const written = std.mem.findPos(u8, source, spec, want.written).?;
+        const line = std.mem.countScalar(u8, source[0..written], '\n') + 1;
+        const column = written - std.mem.findScalarLast(u8, source[0..written], '\n').?;
+        r.expect("the places of a check", all, try r.arena.print("{d}, \"{s}:{d}:{d}\", \"{s}\", ", .{ want.at, file, line, column, want.text }));
     }
 }
 
@@ -227,8 +262,17 @@ fn lowering(r: *Runner) !void {
         const start = std.mem.find(u8, all, "\npub const kwspec_fixtures = struct {") orelse
             return r.wrong("lowering: {s} has no module of the fixtures", .{out});
         const end = std.mem.findPos(u8, all, start + 1, "\n};") orelse all.len;
-        // The sites of the forms name the file.
-        zig.* = try std.mem.replaceOwned(u8, r.arena, all[start..end], try r.arena.print("{s}.dfl:", .{name}), "FILE:");
+        // The sites of the forms name the file, and those in a `check` the
+        // column, which is not the same in the defun: its body is deeper.
+        var parts = std.mem.splitSequence(u8, all[start..end], try r.arena.print("{s}.dfl:", .{name}));
+        var same: std.ArrayList(u8) = .empty;
+        try same.appendSlice(r.arena, parts.first());
+        while (parts.next()) |part| {
+            const line = std.mem.findNone(u8, part, "0123456789") orelse part.len;
+            const column = if (std.mem.startsWith(u8, part[line..], ":")) std.mem.findNonePos(u8, part, line + 1, "0123456789") orelse part.len else line;
+            try same.print(r.arena, "FILE:{s}{s}", .{ part[0..line], part[if (column > line + 1) column else line..] });
+        }
+        zig.* = same.items;
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
