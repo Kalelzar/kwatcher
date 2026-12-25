@@ -545,6 +545,7 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 self.queue.tryPop(self.io, std.time.ns_per_ms * 5) orelse return error.Empty
             else
                 self.queue.pop(self.io) catch return error.Shutdown;
+            maybe_next.properties.begin(self.io);
 
             switch (maybe_next.event_type) {
                 .noop => {
@@ -625,8 +626,9 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                                 // the event like any other.
                                 error.Canceled => {
                                     log.debug("[{s}] route cancelled; nothing emitted", .{@tagName(maybe_next.event_type)});
+                                    props.finish(self.io, e);
                                     maybe_next.properties = props.*;
-                                    try rec.append(maybe_next);
+                                    if (!props.recorded_by_driver) try rec.append(maybe_next);
                                     break :fail {};
                                 },
                                 else => {
@@ -638,12 +640,15 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                             };
 
                             // Record the properties as stamped at dispatch.
+                            props.finish(self.io, null);
                             maybe_next.properties = props.*;
-                            try rec.append(maybe_next);
+                            if (!props.recorded_by_driver) try rec.append(maybe_next);
                         }
                     };
 
                     err catch |e| {
+                        maybe_next.properties.finish(self.io, e);
+                        maybe_next.properties.recorded_by_driver = false;
                         try rec.append(maybe_next);
                         return e;
                     };
@@ -675,7 +680,11 @@ pub fn Server(comptime _Deps: type, comptime D: Drivers) type {
                 };
                 ev.properties = props.*;
             };
-            err catch |e| log.warn("END dispatch failed ({t}); shutting down regardless", .{e});
+            err catch |e| {
+                log.warn("END dispatch failed ({t}); shutting down regardless", .{e});
+                ev.properties.err = @errorName(e);
+            };
+            ev.properties.finish(self.io, null);
             rec.append(ev.*) catch |e| log.warn("Failed to record the shutdown event: {t}", .{e});
         }
 
@@ -871,6 +880,180 @@ test "test-client build: the server serves the harness's control calls while it 
     running = false;
     server.stop();
     try task.await(io);
+}
+
+/// A driver whose events end in every way an event can.
+fn Outcomes(comptime block_start: u12) type {
+    return struct {
+        pub const jobs = 0;
+        pub const key = .outcomes;
+        pub const kind = .outcomes;
+        pub const Dependencies: []const type = &.{};
+        pub const EventType = enum(u12) { fine = block_start, failed, canceled, answered, elsewhere, elsewhere_failed };
+        pub const EventValues = union(EventType) {
+            fine: struct {},
+            failed: struct {},
+            canceled: struct {},
+            answered: struct {},
+            elsewhere: struct {},
+            elsewhere_failed: struct {},
+        };
+
+        pub inline fn __block_end() u12 {
+            return block_start + 6;
+        }
+
+        pub fn Yield(comptime ET: type, comptime EV: type, comptime client_name: []const u8) type {
+            return struct {
+                const Self = @This();
+                const E = Event(ET, EV);
+
+                pub const accepts = core.genAccepts(ET, EventType);
+                pub const Scheduler = struct { parent: *Self };
+
+                pub fn init() Self {
+                    return .{};
+                }
+
+                pub fn deinit(_: *Self, _: std.mem.Allocator) void {}
+                pub fn bind(_: *Self, _: *MCMPQueue(E)) void {}
+                pub fn stop(_: *Self) void {}
+
+                pub fn scheduler(self: *Self) Scheduler {
+                    return .{ .parent = self };
+                }
+
+                pub fn watch(_: *Self, _: std.Io, _: *std.Io.Group, _: anytype, _: core.mem.TaggedAllocator) anyerror!void {}
+
+                pub fn handle(_: *Self, comptime ehint: ET, _: E, inj: *dep.DepCtx) anyerror!void {
+                    const et: EventType = comptime @fromBackingInt(@intCast(@backingInt(ehint)));
+                    _ = try core.event.stampRoute(inj, client_name, "outcomes", "outcomes", @tagName(et));
+                    const io = try inj.require(std.Io);
+                    const props = try inj.require(*Props);
+                    switch (et) {
+                        .fine => try io.sleep(.fromMilliseconds(20), .awake),
+                        .failed => return error.Boom,
+                        .canceled => return error.Canceled,
+                        // Swallows its error, and has work left afterwards.
+                        .answered => {
+                            props.http_status = 404;
+                            props.finish(io, error.NotFound);
+                            try io.sleep(.fromMilliseconds(20), .awake);
+                        },
+                        .elsewhere => props.recorded_by_driver = true,
+                        .elsewhere_failed => {
+                            props.recorded_by_driver = true;
+                            return error.Boom;
+                        },
+                    }
+                }
+            };
+        }
+    };
+}
+
+test "every event is recorded with when it ran, how long it took and how it ended" {
+    // Such a build needs a harness; the server's loop is the same.
+    if (control.enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var environ = std.process.Environ.Map.init(a);
+    defer environ.deinit();
+    var persistent = core.mem.PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const root = try persistent.suballocator("test");
+    const di = try root.suballocator("di");
+    const registry = comptime Drivers.new().client(.{ .name = "outcomes" }).registerHandler(Outcomes);
+    const Statics = struct { config: Config, user: core.schema.UserInfo, io: std.Io };
+    const Scoped = struct { properties: Props = .{} };
+    var statics: Statics = .{
+        .config = .{ .kwev = .{ .base_dir = path } },
+        .user = .{ .hostname = "host", .username = "user", .id = "user@host", .allocator = a },
+        .io = io,
+    };
+    var deps = dep.DependencyContainer(struct {}).newBlank(io, registry, di).static(.all, &statics).scoped(.all, Scoped);
+    const S = Server(@TypeOf(deps), registry);
+    var server = S.init(io, &environ, root, deps, 1) catch |err| {
+        deps.deinit(di);
+        return err;
+    };
+    defer server.deinit();
+
+    const ET = registry.EventList();
+    const cause = CorrelationID.newRoot(io, 0, 1);
+    const pushed_at = std.Io.Clock.real.now(io).toNanoseconds();
+    // Before the server runs, so all of them wait at least this long.
+    inline for (comptime std.meta.fieldNames(registry.drivers[1].EventType)) |name| {
+        _ = try server.queue.push(io, .{
+            .event_type = @field(ET, "outcomes_" ++ name),
+            .event_data = .{ .outcomes = @unionInit(registry.drivers[1].EventValues, name, .{}) },
+            .properties = .{ .correlation_id = cause },
+        });
+    }
+    try io.sleep(.fromMilliseconds(20), .awake);
+
+    // One consumer's loop (`run`), which would also log the failures.
+    try server.bind();
+    defer server.stop();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var ctxs: [registry.drivers.len]dep.DepCtx = undefined;
+    inline for (registry.drivers, 0..) |Driver, i| {
+        ctxs[i] = try server.deps.compile(Driver.key, .scoped, arena.allocator());
+        try server.deps.prepare(&ctxs[i], Driver.key, .scoped, arena.allocator());
+    }
+    var rec: recorder.Recorder = undefined;
+    try rec.initPinned(io, 1, 256 * 1024, 1, path, "static.kwev");
+    while (!server.queue.empty()) server.handle(false, &ctxs, &rec) catch |e| try std.testing.expectEqual(error.Boom, e);
+    rec.deinit();
+    const ended_at = std.Io.Clock.real.now(io).toNanoseconds();
+
+    var seen = std.enums.EnumMap(ET, kwev.properties.Properties){};
+    var files = tmp.dir.iterate();
+    while (try files.next(io)) |entry| {
+        if (std.mem.indexOf(u8, entry.name, "-thread-") == null) continue;
+        const file = try tmp.dir.openFile(io, entry.name, .{});
+        defer file.close(io);
+        var tail: kwev.Tail = .init(a, io, file);
+        defer tail.deinit();
+        while (try tail.next(arena.allocator(), .final)) |item| switch (item) {
+            .record => |r| {
+                const et = std.enums.fromInt(ET, r.event_id).?;
+                try std.testing.expect(!seen.contains(et));
+                seen.put(et, kwev.properties.parse(try arena.allocator().dupe(u8, r.properties)).?);
+            },
+            else => {},
+        };
+    }
+
+    const ms = std.time.us_per_ms;
+    var it = seen.iterator();
+    while (it.next()) |e| {
+        const p = e.value;
+        errdefer std.debug.print("{t}: {any}\n", .{ e.key, p.* });
+        try std.testing.expect(p.dur != null);
+        try std.testing.expect(p.pickedUpNs().? <= ended_at);
+        try std.testing.expect(p.correlation_id.sameTrace(cause));
+        try std.testing.expect(p.pickedUpNs().? >= pushed_at);
+        try std.testing.expect(p.wait.? >= 15 * ms);
+        // The clocks of Windows tick coarsely.
+        if (e.key == .outcomes_fine)
+            try std.testing.expect(p.dur.? >= 5 * ms)
+        else
+            try std.testing.expect(p.dur.? < 15 * ms);
+        try std.testing.expectEqual(@as(?u16, if (e.key == .outcomes_answered) 404 else null), p.http_status);
+    }
+    try std.testing.expectEqual(null, seen.get(.outcomes_fine).?.err);
+    try std.testing.expectEqualStrings("Boom", seen.get(.outcomes_failed).?.err.?);
+    try std.testing.expectEqualStrings("Canceled", seen.get(.outcomes_canceled).?.err.?);
+    try std.testing.expectEqualStrings("NotFound", seen.get(.outcomes_answered).?.err.?);
+    // The driver records it, unless it never got that far.
+    try std.testing.expect(!seen.contains(.outcomes_elsewhere));
+    try std.testing.expectEqualStrings("Boom", seen.get(.outcomes_elsewhere_failed).?.err.?);
 }
 
 /// How a test ends a running server.
