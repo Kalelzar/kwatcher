@@ -96,6 +96,37 @@ pub const BaseValues = union(Base) {
     record: RecordPayload,
 };
 
+/// When an event was queued, picked up and done. The differences come from
+/// the monotonic clock; only the pick-up is also taken from the wall clock.
+pub const Timing = struct {
+    /// Put on the event queue (`stampEnqueued`), before waiting for a free
+    /// slot. Null when the event never queued.
+    enqueued: ?std.Io.Timestamp = null,
+    /// A consumer took it off the queue, or a direct call started.
+    picked_up: ?std.Io.Timestamp = null,
+    /// `picked_up` on the wall clock.
+    picked_up_real: ?std.Io.Timestamp = null,
+    /// The handler was done.
+    done: ?std.Io.Timestamp = null,
+
+    /// Enqueued to picked up, in microseconds.
+    pub fn waitUs(self: Timing) ?u64 {
+        return micros(self.enqueued, self.picked_up);
+    }
+
+    /// Picked up to done, in microseconds.
+    pub fn durationUs(self: Timing) ?u64 {
+        return micros(self.picked_up, self.done);
+    }
+
+    fn micros(from: ?std.Io.Timestamp, to: ?std.Io.Timestamp) ?u64 {
+        const a = from orelse return null;
+        const b = to orelse return null;
+        const ns = @max(a.durationTo(b).toNanoseconds(), 0);
+        return @intCast(@min(@divTrunc(ns, std.time.ns_per_us), std.math.maxInt(u64)));
+    }
+};
+
 /// The properties that each event has.
 pub const Properties = struct {
     /// FIXME: This should be removed maybe?
@@ -105,6 +136,45 @@ pub const Properties = struct {
     /// The transport delivered this event as a replay. `stampRoute` marks
     /// the id `is_replay`, whether it continues an incoming id or mints one.
     replay: bool = false,
+    /// What follows describes this one event and how it went. A new event
+    /// never takes it over from the event that caused it: `stampEnqueued`
+    /// and `beginDirect` reset it.
+    timing: Timing = .{},
+    /// The name of the error the handler ended with. It is readable
+    /// wherever recordings are kept, so it is never a message.
+    err: ?[]const u8 = null,
+    /// The status an HTTP driver served or received.
+    http_status: ?u16 = null,
+    /// Set by a handler that returns before the event is over: its driver
+    /// relays the record (`InternalSchedulerShim.recordIndirect`) once it
+    /// is, and the server writes none. Ignored when the handler fails.
+    recorded_by_driver: bool = false,
+
+    /// A consumer took the event off the queue.
+    pub fn begin(self: *Properties, io: std.Io) void {
+        self.timing = .{
+            .enqueued = self.timing.enqueued,
+            .picked_up = std.Io.Clock.awake.now(io),
+            .picked_up_real = std.Io.Clock.real.now(io),
+        };
+        self.err = null;
+        self.http_status = null;
+        self.recorded_by_driver = false;
+    }
+
+    /// The event runs without having been queued (`callImmediate`, `invoke`).
+    pub fn beginDirect(self: *Properties, io: std.Io) void {
+        self.timing.enqueued = null;
+        self.begin(io);
+    }
+
+    /// The handler is done. An error the driver has already noted stays
+    /// unless `err` is one, and so does an earlier end: a driver that
+    /// swallows errors, or goes on after answering, calls this itself.
+    pub fn finish(self: *Properties, io: std.Io, err: ?anyerror) void {
+        if (err) |e| self.err = @errorName(e);
+        if (self.timing.done == null) self.timing.done = std.Io.Clock.awake.now(io);
+    }
 
     /// Continue the incoming trace at `op_id`, or root a new one.
     fn stamp(self: *Properties, io: std.Io, user_id: u32, op_id: u32) void {
@@ -204,6 +274,14 @@ pub fn Event(EventType: type, EventValues: type) type {
         event_type: EventType,
         event_data: EventValues,
         properties: Properties = .{},
+
+        /// Called by the event queue when the event is pushed.
+        pub fn stampEnqueued(self: *@This(), now: std.Io.Timestamp) void {
+            self.properties.timing = .{ .enqueued = now };
+            self.properties.err = null;
+            self.properties.http_status = null;
+            self.properties.recorded_by_driver = false;
+        }
     };
 }
 
@@ -310,4 +388,59 @@ test "extend carries every property to the route-visible form" {
 
     const live = (Properties{ .correlation_id = id }).extend("recv", "amqp");
     try std.testing.expect(!live.replay);
+}
+
+test "an event's timing: queued, picked up, done" {
+    const at = std.Io.Timestamp.fromNanoseconds;
+    const t = Timing{ .enqueued = at(1_000), .picked_up = at(2_501_000), .done = at(2_504_999) };
+    try std.testing.expectEqual(2_500, t.waitUs());
+    try std.testing.expectEqual(3, t.durationUs());
+    try std.testing.expectEqual(null, (Timing{ .picked_up = at(5) }).waitUs());
+    try std.testing.expectEqual(null, (Timing{ .picked_up = at(5) }).durationUs());
+    // A clock that went backwards is no time, not an overflow.
+    try std.testing.expectEqual(0, (Timing{ .picked_up = at(5_000), .done = at(1) }).durationUs());
+}
+
+test "finish keeps what the driver noted before it" {
+    const io = std.testing.io;
+    var p = Properties{};
+    p.beginDirect(io);
+    p.finish(io, error.Boom);
+    const done = p.timing.done;
+    p.http_status = 500;
+    p.finish(io, null);
+    try std.testing.expectEqualStrings("Boom", p.err.?);
+    try std.testing.expectEqual(done, p.timing.done);
+    try std.testing.expectEqual(500, p.http_status);
+}
+
+test "an event never takes over how the event before it went" {
+    const io = std.testing.io;
+    const E = Event(Base, BaseValues);
+    const cause = CorrelationID.newRoot(io, 0, 1);
+    var parent = Properties{ .correlation_id = cause };
+    parent.begin(io);
+    parent.http_status = 404;
+    parent.finish(io, error.Boom);
+
+    // Even when a scheduler copies all of them.
+    var ev = E{ .event_type = .noop, .event_data = .{ .noop = .{} }, .properties = parent };
+    ev.stampEnqueued(std.Io.Clock.awake.now(io));
+    try std.testing.expectEqual(cause, ev.properties.correlation_id);
+    try std.testing.expect(ev.properties.timing.enqueued != null);
+    try std.testing.expectEqual(null, ev.properties.timing.picked_up);
+    try std.testing.expectEqual(null, ev.properties.timing.done);
+    try std.testing.expectEqual(null, ev.properties.err);
+    try std.testing.expectEqual(null, ev.properties.http_status);
+
+    ev.properties.begin(io);
+    try std.testing.expect(ev.properties.timing.waitUs() != null);
+
+    var direct = parent;
+    direct.timing.enqueued = ev.properties.timing.enqueued;
+    direct.beginDirect(io);
+    try std.testing.expectEqual(null, direct.timing.waitUs());
+    try std.testing.expectEqual(null, direct.timing.done);
+    try std.testing.expectEqual(null, direct.err);
+    try std.testing.expectEqual(null, direct.http_status);
 }

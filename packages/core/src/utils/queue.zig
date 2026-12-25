@@ -120,27 +120,44 @@ pub fn StaticStrictWith(comptime T: type, comptime options: StrictOptions) type 
             };
         }
 
+        /// Events note when they were queued. Taken before waiting for a
+        /// slot, so a full queue counts as waiting.
+        const stamps = switch (@typeInfo(T)) {
+            .@"struct", .@"union", .@"enum" => @hasDecl(T, "stampEnqueued"),
+            else => false,
+        };
+
+        inline fn stamped(io: Io, data: T) T {
+            if (comptime !stamps) return data;
+            var item = data;
+            item.stampEnqueued(Io.Clock.awake.now(io));
+            return item;
+        }
+
         /// Blocks until a slot is free. A cancelation point.
         pub fn push(self: *Self, io: Io, data: T) Io.Cancelable!*T {
+            const item = stamped(io, data);
             try self.free.wait(io);
             defer self.used.post(io);
-            return &self.buffer[self.pushOne(data)];
+            return &self.buffer[self.pushOne(item)];
         }
 
         /// `push` that never acknowledges cancelation (shutdown/poison paths).
         pub fn pushUncancelable(self: *Self, io: Io, data: T) *T {
+            const item = stamped(io, data);
             self.free.waitUncancelable(io);
             defer self.used.post(io);
-            return &self.buffer[self.pushOne(data)];
+            return &self.buffer[self.pushOne(item)];
         }
 
         pub fn tryPush(self: *Self, io: Io, data: T, timeout_ns: u64) !*T {
+            const item = stamped(io, data);
             self.free.waitTimeoutNs(io, timeout_ns) catch |e| switch (e) {
                 error.Timeout => return error.WouldBlock,
                 error.Canceled => |c| return c,
             };
             defer self.used.post(io);
-            return &self.buffer[self.pushOne(data)];
+            return &self.buffer[self.pushOne(item)];
         }
 
         /// Push all of `items` or none: waits up to `timeout_ns` for room for
@@ -150,6 +167,7 @@ pub fn StaticStrictWith(comptime T: type, comptime options: StrictOptions) type 
             if (items.len == 0) return;
             if (items.len > self.buffer.len) return error.WouldBlock;
             const n: u32 = @intCast(items.len);
+            const now = if (comptime stamps) Io.Clock.awake.now(io) else {};
 
             if (!self.free.tryWaitN(n)) {
                 if (timeout_ns == 0) return error.WouldBlock;
@@ -164,7 +182,9 @@ pub fn StaticStrictWith(comptime T: type, comptime options: StrictOptions) type 
             }
 
             const first = self.tail.fetchAdd(n, .acq_rel);
-            for (items, 0..) |item, i| {
+            for (items, 0..) |data, i| {
+                var item = data;
+                if (comptime stamps) item.stampEnqueued(now);
                 _ = self.publish(@truncate(first + i), item);
             }
             self.used.postN(io, n);
@@ -259,6 +279,67 @@ test "tryPushMany is all-or-nothing and keeps order" {
     try std.testing.expectError(error.WouldBlock, q.tryPushMany(io, &.{9}, 1000));
     for (1..9) |i| try std.testing.expectEqual(@as(u64, i), try q.pop(io));
     try std.testing.expect(q.empty());
+}
+
+test "every push stamps an event that can be stamped, and only the queued copy" {
+    const io = std.testing.io;
+    const Item = struct {
+        n: u32,
+        at: ?Io.Timestamp = null,
+
+        pub fn stampEnqueued(self: *@This(), now: Io.Timestamp) void {
+            self.at = now;
+        }
+    };
+    const Q = StaticStrict(Item);
+    var buf: [8]Item = undefined;
+    var occ: [8]Q.Occupancy = undefined;
+    var q = Q.init(&buf, &occ);
+
+    const before = Io.Clock.awake.now(io);
+    const items = [_]Item{ .{ .n = 3 }, .{ .n = 4 } };
+    _ = try q.push(io, .{ .n = 0 });
+    _ = q.pushUncancelable(io, .{ .n = 1 });
+    _ = try q.tryPush(io, .{ .n = 2 }, 0);
+    try q.tryPushMany(io, &items, 0);
+    for (0..5) |i| {
+        const item = try q.pop(io);
+        try std.testing.expectEqual(i, item.n);
+        try std.testing.expect(item.at.?.nanoseconds >= before.nanoseconds);
+    }
+    try std.testing.expectEqual(null, items[0].at);
+}
+
+test "the time spent waiting for a free slot is after the stamp" {
+    const io = std.testing.io;
+    const Item = struct {
+        at: ?Io.Timestamp = null,
+
+        pub fn stampEnqueued(self: *@This(), now: Io.Timestamp) void {
+            self.at = now;
+        }
+    };
+    const Q = StaticStrict(Item);
+    var buf: [2]Item = undefined;
+    var occ: [2]Q.Occupancy = undefined;
+    var q = Q.init(&buf, &occ);
+    _ = try q.push(io, .{});
+    _ = try q.push(io, .{});
+
+    const Consumer = struct {
+        fn run(queue: *Q, popped: *Io.Timestamp) void {
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+            popped.* = Io.Clock.awake.now(io);
+            _ = queue.pop(io) catch unreachable;
+        }
+    };
+    var popped: Io.Timestamp = undefined;
+    const thrd = try std.Thread.spawn(.{}, Consumer.run, .{ &q, &popped });
+    _ = try q.push(io, .{});
+    thrd.join();
+    _ = try q.pop(io);
+    const last = try q.pop(io);
+    try std.testing.expect(last.at.?.nanoseconds < popped.nanoseconds);
 }
 
 test "tryPushMany waits for room within its timeout" {

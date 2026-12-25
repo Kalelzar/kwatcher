@@ -221,16 +221,22 @@ pub fn InternalDriver(comptime _Routes: []const type) type {
                     if (comptime Rs.len == 0) return;
 
                     const props = try inj.require(*event.Properties);
+                    const io = try inj.require(std.Io);
                     const origin = props.correlation_id;
                     inline for (Rs, 0..) |Route, ri| {
                         props.correlation_id = origin;
+                        // Every route is timed on its own. Only the first one
+                        // waited in the queue and nowhere else.
+                        if (comptime ri != 0) props.beginDirect(io);
                         _ = try event.stampRoute(inj, client_name, @tagName(kind), @tagName(key), Route.id);
                         Route.call(inj, .{}) catch |e| {
                             std.log.warn(
                                 "lifecycle: " ++ @tagName(phase) ++ " route '" ++ Route.id ++ "' failed: {t}",
                                 .{e},
                             );
+                            props.err = @errorName(e);
                         };
+                        props.finish(io, null);
                         // The stamp is set before the route runs, so a failed
                         // route still gets its record — same as the queued path.
                         if (comptime ri != Rs.len - 1) {
@@ -391,8 +397,16 @@ test "enqueue pushes a prebuilt event as-is" {
     ev.properties.attempts = 3;
     try yield.scheduler().enqueue(ev);
 
-    try std.testing.expectEqual(ev, try q.pop(std.testing.io));
+    try expectPopped(ev, &q);
     try std.testing.expect(q.empty());
+}
+
+/// The next event is `expected`, but for the queue's stamp.
+fn expectPopped(expected: TestE, q: *MPMCQueue(TestE)) !void {
+    var popped = try q.pop(std.testing.io);
+    try std.testing.expect(popped.properties.timing.enqueued != null);
+    popped.properties.timing.enqueued = null;
+    try std.testing.expectEqual(expected, popped);
 }
 
 test "enqueue on a full queue returns WouldBlock" {
@@ -422,7 +436,7 @@ test "enqueueIndirect consumes the pointer and pushes a copy" {
     yield.scheduler().enqueueIndirect(@ptrCast(ptr), .{ .allocator = std.testing.allocator });
 
     // std.testing.allocator's leak check proves the pointer was freed.
-    try std.testing.expectEqual(expected, try q.pop(std.testing.io));
+    try expectPopped(expected, &q);
     try std.testing.expect(q.empty());
 }
 
@@ -441,8 +455,8 @@ test "enqueueIndirect on a full queue drops the event but still frees" {
     ptr.* = .{ .event_type = .shutdown, .event_data = .{ .internal = .{ .shutdown = .{} } } };
     yield.scheduler().enqueueIndirect(@ptrCast(ptr), .{ .allocator = std.testing.allocator });
 
-    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
-    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
+    try expectPopped(filler, &q);
+    try expectPopped(filler, &q);
     try std.testing.expect(q.empty());
 }
 
@@ -488,8 +502,8 @@ test "record on a full queue drops the copy but still frees it" {
     // std.testing.allocator's leak check proves the dropped copy was freed.
     try yield.scheduler().record(filler, .{ .allocator = std.testing.allocator });
 
-    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
-    try std.testing.expectEqual(filler, try q.pop(std.testing.io));
+    try expectPopped(filler, &q);
+    try expectPopped(filler, &q);
     try std.testing.expect(q.empty());
 }
 
@@ -640,6 +654,12 @@ test "lifecycle dispatch stamps each route as an independent trace root" {
         try std.testing.expectEqual(op, carried.properties.correlation_id.root_op_id);
         try std.testing.expectEqual(op, carried.properties.correlation_id.current_op_id);
         try std.testing.expectEqual(@as(u24, 0), carried.properties.correlation_id.parent_span_id);
+        // Each is timed, and only the failing route's says so.
+        try std.testing.expect(carried.properties.timing.done != null);
+        if (op == boom_op)
+            try std.testing.expectEqualStrings("Boom", carried.properties.err.?)
+        else
+            try std.testing.expectEqual(null, carried.properties.err);
     }
 
     // The final stamp belongs to the LAST start route and must be a fresh
@@ -666,6 +686,6 @@ test "shim enqueueIndirect routes through the bridge" {
 
     shim.enqueueIndirect(@ptrCast(ptr), .{ .allocator = std.testing.allocator });
 
-    try std.testing.expectEqual(expected, try q.pop(std.testing.io));
+    try expectPopped(expected, &q);
     try std.testing.expect(q.empty());
 }
