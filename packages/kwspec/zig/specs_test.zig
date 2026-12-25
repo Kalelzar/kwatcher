@@ -23,6 +23,8 @@
 //! - every spec of `failing` exits with 1, and its report names the spec, the
 //!   kind of failure, the places of its defspec and of the form, and the
 //!   values involved;
+//! - a spec with arguments runs for ten cases, or as many as `--cases` says,
+//!   until one fails, whose inputs are in the report;
 //! - a harness asked for no spec, or for one there is not, exits with 2;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are.
@@ -34,6 +36,7 @@ const package = "test/sut-specs";
 
 const passing = [_][]const u8{
     "order-is-priced",
+    "any-order-is-priced",
     "upstream-failure-is-502",
     "upstream-recovers",
     "each-await-has-its-window",
@@ -66,6 +69,11 @@ const Failing = struct {
 };
 
 const failing = [_]Failing{
+    .{ .spec = "qty-below-100", .kind = "check", .form = "(check ", .says = &.{
+        "\n  seed 7\n  case 2 of 10\n    qty = 4294967295\nat ",
+        "false: (< qty 100)",
+        "qty = 4294967295",
+    } },
     .{ .spec = "undecodable", .kind = "await-timeout", .form = "(await ", .says = &.{
         "after 2000 ms 0 of 1 records match on amqp\n" ++
             "  1 record on amqp did not decode as shipped-order:\n" ++
@@ -241,7 +249,15 @@ pub fn main(init: std.process.Init) !u8 {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut });
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try arena.print("spec {s}: passed\n", .{spec}));
+        // Nothing is said of the cases of a spec that has none.
+        const generated = std.mem.eql(u8, spec, "any-order-is-priced");
+        if (generated != (std.mem.find(u8, got.stderr, "\n  cases 10, seed ") != null)) r.wrong("{s}: how many cases?\n{s}", .{ spec, got.stderr });
     };
+
+    // The case that fails is the second.
+    const one = try r.run(&.{ harness, "--spec", "qty-below-100", "--cases", "1", "--seed", "7", "--sut", sut });
+    if (!std.meta.eql(one.term, .{ .exited = 0 })) r.wrong("--cases 1: {f}\n{s}", .{ one.term, one.stderr });
+    r.expect("--cases 1", one.stderr, "spec qty-below-100: passed\n  cases 1, seed 7\n");
 
     const source = try std.Io.Dir.cwd().readFileAlloc(init.io, package ++ "/specs/failing.dfl", arena, .unlimited);
     for (failing) |f| {
@@ -265,8 +281,8 @@ pub fn main(init: std.process.Init) !u8 {
     // D8: no `--spec` is usage.
     for ([_]struct { argv: []const []const u8, says: []const u8 }{
         .{ .argv = &.{ harness, "--spec", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
-        .{ .argv = &.{ harness, "--sut", sut }, .says = "usage: harness --spec NAME [--seed S] --sut PATH\n" },
-        .{ .argv = &.{harness}, .says = "usage: harness --spec NAME [--seed S] --sut PATH\n" },
+        .{ .argv = &.{ harness, "--sut", sut }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{harness}, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
     }) |case| {
         const got = try r.run(case.argv);
         if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("no such spec: {f}\n{s}", .{ got.term, got.stderr });

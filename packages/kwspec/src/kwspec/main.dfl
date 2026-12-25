@@ -18,23 +18,30 @@
 ;;; extension makes in the defsuite's module calls `run` with the registry of
 ;;; the program's specs (ext/kwspec/registry.zig).
 ;;;
-;;;   harness --spec NAME [--seed S] --sut PATH
+;;;   harness --spec NAME [--seed S] [--cases N] --sut PATH
 ;;;
-;;; Exit status: 0 when the spec passed, 1 when it failed, 2 when no spec is
-;;; named or there is none of that name.
+;;; A spec with arguments runs once for each of N cases, each with generated
+;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
+;;; runs once.
+;;;
+;;; Exit status: 0 when the spec passed, 1 when it failed or had no inputs, 2
+;;; when no spec is named or there is none of that name.
 
 (module kwspec:main)
 (require kwspec)
+(require kwspec:gen)
 (require kwspec:host)
 (require std:args)
 (require std:io)
 (require std:json)
+(require std:random)
 
 (std:args:defparser cli
   "The arguments of a suite's harness."
-  (spec string "" "The spec to run.")
-  (seed u64    0  "The seed of the generated inputs; none is generated yet, and it is reported.")
-  (sut  string "" "The SUT's executable, built with -Dtest-client."))
+  (spec  string "" "The spec to run.")
+  (seed  string "" "The seed of the generated inputs, a u64; a fresh one without it. It is reported.")
+  (cases string "" "How many cases a spec with arguments has; as many as the suite says without it.")
+  (sut   string "" "The SUT's executable, built with -Dtest-client."))
 
 ;;; A spec and its CONFIG are the user's code, which may have any effect as
 ;;; far as this module goes: the extension holds a spec to its effects
@@ -50,24 +57,39 @@
       :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
   "A spec: whether its body raised nothing.")
 
+(defstruct case
+  "One run of a spec: against which SUT, and with which inputs."
+  (spec string "The spec's name.")
+  (doc string "Its docstring.")
+  (site string "The FILE:LINE of its defspec.")
+  (sut string "The SUT's executable.")
+  (channels (list kwspec:host:channel) "The channels of the suite.")
+  (settings (list kwspec:host:setting) "The suite's CONFIG.")
+  (seed u64 "The seed of the run.")
+  (index u64 "Which of its cases it is, from 0.")
+  (count u64 "How many it has.")
+  (inputs string "Its generated arguments, a line of the report for each."))
+
 (defstruct entry
   "A spec of the registry."
   (name string "Its name, which --spec takes.")
   (doc string "Its docstring.")
   (site string "The FILE:LINE of its defspec.")
-  (config configure "Its CONFIG.")
-  (run spec-run "Runs it."))
+  (generated bool "Whether it has arguments, and so cases.")
+  (run (fn (case) u8 :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
+       "Generates the inputs of a case and runs it: the exit status, 0 when it passed."))
 
 (defun no-entries ()
   "No spec."
   (let ((out (list entry) nil))
     out))
 
-(defun with-entry ((entries (list entry)) (name string) (doc string) (site string) (config configure) (run spec-run))
+(defun with-entry ((entries (list entry)) (name string) (doc string) (site string) (generated bool)
+                 (run (fn (case) u8 :effects (alloc io fs-read fs-write fs-create net proc random time mutable))))
   "ENTRIES, then the spec NAME."
   (let ((out (list entry) nil))
     (foreach entries (push-back out it))
-    (push-back out (make-entry :name name :doc doc :site site :config config :run run))
+    (push-back out (make-entry :name name :doc doc :site site :generated generated :run run))
     out))
 
 (defun json-text ((text string))
@@ -123,26 +145,101 @@
       (when (= (.name it) name) (setf out it)))
     out))
 
-(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)))
-  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own."
+(defun say ((text string))
+  "Writes TEXT and a newline to the standard error. That it cannot changes nothing: the exit status says what became of the spec."
+  (catch (std:io:format-line std:io:err "~A" text)
+    (#t nil)))
+
+;;; A case. The extension makes a function for each spec, the `run` of its
+;;; entry (ext/kwspec/registry.zig, gen.zig): it generates the arguments, gives them
+;;; to `with-input`, and calls `run-case` with the spec's functions, closed
+;;; over them.
+
+(defun case-seed ((c case))
+  "The seed of the generator of C's inputs."
+  (kwspec:gen:case-seed (.seed c) (.index c)))
+
+(defun argument ((c case) (place u64))
+  "Where the generator of the argument PLACE of C starts."
+  (kwspec:gen:argument (.index c) place))
+
+(defun with-input ((c case) (name string) (printed string))
+  "C, whose argument NAME is PRINTED, as `~S` prints it."
+  (let ((out case c))
+    (setf (.inputs out) (format "~A    ~A = ~A~%" (.inputs c) name (kwspec:cut printed)))
+    out))
+
+(defun given ((c case))
+  "The lines of a report that say which case C is, and its inputs; none for a spec without arguments."
+  (if (= (.inputs c) "")
+      ""
+      (format "  case ~D of ~D~%~A" (+| u64 (.index c) 1) (.count c) (.inputs c))))
+
+(defun ungenerated ((c case)) :returns u8
+  "The exit status of C, for which a generator found no value: that is no failure of the SUT, which is not started."
+  (say (format "harness: the spec '~A' has no inputs for its case ~D of ~D, seed ~D" (.spec c) (+| u64 (.index c) 1) (.count c) (.seed c)))
+  ;; A u8, not a literal: what a `no-case` returns is what its final form does.
+  (clamp u8 1))
+
+(defun no-case ((c case)) :returns u8
+  "What runs a case until the extension knows its spec's types."
+  (ungenerated c))
+
+(defun run-case ((c case) (config configure) (body spec-run)) :returns u8
+  "Runs BODY against a SUT of its own, with the suite's CONFIG and then CONFIG's. The exit status."
+  (let ((own (or (list kwspec:host:setting) nil) (funcall config)))
+    (typecase own
+      (nil (say (format "harness: the CONFIG of the spec '~A' raised an error" (.spec c)))
+        (unless (= (.inputs c) "") (say (format "~A  seed ~D" (given c) (.seed c))))
+        1)
+      ((let ((sut kwspec:host:sut (kwspec:host:start (.sut c) (.spec c) (.doc c) (.site c) (.seed c) (given c) (.channels c) (joined (.settings c) own)))
+             (ended bool (funcall body (kwspec:make sut))))
+         (kwspec:host:finish sut ended))))))
+
+(defun number-of ((text string))
+  "The u64 TEXT is, nil when it is none."
+  (let ((n u128 (or (string->u128 text) 18446744073709551616)))
+    (if (<= n 18446744073709551615) (clamp u64 n) nil)))
+
+(defun number-p ((option string) (text string) (least u64))
+  "Whether TEXT, which OPTION gives, is \"\" (it was not given) or a u64 from LEAST on. Says so when it is neither."
+  (let ((n (or u64 nil) (number-of text))
+        (fits bool (typecase n (nil (= text "")) ((>= n least)))))
+    (unless fits
+      (say (format "harness: ~A wants a number from ~D to 18446744073709551615, not '~A'" option least text)))
+    fits))
+
+(defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64))
+  "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. One with arguments has CASES cases, unless ARGS say how many."
   (let ((parsed cli (cli:parse args))
         (name string (.spec parsed))
+        (seed (or u64 nil) (number-of (.seed parsed)))
+        (wanted (or u64 nil) (number-of (.cases parsed)))
         (found (or entry nil) (entry-named entries name)))
+    (unless (and (number-p "--seed" (.seed parsed) 0) (number-p "--cases" (.cases parsed) 1))
+      (return 2))
     (typecase found
       (nil (if (= name "")
-               (std:io:format-line std:io:err "usage: harness --spec NAME [--seed S] --sut PATH")
-               (std:io:format-line std:io:err "harness: no spec is named '~A'" name))
-        (clamp u8 2))
-      ((let ((shared (or (list kwspec:host:setting) nil) (funcall suite-config))
-             (own (or (list kwspec:host:setting) nil) (funcall (.config found))))
+               (say "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH")
+               (say (format "harness: no spec is named '~A'" name)))
+        2)
+      ((let ((shared (or (list kwspec:host:setting) nil) (funcall suite-config)))
          (typecase shared
-           (nil (std:io:format-line std:io:err "harness: the suite's :config raised an error")
-             (clamp u8 1))
-           ((typecase own
-              (nil (std:io:format-line std:io:err "harness: the CONFIG of the spec '~A' raised an error" name)
-                (clamp u8 1))
-              ((let ((sut kwspec:host:sut (kwspec:host:start (.sut parsed) name (.doc found) (.site found) (.seed parsed) channels (joined shared own)))
-                     (ended bool (funcall (.run found) (kwspec:make sut))))
-                 (kwspec:host:finish sut ended)))))))))))
+           (nil (say "harness: the suite's :config raised an error")
+             1)
+           ((let ((count u64 (if (.generated found) (or wanted cases) 1))
+                  (chosen u64 (or seed (std:random:seed-from-os)))
+                  (status u8 0)
+                  (index u64 0))
+              (while (and (= status 0) (< index count))
+                (setf status (funcall (.run found) (make-case :spec name :doc (.doc found) :site (.site found) :sut (.sut parsed)
+                                                              :channels channels :settings shared
+                                                              :seed chosen :index index :count count :inputs "")))
+                (setf index (+| u64 index 1)))
+              (when (= status 0)
+                (say (format "spec ~A: passed" name))
+                (when (.generated found) (say (format "  cases ~D, seed ~D" count chosen))))
+              status))))))))
 
-(export configure spec-run entry no-entries with-entry json-text json-bool json-i128 json-u128 json-f32 json-f64 no-settings with-setting run)
+(export configure spec-run case entry no-entries with-entry json-text json-bool json-i128 json-u128 json-f32 json-f64
+        no-settings with-setting case-seed argument with-input ungenerated no-case run-case run)

@@ -10,3 +10,6 @@ cachegrind.out.*
 /.recording/
 /.kwev/
 *.kwev
+# What zig/ext_test.zig puts there.
+/test/schema-fixtures/zettel/
+/test/schema-fixtures/*.lock
