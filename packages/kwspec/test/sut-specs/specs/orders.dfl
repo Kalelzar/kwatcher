@@ -53,6 +53,20 @@
   (await (exactly-once amqp priced-order (priced-p raw))
     (check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750))))
 
+(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+(deftrait item-name (it string) "3 to 12 lowercase letters."
+  (and (string:match "[a-z]+" it) (>= (length it) 3) (<= (length it) 12)))
+
+(defspec any-order-is-priced ((item item-name) (qty small-qty)) ()
+  "An order of any item and quantity is answered and published with its total."
+  (closed http-client amqp)
+  (on http-client (and (price-p raw) (= (http-client:query raw) (format "item=~A" item)))
+    (respond 200 "{\"price\":1250}"))
+  (send public (order item qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.item it) item) (= (.qty it) qty) (= (.total it) (* 1250 qty)))))
+
 (defspec upstream-failure-is-502 () ()
   "An order the upstream fails to price is answered 502, and not published."
   (on http-client (price-p raw)

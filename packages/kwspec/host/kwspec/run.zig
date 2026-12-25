@@ -150,6 +150,8 @@ pub const Run = struct {
     /// The `FILE:LINE` of the spec's defspec.
     site: []const u8,
     seed: u64,
+    /// The lines of the report that give the case and its generated inputs.
+    inputs: []const u8 = "",
     channels: []const process.ChannelSpec = &.{},
     quiet_ms: i64 = 500,
     timeout_ms: i64 = 10_000,
@@ -735,9 +737,8 @@ pub const Run = struct {
     }
 
     /// The report (§12.1), once the SUT is stopped.
-    pub fn report(run: *const Run, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        const f = run.failure orelse return w.print("spec {s}: passed\n", .{run.name});
-        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\nat {s}\n{s}", .{ run.name, f.kind, run.doc, run.site, run.seed, f.site, f.text });
+    pub fn report(run: *const Run, f: Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\n{s}at {s}\n{s}", .{ run.name, f.kind, run.doc, run.site, run.seed, run.inputs, f.site, f.text });
     }
 };
 
@@ -1282,12 +1283,15 @@ test "a form after a failure fails with it, and the first is the one reported" {
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try f.run.report(&w);
+    f.run.inputs = "  case 2 of 10\n    qty = 5\n";
+    try f.run.report(f.run.failure.?, &w);
     try testing.expectEqualStrings(
         \\spec a-spec: failed: environment
         \\  A spec.
         \\  defspec at specs/x.dfl:9
         \\  seed 0
+        \\  case 2 of 10
+        \\    qty = 5
         \\at specs/x.dfl:1: (on nope)
         \\  the suite has no channel nope
         \\

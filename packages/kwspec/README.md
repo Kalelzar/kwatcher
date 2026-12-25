@@ -37,6 +37,24 @@ config takes the suite's `:config`, then the spec's, each VALUE as
 `std:json:encode` writes it. The body forms are bare with
 `(require kwspec :use)`. `test/sut-specs/` is such a package.
 
+A spec may take arguments, whose values are generated from their types:
+
+```lisp
+(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+
+(defspec any-order-is-priced ((qty small-qty)) ()
+  "An order of any quantity is priced."
+  ...)
+```
+
+It runs for 10 cases, 5 in an `:integration` suite, or as many as the
+defsuite's `:cases` or `--cases` says, each with a SUT of its own, until one
+fails. The first cases have the ends of what a type accepts (1 and 50), the
+later ones random values. An argument is an integer, a float, a bool, a
+string, an enum, a struct, a version of a Zettel schema, a list, a refinement
+of one of these, or an `(or T nil)`. The report gives the inputs of the case
+that failed, and the seed: `--seed` with it makes the same inputs again.
+
 | Where | What |
 |---|---|
 | `src/kwspec.dfl` | the body forms, as dfull macros, and the handlers in force |
@@ -44,10 +62,12 @@ config takes the suite's `:config`, then the spec's, each VALUE as
 | `src/kwspec/check.dfl` | `check`, whose report has the values of the subexpressions |
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
-| `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs and the arguments |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
+| `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
+| `src/kwspec/gen.dfl` | what the generators of the specs' arguments are made of |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, the generators of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
+| `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 
 ## Building and running
@@ -64,9 +84,11 @@ dfl test                                          # the executor's unit tests
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
-On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S] --sut
-PATH` exits with 0 when the spec passed, 1 when it failed, with a report on
-the standard error, and 2 when no spec is named or there is none of that name.
+On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S]
+[--cases N] --sut PATH` exits with 0 when the spec passed, 1 when it failed,
+with a report on the standard error, or when no value was found for one of its
+arguments, and 2 when no spec is named, there is none of that name, or S or N
+is no such number.
 
 A standalone checkout takes kw-core, kw-kwev and Zettel from `vendor/`:
 

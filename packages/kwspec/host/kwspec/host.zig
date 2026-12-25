@@ -31,7 +31,7 @@ pub const Sut = struct { run: *Run };
 /// Thread-safe, as the reading tasks need.
 const gpa = std.heap.smp_allocator;
 
-pub fn start(path: []const u8, name: []const u8, doc: []const u8, site: []const u8, seed: u64, channels: anytype, config: anytype) Sut {
+pub fn start(path: []const u8, name: []const u8, doc: []const u8, site: []const u8, seed: u64, inputs: []const u8, channels: anytype, config: anytype) Sut {
     const run = gpa.create(Run) catch @panic("OOM");
     const threaded = gpa.create(std.Io.Threaded) catch @panic("OOM");
     threaded.* = .init(gpa, .{ .environ = std.Io.Threaded.global_single_threaded.environ.process_environ });
@@ -50,6 +50,7 @@ pub fn start(path: []const u8, name: []const u8, doc: []const u8, site: []const 
         .doc = doc,
         .site = site,
         .seed = seed,
+        .inputs = inputs,
     };
     startRun(run, path, channels, config) catch |err| {
         run.fail(.environment, "starting the SUT", "  {s}: {t}\n", .{ path, err }) catch {};
@@ -63,6 +64,7 @@ fn startRun(run: *Run, path: []const u8, channels: anytype, config: anytype) !vo
     run.name = try arena.dupe(u8, run.name);
     run.doc = try arena.dupe(u8, run.doc);
     run.site = try arena.dupe(u8, run.site);
+    run.inputs = try arena.dupe(u8, run.inputs);
     const specs = try arena.alloc(process.ChannelSpec, channels.len);
     for (specs, channels) |*to, from| to.* = .{
         .name = try arena.dupe(u8, from.name),
@@ -171,10 +173,12 @@ pub fn finish(sut: Sut, ended: bool) u8 {
     const run = sut.run;
     if (!ended) run.fail(.@"error", "the body of the spec", "  it raised an error that is not the harness's\n", .{}) catch {};
     run.proc.stop();
-    var buf: [1024]u8 = undefined;
-    var stderr = std.Io.File.stderr().writerStreaming(run.proc.io, &buf);
-    run.report(&stderr.interface) catch {};
-    stderr.interface.flush() catch {};
+    if (run.failure) |failure| {
+        var buf: [1024]u8 = undefined;
+        var stderr = std.Io.File.stderr().writerStreaming(run.proc.io, &buf);
+        run.report(failure, &stderr.interface) catch {};
+        stderr.interface.flush() catch {};
+    }
     const passed = run.failure == null;
     const threaded = run.proc.threaded;
     run.deinit();
