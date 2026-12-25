@@ -53,6 +53,9 @@ pub const Payload = struct {
     configure: Node,
     /// A spec's `NAME%run`; a suite's `main`, whose body registry.zig writes.
     entry: Node,
+    /// The name of the function that runs a case of a spec (gen.zig), once
+    /// the program it is in is known.
+    case: []const u8 = "",
     what: union(enum) { spec: Spec, suite: Suite },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,

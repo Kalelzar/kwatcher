@@ -21,6 +21,8 @@
 //! - its package, which depends on kwspec by path, builds, and a second
 //!   build makes no project compiler; its specs pass and fail against the
 //!   SUT as the defuns they stand for would;
+//! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
+//!   take the versions of schemas;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
 //! - `later/`: each form that waits is given the `on`s that come after it;
 //! - `diff/`: a program that prints values as a report does and compares them
@@ -80,6 +82,7 @@ pub fn main(init: std.process.Init) !u8 {
     try cwd.createDirPath(init.io, work);
 
     if (!try specs(&r, args[2])) return 1;
+    try schemas(&r, args[2]);
 
     const found = try r.run(&.{ r.dfl, "compiler" }, ".");
     if (!found.term.success()) {
@@ -122,7 +125,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
             r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
     }
 
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -154,17 +157,7 @@ fn specs(r: *Runner, sut: []const u8) !bool {
 /// The inputs of the specs of src/generated.dfl: for a seed those of
 /// generated.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    var all: std.ArrayList(u8) = .empty;
-    for ([_][]const u8{ "numbers", "floats", "texts", "parts", "lists", "what-it-takes", "config-raises", "no-inputs" }) |spec| {
-        const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
-        const status: u8 = if (std.mem.eql(u8, spec, "no-inputs") or std.mem.eql(u8, spec, "config-raises")) 1 else 0;
-        if (!std.meta.eql(got.term, .{ .exited = status })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
-        try all.appendSlice(r.arena, got.stderr);
-    }
-    const out = work ++ "/generated.txt";
-    try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = out, .data = all.items });
-    if (!std.mem.eql(u8, all.items, try r.read(fixtures ++ "/generated.txt")))
-        r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, fixtures });
+    try inputs(r, harness, sut, fixtures, &.{ "numbers", "floats", "texts", "patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
 
     // Without --seed each run has its own, and as many cases as the
     // suite's :cases says.
@@ -182,6 +175,49 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("{s} {s}: {f}\n{s}", .{ option[0], option[1], got.term, got.stderr });
         r.expect(option[0], got.stderr, try r.arena.print("harness: {s} wants ", .{option[0]}));
     }
+}
+
+/// Hold what the specs `pass` and then `fail` of `harness` say for the seed 7
+/// to the generated.txt of the package at `package`.
+fn inputs(r: *Runner, harness: []const u8, sut: []const u8, package: []const u8, pass: []const []const u8, fail: []const []const u8) !void {
+    var all: std.ArrayList(u8) = .empty;
+    for ([_][]const []const u8{ pass, fail }, 0..) |list, status| for (list) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = @intCast(status) })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        try all.appendSlice(r.arena, got.stderr);
+    };
+    const out = try r.arena.print("{s}/{s}.txt", .{ work, std.fs.path.basename(package) });
+    try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = out, .data = all.items });
+    if (!std.mem.eql(u8, all.items, try r.read(try r.arena.print("{s}/generated.txt", .{package}))))
+        r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, package });
+}
+
+/// The package whose specs take the versions of schemas, with a copy of the
+/// Zettel that kw-core builds with (package.dfl says why a copy).
+fn schemas(r: *Runner, sut: []const u8) !void {
+    const package = "test/schema-fixtures";
+    const cwd = std.Io.Dir.cwd();
+    const from = if (cwd.access(r.io, "../zettel/package.dfl", .{})) |_| "../zettel" else |_| "vendor/zettel";
+    const to = package ++ "/zettel";
+    try cwd.deleteTree(r.io, to);
+    var source = try cwd.openDir(r.io, try r.arena.print("{s}/src", .{from}), .{ .iterate = true });
+    defer source.close(r.io);
+    var files = try source.walk(r.arena);
+    while (try files.next(r.io)) |entry| if (entry.kind == .file)
+        try source.copyFile(entry.path, cwd, try r.arena.print("{s}/src/{s}", .{ to, entry.path }), r.io, .{ .make_path = true });
+    for ([_][]const u8{ "package.dfl", "LICENSE" }) |file|
+        try cwd.copyFile(try r.arena.print("{s}/{s}", .{ from, file }), cwd, try r.arena.print("{s}/{s}", .{ to, file }), r.io, .{});
+
+    var harness: []const u8 = "";
+    for ([_][]const u8{ "lock", "build" }) |command| {
+        const got = try r.run(&.{ r.dfl, command }, package);
+        if (!got.term.success()) return r.wrong("dfl {s} of {s} fails:\n{s}", .{ command, package, got.stderr });
+        const said = "executable 'schemas' (";
+        const at = std.mem.find(u8, got.stderr, said) orelse continue;
+        const dir = std.mem.cutScalar(u8, got.stderr[at + said.len ..], ')').?[0];
+        harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
+    }
+    try inputs(r, harness, sut, package, &.{ "versions", "holders" }, &.{"below-50"});
 }
 
 /// A defspec adds nothing to the defun a spec was before there was one: the

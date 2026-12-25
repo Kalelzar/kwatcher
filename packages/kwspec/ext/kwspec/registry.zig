@@ -40,7 +40,6 @@
 const std = @import("std");
 const dfl = @import("dfl");
 const form = @import("form.zig");
-const gen = @import("gen.zig");
 const Parser = dfl.Parser;
 const Node = Parser.Node;
 const SrcLoc = Parser.SrcLoc;
@@ -169,7 +168,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             Code.string(spec.loc, p.function.function_definition.docstring),
             Code.string(spec.loc, try a.print("{s}:{d}", .{ p.file, spec.loc.line })),
             if (p.what.spec.args.len > 0) .{ .t = .{} } else .{ .f = .{} },
-            .{ .func_ref = .{ .loc = spec.loc, .symbol_id = try module.function_table.add(try gen.caseName(a, suite.module, p)) } },
+            .{ .func_ref = .{ .loc = spec.loc, .symbol_id = try module.function_table.add(p.case) } },
         });
     }
     var out = suite.entry.function_definition;

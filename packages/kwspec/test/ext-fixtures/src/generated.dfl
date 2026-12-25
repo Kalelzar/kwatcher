@@ -31,6 +31,18 @@
 (deftrait slug (it string) "Words with a - between them." (string:match "[a-z]+(-[a-z0-9]+)*" it))
 (deftrait size-name (it string) "One of three." (or (= it "small") (= it "large") (= it "extra large")))
 (deftrait escaped (it string) "Of bytes that a literal escapes." (string:match "[\x01\\\\\"]\t?" it))
+;; No string of lowercase letters is of these, whatever its length.
+(deftrait shouted (it string) "9 to 12 capitals." (and (string:match "[A-Z]+" it) (>= (length it) 9) (<= (length it) 12)))
+(deftrait id (it string) "Hex digits." (string:match "[0-9A-F]+" it))
+(deftrait pairs (it string) "Pairs, so of an even length." (string:match "([0-9][A-F])+" it))
+(deftrait either (it string) "One of two patterns, 6 to 8 long." (and (or (string:match "[A-Z]+" it) (string:match "[0-9]+(,[0-9]+)*" it)) (> (length it) 5) (< (length it) 9)))
+(deftrait endless (it string) "Words, 300 bytes at least." (and (string:match "([A-Z]+ )+" it) (>= (length it) 300)))
+(deftrait odd-pairs (it string) "None, as three bytes are no pairs." (and (string:match "([0-9][A-F])+" it) (= (length it) 3)))
+
+(deftrait natural (it i16) "Not below 0." (>= it 0))
+(deftrait tiny (it i8) "From 5." (>= it 5))
+(deftrait odd (it u32) "An odd one, which only its test says." (= (logand it 1) 1))
+(deftrait unit (it f32) "0 to 1." (and (>= it 0.0) (<= it 1.0)))
 (deftrait some-lines (it (list small-qty)) "Two or more." (>= (length it) 2))
 
 (deferrors not-one-error "What not-one raises." :one)
@@ -71,6 +83,22 @@
                 (>= (length long) 20) (<= (length long) 40))
   (std:io:format-line std:io:err "~S ~S ~S ~S ~S ~S" any short words size odd long))
 
+(defspec patterns ((shout shouted) (hex (max 32 (min 32 id))) (even (max 13 (min 9 pairs))) (one either) (long endless)) ()
+  "Strings of a pattern and a length."
+  (kwspec:check (string:match "[A-Z]+" shout) (>= (length shout) 9) (<= (length shout) 12)
+                (string:match "[0-9A-F]+" hex) (= (length hex) 32)
+                (string:match "([0-9][A-F])+" even) (>= (length even) 9) (<= (length even) 13)
+                (or (string:match "[A-Z]+" one) (string:match "[0-9]+(,[0-9]+)*" one)) (>= (length one) 6) (<= (length one) 8)
+                (string:match "([A-Z]+ )+" long) (>= (length long) 300))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S" shout hex even one (length long)))
+
+(defspec widths ((low (and u8 natural)) (high (and u8 tiny)) (three (and i8 natural odd)) (nested (and i128 (max 5 (min 1 u8)) odd))
+                 (same (and odd-qty (max 40 u32))) (but (and u16 (not tiny))) (wide (and f64 unit))) ()
+  "Numbers refined by traits over types of another width."
+  (kwspec:check (>= high 5) (<= high 127) (> three 0) (= (logand three 1) 1) (>= nested 1) (<= nested 5) (= (logand nested 1) 1)
+                (<= same 40) (= (logand same 1) 1) (< but 5) (>= wide 0.0) (<= wide 1.0))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S ~S ~S" low high three nested same but wide))
+
 (defspec parts ((flag bool) (shade color) (hot warm) (line line) (span ordered) (held (holder small-qty)) (maybe (or color nil)) (known (or bool nil))) ()
   "Bools, enums and structs."
   (kwspec:check (not (= hot blue)))
@@ -109,5 +137,9 @@
 (defspec no-inputs ((fine u8) (wrong (list impossible))) ()
   "Has an argument no value is found for once its list has an element."
   (std:io:format-line std:io:err "~S ~S" fine wrong))
+
+(defspec no-such-length ((wrong odd-pairs)) ()
+  "No string of its pattern has its length."
+  (std:io:format-line std:io:err "~S" wrong))
 
 (export numbers)

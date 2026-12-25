@@ -51,9 +51,9 @@ It runs for 10 cases, 5 in an `:integration` suite, or as many as the
 defsuite's `:cases` or `--cases` says, each with a SUT of its own, until one
 fails. The first cases have the ends of what a type accepts (1 and 50), the
 later ones random values. An argument is an integer, a float, a bool, a
-string, an enum, a struct, a list, a refinement of one of these, or an `(or T
-nil)`. The report gives the inputs of the case that failed, and the seed:
-`--seed` with it makes the same inputs again.
+string, an enum, a struct, a version of a Zettel schema, a list, a refinement
+of one of these, or an `(or T nil)`. The report gives the inputs of the case
+that failed, and the seed: `--seed` with it makes the same inputs again.
 
 | Where | What |
 |---|---|
@@ -66,6 +66,7 @@ nil)`. The report gives the inputs of the case that failed, and the seed:
 | `ext/kwspec/` | the compiler extension: `defspec`, `defsuite` and the generated `main`, the generators of the specs' arguments, and what `kwspec:diff` compares each struct, enum and union by |
 | `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, and programs it must refuse |
+| `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 
 ## Building and running

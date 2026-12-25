@@ -266,6 +266,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     for (nodes) |node| {
         const p = payloadOf(node) orelse continue;
         if (!p.defined or p.problem != null or p.what != .spec) continue;
+        p.case = try gen.caseName(a, module, home, p);
         const run = try gen.provisionalCase(a, module, home, p, node.loc);
         if (p.what.spec.args.len > 0) try pipeline.emitProvisional(node, p.name, run) else try define(a, module, node.loc, run);
     }

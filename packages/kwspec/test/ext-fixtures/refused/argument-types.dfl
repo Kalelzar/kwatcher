@@ -27,6 +27,9 @@
 
 (defstruct holder "Has a slot of such a type." (n u8 "A number.") (items (list (pair u8 string)) "Pairs."))
 
+(deftrait odd (it u32) "An odd one." (= (logand it 1) 1))
+(deftrait doubled (it string) "Tested with a string made for it." (= (concat it it) "aa"))
+
 (defspec takes-a-function ((f (fn (u32) u32))) () ;! no value is generated for the argument 'f' — (fn (u32) u32) is a function's type
   "Takes a function."
   (kwspec:check (= (funcall f 1) 1)))
@@ -36,6 +39,8 @@
                        (names (alist string u8)) ;! no value is generated for the argument 'names'
                        (place (pair u8 u8)) ;! no value is generated for the argument 'place'
                        (either (or u8 string)) ;! an `or` of more than a type and nil
+                       (mixed (and f64 odd)) ;! no value is generated for the argument 'mixed' — (and f64 odd) is an `and` of refinements of more than one type
+                       (made doubled) ;! no value is generated for the argument 'made' — doubled is a trait whose test allocates, which no typecase takes
                        (h holder) ;! in the slot `items` of holder, (pair u8 string) is a pair
                        (again holder)) () ;! in the slot `items` of holder, (pair u8 string) is a pair
   "Takes one of each other kind."

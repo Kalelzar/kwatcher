@@ -160,13 +160,15 @@
       (push-back out (wrap u8 (between! r 32 126))))
     out))
 
-(defun byte! ((r std:random:rng) (members string))
-  "The string of one of MEMBERS, which has some."
-  (let ((out string "")
-        (byte u8 (or (nth (between! r 0 (-| u64 (length members) 1)) members) 0)))
-    (push-back out byte)
+(defun bytes! ((r std:random:rng) (members string) (count u64))
+  "A string of COUNT bytes, each one of MEMBERS, which has some."
+  (let ((out string ""))
+    (foreach (range 0 count)
+      (declare (ignore it))
+      (let ((byte u8 (or (nth (between! r 0 (-| u64 (length members) 1)) members) 0)))
+        (push-back out byte)))
     out))
 
 (export generation-error attempts case-seed
         walk argument slot again present element walks-p pick
-        between! offset! float! any! absent! length! repeated text! byte!)
+        between! offset! float! any! absent! length! repeated text! bytes!)

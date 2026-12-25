@@ -29,16 +29,44 @@ spec floats: passed
 "" "aaaaaaaaaaaa" "a" "large" "\"" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 "a" "aaa" "a-a" "small" "\"\t" "aaaaaaaaaaaaaaaaaaaa"
 " " "aaaaaaa" "a-a-a-a" "extra large" "\"" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-"=i0%" "S^f" "aaa" "extra large" "\\" "edo-masp25pglub6322newlzrl3"
-"\\>" "KSI*T0nX^:c]" "aaa-a" "large" "\\" "pkkiihvbtwfcrjcwcvwsfvklqmez"
-"{0b3N#" "([i$" "aaa-a-a-a" "extra large" "\"" "azamevl-3csjf-013p-1qfegxm1fya97ono24e2"
-"H`e" "3yw&" "jsdc-e1-nnr" "small" "\\" "uaqarikxtxlb-po136gc-cck8u2fy2aprj"
-"CI:" "_@hp0Z'rE" "k-f-mgjq" "large" "\"\t" "pksfehxilwtsshehliwcidw-025ad"
-"HlH<[" "U(|(.XT[a" "sw-b0i-o-pzm" "extra large" "\\\t" "lbgbmwyrlvsfjiwjbvvphz-c96lf"
-"J9URyfPU" "=-HX.#[0T" "juys-ucw0-uu" "small" "\\" "kz-zu33816om4cp7yvbwyb6882g"
-"SM]" ",+2x-57R[" "ha" "large" "\\\t" "krgsmeavcmfsyityfkdk-s1ofmgzx8byrinxzicp"
-"^" "FS`TE" "ou" "extra large" "\"" "rxutxiyycmajzkjoqcazmvpfdhww"
+"=i0%" "S^f" "aaa" "extra large" "\\" "hiwulauzlgnrdrhewerqybmjw"
+"\\>" "KSI*T0nX^:c]" "aaa-a" "extra large" "\\\t" "itqklukezrwthuoraofmlboueauonfbaqzwpfres"
+"{0b3N#" "([i$" "aaa-a-a-a" "extra large" "\\" "rlbtdjjzknkfomabmpurvesyjcuupnps"
+"H`e" "3yw&" "jsdc-e1-nnr" "small" "\"" "cfzngyegygttmjomdjhedbhapzbmhjmebaehbubu"
+"CI:" "_@hp0Z'rE" "k-f-mgjq" "extra large" "\"" "lainabizfsploudzkjsrckfptfowln"
+"HlH<[" "U(|(.XT[a" "sw-b0i-o-pzm" "extra large" "\\" "aulmpzhogzcmfgiqowhqfu"
+"J9URyfPU" "=-HX.#[0T" "juys-ucw0-uu" "small" "\"" "nxnqbjgqgsidiwwnknkguypxrjvctddgugz"
+"SM]" ",+2x-57R[" "ha" "extra large" "\\\t" "aarbuiwfojrcbelfhakxjp-xf2dg54p"
+"^" "FS`TE" "ou" "extra large" "\\" "wepafxrxonnwuqoelefzzubublfymxgycoqwueik"
 spec texts: passed
+  cases 12, seed 7
+"AAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "0A0A0A0A0A" "AAAAAAAA" 300
+"AAAAAAAAAAAA" "36B81FEB67553716F0FAC9E056CE4028" "0A0A0A0A0A0A" "AAAAAA" 305
+"AAAAAAAAAA" "53564A018628307888272AB3082002AF" "4C0F9B2C1E2E" "000000" 302
+"GMUUXLLYCD" "75B4505C136ED401F6FCA33B565E308C" "1F6A7C2D7D" "AAAAAAA" 1246
+"RFXHSWELFHXF" "EF3EBAD16F30A5B7D91830AB4A491637" "1A5E1E4A4F" "0000000" 305
+"QCTOWDRIJEPX" "4DE98A86E98D3C87AB7E9EC6E9674F47" "1D4A0B6E8F5C" "00000000" 300
+"IPAOFBTYC" "7639232FDA5FE1A47147EB0BD0A6F125" "6A4A6D3E9E3B" "0,0,0,0" 303
+"DJKGAIPQQDH" "9AAA921AAE2ADA5DF35E6BD0EEDAA632" "6E9C9C3C5D2D" "OHTSVFOA" 685
+"IMIINWDVIIOY" "A7E692C568A0E67D0544F982388F9F8D" "3F9D2C6D3D" "URMXQJZY" 304
+"KZVSZGQKV" "7B6F8FDB54EAED6A1DB0DF2EFE01D2D3" "8E4F8E2B0E9D" "095251" 516
+"MDTNWMZLLS" "EF23B634DE759CE25239AD6F37E4361B" "7E6D6C7D3C" "1231511" 851
+"SGTBAMLUFZ" "4087B62B47CEB16FE4BF0571E7EDD6F4" "4D5B9E1E1D" "876820" 2029
+spec patterns: passed
+  cases 12, seed 7
+0 127 127 5 1 4 0
+255 5 1 1 31 0 1
+1 66 63 3 9 2 0
+127 19 29 1 33 1 0.5
+226 65 41 3 17 0 0.7958679809322505
+22 96 19 1 5 4 0.16027609318021308
+227 125 111 1 35 1 0.5055132197924737
+203 8 35 3 39 0 0.6950236773942106
+235 42 109 1 29 0 0.777281746078128
+190 109 25 3 7 0 0.5329363060462251
+171 51 99 5 19 0 0.7989977788859844
+81 67 51 1 15 4 0.586121474699015
+spec widths: passed
   cases 12, seed 7
 #t green red #S(kwspec-fixtures:generated:line :item "aaaaaaaaaaaa" :qty 1 :note "a-a") #S(kwspec-fixtures:generated:span :from 0 :to 255) #S(kwspec-fixtures:generated:holder :it 50 :more nil) red #f
 #f red green #S(kwspec-fixtures:generated:line :item "aaa" :qty 25 :note nil) #S(kwspec-fixtures:generated:span :from 1 :to 127) #S(kwspec-fixtures:generated:holder :it 1 :more (1)) nil nil
@@ -90,3 +118,5 @@ harness: the CONFIG of the spec 'config-raises' raised an error
 0 nil
 harness: the generator of impossible has no value: none of its candidates satisfies the type, nor one of 64 random ones
 harness: the spec 'no-inputs' has no inputs for its case 2 of 12, seed 7
+harness: the generator of odd-pairs has no value: none of its candidates satisfies the type, nor one of 64 random ones
+harness: the spec 'no-such-length' has no inputs for its case 1 of 12, seed 7
