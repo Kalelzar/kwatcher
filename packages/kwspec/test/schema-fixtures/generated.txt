@@ -28,10 +28,10 @@ spec holders: passed
   cases 12, seed 7
 spec below-50: failed: check
   Fails for an input, which the report has.
-  defspec at src/schemas.dfl:77
+  defspec at src/schemas.dfl:71
   seed 7
   case 1 of 12
     line = #S(kwspec-schemas:ordered:v1 :schema_name "kwspec.ordered" :schema_version 1 :kinds nil :qty 99)
-at src/schemas.dfl:79: (check (< (.qty line) 50))
+at src/schemas.dfl:73: (check (< (.qty line) 50))
   false: (< (.qty line) 50)
   (.qty line) = 99
