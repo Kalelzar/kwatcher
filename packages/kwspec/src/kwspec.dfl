@@ -283,10 +283,16 @@
     out))
 
 (defun site-of ((name string) (call dfull:form) (forms (list dfull:form)))
-  "The place of CALL, the form NAME of the operands FORMS, and its text, as a string literal."
+  "The place of CALL, the form NAME of the operands FORMS, and its text, as a string literal.
+On a line of its own, which no report has, follows what tells it from any other
+form with that place and text, for the search for smaller inputs
+(host/kwspec/search.zig): its column, and a number no other form of its
+top-level form has, as those one macro call makes have one column."
   (let ((at (or dfull:location nil) (dfull:location call))
         (text string (format "(~A ~A)" name (texts-of forms))))
-    (string-form (typecase at (nil text) ((format "~A:~D: ~A" (.file at) (.line at) text))))))
+    (string-form (typecase at
+                   (nil text)
+                   ((format "~A:~D: ~A~%~D ~A" (.file at) (.line at) text (.column at) (dfull:symbol-name (dfull:gensym "form"))))))))
 
 ;;; Bodies. The body of a `kwspec:body`, a `send`, an `await` and an
 ;;; `await-all` gets an `ex` of its own, so that the handlers installed in it

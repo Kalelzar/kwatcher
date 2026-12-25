@@ -21,6 +21,7 @@
 
 (module kwspec-fixtures:shrunk)
 (require kwspec)
+(require kwspec-fixtures:made)
 (require std:io)
 
 (deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
@@ -147,5 +148,19 @@
 (defspec shrinks-without-end ((x f64)) ()
   "Says that a float is 0."
   (kwspec:check (= x 0.0)))
+
+;; What a macro makes is all where its call is. Below 100 another check fails
+;; than from 100 on, of the same place and text, and it does not count.
+(defspec shrinks-in-a-macro ((n u8)) ()
+  "Fails for any but 0."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (kwspec-fixtures:made:one-of-two n)))
+
+(kwspec-fixtures:made:two-that-fail fails-high fails-low)
+
+(defspec shrinks-in-functions ((n u8)) ()
+  "Fails for any but 0."
+  (std:io:format-line std:io:err "~S" n)
+  (when (> n 0) (if (>= n 100) (fails-high ex) (fails-low ex))))
 
 (export shrinks-a-list)

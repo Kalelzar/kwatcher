@@ -42,6 +42,11 @@
     (await (some amqp (priced-p raw) :timeout (ms 50))))
   (check (> qty -100)))
 
+;; 1 fails at the second check, which has the line and the text of the first.
+(defspec checks-of-a-line ((n u8)) ()
+  "Fails for any but 0, from 100 on at a check of its own."
+  (when (> n 0) (if (>= n 100) (check #f) (check #f))))
+
 (defspec undecodable () ()
   "Awaits a priced order as a type with a slot the publish lacks."
   (on http-client (price-p raw)

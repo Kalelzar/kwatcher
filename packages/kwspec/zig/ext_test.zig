@@ -210,9 +210,9 @@ fn lineOf(source: []const u8, at: usize) usize {
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
     try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
     try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
-        "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",   "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
-        "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",  "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
-        "shrinks-without-end",      "shrinks-words",
+        "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
+        "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
+        "shrinks-without-end",      "shrinks-words",          "shrinks-in-a-macro", "shrinks-in-functions",
     });
 
     // Without --seed each run has its own, and as many cases as the
@@ -278,11 +278,23 @@ fn lowering(r: *Runner) !void {
         const start = std.mem.find(u8, all, "\npub const kwspec_fixtures = struct {") orelse
             return r.wrong("lowering: {s} has no module of the fixtures", .{out});
         const end = std.mem.findPos(u8, all, start + 1, "\n};") orelse all.len;
-        // The sites of the forms name the file.
-        zig.* = try std.mem.replaceOwned(u8, r.arena, all[start..end], try r.arena.print("{s}.dfl:", .{name}), "FILE:");
+        // The sites of the forms name the file, and the column, which a body
+        // in a `kwspec:body` does not share.
+        zig.* = try std.mem.replaceOwned(u8, r.arena, try withoutColumns(r, all[start..end]), try r.arena.print("{s}.dfl:", .{name}), "FILE:");
     }
     if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
     if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
+}
+
+/// `zig` without the columns in the sites of its forms: `\n9 form%1` is
+/// `\n form%1`.
+fn withoutColumns(r: *Runner, zig: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var parts = std.mem.splitSequence(u8, zig, " form%");
+    while (parts.next()) |part| {
+        if (parts.peek() == null) try out.appendSlice(r.arena, part) else try out.print(r.arena, "{s} form%", .{std.mem.trimEnd(u8, part, "0123456789")});
+    }
+    return out.items;
 }
 
 /// Each form that waits is given the `on`s that come after it in its body or

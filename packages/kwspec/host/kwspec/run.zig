@@ -115,6 +115,8 @@ pub const Kind = enum {
 
 const Failure = struct {
     kind: Kind,
+    /// The form that failed, as `site-of` (src/kwspec.dfl) writes it: its
+    /// place and text, then a line that no other form has.
     site: []const u8,
     text: []const u8,
     /// The name of the invariant that does not hold, of the kind `invariant`.

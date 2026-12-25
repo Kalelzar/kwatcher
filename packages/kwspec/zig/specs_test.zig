@@ -73,6 +73,10 @@ const failing = [_]Failing{
         "\n  case 1 of 10\n    qty = -100\n  shrunk from\n    qty = -2147483648\n  fully minimal\n",
         "  false: (> qty -100)\n  qty = -100\n",
     } },
+    // The first of the two checks on the line is the one that fails from 100 on.
+    .{ .spec = "checks-of-a-line", .kind = "check", .form = "(check ", .says = &.{
+        "\n  case 2 of 10\n    n = 100\n  shrunk from\n    n = 255\n  fully minimal\n",
+    } },
     .{ .spec = "undecodable", .kind = "await-timeout", .form = "(await ", .says = &.{
         "after 2000 ms 0 of 1 records match on amqp\n" ++
             "  1 record on amqp did not decode as shipped-order:\n" ++

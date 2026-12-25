@@ -14,7 +14,7 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; The macros of names.dfl.
+;;; The macros of names.dfl and of shrunk.dfl.
 
 (module kwspec-fixtures:made)
 (require dfull)
@@ -50,4 +50,14 @@
          ,(dfull:form:literal (dfull:literal:string (format "Is a macro's, of line ~D." line)))
          (let ((,n u8 1)) (kwspec:check (= ,n 1)))))))
 
-(export refusal refused five same forms a-spec)
+(defmacro one-of-two (n)
+  "Fails for any N, from 100 on at a check of its own."
+  `(if (>= ,n 100) (kwspec:check #f) (kwspec:check #f)))
+
+(defmacro two-that-fail (high low)
+  "The functions HIGH and LOW, which fail."
+  `(progn
+     (defun ,high ((ex kwspec:executor)) "Fails." (kwspec:check #f))
+     (defun ,low ((ex kwspec:executor)) "Fails." (kwspec:check #f))))
+
+(export refusal refused five same forms a-spec one-of-two two-that-fail)

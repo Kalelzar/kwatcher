@@ -36,11 +36,12 @@ pub const Failed = struct {
     /// A line of the report for each generated argument.
     inputs: []const u8,
     kind: run_.Kind,
-    /// The place and the text of the form that failed.
+    /// The form that failed: its place and text, which the report has, and
+    /// the line that tells it from another with the same (`Failure.site`).
     site: []const u8,
     text: []const u8,
-    /// The invariant that does not hold, "" for another kind. Those one macro
-    /// call makes have their forms at one place.
+    /// The invariant that does not hold, "" for another kind. Two may fail at
+    /// one form, of a function both call.
     invariant: []const u8,
 
     /// The failure of `run`, null when it has none.
@@ -163,7 +164,7 @@ pub const Search = struct {
                 try w.writeAll("  fully minimal\n");
         }
         try s.ratio(w);
-        try w.print("at {s}\n{s}", .{ f.site, f.text });
+        try w.print("at {s}\n{s}", .{ f.site[0 .. std.mem.findScalar(u8, f.site, '\n') orelse f.site.len], f.text });
     }
 
     /// How often the case failed when it ran again (§7.4).
@@ -233,6 +234,29 @@ test "a candidate is taken when it fails with the kind and at the site the case 
         \\  fully minimal
         \\  failed 10 of 10 re-runs
         \\at x.dfl:3: (check (< qty 100))
+        \\  what
+        \\
+    );
+}
+
+test "a form is told from another at its place and with its text, and the report has the place and the text alone" {
+    const here = "x.dfl:3: (check #f)\n9 form%0";
+    const beside = "x.dfl:3: (check #f)\n20 form%0";
+    const made_with_it = "x.dfl:3: (check #f)\n9 form%1";
+    var s: Search = .init(testing.allocator, try failing("255", .check, here));
+    defer s.deinit();
+    try testing.expect(!s.take(try failing("1", .check, beside)));
+    try testing.expect(!s.take(try failing("1", .check, made_with_it)));
+    try testing.expect(s.take(try failing("100", .check, here)));
+    for (0..9) |_| s.again(try failing("100", .check, here));
+    s.again(try failing("100", .check, beside));
+    try expectReport(&s, "",
+        \\spec a-spec: failed: check
+        \\  A spec.
+        \\  defspec at specs/x.dfl:9
+        \\  seed 7
+        \\  failed 9 of 10 re-runs, and 1 another way: likely race
+        \\at x.dfl:3: (check #f)
         \\  what
         \\
     );
