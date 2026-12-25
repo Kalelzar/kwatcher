@@ -120,6 +120,21 @@
     (#t nil))
   (check (= (length (handlers ex)) 6)))
 
+(defspec installs-for ((item string) (price u32)) ()
+  "Installs a handler that is made of its arguments."
+  (on http-client (asks-for-p raw item)
+    (respond 200 (format "{\"price\":~D}" price))))
+
+(defspec hands-on-what-has-arguments () ()
+  "A handler that is handed on has the arguments of the used spec, which is over."
+  (foreach (split "," "mug,cup")
+    (use installs-for :item (concat it "") :price (+| u32 (clamp u32 (length it)) (if (= it "mug") 100 200))))
+  (foreach (split "," "cup,mug")
+    (send public (order it 1)
+      (check (= (http:status raw) 201)))
+    (await (exactly-once amqp priced-order (priced-p raw))
+      (check (= (.total it) (if (= (.item it) "mug") 103 203))))))
+
 (defun told ((ex executor) (ns (list u32)))
   "How many NS there are, and handlers in force."
   (+| u64 (length ns) (length (handlers ex))))

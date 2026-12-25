@@ -63,6 +63,7 @@ const passing = [_][]const u8{
     "uses-priced-of-any",
     "hands-on-what-is-at-the-top",
     "used-handlers-last-to-the-end",
+    "hands-on-what-has-arguments",
     "used-in-a-step",
     "used-in-a-called",
     "goes-on-with-the-responses",
