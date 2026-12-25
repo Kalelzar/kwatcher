@@ -29,6 +29,11 @@ const factory = @import("factory.zig");
 const AmqpClient = @This();
 const metric = @import("../driver_metrics.zig");
 
+/// Where every rejected or expired message of an ephemeral queue goes. A
+/// headers exchange: a queue bound without arguments gets all of them,
+/// whatever its routing key says.
+const grave = "kw.grave";
+
 /// Errors related to state.
 pub const StateError = error{ InvalidState, StateCorrupted };
 
@@ -767,7 +772,7 @@ pub fn connect(ptr: *anyopaque) !void {
     openChannel(self, "__publish") catch |e| try self.handleDisconnect(e, cptr);
     openChannel(self, "__consume") catch |e| try self.handleDisconnect(e, cptr);
 
-    try self.connection.?.declareExchange("kw.grave", "headers", .{});
+    try self.connection.?.declareExchange(grave, "headers", .{});
 }
 
 fn ensureConnected(self: *AmqpClient) !*Connection {
@@ -805,30 +810,18 @@ pub fn closeChannel(ptr: *anyopaque, name: []const u8) !void {
 }
 
 pub fn declareEphemeralQueue(ptr: *anyopaque) ![]const u8 {
-    var self = getSelf(ptr);
+    return declareEphemeralQueueFor(getSelf(ptr), null);
+}
+
+/// Declares an ephemeral queue that will be bound to `exchange`, when that is
+/// known.
+fn declareEphemeralQueueFor(self: *AmqpClient, exchange: ?[]const u8) ![]const u8 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     var conn = try self.ensureConnected();
 
-    const table_size_max = 1;
-    var table_buf: [table_size_max]amqp.table_entry_t = undefined;
-    var table_size: usize = 0;
-
-    table_buf[table_size] = .{
-        .key = amqp.bytes_t.init("x-dead-letter-exchange"),
-        .value = .{
-            .kind = amqp.AMQP_FIELD_KIND_UTF8,
-            .value = .{
-                .bytes = amqp.bytes_t.init("kw.grave"),
-            },
-        },
-    };
-    table_size += 1;
-
-    const table = amqp.table_t{
-        .entries = table_buf[0..table_size].ptr,
-        .num_entries = @intCast(table_size),
-    };
+    var table_buf: [1]amqp.table_entry_t = undefined;
+    const table = ephemeralArguments(&table_buf, exchange);
 
     return conn.declareQueue(null, .{
         .passive = false,
@@ -840,6 +833,22 @@ pub fn declareEphemeralQueue(ptr: *anyopaque) ![]const u8 {
         try self.handleDisconnect(e, conn);
         unreachable;
     };
+}
+
+/// The arguments of an ephemeral queue: what it rejects goes to the grave,
+/// unless it reads from there. Every client reads the grave, so a dead letter
+/// that they reject would come back to all of them, once for each of them,
+/// and the broker doesn't break a cycle that has a rejection in it.
+fn ephemeralArguments(buf: *[1]amqp.table_entry_t, exchange: ?[]const u8) amqp.table_t {
+    if (exchange) |e| if (std.mem.eql(u8, e, grave)) return .empty();
+    buf[0] = .{
+        .key = amqp.bytes_t.init("x-dead-letter-exchange"),
+        .value = .{
+            .kind = amqp.AMQP_FIELD_KIND_UTF8,
+            .value = .{ .bytes = amqp.bytes_t.init(grave) },
+        },
+    };
+    return .{ .entries = buf, .num_entries = buf.len };
 }
 
 pub fn declareDurableQueue(ptr: *anyopaque, queue: []const u8) ![]const u8 {
@@ -876,7 +885,7 @@ pub fn bind(
         if (queue) |q|
             try declareDurableQueue(self, q)
         else
-            try declareEphemeralQueue(self);
+            try self.declareEphemeralQueueFor(exchange);
 
     const alloc = self.allocator;
     // log.info("Requested consumer tag: {?s}: {s}/{s}/{?s}", .{ opts.consumer_tag, exchange, route, queue });
@@ -1137,6 +1146,9 @@ fn tryDupe(allocator: std.mem.Allocator, buf: ?amqp.bytes_t) error{OutOfMemory}!
     return null;
 }
 
+/// The properties of a received message, allocated. Only its text headers are
+/// kept: ours are all text, and what others add must not keep the message
+/// from its handler. The broker adds a list (`x-death`) to every dead letter.
 fn dupeProperties(allocator: std.mem.Allocator, bp: *amqp.BasicProperties) !Client.Properties {
     var props: Client.Properties = .{};
     errdefer props.deinit(allocator);
@@ -1151,14 +1163,34 @@ fn dupeProperties(allocator: std.mem.Allocator, bp: *amqp.BasicProperties) !Clie
 
         for (0..@intCast(h.num_entries)) |i| {
             const entry: amqp.table_entry_t = h.entries.?[i];
-            if (entry.value.kind != amqp.AMQP_FIELD_KIND_BYTES) return error.UnsupportedAmqpHeader;
-            const key = (try tryDupe(allocator, entry.key)).?;
-            const value = (try tryDupe(allocator, entry.value.value.bytes)).?;
-            try props.headers.put(allocator, key, value);
+            switch (entry.value.kind) {
+                amqp.AMQP_FIELD_KIND_BYTES, amqp.AMQP_FIELD_KIND_UTF8 => {},
+                else => continue,
+            }
+            try putHeader(allocator, &props.headers, entry.key.slice() orelse "", entry.value.value.bytes.slice() orelse "");
         }
     }
 
     return props;
+}
+
+/// Copies a header into `headers`. The last one of a name wins.
+fn putHeader(
+    allocator: std.mem.Allocator,
+    headers: *std.StringHashMapUnmanaged([]const u8),
+    name: []const u8,
+    value: []const u8,
+) error{OutOfMemory}!void {
+    const own_value = try allocator.dupe(u8, value);
+    errdefer allocator.free(own_value);
+    if (headers.getPtr(name)) |old| {
+        allocator.free(old.*);
+        old.* = own_value;
+        return;
+    }
+    const own_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(own_name);
+    try headers.put(allocator, own_name, own_value);
 }
 
 fn getId(ptr: *anyopaque) []const u8 {
@@ -1250,6 +1282,58 @@ test "publishHeaders adds the replay marker only to replays" {
     try std.testing.expectEqual(@as(usize, 2), @as(usize, @intCast(replayed.num_entries)));
     try std.testing.expectEqualStrings("pk", replayed.entries.?[0].value.value.bytes.slice().?);
     try std.testing.expectEqualStrings(Client.replay_header, replayed.entries.?[1].key.slice().?);
+}
+
+/// A header as the broker client hands it over.
+fn testHeader(name: []const u8, value: amqp.field_value_t) amqp.table_entry_t {
+    return .{ .key = amqp.bytes_t.init(name), .value = value };
+}
+
+fn testText(kind: u8, text: []const u8) amqp.field_value_t {
+    return .{ .kind = kind, .value = .{ .bytes = amqp.bytes_t.init(text) } };
+}
+
+fn dupeAndFree(allocator: std.mem.Allocator, bp: *amqp.BasicProperties) !void {
+    var props = try dupeProperties(allocator, bp);
+    props.deinit(allocator);
+}
+
+test "a dead letter keeps its text headers, and the broker's others don't fail it" {
+    const a = std.testing.allocator;
+    var entries = [_]amqp.table_entry_t{
+        testHeader("x-death", .{ .kind = amqp.AMQP_FIELD_KIND_ARRAY, .value = .{ .array = .empty() } }),
+        testHeader("x-first-death-reason", testText(amqp.AMQP_FIELD_KIND_UTF8, "expired")),
+        testHeader("count", .{ .kind = amqp.AMQP_FIELD_KIND_I64, .value = .{ .i64 = 3 } }),
+        testHeader("none", .{ .kind = amqp.AMQP_FIELD_KIND_VOID, .value = .{ .i64 = 0 } }),
+        testHeader("empty", testText(amqp.AMQP_FIELD_KIND_UTF8, "")),
+        testHeader("twice", testText(amqp.AMQP_FIELD_KIND_BYTES, "first")),
+        testHeader("twice", testText(amqp.AMQP_FIELD_KIND_BYTES, "last")),
+        testHeader("x-publisher-key", testText(amqp.AMQP_FIELD_KIND_BYTES, "client-heartbeat")),
+    };
+    const table: amqp.table_t = .{ .entries = &entries, .num_entries = entries.len };
+    var bp: amqp.BasicProperties = .init(.{ .content_type = amqp.bytes_t.init("application/json"), .headers = table });
+
+    var props = try dupeProperties(a, &bp);
+    defer props.deinit(a);
+    try std.testing.expectEqualStrings("application/json", props.content_type.?);
+    try std.testing.expectEqualStrings("expired", props.headers.get("x-first-death-reason").?);
+    try std.testing.expectEqualStrings("", props.headers.get("empty").?);
+    try std.testing.expectEqualStrings("last", props.headers.get("twice").?);
+    try std.testing.expectEqualStrings("client-heartbeat", props.headers.get("x-publisher-key").?);
+    try std.testing.expectEqual(@as(u32, 4), props.headers.count());
+
+    try std.testing.checkAllAllocationFailures(a, dupeAndFree, .{&bp});
+}
+
+test "ephemeral queues send what they reject to the grave, except the ones that read it" {
+    var buf: [1]amqp.table_entry_t = undefined;
+    for ([_]?[]const u8{ null, "amq.topic", "kw.graveyard" }) |exchange| {
+        const table = ephemeralArguments(&buf, exchange);
+        try std.testing.expectEqual(@as(c_int, 1), table.num_entries);
+        try std.testing.expectEqualStrings("x-dead-letter-exchange", table.entries.?[0].key.slice().?);
+        try std.testing.expectEqualStrings("kw.grave", table.entries.?[0].value.value.bytes.slice().?);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), ephemeralArguments(&buf, "kw.grave").num_entries);
 }
 
 test "the real factory makes disconnected clients that count into the mount's metrics" {

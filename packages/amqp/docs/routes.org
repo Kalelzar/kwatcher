@@ -334,6 +334,11 @@ pub fn @"consume:job amq.direct/job/work"(job: Job) !void { ... }
   with =x-dead-letter-exchange: kw.grave=. Every consumer receives its own copy,
   and messages published while the service is down are not held.
 
+A route that consumes from =kw.grave= receives *every* dead letter, whatever its
+routing key says, because it is a headers exchange. Its own queue has no
+dead-letter exchange, so a dead letter that the handler fails on is dropped
+instead of going back to every consumer.
+
 The name may contain ={parameters}=. When their value changes the consumer binds
 the new queue; the old one stays behind.
 
