@@ -43,6 +43,7 @@ const dep = @import("kw-core").deps;
 const server = @import("kw-core");
 const Event = @import("kw-core").event.Event;
 const EventProperties = @import("kw-core").event.Properties;
+const ObservedTransport = @import("observed_transport.zig").ObservedTransport;
 const CorrelationID = @import("kw-core").correlation.CorrelationID;
 
 const meta = @import("kw-core").meta;
@@ -234,10 +235,20 @@ pub fn DriverBuilder(
                     /// written asynchronously, so `write` emits only the
                     /// comptime-static route id for them.
                     invoked: bool = false,
+                    /// The whole record of a call that was made, written while
+                    /// its arguments were still there. Owned by the record.
+                    text: ?[]const u8 = null,
 
                     pub fn write(self: CallPayload, w: *std.Io.Writer) !void {
+                        if (self.text) |t| return w.writeAll(t);
+                        try self.writeRoute(w);
+                        try w.writeAll(" }");
+                    }
+
+                    /// `write` up to the closing brace.
+                    fn writeRoute(self: CallPayload, w: *std.Io.Writer) !void {
                         if (comptime Routes.len == 0) {
-                            try w.writeAll(".{ .type = HttpClientCall }");
+                            try w.writeAll(".{ .type = .HttpClientCall");
                             return;
                         }
                         switch (self.data) {
@@ -247,7 +258,7 @@ pub fn DriverBuilder(
                                 try w.writeAll(R.id);
                                 try w.writeAll("\"");
                                 if (self.invoked) {
-                                    try w.writeAll(", .invoked = true }");
+                                    try w.writeAll(", .invoked = true");
                                     return;
                                 }
                                 inline for (metac.fields(@TypeOf(rctx))) |f| {
@@ -262,7 +273,6 @@ pub fn DriverBuilder(
                                         try w.writeAll(".unserializable");
                                     }
                                 }
-                                try w.writeAll(" }");
                             },
                         }
                     }
@@ -416,8 +426,11 @@ pub fn DriverBuilder(
                                 // Through R.call, like the async path: any
                                 // middleware wrapped around the route
                                 // intercepts sync invokes too.
+                                var observed = ObservedTransport{ .inner = self.parent.transport };
+                                var timed = EventProperties{ .correlation_id = hopped };
+                                timed.beginDirect(self.parent.io);
                                 const result = R.call(extra.inj, .{
-                                    .transport = self.parent.transport,
+                                    .transport = observed.transport(),
                                     .conf = self.parent.conf,
                                     .ctx = args,
                                     .correlation = hopped,
@@ -427,53 +440,54 @@ pub fn DriverBuilder(
                                 // exchange still put the hop on the wire, so
                                 // it still gets its record. Best-effort — the
                                 // caller's result never fails over the relay.
-                                if (!hopped.isUnset()) relayInvokeRecord(tag, args, hopped, extra.inj);
+                                if (!hopped.isUnset()) {
+                                    timed.finish(self.parent.io, if (result) |_| null else |e| e);
+                                    relayRecord(.{
+                                        .data = @unionInit(CallContext, @tagName(tag), args),
+                                        .invoked = true,
+                                    }, timed, &observed, extra.inj);
+                                }
                                 return result;
                             }
-
-                            /// Relay a record backing a sync invoke's wire
-                            /// hop. The event carries the args only to name
-                            /// the route — `CallPayload.invoked` keeps the
-                            /// recorder from serializing them (they live in
-                            /// the caller's scope, which is gone by the time
-                            /// the record is written).
-                            fn relayInvokeRecord(
-                                comptime tag: std.meta.Tag(CallContext),
-                                args: @FieldType(CallContext, @tagName(tag)),
-                                hopped: CorrelationID,
-                                inj: *dep.DepCtx,
-                            ) void {
-                                var ev = E{
-                                    .event_data = @unionInit(EV, @tagName(key), .{
-                                        .call = .{
-                                            .data = @unionInit(CallContext, @tagName(tag), args),
-                                            .invoked = true,
-                                        },
-                                    }),
-                                    .event_type = @field(ET, @tagName(key) ++ "_call"),
-                                };
-                                ev.properties.correlation_id = hopped;
-                                const route_alloc = inj.require(TaggedAllocator) catch |e| {
-                                    log.warn("invoke: no allocator for the hop record; dropped: {t}", .{e});
-                                    return;
-                                };
-                                const allocator = route_alloc.allocatorFor("invoke") catch |e| {
-                                    log.warn("invoke: no allocator for the hop record; dropped: {t}", .{e});
-                                    return;
-                                };
-                                const heap = allocator.create(E) catch |e| {
-                                    log.warn("invoke: could not allocate the hop record; dropped: {t}", .{e});
-                                    return;
-                                };
-                                heap.* = ev;
-                                const shim = inj.require(server.scheduler.InternalSchedulerShim) catch |e| {
-                                    allocator.destroy(heap);
-                                    log.warn("invoke: no internal scheduler shim; hop record dropped: {t}", .{e});
-                                    return;
-                                };
-                                shim.recordIndirect(@ptrCast(heap), .{ .allocator = allocator });
-                            }
                         };
+
+                        /// Relay the record of a call that was made. Best
+                        /// effort: without memory or a relay it is dropped.
+                        fn relayRecord(payload: CallPayload, props: EventProperties, observed: *const ObservedTransport, inj: *dep.DepCtx) void {
+                            tryRelayRecord(payload, props, observed, inj) catch |e|
+                                log.warn("could not relay the record of a call; dropped: {t}", .{e});
+                        }
+
+                        fn tryRelayRecord(payload: CallPayload, props: EventProperties, observed: *const ObservedTransport, inj: *dep.DepCtx) !void {
+                            const shim = try inj.require(server.scheduler.InternalSchedulerShim);
+                            const tagged = try inj.require(TaggedAllocator);
+                            const owner = try server.owned.Record.create(try tagged.allocatorFor("record"));
+                            errdefer owner.deinit();
+                            const arena = owner.arena.allocator();
+                            const ev = try arena.create(E);
+                            var called = payload;
+                            called.text = try describeCall(arena, payload, observed);
+                            ev.* = .{
+                                .event_data = @unionInit(EV, @tagName(key), .{ .call = called }),
+                                .event_type = @field(ET, @tagName(key) ++ "_call"),
+                                .properties = props,
+                            };
+                            if (observed.status) |status| ev.properties.http_status = @backingInt(status);
+                            shim.recordIndirect(@ptrCast(ev), .{ .allocator = owner.allocator() });
+                        }
+
+                        /// The payload's record, with where the call went.
+                        /// `text` already has the route and arguments when the
+                        /// call may have outlived them.
+                        fn describeCall(arena: std.mem.Allocator, payload: CallPayload, observed: *const ObservedTransport) ![]const u8 {
+                            var out = std.Io.Writer.Allocating.init(arena);
+                            if (payload.text) |t| try out.writer.writeAll(t) else try payload.writeRoute(&out.writer);
+                            if (observed.method) |method| try out.writer.print(", .sent = .{{ .method = .{t}, .url = \"{f}\" }}", .{
+                                method, std.zig.fmtString(observed.url()),
+                            });
+                            try out.writer.writeAll(" }");
+                            return out.toOwnedSlice();
+                        }
 
                         pub fn init(io: std.Io, conf: *ConfigType, tagged: TaggedAllocator, tp: Transport) !@This() {
                             const allocator = tagged.allocator();
@@ -548,6 +562,16 @@ pub fn DriverBuilder(
                             }
                         }
 
+                        const RouteText = struct { text: []const u8, owner: std.mem.Allocator };
+
+                        fn describeRoute(inj: *dep.DepCtx, payload: CallPayload) !RouteText {
+                            const owner = try (try inj.require(TaggedAllocator)).allocatorFor("record");
+                            var out = std.Io.Writer.Allocating.init(owner);
+                            errdefer out.deinit();
+                            try payload.writeRoute(&out.writer);
+                            return .{ .text = try out.toOwnedSlice(), .owner = owner };
+                        }
+
                         /// One pool iteration's dispatch. Public for tests
                         /// (they drive the pool by hand instead of spawning
                         /// threads).
@@ -562,16 +586,47 @@ pub fn DriverBuilder(
                                 return;
                             };
                             props.* = pending.properties;
+                            // The call starts here. It has waited since it
+                            // was first queued, for a consumer and the pool.
+                            props.begin(self.io);
+                            var observed = ObservedTransport{ .inner = self.transport };
                             switch (pending.data) {
                                 inline else => |rctx, tag| {
                                     const R = comptime Routes[@backingInt(tag)];
                                     server.event.attributeOperation(inj, comptime server.mem.PoolAllocator.Operation.route(client_name, @tagName(Root.kind), @tagName(key), R.id));
+                                    // Before the call: its handlers may free
+                                    // what the arguments point at.
+                                    const text = describeRoute(inj, .{ .data = pending.data }) catch |e| none: {
+                                        log.warn("{s}: no memory for the arguments in the call's record: {t}", .{ R.id, e });
+                                        break :none null;
+                                    };
+                                    defer if (text) |t| t.owner.free(t.text);
+                                    var failure: ?anyerror = null;
+                                    // `props` belongs to the scope, which the
+                                    // route may have changed.
+                                    var timed = props.*;
+                                    defer {
+                                        timed.finish(self.io, failure);
+                                        relayRecord(.{
+                                            .data = pending.data,
+                                            .invoked = text == null,
+                                            .text = if (text) |t| t.text else null,
+                                        }, timed, &observed, inj);
+                                    }
                                     _ = R.call(inj, .{
-                                        .transport = self.transport,
+                                        .transport = observed.transport(),
                                         .conf = self.conf,
                                         .ctx = rctx,
                                         .correlation = pending.properties.correlation_id,
                                     }) catch |e| {
+                                        failure = switch (e) {
+                                            // The route's `failed` consumed it.
+                                            error.HandledTransportFailure => observed.err orelse e,
+                                            error.RequestCancelled => error.Canceled,
+                                            // A success nobody was interested in.
+                                            error.UnroutedSuccess => null,
+                                            else => e,
+                                        };
                                         if (error_handler.phaseOf(e)) |phase| {
                                             EH.onError(R.id, phase, e, inj);
                                         } else {
@@ -600,17 +655,24 @@ pub fn DriverBuilder(
                                             // scope, so the kwev record
                                             // carries the route hop; the pool
                                             // worker gets a copy.
-                                            const props = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
+                                            var props = try server.event.stampRoute(inj, client_name, @tagName(Root.kind), @tagName(key), R.id);
+                                            // Its queueing counts from the event's.
+                                            props.timing.enqueued = props.timing.enqueued orelse props.timing.picked_up;
+                                            const scoped = try inj.require(*EventProperties);
                                             _ = self.req_queue.tryPush(self.io, .{
                                                 .data = ev.call.data,
                                                 .properties = props,
                                             }, std.time.ns_per_ms) catch |e| switch (e) {
                                                 error.WouldBlock => {
+                                                    scoped.err = @errorName(error.QueueFull);
                                                     EH.onError(R.id, .queue_full, e, inj);
                                                     return;
                                                 },
                                                 else => return e,
                                             };
+                                            // Nothing has been sent yet: the pool
+                                            // relays the record once it has.
+                                            scoped.recorded_by_driver = true;
                                         },
                                     }
                                 },
@@ -1104,6 +1166,8 @@ const TestInjector = struct {
 /// The event most recently relayed through the fake internal shim's
 /// record path (invoke hop records land here).
 var test_relayed: ?TestEvent = null;
+var test_relayed_buf: [1024]u8 = undefined;
+var test_relayed_text: []const u8 = "";
 
 const FakeInternalShim = struct {
     var token: u8 = 0;
@@ -1118,6 +1182,10 @@ const FakeInternalShim = struct {
     fn recordIndirectImpl(_: *anyopaque, ptr: *anyopaque, extra: server.scheduler.InternalSchedulerShim.EnqueueExtra) void {
         const ev: *TestEvent = @ptrCast(@alignCast(ptr));
         test_relayed = ev.*;
+        // Its record, while the event's memory is there.
+        var w = std.Io.Writer.fixed(&test_relayed_buf);
+        @field(ev.event_data, "http_client").call.write(&w) catch unreachable;
+        test_relayed_text = w.buffered();
         extra.allocator.destroy(ev);
     }
 
@@ -1528,6 +1596,15 @@ test "invoke relays a redacted record backing its wire hop" {
     const caller = ti.ctx.props.correlation_id;
     try std.testing.expect(relayed.properties.correlation_id.sameTrace(caller));
     try std.testing.expectEqual(caller.span_id, relayed.properties.correlation_id.parent_span_id);
+    try std.testing.expectEqual(200, relayed.properties.http_status);
+    try std.testing.expectEqual(null, relayed.properties.err);
+    try std.testing.expect(relayed.properties.timing.durationUs() != null);
+    try std.testing.expectEqual(null, relayed.properties.timing.waitUs());
+    // Where it went, without the query.
+    try std.testing.expectEqualStrings(
+        ".{ .route = \"getThing\", .invoked = true, .sent = .{ .method = .GET, .url = \"http://upstream.test/repos/kalelzar/42\" } }",
+        test_relayed_text,
+    );
     // The caller's shared properties were never mutated.
     try std.testing.expectEqual(@as(u24, 0), caller.parent_span_id);
 
@@ -1537,7 +1614,61 @@ test "invoke relays a redacted record backing its wire hop" {
     try std.testing.expectError(error.ConnectionRefused, h.scheduler().invoke(.getThing, .{
         .captures = .{ .owner = "kalelzar", .id = 42 },
     }, .{ .inj = &ti.cm }));
-    try std.testing.expect(test_relayed != null);
+    try std.testing.expectEqualStrings("ConnectionRefused", test_relayed.?.properties.err.?);
+    try std.testing.expectEqual(null, test_relayed.?.properties.http_status);
+}
+
+test "a queued call is recorded once, by the pool, with how it went" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ti: TestInjector = undefined;
+    try ti.init(arena.allocator());
+    defer ti.ctx.persistent.deinit();
+
+    const Case = struct { status: std.http.Status = .ok, fail_with: ?anyerror = null, err: ?[]const u8 };
+    for ([_]Case{
+        .{ .err = null },
+        .{ .status = .not_found, .err = null },
+        .{ .status = .internal_server_error, .err = "UnexpectedStatus" },
+        // The route's `failed` handler consumes it; the record still says so.
+        .{ .fail_with = error.ConnectionRefused, .err = "ConnectionRefused" },
+        // A success the route has no handler for is none the less one.
+        .{ .status = .created, .err = null },
+    }) |case| {
+        resetObservations();
+        var canned = CannedTransport{ .status = case.status, .body = "{\"ok\":true}", .fail_with = case.fail_with };
+        var h = try TestHandler.init(std.testing.io, &test_conf, testTagged(), canned.asTransport());
+        defer h.deinit(std.testing.allocator);
+        var buf: [4]TestEvent = undefined;
+        var occ: [4]MPMCQueue(TestEvent).Occupancy = undefined;
+        var q = MPMCQueue(TestEvent).init(&buf, &occ);
+        h.bind(&q);
+
+        try h.scheduler().request(.{ .getThing = .{ .captures = .{ .owner = "kalelzar", .id = 7 } } }, .{});
+        var ev = q.tryPop(std.testing.io, std.time.ns_per_ms).?;
+        // As the server does.
+        ev.properties.begin(std.testing.io);
+        ti.ctx.props = ev.properties;
+        try h.handle(@field(TestET, "http_client_call"), ev, &ti.cm);
+        // Nothing has been sent, so the server is told not to record it.
+        try std.testing.expect(ti.ctx.props.recorded_by_driver);
+        try std.testing.expectEqual(null, test_relayed);
+        const stamped = ti.ctx.props.correlation_id;
+
+        try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+        h.dispatchPooled(h.req_queue.tryPop(std.testing.io, std.time.ns_per_ms).?, &ti.cm);
+        const p = test_relayed.?.properties;
+        try std.testing.expectEqual(stamped, p.correlation_id);
+        try std.testing.expectEqual(@as(?u16, if (case.fail_with == null) @backingInt(case.status) else null), p.http_status);
+        if (case.err) |name| try std.testing.expectEqualStrings(name, p.err.?) else try std.testing.expectEqual(null, p.err);
+        // From the first queue to the pool.
+        try std.testing.expect(p.timing.waitUs().? >= 10 * std.time.us_per_ms);
+        try std.testing.expect(p.timing.durationUs() != null);
+        try std.testing.expectEqualStrings(
+            ".{ .route = \"getThing\", .captures = .{.owner=\"kalelzar\",.id=7}, .query = .{}, .sent = .{ .method = .GET, .url = \"http://upstream.test/repos/kalelzar/7\" } }",
+            test_relayed_text,
+        );
+    }
 }
 
 test "invoke without a correlation id relays no record" {
