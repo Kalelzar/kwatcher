@@ -33,7 +33,9 @@
 //! looped over) ends with the form. One in a lambda is refused.
 //!
 //! `-->` and `->>` put each value into the next step, a loop's body too, so
-//! they are first made the nested calls DFL makes of them.
+//! they are first made the nested calls DFL makes of them. A step of a
+//! `-some->` or a `-some>>` has to stay a call, so one whose handler could end
+//! where it is to only in another shape is refused.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -45,6 +47,7 @@ const Module = dfl.Resolver.PreparedModule;
 
 const in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_lambda", .description = "an `on` in a lambda, for the channel" } };
 const in_step: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_step", .description = "an `on` in an argument of a step that may loop, for the channel" } };
+const before_value: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_before_value", .description = "an `on` in the body of a step, before what is threaded to its end, for the channel" } };
 
 /// DFL's loops, which it reads as calls, and where the body of each starts
 /// among its arguments.
@@ -70,11 +73,18 @@ const nil_threads = std.StaticStringMap(bool).initComptime(.{
 /// What an `on` expands to: the `ex` it sets, and what a refusal names.
 const On = struct { ex: Parser.RefNode, loc: Parser.SrcLoc, channel: []const u8 };
 
+/// What a threading form that a `-some->` or a `-some>>` keeps as it is
+/// written puts into a step: as its first argument or its last, and whether
+/// its code reads the handlers in force.
+const Given = struct { first: bool, reads: bool };
+
 const Walk = struct {
     a: std.mem.Allocator,
     module: *Module,
     refused: std.ArrayList(form.Refused) = .empty,
     lambda_depth: usize = 0,
+    /// How many times what is walked so far names the executor.
+    reads: usize = 0,
 
     const Error = error{OutOfMemory};
     /// An `on` that no form the walk has left ends.
@@ -91,7 +101,7 @@ const Walk = struct {
         while (try w.nest(node)) {}
         const found: Open = switch (node.*) {
             .function_call => |*call| found: {
-                var found = try w.callForm(call, false);
+                var found = try w.callForm(call, null);
                 if (loops.has(w.module.function_table.get(call.name))) break :found found;
                 keep(&found, try w.installed(node));
                 return found;
@@ -128,6 +138,11 @@ const Walk = struct {
                 return found;
             },
             .keyword_ref => |*keyword| return w.walk(keyword.value),
+            .ref => |ref| {
+                const name = w.module.symbol_table.get(ref.symbol_id);
+                if (std.mem.eql(u8, name, "ex") or std.mem.endsWith(u8, name, ":ex")) w.reads += 1;
+                return null;
+            },
             else => return null,
         };
         if (found) |on| node.* = try w.own(try w.a.dupe(Node, &.{node.*}), on);
@@ -176,35 +191,56 @@ const Walk = struct {
         return if (loc.line == 0 and i < thread.step_locs.len) thread.step_locs[i] else loc;
     }
 
-    /// The arguments of `call`, and its body when it is a loop. `threaded`: it
-    /// is a step that is given its first argument.
-    fn callForm(w: *Walk, call: *Parser.FunctionCallNode, threaded: bool) Error!Open {
+    /// The arguments of `call`, and its body when it is a loop. `given`: what
+    /// it is given besides, as a step.
+    fn callForm(w: *Walk, call: *Parser.FunctionCallNode, given: ?Given) Error!Open {
         const name = w.module.function_table.get(call.name);
-        const given = @intFromBool(threaded);
-        const start = if (loops.get(name)) |at| @min(call.params.len, at - given) else call.params.len;
+        const before = @intFromBool(given != null and given.?.first);
+        const start = if (loops.get(name)) |at| @min(call.params.len, at - before) else call.params.len;
+        const plain = threads.has(name);
         const first = nil_threads.get(name) orelse threads.get(name);
+        const reads = w.reads;
         var found: Open = null;
         for (call.params[0..start], 0..) |*param, i| {
-            if (first == null or i + given == 0 or param.* != .function_call) {
-                keep(&found, try w.walk(param));
-                continue;
-            }
-            // A step must stay a call, so it cannot be given an executor.
-            const step = &param.function_call;
-            const open = try w.callForm(step, first.?) orelse continue;
-            // One of a `-->` or a `->>` that is a step itself goes into the
-            // next, which may be a loop.
-            const goes_on = threads.has(name) and i + 1 < call.params.len;
-            if (goes_on or loops.has(w.module.function_table.get(step.name)))
+            const step = if (first != null and i + before > 0 and param.* == .function_call) &param.function_call else null;
+            // A step must stay a call, so it cannot be given an executor. A
+            // `-some->` and a `-some>>` give it only the value they bound.
+            const open = (if (step) |step_call| try w.callForm(step_call, .{
+                .first = first.?,
+                .reads = plain and (w.reads > reads or (before == 1 and given.?.reads)),
+            }) else try w.walk(param)) orelse continue;
+            // What a `-->` or a `->>` has in a step goes into those after it.
+            const looped = (step != null and loops.has(w.module.function_table.get(step.?.name))) or
+                (plain and for (call.params[i + 1 ..]) |*later| {
+                    if (w.loopsOver(later, first.?)) break true;
+                } else false);
+            if (looped)
                 try w.refuse(in_step, open, "the handler would not end with the form around it: write the `on` before the threading form")
             else
                 keep(&found, open);
         }
-        if (start < call.params.len) {
-            const body_forms = try w.body(call.params[start..]);
-            call.params = try std.mem.concat(w.a, Node, &.{ call.params[0..start], body_forms });
-        }
+        if (start < call.params.len) if (try w.all(call.params[start..])) |on| {
+            if (given) |value| if (!value.first and value.reads)
+                try w.refuse(before_value, on, "the handler would end before that, which reads the handlers in force: write it in the body");
+            const scoped = try w.own(call.params[start..], on);
+            call.params = try std.mem.concat(w.a, Node, &.{ call.params[0..start], &.{scoped} });
+        };
         return found;
+    }
+
+    /// Whether what a threading form puts into `step`, as its first argument
+    /// or its last, is then in a loop.
+    fn loopsOver(w: *Walk, step: *const Node, first: bool) bool {
+        if (step.* != .function_call) return false;
+        const call = &step.function_call;
+        const name = w.module.function_table.get(call.name);
+        if (loops.has(name)) return true;
+        // The first argument of a `-->` or a `->>` goes into each of its
+        // steps; the last is its last step.
+        const inner = threads.get(name) orelse return false;
+        if (!first) return false;
+        for (call.params) |*param| if (w.loopsOver(param, inner)) return true;
+        return false;
     }
 
     /// A `let`, a `var` or a `with`. What it binds as `ex` itself ends the

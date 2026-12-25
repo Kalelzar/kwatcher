@@ -197,6 +197,49 @@
          (on http-client #t (respond 200 "{}"))))
   (check (= (length (.ids ex)) 0)))
 
+(defun some-of ((n u64))
+  "N, or nil when it is 0."
+  (if (> n 0) n nil))
+
+(defun marked ((n u64) (m (or u64 nil)))
+  "N, whatever M is."
+  (declare (ignore m))
+  n)
+
+(defun one-more ((n u64))
+  "N and 1."
+  (+| u64 n 1))
+
+(defun counted ((ns (list u64)) (n u64) (m (or u64 nil)))
+  "N, and how many NS there are."
+  (declare (ignore m))
+  (+| u64 (length ns) n))
+
+(defspec a-threaded-handler-in-no-loop () ()
+  "An on in a ->> that is a step of -some-> and has no loop lasts as one written around it, and does not run when -some-> stops at nil."
+  (-some-> (some-of 0)
+           (->> (marked (length (.ids (on http-client #t (respond 200 "{}")))))
+                (one-more)))
+  (check (= (length (.ids ex)) 0))
+  (-some-> (some-of 2)
+           (->> (marked (length (.ids (on http-client #t (respond 200 "{}")))))
+                (one-more)))
+  (check (= (length (.ids ex)) 1))
+  ;; A form with a body around it ends it.
+  (let ((sum (or u64 nil) (-some-> (some-of 2)
+                                   (->> (marked (length (.ids (on http-client #t (respond 200 "{}")))))
+                                        (one-more)))))
+    (check (= sum 3) (= (length (.ids ex)) 2)))
+  (check (= (length (.ids ex)) 1))
+  ;; It is the last step of the -->, whose loop is over before it.
+  (let ((ns (list u64) nil))
+    (push-back ns 1)
+    (-some-> (some-of 2)
+             (->> (counted (length (.ids (on http-client #t (respond 200 "{}")))))
+                  (--> ns (map (one-more it)))))
+    (check (= (length (.ids ex)) 2)))
+  (check (= (length (.ids ex)) 1)))
+
 (defspec a-handler-ends-with-its-clause () ((driver.upstream.timeout_ms 1000))
   "A clause of a cond ends the handlers in it."
   (cond ((> (length (.ids ex)) 0)

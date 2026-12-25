@@ -15,8 +15,9 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; An `on` in an argument of a step of `-some->` or `-some>>` that loops, or
-;;; that threads it into another: a step is a call, which cannot be given an
-;;; executor (design §6.4).
+;;; that a `-->` or a `->>` threads into one that does; and one in the body of
+;;; such a loop, before what is threaded to its end and reads the handlers: a
+;;; step is a call, which cannot be given an executor (design §6.4).
 
 (module kwspec-fixtures:on-in-step)
 (require kwspec)
@@ -29,6 +30,18 @@
 (defun more ((n u64) (m u64))
   "M, if N is more than none."
   (if (> n 0) m nil))
+
+(defun plus ((n (or u64 nil)) (m (or u64 nil)))
+  "The sum of what is there."
+  (+| u64 (or n 0) (or m 0)))
+
+(defun reads ((ex kwspec:executor) (n (or u64 nil)))
+  "How many handlers EX has, and N."
+  (plus (length (.ids ex)) n))
+
+(defun longer ((ns (list u64)) (n u64) (m (or u64 nil)))
+  "The length of NS, and N and M."
+  (plus (length ns) (plus n m)))
 
 (defspec in-an-argument-of-a-loop () ()
   "The handler is to end with the loop."
@@ -43,6 +56,28 @@
                 (foreach (range 0 2) (declare (ignore it)))))
   nil)
 
+(defspec in-what-goes-on-into-a-loop () ()
+  "The loop is in a step of its own, after one that does not loop."
+  (-some-> (more 1 2)
+           (--> (plus (length (.ids (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in an argument of a step that may loop, for the channel 'idp'
+                (plus 1)
+                (->> (plus 1) (foreach (range 0 2) (declare (ignore it))))))
+  (-some-> (more 1 2)
+           (->> (plus)
+                (->> (plus 1 (length (.ids (kwspec:on api #t (respond 200 "{}"))))) ;! an `on` in an argument of a step that may loop, for the channel 'api'
+                     (foreach (range 0 2) (declare (ignore it))))))
+  nil)
+
+(defspec in-the-body-before-what-reads-it () ()
+  "What is threaded to the end of the body is to have the handler."
+  (-some-> (more 1 2)
+           (->> (reads ex)
+                (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'idp' — the handler would end before that
+  (-some-> (more 1 2)
+           (--> (plus (length (.ids ex)))
+                (->> (foreach (range 0 2) (declare (ignore it)) (kwspec:on api #t (respond 200 "{}")))))) ;! an `on` in the body of a step, before what is threaded to its end, for the channel 'api'
+  nil)
+
 (defspec in-its-body () ()
   "The body of a loop has an executor of its own, and a step that does not loop needs none: no error."
   (let ((ns (list u64) nil))
@@ -51,6 +86,17 @@
              (foreach (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}"))))
     (-some-> (more 1 2)
              (more (length (.ids (kwspec:on api #t (respond 200 "{}"))))))
+    (-some-> (more 1 2)
+             (->> (plus (length (.ids (kwspec:on api #t (respond 200 "{}")))))
+                  (plus 1)))
+    ;; What is threaded to the end of the body does not read the handlers.
+    (-some-> (more 1 2)
+             (->> (plus 1)
+                  (foreach (range 0 2) (declare (ignore it)) (kwspec:on idp #t (respond 200 "{}")))))
+    ;; The last argument of a `-->` is its last step: the loop is before it.
+    (-some-> (more 1 2)
+             (->> (longer (length (.ids (kwspec:on idp #t (respond 200 "{}")))))
+                  (--> ns (map (+| u64 it 1)))))
     nil))
 
 (defsuite suite
