@@ -23,6 +23,8 @@
 //!   SUT as the defuns they stand for would;
 //! - `invariants/`, a package too: its specs hold its suite's invariants, or
 //!   break the ones they must;
+//! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
+//!   take the versions of schemas;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
 //! - `later/`: each form that waits is given the `on`s that come after it;
 //! - `diff/`: a program that prints values as a report does and compares them
@@ -83,6 +85,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     try specs(&r, try build(&r, fixtures, "fixtures") orelse return 1, args[2]);
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants") orelse return 1, args[2]);
+    try schemas(&r, args[2]);
 
     const found = try r.run(&.{ r.dfl, "compiler" }, ".");
     if (!found.term.success()) {
@@ -129,7 +132,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8) !?[]const u8 {
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -154,15 +157,16 @@ fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
         const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
         r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
     }
+    try generated(r, harness, sut);
 }
 
 /// Run the specs of invariants/, whose suite has invariants: each passes, or
 /// breaks the one named.
 fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    const Broken = struct { spec: []const u8, invariant: []const u8, form: []const u8, says: []const u8 };
+    const Broken = struct { spec: []const u8, invariant: []const u8, form: []const u8, says: []const u8, inputs: []const u8 = "" };
     const file = "src/invariants.dfl";
     const source = try r.read(fixtures ++ "/invariants/" ++ file);
-    for ([_][]const u8{ "order-is-refused", "no-order", "names-in-a-spec" }) |spec| {
+    for ([_][]const u8{ "order-is-refused", "any-order-is-refused", "no-order", "names-in-a-spec" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -176,16 +180,18 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
         .{ .spec = "four-ticks", .invariant = "no-fourth-heartbeat", .form = "(kwspec:await ", .says = "  1 records of the run match, and 0 may:\n    amqp publish amq.direct/sut.heartbeat {\"n\":4}\n" },
         // The BODY runs for every record: the first two hold.
         .{ .spec = "three-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  false: (< (.n it) 3)\n  (.n it) = 3\n  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n" },
+        // Each case is held to them: the first holds.
+        .{ .spec = "some-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  false: (< (.n it) 3)\n  (.n it) = 3\n  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n", .inputs = "  case 2 of 10\n    n = 3\n" },
         .{ .spec = "order-of-a-cup", .invariant = "no-cup-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n" },
     }) |b| {
-        const got = try r.run(&.{ harness, "--spec", b.spec, "--sut", sut }, ".");
+        const got = try r.run(&.{ harness, "--spec", b.spec, "--seed", "7", "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ b.spec, got.term, got.stderr });
         r.expect(b.spec, got.stderr, try r.arena.print("spec {s}: failed: invariant\n", .{b.spec}));
         const defined = std.mem.find(u8, source, try r.arena.print("(definvariant {s}\n", .{b.invariant})).?;
         const doc = std.mem.cutScalar(u8, source[std.mem.findScalarPos(u8, source, defined, '"').? + 1 ..], '"').?[0];
         r.expect(b.spec, got.stderr, try r.arena.print("  the invariant {s} does not hold, the definvariant at {s}:{d}:\n    {s}\n{s}", .{ b.invariant, file, lineOf(source, defined), doc, b.says }));
         const form = std.mem.findPos(u8, source, defined, b.form).?;
-        r.expect(b.spec, got.stderr, try r.arena.print("\nat {s}:{d}", .{ file, lineOf(source, form) }));
+        r.expect(b.spec, got.stderr, try r.arena.print("\n  seed 7\n{s}at {s}:{d}", .{ b.inputs, file, lineOf(source, form) }));
     }
     // What only an invariant matched is matched by no form of the spec.
     const spec = "heartbeat-left";
@@ -197,6 +203,60 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
 /// The line of the byte `at` of `source`.
 fn lineOf(source: []const u8, at: usize) usize {
     return std.mem.countScalar(u8, source[0..at], '\n') + 1;
+}
+
+/// The inputs of the specs of src/generated.dfl: for a seed those of
+/// generated.txt, on every platform.
+fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    try inputs(r, harness, sut, fixtures, &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+
+    // Without --seed each run has its own, and as many cases as the
+    // suite's :cases says.
+    var seeds: [2][]const u8 = undefined;
+    for (&seeds) |*seed| {
+        const got = try r.run(&.{ harness, "--spec", "numbers", "--sut", sut }, ".");
+        const said = "spec numbers: passed\n  cases 4, seed ";
+        const at = std.mem.find(u8, got.stderr, said) orelse return r.wrong("numbers: no \"{s}\" in\n{s}", .{ said, got.stderr });
+        seed.* = got.stderr[at + said.len ..];
+    }
+    if (std.mem.eql(u8, seeds[0], seeds[1])) r.wrong("two runs without --seed have the seed {s}", .{seeds[0]});
+
+    for ([_][2][]const u8{ .{ "--seed", "x" }, .{ "--seed", "18446744073709551616" }, .{ "--cases", "0" }, .{ "--cases", "-1" } }) |option| {
+        const got = try r.run(&.{ harness, "--spec", "numbers", option[0], option[1], "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("{s} {s}: {f}\n{s}", .{ option[0], option[1], got.term, got.stderr });
+        r.expect(option[0], got.stderr, try r.arena.print("harness: {s} wants ", .{option[0]}));
+    }
+}
+
+/// Hold what the specs `pass` and then `fail` of `harness` say for the seed 7
+/// to the generated.txt of the package at `package`.
+fn inputs(r: *Runner, harness: []const u8, sut: []const u8, package: []const u8, pass: []const []const u8, fail: []const []const u8) !void {
+    var all: std.ArrayList(u8) = .empty;
+    for ([_][]const []const u8{ pass, fail }, 0..) |list, status| for (list) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = @intCast(status) })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        try all.appendSlice(r.arena, got.stderr);
+    };
+    const out = try r.arena.print("{s}/{s}.txt", .{ work, std.fs.path.basename(package) });
+    try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = out, .data = all.items });
+    if (!std.mem.eql(u8, all.items, try r.read(try r.arena.print("{s}/generated.txt", .{package}))))
+        r.wrong("the generated inputs in {s} are not those of {s}/generated.txt", .{ out, package });
+}
+
+/// The package whose specs take the versions of schemas. Its harness links the
+/// Zettel that kw-core builds with.
+fn schemas(r: *Runner, sut: []const u8) !void {
+    const package = "test/schema-fixtures";
+    var harness: []const u8 = "";
+    for ([_][]const u8{ "lock", "build" }) |command| {
+        const got = try r.run(&.{ r.dfl, command }, package);
+        if (!got.term.success()) return r.wrong("dfl {s} of {s} fails:\n{s}", .{ command, package, got.stderr });
+        const said = "executable 'schemas' (";
+        const at = std.mem.find(u8, got.stderr, said) orelse continue;
+        const dir = std.mem.cutScalar(u8, got.stderr[at + said.len ..], ')').?[0];
+        harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
+    }
+    try inputs(r, harness, sut, package, &.{ "versions", "holders" }, &.{"below-50"});
 }
 
 /// A defspec adds nothing to the defun a spec was before there was one: the

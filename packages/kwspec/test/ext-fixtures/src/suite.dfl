@@ -27,6 +27,23 @@
   (username string "The user.")
   (password string "The password."))
 
+;; The names a generator and what runs a case would have.
+(defun kwspec-sut%generator-0 ((n u8))
+  "N."
+  n)
+
+(defun calls-its-case%case ()
+  "Is no case of a spec."
+  1)
+
+(defun calls-its-case%case-0 ()
+  "Is none either."
+  2)
+
+(defspec calls-its-case () ()
+  "Runs, beside functions called as what runs it would be."
+  (kwspec:check (= (calls-its-case%case) 1) (= (calls-its-case%case-0) 2)))
+
 (defsuite kwspec-sut
     ((public :real :driver http)
      (http-client :inverted :mount "upstream")
@@ -34,8 +51,8 @@
      (cron :injected))
   "The mounts of examples/kwspec-sut."
   :integration
-  :cases 5
+  :cases 4
   :config ((driver.upstream.base_uri "http://suite.test")
            (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
 
-(export credentials)
+(export credentials calls-its-case%case)

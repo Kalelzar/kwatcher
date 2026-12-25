@@ -203,7 +203,7 @@ const Writer = struct {
 };
 
 /// `forms`, each form in them at `span`, and each symbol without `prefix`.
-fn placed(a: std.mem.Allocator, forms: []const Reader.Form, span: Reader.Span, prefix: []const u8) error{OutOfMemory}![]Reader.Form {
+pub fn placed(a: std.mem.Allocator, forms: []const Reader.Form, span: Reader.Span, prefix: []const u8) error{OutOfMemory}![]Reader.Form {
     const out = try a.dupe(Reader.Form, forms);
     for (out) |*form| {
         form.span = span;

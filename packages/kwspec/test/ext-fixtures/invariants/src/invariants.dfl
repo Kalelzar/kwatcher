@@ -111,6 +111,20 @@
     (kwspec:send cron (kwspec:cron:tick "heartbeat"))
     (kwspec:await (exactly-once amqp (beat-p raw)))))
 
+(deftrait few (it u32) "1 to 3." (and (>= it 1) (<= it 3)))
+
+(defspec some-ticks ((n few)) ()
+  "Publishes N heartbeats. The first case has one, the second three."
+  (foreach (range 0 n) (declare (ignore it))
+    (kwspec:send cron (kwspec:cron:tick "heartbeat"))
+    (kwspec:await (exactly-once amqp (beat-p raw)))))
+
+(defspec any-order-is-refused ((qty few)) ()
+  "The upstream fails, whatever is ordered: the answer is 502."
+  (kwspec:on http-client (price-p raw)
+    (respond 500 "{}"))
+  (kwspec:send public (order "mug" qty)))
+
 (defspec four-ticks () ()
   "Publishes four, and leaves the last on a closed channel, which is checked after the invariants."
   (kwspec:closed amqp)

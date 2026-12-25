@@ -23,18 +23,21 @@
 //!
 //!   (kwspec:main:with-setting SETTINGS "PATH" (NAME%json-K))
 //!
-//! over `(kwspec:main:no-settings)`, in the CONFIG's order. For the K-th
+//! over `(kwspec:main:no-settings)`, in the CONFIG's order. Each function of
+//! a spec's CONFIG takes the spec's arguments, and gives them on. For the K-th
 //! setting, `NAME%value-K` is its VALUE and `NAME%json-K` its JSON text.
 //! `std:json:encode` takes its type from the static type of its argument,
 //! which DFL has for no untyped number (a call that returns a float
 //! literal, `(if C 1 2)`): so `NAME%json-K` is provisional until the
 //! VALUE's type is checked (`encoded`). A suite's `main` is
 //!
-//!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES INVARIANTS)
+//!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES CASES
+//!                    INVARIANTS)
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
-//! "FILE:LINE" #'NAME%config #'NAME%run)` over `(kwspec:main:no-entries)`, and
-//! INVARIANTS one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
+//! "FILE:LINE" GENERATED #'NAME%case)` over `(kwspec:main:no-entries)`,
+//! GENERATED whether the spec has arguments. `NAME%case` is gen.zig's.
+//! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
 //! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`.
 
 const std = @import("std");
@@ -86,7 +89,17 @@ const Code = struct {
         return c.a.print("{s}%{s}-{d}", .{ c.nameOf(payload.function), kind, k });
     }
 
-    /// A function `name` of no parameter, whose body is `body`, at `loc`.
+    /// The arguments of `payload`'s spec, as each function of its CONFIG has
+    /// them.
+    fn arguments(c: Code, payload: *const form.Payload, loc: SrcLoc) ![]const Node {
+        const params = payload.configure.function_definition.arglist.arg;
+        const out = try c.a.alloc(Node, params.len);
+        for (params, out) |param, *node| node.* = c.symbol(loc, param.value.arg.name);
+        return out;
+    }
+
+    /// A function `name` of the arguments of `payload`'s spec, whose body is
+    /// `body`, at `loc`.
     fn thunk(c: Code, payload: *const form.Payload, name: []const u8, body: Node, loc: SrcLoc) !Parser.FunctionDefinitionNode {
         var out = payload.configure.function_definition;
         out.name = try c.module.function_table.add(name);
@@ -123,7 +136,7 @@ pub fn json(a: std.mem.Allocator, module: *Module, payload: *const form.Payload,
 pub fn encoded(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, k: usize, setting: form.Setting, encoder: ?[]const u8) !Parser.FunctionDefinitionNode {
     const c: Code = .{ .a = a, .module = module };
     const loc = setting.loc;
-    const given = try c.call(loc, try c.ofSetting(payload, "value", k), &.{});
+    const given = try c.call(loc, try c.ofSetting(payload, "value", k), try c.arguments(payload, loc));
     if (encoder) |function| return jsonText(c, payload, k, try c.call(loc, function, &.{given}), loc);
     const name = try module.symbol_table.add(try a.print("{s}:value%", .{payload.module}));
     const bound = try a.create(Node);
@@ -140,7 +153,7 @@ pub fn settings(a: std.mem.Allocator, module: *Module, payload: *const form.Payl
     for (config, 0..) |setting, k| chain = try c.call(loc, "kwspec:main:with-setting", &.{
         chain,
         Code.string(setting.loc, setting.path),
-        try c.call(setting.loc, try c.ofSetting(payload, "json", k), &.{}),
+        try c.call(setting.loc, try c.ofSetting(payload, "json", k), try c.arguments(payload, setting.loc)),
     });
     return c.thunk(payload, try a.print("{s}%settings", .{c.nameOf(payload.function)}), chain, loc);
 }
@@ -157,8 +170,8 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             Code.string(spec.loc, p.name),
             Code.string(spec.loc, p.function.function_definition.docstring),
             Code.string(spec.loc, try a.print("{s}:{d}", .{ p.file, spec.loc.line })),
-            try c.reference(spec.loc, p.function, "%config"),
-            try c.reference(spec.loc, p.function, "%run"),
+            if (p.what.spec.args.len > 0) .{ .t = .{} } else .{ .f = .{} },
+            .{ .func_ref = .{ .loc = spec.loc, .symbol_id = try module.function_table.add(p.case) } },
         });
     }
     var held = try c.call(loc, "kwspec:main:no-invariants", &.{});
@@ -180,6 +193,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
         try c.call(loc, c.nameOf(suite.function), &.{}),
         try c.reference(loc, suite.function, "%config"),
         entries,
+        .{ .integral = .{ .loc = loc, .value = try a.print("{d}", .{suite.what.suite.casesOfSpec()}) } },
         held,
     })});
     return out;

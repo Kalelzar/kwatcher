@@ -32,6 +32,10 @@
   (total u64 "What they cost, in cents.")
   (carrier string "Who ships it."))
 
+(defspec qty-below-100 ((qty u32)) ()
+  "Says that a u32 is below 100."
+  (check (< qty 100)))
+
 (defspec undecodable () ()
   "Awaits a priced order as a type with a slot the publish lacks."
   (on http-client (price-p raw)
@@ -142,12 +146,13 @@
   (on http-client (price-p raw)
     (respond 200 "{\"price\":1250}"))
   (send public (order "mug" 3))
-  (send public (order "mug" 42)))
+  (send public (order "mug" 60)))
 
+;; The other specs, those with a generated quantity too, order 50 at most.
 (definvariant orders-are-small
-  "No priced order is of 42 or more."
+  "No priced order is of 60 or more."
   (await (some amqp priced-order (priced-p raw))
-    (check (< (.qty it) 42))))
+    (check (< (.qty it) 60))))
 
 (defspec crash () ()
   "The SUT ends while an await waits."

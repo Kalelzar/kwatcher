@@ -27,7 +27,7 @@
 (defspec kwspec-fixtures:qualified () () ;! in defspec: expected the spec's name, a symbol without a module's path, found the symbol
   "Has a name with a module's path.")
 
-(defspec no-arglist "Has nothing between its name and its docstring.") ;! in defspec no-arglist: expected the arglist, (), found the string
+(defspec no-arglist "Has nothing between its name and its docstring.") ;! in defspec no-arglist: expected the arglist, a list of (NAME TYPE), found the string
 
 (defspec no-config ()
   "Has no CONFIG.") ;! in defspec no-config: expected a CONFIG, a list of (PATH VALUE), found the string

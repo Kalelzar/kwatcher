@@ -1,0 +1,59 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs whose arguments are of the versions of Zettel schemas, in a package
+;;; that Zettel's compiler extension compiles beside kwspec's.
+;;; zig/ext_test.zig locks the package, builds it and runs the specs.
+
+(module kwspec-schemas:package)
+(require pkgdfl)
+(require std:fs)
+
+(defpackage kwspec-schemas "kwspec's schema fixtures"
+  "A suite and its specs, compiled with the extensions of kwspec and Zettel."
+  (version "0.1.0")
+  (extensions dfull zettel-ext kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../.." :lazy)
+
+;; The Zettel that kw-core, below, builds with.
+(defdependency sibling-zettel local "../../../zettel" :lazy)
+(defdependency zettel local "../../vendor/zettel" :lazy)
+
+;; What kwspec's host files import, chosen as kwspec's package file does.
+(defdependency kw-workspace local "../../../../.kw-workspace" :lazy)
+(defdependency sibling-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-core zig "../../vendor/core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency sibling-kwev zig "../../../kwev" :lazy :module "kw-kwev")
+(defdependency kw-kwev zig "../../vendor/kwev" :lazy :module "kw-kwev")
+
+(defartifact sources "src" "The suite and its specs.")
+
+(defstep harness ()
+  "The harness: schemas --spec NAME --sut PATH."
+  (let ((siblings bool (and (std:fs:exists-p "../../../../.kw-workspace")
+                            (std:fs:exists-p "../../../core/build.zig.zon")
+                            (std:fs:exists-p "../../../kwev/build.zig.zon"))))
+    (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                       (if (and siblings (std:fs:exists-p "../../../zettel/package.dfl")) sibling-zettel zettel)
+                                       (if siblings sibling-core kw-core)
+                                       (if siblings sibling-kwev kw-kwev))
+                       :main "kwspec-schemas:main"
+                       :name "schemas")))
+
+(export kwspec-schemas harness)
