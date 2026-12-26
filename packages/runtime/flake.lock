@@ -135,11 +135,11 @@
       },
       "locked": {
         "exportIgnore": true,
-        "lastModified": 1798269769,
-        "narHash": "sha256-cUnG66lq0E1qRRssuKevUBK+7+TFFfArnMS6HM7Y2a4=",
+        "lastModified": 1798274427,
+        "narHash": "sha256-SIdbEGPntKasdqaWh6+x6b5mAcSSGw4gxUJmm3ZvnjM=",
         "ref": "refs/heads/master",
-        "rev": "dcfaa9541815bdb345f8b034cd84fadc0626fac2",
-        "revCount": 97,
+        "rev": "400d9308fba425397d450c0a058f0eebb48a97e1",
+        "revCount": 98,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/kalelzar/kw-kwev.git"
       },
