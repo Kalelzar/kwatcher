@@ -114,6 +114,12 @@ pub const Config = struct {
     /// connection arena. Null keeps httpz's defaults (16 x 64KiB per worker).
     large_buffer_count: ?u16 = null,
     large_buffer_size: ?u32 = null,
+    /// Bytes for the request line and all headers of one request, and for its
+    /// body if that still fits; one buffer of this size per open connection. A
+    /// longer head is answered with 431. httpz's own default is 4 KiB, which a
+    /// bearer token and a browser's usual headers nearly fill; this is what
+    /// nginx lets through as `large_client_header_buffers 4 16k`.
+    request_buffer_size: usize = 16 * 1024,
     /// Bodies with a `Content-Length` of at least this many bytes are not
     /// collected before the request is routed: the route reads them from the
     /// connection with `request.reader(timeout_ms)`, whose `read` gives 0 at
@@ -398,6 +404,7 @@ pub fn DriverBuilder(
                                         .request = .{
                                             .max_pipeline = conf.max_pipeline,
                                             .lazy_read_size = conf.lazy_read_size,
+                                            .buffer_size = conf.request_buffer_size,
                                             .block_source = if (self.request_blocks) |rb| rb.source() else null,
                                         },
                                         .thread_pool = .{
