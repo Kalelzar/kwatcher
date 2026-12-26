@@ -534,6 +534,12 @@ pub fn DriverBuilder(
                             // FIXME: This will be returned as an enum directly after the rest of the refactor
                             const id = std.meta.stringToEnum(RouteKeys, match.key).?;
 
+                            // Not the path of a route that keeps it out of the record.
+                            const pattern: ?[]const u8 = inline for (Routes) |R| {
+                                const p = comptime request_record.patternOf(R.inner.modifiers.norecord, R.inner.raw);
+                                if (p != null and std.mem.eql(u8, R.inner.identifier, match.key)) break p;
+                            } else null;
+
                             const correlation = req.header("x-correlation-id");
                             return .{
                                 .event_type = @field(ET, @tagName(key) ++ "_recv"),
@@ -543,7 +549,7 @@ pub fn DriverBuilder(
                                     .id = id,
                                     .captures = match.captures,
                                     .ready = ready,
-                                    .described = if (self.server_allocator) |a| request_record.describe(a, req) catch null else null,
+                                    .described = if (self.server_allocator) |a| request_record.describe(a, req, pattern) catch null else null,
                                 } }),
                                 .properties = .{
                                     .correlation_id = if (correlation) |c| core.event.CorrelationID.parse(c) orelse .unset else .unset,
@@ -1846,6 +1852,11 @@ test "HTTP route metrics distinguish mounted drivers and observe failed handlers
             return "ok";
         }
     }, void), Calls);
+    const SecretRoutes = comptime From(struct {
+        pub fn @"GET! /open/{ticket} @open"(ctx: struct { request: *Request, response: *Response, captures: struct { ticket: []const u8 } }) ![]const u8 {
+            return ctx.captures.ticket;
+        }
+    }, void);
     // A custom route only needs to carry the metadata for metrics to bind.
     const CustomRoute = struct {
         const Base = Routes[0];
@@ -1861,7 +1872,7 @@ test "HTTP route metrics distinguish mounted drivers and observe failed handlers
     };
     const D = comptime core.DriverRegistry.new().client(.{ .name = "metrics-test" })
         .registerHandler(Driver.new(.public_http).config("public").error_handler(DefaultErrorHandler).routes(&.{CustomRoute}).build())
-        .registerHandler(Driver.new(.private_http).config("private").error_handler(DefaultErrorHandler).routes(Routes).build());
+        .registerHandler(Driver.new(.private_http).config("private").error_handler(DefaultErrorHandler).routes(Routes ++ SecretRoutes).build());
     const ET = D.EventList();
     const EV = D.EventValues();
     const handlers = D.Handlers(ET, EV);
@@ -1931,6 +1942,23 @@ test "HTTP route metrics distinguish mounted drivers and observe failed handlers
     try Send.request(&public, .public_http_recv, &inj, false);
     try Send.request(&public, .public_http_recv, &inj, true);
     try Send.request(&private, .private_http_recv, &inj, false);
+    {
+        // The route gets its ticket, the record doesn't.
+        var fixture = httpz.testing.init(.{});
+        defer fixture.deinit();
+        fixture.url("/open/s3cret");
+        var ready: State = .waiting;
+        private.server_allocator = std.testing.allocator;
+        defer private.server_allocator = null;
+        const event = try private.routeEvent(fixture.req, fixture.res, &ready);
+        const recv = event.event_data.private_http.recv;
+        defer recv.release();
+        try std.testing.expectEqualStrings("s3cret", recv.captures[0]);
+        var buf: [128]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try recv.write(&w);
+        try std.testing.expectEqualStrings(".{.type=.HTTP,.method=.GET,.path=\"/open/{ticket}\"}", w.buffered());
+    }
     if (!metrics_enabled) {
         try std.testing.expectEqual(null, public.snapshotRouteMetrics());
         try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(handlers[1], "route_metric_state")));
