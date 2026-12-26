@@ -167,7 +167,15 @@ pub const StdTransport = struct {
         });
         var done: std.Io.Event = .unset;
         var dialing = try self.dial_threads.io().concurrent(dial, .{ dialer, host, port, &done });
-        const waited = done.waitTimeout(io, .{ .deadline = deadline });
+        // Zig 0.17.0 calls every early wake-up a timeout, and a cancelation is
+        // one. Waiting again tells them apart.
+        const waited = while (true) {
+            done.waitTimeout(io, .{ .deadline = deadline }) catch |err| {
+                if (err == error.Timeout and deadline.durationFromNow(io).raw.nanoseconds > 0) continue;
+                break err;
+            };
+            break {};
+        };
         // Once done, there is nothing left to cancel.
         const result = dialing.cancel(self.dial_threads.io());
         errdefer if (result) |conn| {
