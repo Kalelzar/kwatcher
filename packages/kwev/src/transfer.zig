@@ -17,6 +17,7 @@
 //! The messages that move a collected file from kw-kwev-collector to
 //! kw-kwev-ingest (`schema/transfer.dfl`): the collector offers a file, ingest
 //! answers what to do with it, the collector says when it has uploaded it.
+//! Later, whoever reads the files asks every ingest for a `Listing`.
 //! Decoding one, in either encoding, refuses values its schema doesn't allow.
 const std = @import("std");
 const schema = @import("kw-kwev-schema").kwatcher.kwev.transfer;
@@ -26,6 +27,12 @@ const Context = @import("kw-core").schema.Context;
 pub const Offer = schema.Kwev.Offer;
 pub const Answer = schema.Kwev.Answer;
 pub const Uploaded = schema.Kwev.Uploaded;
+/// Asks every ingest for what it has stored.
+pub const List = schema.Kwev.List;
+/// A part of what one ingest has stored.
+pub const Listing = schema.Kwev.Listing;
+/// A file in a `Listing`.
+pub const StoredFile = schema.StoredFile;
 /// What an `Answer` tells the sender to do.
 pub const Decision = schema.Decision;
 /// Leave to upload one file once.
@@ -112,4 +119,41 @@ test "an offer that names no file or leaves its folder is refused" {
         try std.testing.expect(!isSha256(sha256));
         try expectRefused(&ctx, bad);
     }
+}
+
+test "a list and its listing survive both encodings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: Context = .{ .allocator = arena.allocator() };
+
+    var list = List.V1{ .positions = .{} };
+    for ([_]List.V1{ try List.V1.unpackBytes(&ctx, try list.pack(&ctx)), try List.V1.fromJson(&ctx, try list.toJson(&ctx)) }) |back| {
+        try std.testing.expectEqual(0, (try back.positions.zaSortedEntries(&ctx)).len);
+    }
+    try list.positions.zaPutInPlace(&ctx, "pi-envelop", "1798000000.12");
+    try list.positions.zaPutInPlace(&ctx, "hz-sky", "");
+    for ([_]List.V1{ try List.V1.unpackBytes(&ctx, try list.pack(&ctx)), try List.V1.fromJson(&ctx, try list.toJson(&ctx)) }) |back| {
+        try std.testing.expectEqualDeep(try list.positions.zaSortedEntries(&ctx), try back.positions.zaSortedEntries(&ctx));
+    }
+
+    const file = StoredFile{
+        .machine = "pi-pursuit",
+        .service = "kw-ggx",
+        .sha256 = test_digest,
+        .bytes = 50_427_188,
+        .records = 2_362_781,
+        .stored_at_ms = 1_798_000_000_000,
+        .url = "file:///var/lib/kw-kwev-ingest/store/x.kwev",
+    };
+    for ([_][]const StoredFile{ &.{}, &.{ file, file } }) |files| {
+        const listing = Listing.V1{ .store = "pi-envelop", .after = "", .files = files, .position = "1798000000.12", .more = files.len > 0 };
+        try std.testing.expectEqualDeep(listing, try Listing.V1.unpackBytes(&ctx, try listing.pack(&ctx)));
+        try std.testing.expectEqualDeep(listing, try Listing.V1.fromJson(&ctx, try listing.toJson(&ctx)));
+    }
+
+    // Names are checked inside the list too.
+    var bad = file;
+    bad.machine = "../x";
+    const listing = Listing.V1{ .store = "pi-envelop", .after = "", .files = &.{bad}, .position = "", .more = false };
+    try std.testing.expectError(error.RefinementViolated, listing.pack(&ctx));
 }

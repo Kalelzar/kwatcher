@@ -21,6 +21,10 @@
 ;;; Moving collected kwev files from kw-kwev-collector to kw-kwev-ingest. The
 ;;; collector offers a file, ingest answers; whatever is lost on the way, the
 ;;; collector offers the file again and gets its current state.
+;;;
+;;; Finding them again: whoever reads the stored files (kw-kwev-indexer) asks
+;;; with a list, which goes to every ingest there is, and each answers with a
+;;; listing of its own store. Nobody has to be told how many there are or where.
 
 (deftrait sha256-p (it string)
   "A SHA-256 digest: 64 lowercase hex digits."
@@ -97,7 +101,51 @@ to delete its copy.")
 reply_to for the answer."
   (1 "Version 1 of the message." ticket))
 
-(export sha256-p service-p
+(deftrait store-p (it string)
+  "The name of a store, which no other ingest at the broker has."
+  (service-p it))
+
+(defstruct list-info
+  "What the sender knows already."
+  (positions (alist string string) "By store, the position of its last
+listing. A store that isn't in it, or doesn't know the position, begins at the
+start."))
+
+(defschema list-files list-info "kwev.list"
+  "Asks every store for the files that came after a position. Sent with a
+reply_to for the listings. Asking again is always safe."
+  (1 "Version 1 of the message." positions))
+
+(defstruct stored-file
+  "A file that was checked and stored."
+  (machine service-p "The machine that sent it.")
+  (service service-p "The service the file's events are of.")
+  (sha256 sha256-p "The digest of the file's bytes. With the machine and the
+service it identifies the file, in whichever store it is.")
+  (bytes u64 "The size of the file.")
+  (records u64 "How many events the file holds.")
+  (stored-at-ms u64 "When it was stored, in Unix milliseconds.")
+  (url string "Where to read it: file:// on the store's own machine, or
+http(s)://."))
+
+(defstruct listing-info
+  "A part of what one store holds, oldest first."
+  (store store-p "The store that answers.")
+  (after string "The position the listing begins after, as it was asked for;
+empty for the start. One that doesn't follow the listing before it is a
+repetition.")
+  (files (list stored-file) "The files.")
+  (position string "Where the next listing begins. It means something only to
+the store.")
+  (more bool "Whether there are more files already."))
+
+(defschema listing listing-info "kwev.listing"
+  "Answers a list. A store without new files answers too."
+  (1 "Version 1 of the listing." store after files position more))
+
+(export sha256-p service-p store-p
         offer offer-info
         answer answer-info decision grant wait stored rejected
-        uploaded uploaded-info)
+        uploaded uploaded-info
+        list-files list-info
+        listing listing-info stored-file)
