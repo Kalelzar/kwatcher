@@ -30,6 +30,7 @@ pub const compress = @import("compress.zig");
 pub const crypt = @import("crypt.zig");
 pub const tools = @import("tools.zig");
 pub const transfer = @import("transfer.zig");
+pub const open_file = @import("open_file.zig");
 pub const properties = @import("properties.zig");
 const drivers = @import("kw-core").driver;
 const correlation = @import("kw-core").correlation;

@@ -20,6 +20,30 @@
   (schema "kwev.answer"
     (v 1 "decbe9faaad85b7cfc968927c752e2c0089965cde1a2dfd9e50b45c5bba4bc13"
       (closure "640d72e0a3dd9d9b6c5e60430e65c08b93e20f1c43ca1227bbce936b8d5594ba")))
+  (schema "kwev.collect"
+    (v 1 "5a6ccd47842bac82e8583f6bd48191cf54bfbb97c6601716a8ffad92394ab838"
+      (closure "806a2b71fc86970e0709f2c7b79d527dc19e65c7a7ff30bc8d906af14fa0c96e")
+      (accept ((request "")) "5a50434b010c6b7765762e636f6c6c6563740100000000")
+      (accept ((request "a")) "5a50434b010c6b7765762e636f6c6c656374010000000161")
+      (accept ((request " ")) "5a50434b010c6b7765762e636f6c6c656374010000000120")
+      (accept ((request "G")) "5a50434b010c6b7765762e636f6c6c656374010000000147")))
+  (schema "kwev.collected"
+    (v 1 "67b15201936bb99672a59698c8fad9e849f3cbb240a7ec52c9921411765e7e03"
+      (closure "a12cf2abe73b997b7775d581dd86063f45890fe455531134c8551d46e89fd539")
+      (accept ((request "") (machine "a") (progress (unable ((reason "invalid-base64"))))) "5a50434b010e6b7765762e636f6c6c6563746564010000000001613aa4b9d985b1a591b58885cd95d9d000")
+      (reject ((request "") (machine "") (progress (unable ((reason "invalid-base64"))))))
+      (accept ((request "a") (machine "G") (progress (working ()))) "5a50434b010e6b7765762e636f6c6c6563746564010000000161014700")
+      (accept ((request "a") (machine "a") (progress (working ()))) "5a50434b010e6b7765762e636f6c6c6563746564010000000161016100")
+      (accept ((request " ") (machine "G") (progress (finished ((stored 4019556404) (left 1481403998) (unread 1849537942))))) "5a50434b010e6b7765762e636f6c6c65637465640100000001200147d14056be7bb9316159d6f6b801")
+      (reject ((request " ") (machine " ") (progress (finished ((stored 4019556404) (left 1481403998) (unread 1849537942))))))
+      (accept ((request "") (machine "invalid-base64") (progress (unable ((reason "invalid-base64"))))) "5a50434b010e6b7765762e636f6c6c656374656401000000000e696e76616c69642d6261736536343aa4b9d985b1a591b58885cd95d9d000")
+      (accept ((request "a") (machine "invalid-base64") (progress (working ()))) "5a50434b010e6b7765762e636f6c6c65637465640100000001610e696e76616c69642d62617365363400")
+      (accept ((request " ") (machine "invalid-base64") (progress (finished ((stored 227213333) (left 4049449072) (unread 2793689817))))) "5a50434b010e6b7765762e636f6c6c65637465640100000001200e696e76616c69642d62617365363455002c36c0c176c5674b119a02")
+      (reject ((request " ") (machine " ") (progress (finished ((stored 227213333) (left 4049449072) (unread 2793689817))))))
+      (accept ((request "G") (machine "invalid-base64") (progress (unable ((reason "invalid-base64"))))) "5a50434b010e6b7765762e636f6c6c65637465640100000001470e696e76616c69642d6261736536343aa4b9d985b1a591b58885cd95d9d000")
+      (accept ((request "G") (machine "G") (progress (unable ((reason "invalid-base64"))))) "5a50434b010e6b7765762e636f6c6c656374656401000000014701473aa4b9d985b1a591b58885cd95d9d000")
+      (accept ((request "") (machine "invalid-base64") (progress (working ()))) "5a50434b010e6b7765762e636f6c6c656374656401000000000e696e76616c69642d62617365363400")
+      (reject ((request "") (machine "") (progress (working ()))))))
   (schema "kwev.list"
     (v 1 "185684efc193bb1eeb2cbee043f53a2fc8f73f289d918676498fb6cadd51c517"
       (closure "172c8b936d8103784278ae996a646aa1d3852c9f8ae68e4f5d36995d07cd94ce")

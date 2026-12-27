@@ -17,7 +17,8 @@
 //! The messages that move a collected file from kw-kwev-collector to
 //! kw-kwev-ingest (`schema/transfer.dfl`): the collector offers a file, ingest
 //! answers what to do with it, the collector says when it has uploaded it.
-//! Later, whoever reads the files asks every ingest for a `Listing`.
+//! Later, whoever reads the files asks every ingest for a `Listing`, and who
+//! can't wait asks every collector with a `Collect`.
 //! Decoding one, in either encoding, refuses values its schema doesn't allow.
 const std = @import("std");
 const schema = @import("kw-kwev-schema").kwatcher.kwev.transfer;
@@ -33,6 +34,12 @@ pub const List = schema.Kwev.List;
 pub const Listing = schema.Kwev.Listing;
 /// A file in a `Listing`.
 pub const StoredFile = schema.StoredFile;
+/// Asks every collector to hand over now what it has.
+pub const Collect = schema.Kwev.Collect;
+/// What each of them says about that.
+pub const Collected = schema.Kwev.Collected;
+/// How far it is.
+pub const Progress = schema.Progress;
 /// What an `Answer` tells the sender to do.
 pub const Decision = schema.Decision;
 /// Leave to upload one file once.
@@ -118,6 +125,24 @@ test "an offer that names no file or leaves its folder is refused" {
         bad.sha256 = sha256;
         try std.testing.expect(!isSha256(sha256));
         try expectRefused(&ctx, bad);
+    }
+}
+
+test "a collect and what is reported about it survive both encodings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: Context = .{ .allocator = arena.allocator() };
+    const collect = Collect.V1{ .request = "r1" };
+    try std.testing.expectEqualDeep(collect, try Collect.V1.unpackBytes(&ctx, try collect.pack(&ctx)));
+    try std.testing.expectEqualDeep(collect, try Collect.V1.fromJson(&ctx, try collect.toJson(&ctx)));
+    for ([_]Progress{
+        .{ .working = .{} },
+        .{ .finished = .{ .stored = 3, .left = 1, .unread = 0 } },
+        .{ .unable = .{ .reason = "no key" } },
+    }) |progress| {
+        const report = Collected.V1{ .request = "r1", .machine = "hz-sky", .progress = progress };
+        try std.testing.expectEqualDeep(report, try Collected.V1.unpackBytes(&ctx, try report.pack(&ctx)));
+        try std.testing.expectEqualDeep(report, try Collected.V1.fromJson(&ctx, try report.toJson(&ctx)));
     }
 }
 

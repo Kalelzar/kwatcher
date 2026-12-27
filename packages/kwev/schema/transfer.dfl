@@ -25,6 +25,10 @@
 ;;; Finding them again: whoever reads the stored files (kw-kwev-indexer) asks
 ;;; with a list, which goes to every ingest there is, and each answers with a
 ;;; listing of its own store. Nobody has to be told how many there are or where.
+;;;
+;;; Collectors hand files over in their own time. Whoever can't wait for that
+;;; sends a collect, which goes to every collector there is, and each says with
+;;; a collected that it has begun, and later how it went.
 
 (deftrait sha256-p (it string)
   "A SHA-256 digest: 64 lowercase hex digits."
@@ -143,9 +147,51 @@ the store.")
   "Answers a list. A store without new files answers too."
   (1 "Version 1 of the listing." store after files position more))
 
+(defstruct collect-info
+  "Which request this is."
+  (request string "Names the request. The reports about it repeat it."))
+
+(defschema collect collect-info "kwev.collect"
+  "Asks every collector to collect and hand over now what its machine has
+recorded, also what is in files that are still being written. Asking again is
+always safe."
+  (1 "Version 1 of the message." request))
+
+(defstruct working
+  "It has the request and is at it.")
+
+(defstruct finished
+  "It has done what it can."
+  (stored u32 "How many files it handed over that are stored now.")
+  (left u32 "How many files it still has to hand over. It tries again by
+itself.")
+  (unread u32 "How many recordings are being written and could not be read."))
+
+(defstruct unable
+  "It could not collect at all."
+  (reason string "Why, for people."))
+
+(defunion progress
+  "How far a collector is with a request."
+  (working working "The report that ends it is still to come.")
+  (finished finished "The end.")
+  (unable unable "The end."))
+
+(defstruct collected-info
+  "How far one machine is."
+  (request string "The request of the collect.")
+  (machine service-p "The machine that reports.")
+  (progress progress "How far it is."))
+
+(defschema collected collected-info "kwev.collected"
+  "Reports about a collect: once when it arrives, and once at the end."
+  (1 "Version 1 of the report." request machine progress))
+
 (export sha256-p service-p store-p
         offer offer-info
         answer answer-info decision grant wait stored rejected
         uploaded uploaded-info
         list-files list-info
-        listing listing-info stored-file)
+        listing listing-info stored-file
+        collect collect-info
+        collected collected-info progress working finished unable)

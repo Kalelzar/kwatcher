@@ -488,7 +488,9 @@ fn renderDot(
 
     var out = std.Io.Writer.Allocating.init(allocator);
     const w = &out.writer;
-    try w.writeAll("digraph kwev {\n    rankdir=LR;\n    node [shape=box];\n");
+    // Without newrank, dot gives up on calls that go back and forth between
+    // clusters ("trouble in init_rank").
+    try w.writeAll("digraph kwev {\n    rankdir=LR;\n    newrank=true;\n    node [shape=box];\n");
     for (root_ops.items) |root| {
         try w.print("    subgraph \"cluster_{x:0>8}\" {{\n", .{root});
         if (op_names.get(root)) |name| {
