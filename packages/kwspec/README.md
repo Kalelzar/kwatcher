@@ -170,6 +170,7 @@ exits with
 
 With 3 there is no verdict: nothing is said of the SUT. What the SUT does wrong
 once it has started is a failure: it exits (`crash`), or refuses or resets a
-connection, tears a record or takes no answer (`transport`).
+connection, tears a record, takes no answer or closes the channel it was to
+answer on (`transport`).
 
 A spec added to `test/sut-specs/specs/` is in the harness with no further line.

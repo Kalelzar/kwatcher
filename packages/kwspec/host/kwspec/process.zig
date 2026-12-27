@@ -79,6 +79,8 @@ pub const Inbox = struct {
     /// A stream that broke while the SUT ran, and what the harness was to do
     /// with what came: that it cannot be "read", or "confirmed".
     broken: ?struct { channel: []const u8, cannot_be: []const u8, err: anyerror } = null,
+    /// The SUT ended the control channel between two replies: no other comes.
+    control_ended: bool = false,
     /// The SUT closed its standard error: it has exited.
     exited: bool = false,
     /// The end of its standard error.
@@ -490,13 +492,18 @@ pub const Process = struct {
     /// Reads `ch` to its end, or until what comes cannot be read.
     pub fn readChannel(self: *Process, ch: *Channel) void {
         var cannot_be: []const u8 = "read";
-        self.readRecords(ch, &cannot_be) catch |err| {
-            const io = self.io;
-            self.inbox.mutex.lockUncancelable(io);
-            defer self.inbox.mutex.unlock(io);
+        const result = self.readRecords(ch, &cannot_be);
+        const io = self.io;
+        self.inbox.mutex.lockUncancelable(io);
+        defer self.inbox.mutex.unlock(io);
+        if (result) {
+            // The others may end: the harness waits for no reply on them.
+            if (ch.spec.driver != .control) return;
+            self.inbox.control_ended = true;
+        } else |err| {
             if (self.inbox.broken == null) self.inbox.broken = .{ .channel = ch.spec.name, .cannot_be = cannot_be, .err = err };
-            self.inbox.change(io);
-        };
+        }
+        self.inbox.change(io);
     }
 
     /// Puts the records of `ch` in the inbox until it ends. On an error

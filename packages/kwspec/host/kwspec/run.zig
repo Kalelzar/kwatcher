@@ -121,7 +121,8 @@ pub const Kind = enum {
     @"closed-violation",
     crash,
     /// The SUT, which still runs, broke what the harness talks to it by: it
-    /// refused or reset a connection, tore a record, or takes no answer.
+    /// refused or reset a connection, tore a record, takes no answer, or
+    /// closed the channel it was to answer on.
     transport,
     @"harness-backpressure",
     /// What neither the implementer nor the spec's author can fix: the SUT's
@@ -341,6 +342,7 @@ pub const Run = struct {
         exited: bool,
         overflowed: bool,
         broken: @FieldType(Inbox, "broken"),
+        control_ended: bool,
         reply: ?*records.Record,
         request_failed: ?anyerror,
         refused: bool,
@@ -368,9 +370,9 @@ pub const Run = struct {
         }
     }
 
-    /// The SUT does not take what the harness writes to it: it crashed, or
-    /// broke the transport.
-    fn unwritten(run: *Run, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
+    /// The SUT does not take what the harness writes to it, or closed what it
+    /// was to answer on: it crashed, or broke the transport.
+    fn cutOff(run: *Run, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
         if ((try run.awaitExit()).exited) return run.crashed(site);
         return run.fail(.transport, site, fmt, args);
     }
@@ -390,6 +392,7 @@ pub const Run = struct {
             .exited = inbox.exited,
             .overflowed = inbox.overflowed,
             .broken = inbox.broken,
+            .control_ended = inbox.control_ended,
             .reply = inbox.reply,
             .request_failed = inbox.request_failed,
             .refused = inbox.refused,
@@ -466,7 +469,7 @@ pub const Run = struct {
         for (headers, response.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };
         records.respond(&channel.out.upstream, r, response.status, headers, response.body) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return run.unwritten(site, "  {f} cannot be answered: {t}\n", .{ r, err }),
+            else => return run.cutOff(site, "  {f} cannot be answered: {t}\n", .{ r, err }),
         };
     }
 
@@ -616,7 +619,7 @@ pub const Run = struct {
         const event = try run.proc.arena.allocator().print("tick:{s}", .{m.target});
         records.inject(&run.proc.channel(.control, "").?.out.control, root, spec.mount, event) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return run.unwritten(site, "  the tick cannot be injected: {t}\n", .{err}),
+            else => return run.cutOff(site, "  the tick cannot be injected: {t}\n", .{err}),
         };
         while (true) {
             const s = try run.take(site);
@@ -627,6 +630,7 @@ pub const Run = struct {
                 const kind: Kind = if (std.mem.eql(u8, outcome, "backpressure")) .@"harness-backpressure" else .transport;
                 return run.fail(kind, site, "  the SUT did not take {s} of {s}: {f}\n", .{ event, spec.mount, reply });
             }
+            if (s.control_ended) return run.cutOff(site, "  the SUT closed the control channel and did not answer {s} of {s}\n", .{ event, spec.mount });
             if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater() });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
@@ -1890,7 +1894,8 @@ test "a publish the SUT takes no confirmation of is its fault" {
 
 test "a tick the SUT answers with anything but ok is its fault, and backpressure what it was" {
     const Sut = struct {
-        /// Takes the call, and answers it with `outcome`.
+        /// Takes the call, answers it with `reply` and closes the channel: the
+        /// harness sees both at once, and the answer holds.
         fn answer(run: *Run, w: *Wire, reply: *records.Record) !void {
             var stream: core.test_client.FrameStream = undefined;
             stream.init(testing.io, w.ch.sut_input);
@@ -1899,6 +1904,7 @@ test "a tick the SUT answers with anything but ok is its fault, and backpressure
             run.proc.inbox.mutex.lockUncancelable(testing.io);
             defer run.proc.inbox.mutex.unlock(testing.io);
             run.proc.inbox.reply = reply;
+            run.proc.inbox.control_ended = true;
             run.proc.inbox.version += 1;
             run.proc.inbox.changed.broadcast(testing.io);
         }
@@ -1924,6 +1930,85 @@ test "a tick the SUT answers with anything but ok is its fault, and backpressure
             try testing.expectError(error.SpecFailed, got);
             try f.expectFailure(k, try f.arena.allocator().print("  the SUT did not take tick:beat of cron: control reply outcome={s}\n", .{outcome}));
         } else _ = try got;
+    }
+}
+
+test "a control channel the SUT closes before it answers a tick is its fault while it runs, and a crash once it has exited; one it leaves open blocks the send" {
+    const Does = enum { closes, closes_unused, answers_and_closes, stays_silent };
+    const Sut = struct {
+        /// Takes the call, then does with its end what `does` says.
+        fn run(w: *Wire, does: Does, header: []const u8, reply: []const u8) !void {
+            var stream: core.test_client.FrameStream = undefined;
+            stream.init(testing.io, w.ch.sut_input);
+            try stream.header("control");
+            testing.allocator.free((try stream.next(testing.allocator)).?);
+            switch (does) {
+                .closes => try w.sutWrites(header, ""),
+                .closes_unused => try w.sutWrites("", ""),
+                .answers_and_closes => try w.sutWrites(header, reply),
+                .stays_silent => try w.ch.sut_output.writeStreamingAll(testing.io, header),
+            }
+        }
+        /// The exit is seen after the end of the channel.
+        fn exit(r: *Run) void {
+            testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+            r.proc.inbox.mutex.lockUncancelable(testing.io);
+            defer r.proc.inbox.mutex.unlock(testing.io);
+            r.proc.inbox.exited = true;
+            r.proc.inbox.version += 1;
+            r.proc.inbox.changed.broadcast(testing.io);
+        }
+    };
+    for ([_]struct { does: Does, exits: bool = false }{
+        .{ .does = .closes },
+        .{ .does = .closes, .exits = true },
+        .{ .does = .closes_unused },
+        .{ .does = .answers_and_closes },
+        .{ .does = .stays_silent },
+    }) |case| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.run.timeout_ms = if (case.does == .stays_silent) 500 else 5000;
+        f.run.channels = &.{.{ .name = "cron", .driver = .cron, .mount = "cron" }};
+        f.run.proc.term = .{ .exited = 1 };
+        var w: Wire = undefined;
+        try w.init(&f, .control);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        const arena = f.arena.allocator();
+        const header = try recordingHeader(arena, "control");
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        var rec = try core.recorder.Recorder(enum(u16) { unknown, call, reply }).init(testing.io, arena, &aw.writer, "control");
+        defer rec.deinit();
+        try rec.begin(.reply, &CorrelationID.newSyntheticRoot(testing.io, 0, 1).toBytes());
+        try rec.int(u64, 1);
+        try rec.str("ok");
+        try rec.int(u32, 0);
+        try rec.end();
+        const tick: Run.Message = .{ .kind = .cron_tick, .method = "", .target = "beat", .headers = &.{}, .body = null };
+
+        var reading = try testing.io.concurrent(process.Process.readChannel, .{ &f.run.proc, &w.ch });
+        defer reading.await(testing.io);
+        var sut = try testing.io.concurrent(Sut.run, .{ &w, case.does, header, aw.written()[header.len..] });
+        var exit: ?std.Io.Future(void) = if (case.exits) try testing.io.concurrent(Sut.exit, .{&f.run}) else null;
+        defer if (exit) |*task| task.await(testing.io);
+        const first = f.run.send("s", "cron", tick, &.{}, None{});
+        try sut.await(testing.io);
+        // Only now, as it ends the reading.
+        if (case.does == .stays_silent) w.ch.sut_output.close(testing.io);
+        const got = if (case.does == .answers_and_closes) again: {
+            // What it answered before it closed the channel holds.
+            try testing.expectEqualStrings("ok", (try first).r.field("outcome").?);
+            break :again f.run.send("s", "cron", tick, &.{}, None{});
+        } else first;
+        try testing.expectError(error.SpecFailed, got);
+        if (case.exits)
+            try f.expectFailure(.crash, "  the SUT ended while this form ran: exit status 1\n")
+        else if (case.does == .stays_silent)
+            try f.expectFailure(.@"blocked-send", "  the SUT did not answer the control channel in 500 ms\n")
+        else
+            try f.expectFailure(.transport, "  the SUT closed the control channel and did not answer tick:beat of cron\n");
     }
 }
 
