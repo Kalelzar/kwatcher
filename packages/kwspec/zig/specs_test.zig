@@ -26,7 +26,10 @@
 //! - a spec with arguments runs for ten cases, or as many as `--cases` says,
 //!   until one fails, whose inputs are in the report, and the smallest found
 //!   that fail the same way;
-//! - a harness asked for no spec, or for one there is not, exits with 2;
+//! - a harness asked for no spec, for one there is not, or given no SUT, exits
+//!   with 2;
+//! - one given a SUT that is not there or does not start exits with 3, and
+//!   says of no spec that it failed;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are.
 
@@ -409,15 +412,34 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
-    // D8: no `--spec` is usage.
+    // D8, C3: no `--spec` or no `--sut` is usage.
     for ([_]struct { argv: []const []const u8, says: []const u8 }{
         .{ .argv = &.{ harness, "--spec", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
         .{ .argv = &.{ harness, "--sut", sut }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
         .{ .argv = &.{harness}, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{ harness, "--spec", "order-is-priced" }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut" }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sat", sut }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{ harness, "--spec", "nope" }, .says = "harness: no spec is named 'nope'\n" },
     }) |case| {
         const got = try r.run(case.argv);
         if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("no such spec: {f}\n{s}", .{ got.term, got.stderr });
         r.expect("no such spec", got.stderr, case.says);
+    }
+
+    // Nobody but who runs the harness can fix these: no verdict, no report
+    // and no second run. The package file is there and is no executable.
+    for ([_][]const u8{ "no-such-sut", package ++ "/package.dfl" }) |missing| {
+        for ([_]struct { []const u8, []const u8 }{ .{ "order-is-priced", "" }, .{ "priced", "  case 1 of 10\n    qty = 1\n  seed 7\n" } }) |case| {
+            const spec, const inputs = case;
+            const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--sut", missing });
+            if (!std.meta.eql(got.term, .{ .exited = 3 })) r.wrong("{s} of the SUT {s}: {f}\n{s}", .{ spec, missing, got.term, got.stderr });
+            const start = try arena.print("environment: the spec '{s}': the SUT {s} cannot be started: ", .{ spec, missing });
+            // Between them is the system's name for why.
+            const why = std.mem.findScalar(u8, got.stderr, '\n') orelse 0;
+            if (!std.mem.startsWith(u8, got.stderr, start) or why <= start.len or !std.mem.eql(u8, got.stderr[why..], try arena.print("\n{s}at the start of the SUT\n", .{inputs})))
+                r.wrong("{s}: not \"{s}...\\n{s}at the start of the SUT\\n\" but\n{s}", .{ spec, start, inputs, got.stderr });
+        }
     }
 
     for (fixtures) |f| {

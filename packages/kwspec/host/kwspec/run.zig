@@ -114,13 +114,18 @@ const Found = struct {
 pub const Kind = enum {
     check,
     @"await-timeout",
-    /// `none`, `exactly-once` or `(count N)` with more matches than it
-    /// wants: not in the design's list (§12.1), which has only the timeout.
+    /// More matches than the quantifier allows: `none` with one,
+    /// `exactly-once` with two, `(count N)` with more than N.
     @"await-violation",
     @"blocked-send",
     @"closed-violation",
     crash,
+    /// The SUT, which still runs, broke what the harness talks to it by: it
+    /// refused or reset a connection, tore a record, or takes no answer.
+    transport,
     @"harness-backpressure",
+    /// What neither the implementer nor the spec's author can fix: the SUT's
+    /// executable is missing or does not start. It is no verdict.
     environment,
     /// An invariant of the suite does not hold (§6.9).
     invariant,
@@ -130,8 +135,18 @@ pub const Kind = enum {
     @"error",
 };
 
+/// In place of a kind: a mistake of the spec's or the harness's, which the
+/// implementer cannot fix (§12.1). It is no verdict either.
+pub const harness_error: ?Kind = null;
+
+/// Whether a run that failed with `kind` says anything of the SUT.
+pub fn isVerdict(kind: ?Kind) bool {
+    return kind != harness_error and kind != .environment;
+}
+
 const Failure = struct {
-    kind: Kind,
+    /// Or `harness_error`.
+    kind: ?Kind,
     /// The form that failed, as `site-of` (src/kwspec.dfl) writes it: its
     /// place and text, then a line that no other form has.
     site: []const u8,
@@ -245,13 +260,14 @@ pub const Run = struct {
     // -- Failures ---------------------------------------------------------
 
     /// The run's failure, unless it has one: what follows a failure is not
-    /// its cause.
-    pub fn fail(run: *Run, kind: Kind, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
+    /// its cause. One that is no verdict stays what it is in an invariant and
+    /// in a used spec: neither is said to have failed.
+    pub fn fail(run: *Run, kind: ?Kind, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
         if (run.failure == null) {
             const arena = run.proc.arena.allocator();
             const text = try arena.print(fmt, args);
             run.failure = .{ .kind = kind, .site = try arena.dupe(u8, site), .text = text };
-            if (run.invariant) |i| {
+            if (!isVerdict(kind)) {} else if (run.invariant) |i| {
                 run.failure.?.kind = .invariant;
                 run.failure.?.invariant = i.name;
                 run.failure.?.text = try arena.print("  the invariant {s} does not hold, the definvariant at {s}:\n    {s}\n{s}", .{ i.name, i.site, i.doc, text });
@@ -268,13 +284,14 @@ pub const Run = struct {
         const uses = run.uses.items;
         var chain: std.ArrayList(u8) = .empty;
         var within: std.ArrayList(u8) = .empty;
-        try within.print(arena, "{t}", .{failure.kind});
+        const kind = failure.kind.?;
+        try within.print(arena, "{t}", .{kind});
         for (uses, 0..) |use_, i| {
             if (i > 0) try chain.print(arena, "{s}in `{s}`", .{ if (i == 1) " (" else ", ", use_.spec });
             try within.print(arena, "\n{s}", .{use_.site});
         }
         if (uses.len > 1) try chain.append(arena, ')');
-        failure.text = try arena.print("  precondition failed: `{s}`{s}: {t}\n  used at {s}\n{s}", .{ uses[0].spec, chain.items, failure.kind, shownSite(uses[0].site), failure.text });
+        failure.text = try arena.print("  precondition failed: `{s}`{s}: {t}\n  used at {s}\n{s}", .{ uses[0].spec, chain.items, kind, shownSite(uses[0].site), failure.text });
         failure.kind = .precondition;
         failure.within = within.items;
     }
@@ -314,7 +331,7 @@ pub const Run = struct {
 
     fn known(run: *Run, site: []const u8, channel: []const u8) Error!process.ChannelSpec {
         for (run.channels) |c| if (std.mem.eql(u8, c.name, channel)) return c;
-        return run.fail(.environment, site, "  the suite has no channel {s}\n", .{channel});
+        return run.fail(harness_error, site, "  the suite has no channel {s}\n", .{channel});
     }
 
     // -- Taking records ---------------------------------------------------
@@ -326,6 +343,7 @@ pub const Run = struct {
         broken: @FieldType(Inbox, "broken"),
         reply: ?*records.Record,
         request_failed: ?anyerror,
+        refused: bool,
     };
 
     /// Takes what arrived, and fails the run when the SUT or the harness
@@ -333,18 +351,28 @@ pub const Run = struct {
     fn take(run: *Run, site: []const u8) Error!Snapshot {
         var s = try run.snapshot();
         if (s.overflowed) return run.fail(.@"harness-backpressure", site, "  the harness holds more than {d} bytes of the SUT's records\n", .{run.proc.inbox.limit});
-        // A torn record or a reset connection is often the first thing seen
-        // of a crash.
-        if (!s.exited and (s.broken != null or s.request_failed != null)) {
-            const until = nowMs(run.proc.io) + 1000;
-            while (!s.exited and nowMs(run.proc.io) < until) {
-                run.proc.waitChange(s.version, until);
-                s = try run.snapshot();
-            }
-        }
+        if (!s.exited and (s.broken != null or s.request_failed != null)) s = try run.awaitExit();
         if (s.exited) return run.crashed(site);
-        if (s.broken) |b| return run.fail(.environment, site, "  channel {s}: what the SUT wrote cannot be read: {t}\n", .{ b.channel, b.err });
+        if (s.broken) |b| return run.fail(.transport, site, "  channel {s}: what the SUT wrote cannot be {s}: {t}\n", .{ b.channel, b.cannot_be, b.err });
         return s;
+    }
+
+    /// Gives the SUT a second to exit: a torn record, a reset connection or a
+    /// pipe that takes nothing is often the first thing seen of a crash.
+    fn awaitExit(run: *Run) error{OutOfMemory}!Snapshot {
+        const until = nowMs(run.proc.io) + 1000;
+        while (true) {
+            const s = try run.snapshot();
+            if (s.exited or nowMs(run.proc.io) >= until) return s;
+            run.proc.waitChange(s.version, until);
+        }
+    }
+
+    /// The SUT does not take what the harness writes to it: it crashed, or
+    /// broke the transport.
+    fn unwritten(run: *Run, site: []const u8, comptime fmt: []const u8, args: anytype) Error {
+        if ((try run.awaitExit()).exited) return run.crashed(site);
+        return run.fail(.transport, site, fmt, args);
     }
 
     fn snapshot(run: *Run) error{OutOfMemory}!Snapshot {
@@ -364,6 +392,7 @@ pub const Run = struct {
             .broken = inbox.broken,
             .reply = inbox.reply,
             .request_failed = inbox.request_failed,
+            .refused = inbox.refused,
         };
     }
 
@@ -406,7 +435,7 @@ pub const Run = struct {
         try run.begin();
         const c = try run.known(site, channel);
         // The extension refuses this in a defspec; a defun is not checked.
-        if (c.driver != .http_client) return run.fail(.environment, site, "  channel {s} is {s}, which takes no answer\n", .{ channel, c.driver.wireName() });
+        if (c.driver != .http_client) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no answer\n", .{ channel, c.driver.wireName() });
         try run.handlers.append(run.gpa, .{ .channel = c.name, .from = run.reach });
         return @intCast(run.handlers.items.len - 1);
     }
@@ -437,8 +466,7 @@ pub const Run = struct {
         for (headers, response.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };
         records.respond(&channel.out.upstream, r, response.status, headers, response.body) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.WriteFailed => {}, // the SUT is gone, which `take` reports
-            else => return run.fail(.environment, site, "  {f} cannot be answered: {t}\n", .{ r, err }),
+            else => return run.unwritten(site, "  {f} cannot be answered: {t}\n", .{ r, err }),
         };
     }
 
@@ -537,7 +565,7 @@ pub const Run = struct {
             .http_request => .http,
             .cron_tick => .cron,
         };
-        if (spec.driver != wanted) return run.fail(.environment, site, "  channel {s} is {s}, which takes no such message\n", .{ channel, spec.driver.wireName() });
+        if (spec.driver != wanted) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no such message\n", .{ channel, spec.driver.wireName() });
         _ = try run.take(site);
         run.window = run.seen.items.len;
         run.reach = run.window;
@@ -550,6 +578,8 @@ pub const Run = struct {
     }
 
     fn request(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
+        // Nothing has reached the SUT yet: the request is no request, or the
+        // harness has no thread for it.
         run.proc.sendRequest(.{
             .channel = spec.name,
             .method = m.method,
@@ -557,7 +587,7 @@ pub const Run = struct {
             .headers = m.headers,
             .body = m.body,
             .correlation = root,
-        }) catch |err| return run.fail(.environment, site, "  the request cannot be sent: {t}\n", .{err});
+        }) catch |err| return run.fail(harness_error, site, "  the request cannot be sent: {t}\n", .{err});
         defer run.proc.endRequest();
         var at = run.window;
         while (true) {
@@ -569,8 +599,11 @@ pub const Run = struct {
                 entry.matched = true;
                 return .{ .r = entry.record };
             }
-            if (s.request_failed) |err| return run.fail(.environment, site, "  the request failed: {t}\n", .{err});
-            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(), try run.comesLater() });
+            if (s.request_failed) |err| return run.fail(.transport, site, "  the request failed: {t}\n", .{err});
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return if (s.refused)
+                run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port })
+            else
+                run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(), try run.comesLater() });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -582,8 +615,8 @@ pub const Run = struct {
         inbox.mutex.unlock(run.proc.io);
         const event = try run.proc.arena.allocator().print("tick:{s}", .{m.target});
         records.inject(&run.proc.channel(.control, "").?.out.control, root, spec.mount, event) catch |err| switch (err) {
-            error.WriteFailed => {}, // the SUT is gone, which `take` reports
-            else => return run.fail(.environment, site, "  the tick cannot be injected: {t}\n", .{err}),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return run.unwritten(site, "  the tick cannot be injected: {t}\n", .{err}),
         };
         while (true) {
             const s = try run.take(site);
@@ -591,7 +624,7 @@ pub const Run = struct {
             if (s.reply) |reply| {
                 const outcome = reply.field("outcome") orelse "";
                 if (std.mem.eql(u8, outcome, "ok")) return .{ .r = reply };
-                const kind: Kind = if (std.mem.eql(u8, outcome, "backpressure")) .@"harness-backpressure" else .environment;
+                const kind: Kind = if (std.mem.eql(u8, outcome, "backpressure")) .@"harness-backpressure" else .transport;
                 return run.fail(kind, site, "  the SUT did not take {s} of {s}: {f}\n", .{ event, spec.mount, reply });
             }
             if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater() });
@@ -1055,7 +1088,7 @@ const Fixture = struct {
         return f.run.awaitRecords("s", "amqp", quantifier, n, null, Is{ .body = body }, &.{}, None{});
     }
 
-    fn expectFailure(f: *Fixture, kind: Kind, says: []const u8) !void {
+    fn expectFailure(f: *Fixture, kind: ?Kind, says: []const u8) !void {
         try testing.expectEqual(kind, f.run.failure.?.kind);
         if (std.mem.find(u8, f.run.failure.?.text, says) == null) {
             std.debug.print("the report has no \"{s}\":\n{s}\n", .{ says, f.run.failure.?.text });
@@ -1520,7 +1553,7 @@ test "a form after a failure fails with it, and the first is the one reported" {
     defer f.deinit();
     try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
-    try testing.expectEqual(.environment, f.run.failure.?.kind);
+    try testing.expectEqual(harness_error, f.run.failure.?.kind);
     try testing.expectEqualStrings("specs/x.dfl:1: (on nope)", f.run.failure.?.site);
     try testing.expectEqualStrings("  the suite has no channel nope\n", f.run.failure.?.text);
 }
@@ -1533,10 +1566,10 @@ test "a failure in a `use` is a precondition that names the outermost used spec,
     try testing.expectEqual(1, try f.run.use("specs/x.dfl:5: (use b)\n3", "b", 2));
     f.run.used(1);
     try testing.expectEqual(1, try f.run.use("specs/x.dfl:6: (use c)\n3", "c", 2));
-    try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
-    try f.expectFailure(.precondition, "  precondition failed: `a` (in `c`): environment\n  used at specs/x.dfl:9: (use a)\n  the suite has no channel nope\n");
-    try testing.expectEqualStrings("specs/x.dfl:1: (on nope)", f.run.failure.?.site);
-    try testing.expectEqualStrings("environment\nspecs/x.dfl:9: (use a)\n3\nspecs/x.dfl:6: (use c)\n3", f.run.failure.?.within);
+    try testing.expectError(error.SpecFailed, f.run.checkFailed(null, "specs/x.dfl:1: (check #f)", "#f", &.{}, &.{}));
+    try f.expectFailure(.precondition, "  precondition failed: `a` (in `c`): check\n  used at specs/x.dfl:9: (use a)\n  #f\n");
+    try testing.expectEqualStrings("specs/x.dfl:1: (check #f)", f.run.failure.?.site);
+    try testing.expectEqualStrings("check\nspecs/x.dfl:9: (use a)\n3\nspecs/x.dfl:6: (use c)\n3", f.run.failure.?.within);
 }
 
 test "a failure once a `use` has ended is no precondition" {
@@ -1544,8 +1577,8 @@ test "a failure once a `use` has ended is no precondition" {
     f.init();
     defer f.deinit();
     f.run.used(try f.run.use("s", "a", 1));
-    try testing.expectError(error.SpecFailed, f.run.install("s", "nope"));
-    try f.expectFailure(.environment, "  the suite has no channel nope\n");
+    try testing.expectError(error.SpecFailed, f.run.checkFailed(null, "s", "#f", &.{}, &.{}));
+    try f.expectFailure(.check, "  #f\n");
 }
 
 /// Checks which handlers are in force in a body whose own are `own`, as what
@@ -1641,12 +1674,302 @@ test "a form that times out names the later `on`s of the channels a request wait
     try testing.expect(std.mem.find(u8, f.run.failure.?.text, "comes after") == null);
 }
 
-test "an on for a channel whose driver takes no answer fails at run time too" {
+test "a form a spec gets wrong at run time is a harness error, in a `use` and in an invariant too" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
-    try testing.expectError(error.SpecFailed, f.run.install("s", "amqp"));
-    try f.expectFailure(.environment, "channel amqp is amqp, which takes no answer");
+    f.run.channels = &.{
+        .{ .name = "amqp", .driver = .amqp, .mount = "amqp" },
+        .{ .name = "public", .driver = .http, .mount = "public" },
+    };
+    const none = "  the suite has no channel nope\n";
+    const get: Run.Message = .{ .kind = .http_request, .method = "GET", .target = "/", .headers = &.{}, .body = null };
+    var bad_method = get;
+    bad_method.method = "FETCH";
+    var bad_target = get;
+    bad_target.target = "orders";
+    for ([_][]const u8{ "", "use", "invariant" }) |in| {
+        for (0..10) |form| {
+            f.run.failure = null;
+            const outer: ?u32 = if (std.mem.eql(u8, in, "use")) try f.run.use("u", "a-used-spec", 1) else null;
+            defer if (outer) |n| f.run.used(n);
+            if (std.mem.eql(u8, in, "invariant")) try testing.expect(try f.run.judge(.{ .name = "i", .doc = "I.", .site = "x.dfl:1" }));
+            defer if (f.run.invariant != null) f.run.judged(true);
+            var held: [1]Record = undefined;
+            const got: anyerror!void, const says: []const u8 = switch (form) {
+                0 => .{ if (f.run.install("s", "nope")) |_| {} else |err| err, none },
+                1 => .{ if (f.run.send("s", "nope", get, &.{}, None{})) |_| {} else |err| err, none },
+                2 => .{ if (f.run.awaitRecords("s", "nope", .some, 0, null, Any{}, &.{}, None{})) |_| {} else |err| err, none },
+                3 => .{ f.run.awaitAll("s", &.{.{ .text = "a", .channel = "nope", .quantifier = .some, .n = 0 }}, null, Each{ .clauses = &.{} }, &.{}, None{}, &held), none },
+                4 => .{ f.run.closed("s", "nope"), none },
+                5 => .{ if (f.run.matching(f.arena.allocator(), "s", "nope", .some, 0, Any{})) |_| {} else |err| err, none },
+                6 => .{ if (f.run.install("s", "amqp")) |_| {} else |err| err, "  channel amqp is amqp, which takes no answer\n" },
+                7 => .{ if (f.run.send("s", "amqp", get, &.{}, None{})) |_| {} else |err| err, "  channel amqp is amqp, which takes no such message\n" },
+                // Nothing of these reaches the SUT.
+                8 => .{ if (f.run.send("s", "public", bad_method, &.{}, None{})) |_| {} else |err| err, "  the request cannot be sent: UnknownMethod\n" },
+                9 => .{ if (f.run.send("s", "public", bad_target, &.{}, None{})) |_| {} else |err| err, "  the request cannot be sent: " },
+                else => unreachable,
+            };
+            try testing.expectError(error.SpecFailed, got);
+            const failure = f.run.failure.?;
+            try testing.expectEqual(harness_error, failure.kind);
+            try testing.expect(!isVerdict(failure.kind));
+            try testing.expectStringStartsWith(failure.text, says);
+            try testing.expectEqualStrings("", failure.invariant);
+            try testing.expectEqualStrings("", failure.within);
+        }
+    }
+}
+
+/// A channel of `f` between the harness and a SUT whose part the test takes.
+/// The harness's recording has begun.
+const Wire = struct {
+    ch: process.Channel,
+
+    fn init(w: *Wire, f: *Fixture, driver: records.Driver) !void {
+        const to_sut = try core.test_client.testPipe();
+        const from_sut = try core.test_client.testPipe();
+        w.ch = .{
+            .spec = .{ .name = driver.wireName(), .driver = driver, .mount = driver.wireName() },
+            .input = from_sut[0],
+            .output = to_sut[1],
+            .sut_input = to_sut[0],
+            .sut_output = from_sut[1],
+            .arena = .init(testing.allocator),
+        };
+        switch (driver) {
+            .http_client => {
+                w.ch.out = .{ .upstream = undefined };
+                try w.ch.out.upstream.init(testing.io, testing.allocator, w.ch.output, driver);
+            },
+            .amqp => {
+                w.ch.out = .{ .broker = undefined };
+                try w.ch.out.broker.init(testing.io, testing.allocator, w.ch.output, driver);
+            },
+            .control => {
+                w.ch.out = .{ .control = undefined };
+                try w.ch.out.control.init(testing.io, testing.allocator, w.ch.output, driver);
+            },
+            .http, .cron => unreachable,
+        }
+        const channels = try f.arena.allocator().alloc(*process.Channel, 1);
+        channels[0] = &w.ch;
+        f.run.proc.channels = channels;
+    }
+
+    /// The SUT's ends are the test's to close. `Process.deinit` frees `arena`.
+    fn deinit(w: *Wire) void {
+        switch (w.ch.out) {
+            .none => {},
+            inline else => |*out| out.deinit(),
+        }
+        w.ch.input.close(testing.io);
+        w.ch.output.close(testing.io);
+    }
+
+    /// Writes the start of the SUT's recording, then `bytes`, and ends it.
+    fn sutWrites(w: *Wire, header: []const u8, bytes: []const u8) !void {
+        defer w.ch.sut_output.close(testing.io);
+        try w.ch.sut_output.writeStreamingAll(testing.io, header);
+        try w.ch.sut_output.writeStreamingAll(testing.io, bytes);
+    }
+};
+
+/// The start of a recording of `driver`.
+fn recordingHeader(arena: std.mem.Allocator, driver: []const u8) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    var rec = try core.recorder.Recorder(enum(u16) { unknown }).init(testing.io, arena, &aw.writer, driver);
+    defer rec.deinit();
+    return aw.written();
+}
+
+test "a record cut short, or none of the channel's, is the SUT's fault while it runs, and a crash once it has exited" {
+    for ([_]struct { driver: []const u8, of_header: usize = 1000, bytes: []const u8 = "", says: ?[]const u8 }{
+        // A length that promises more than follows, and one cut itself.
+        .{ .driver = "amqp", .bytes = "\x40\x00\x00\x00short", .says = "  channel amqp: what the SUT wrote cannot be read: TruncatedRecording\n" },
+        .{ .driver = "amqp", .bytes = "\x40\x00", .says = "  channel amqp: what the SUT wrote cannot be read: TruncatedRecording\n" },
+        .{ .driver = "amqp", .of_header = 5, .says = "  channel amqp: what the SUT wrote cannot be read: TruncatedRecording\n" },
+        .{ .driver = "cron", .says = "  channel amqp: what the SUT wrote cannot be read: UnexpectedDriver\n" },
+        // Negative: one that ends between two records, or was never begun.
+        .{ .driver = "amqp", .says = null },
+        .{ .driver = "amqp", .of_header = 0, .says = null },
+    }) |case| for ([_]bool{ false, true }) |exited| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .amqp);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        const header = try recordingHeader(f.arena.allocator(), case.driver);
+        try w.sutWrites(header[0..@min(case.of_header, header.len)], case.bytes);
+        f.run.proc.readChannel(&w.ch);
+        if (exited) {
+            f.run.proc.inbox.exited = true;
+            f.run.proc.term = .{ .exited = 1 };
+        }
+        try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+        if (exited)
+            try f.expectFailure(.crash, "  the SUT ended while this form ran: exit status 1\n")
+        else if (case.says) |says|
+            try f.expectFailure(.transport, says)
+        else
+            try f.expectFailure(.@"await-timeout", "0 of 1 records match");
+    };
+}
+
+/// Answers every request.
+const Always = struct {
+    fn call(_: Always, _: u32, _: u32, _: Record) error{}!?Response {
+        return .{ .status = 200, .headers = &.{}, .body = "{}" };
+    }
+};
+
+test "an answer or a tick the SUT does not take is its fault while it runs, and a crash once it has exited" {
+    const id: CorrelationID = .newSyntheticRoot(testing.io, 0, 1);
+    for ([_]bool{ false, true }) |exited| for ([_]records.Driver{ .http_client, .control }) |driver| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.run.channels = &.{ .{ .name = "http-client", .driver = .http_client, .mount = "upstream" }, .{ .name = "cron", .driver = .cron, .mount = "cron" }, .{ .name = "amqp", .driver = .amqp, .mount = "amqp" } };
+        var w: Wire = undefined;
+        try w.init(&f, driver);
+        defer w.deinit();
+        w.ch.sut_input.close(testing.io);
+        defer w.ch.sut_output.close(testing.io);
+        const Exit = struct {
+            /// The exit is seen after the write failed.
+            fn soon(run: *Run) void {
+                testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+                run.proc.inbox.mutex.lockUncancelable(testing.io);
+                defer run.proc.inbox.mutex.unlock(testing.io);
+                run.proc.inbox.exited = true;
+                run.proc.inbox.version += 1;
+                run.proc.inbox.changed.broadcast(testing.io);
+            }
+        };
+        f.run.proc.term = .{ .exited = 1 };
+        var exit: ?std.Io.Future(void) = if (exited) try testing.io.concurrent(Exit.soon, .{&f.run}) else null;
+        defer if (exit) |*task| task.await(testing.io);
+        if (driver == .http_client) {
+            try f.put(.http_client, "request", "", id);
+            const handler = try f.run.install("s", "http-client");
+            try testing.expectError(error.SpecFailed, f.run.awaitRecords("s", "amqp", .some, 0, null, Any{}, &.{handler}, Always{}));
+        } else {
+            const tick: Run.Message = .{ .kind = .cron_tick, .method = "", .target = "beat", .headers = &.{}, .body = null };
+            try testing.expectError(error.SpecFailed, f.run.send("s", "cron", tick, &.{}, None{}));
+        }
+        if (exited)
+            try f.expectFailure(.crash, "  the SUT ended while this form ran: exit status 1\n")
+        else
+            try f.expectFailure(.transport, if (driver == .http_client) "  http-client request cannot be answered: WriteFailed\n" else "  the tick cannot be injected: WriteFailed\n");
+    };
+}
+
+test "a publish the SUT takes no confirmation of is its fault" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .amqp);
+    defer w.deinit();
+    w.ch.sut_input.close(testing.io);
+    const arena = f.arena.allocator();
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    var rec = try core.recorder.Recorder(enum(u16) { unknown, open_channel }).init(testing.io, arena, &aw.writer, "amqp");
+    defer rec.deinit();
+    const id: CorrelationID = .newSyntheticRoot(testing.io, 0, 1);
+    try rec.begin(.open_channel, &id.toBytes());
+    try rec.str("1");
+    try rec.end();
+    try w.sutWrites(aw.written(), "");
+    f.run.proc.readChannel(&w.ch);
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+    try f.expectFailure(.transport, "  channel amqp: what the SUT wrote cannot be confirmed: WriteFailed\n");
+}
+
+test "a tick the SUT answers with anything but ok is its fault, and backpressure what it was" {
+    const Sut = struct {
+        /// Takes the call, and answers it with `outcome`.
+        fn answer(run: *Run, w: *Wire, reply: *records.Record) !void {
+            var stream: core.test_client.FrameStream = undefined;
+            stream.init(testing.io, w.ch.sut_input);
+            try stream.header("control");
+            testing.allocator.free((try stream.next(testing.allocator)).?);
+            run.proc.inbox.mutex.lockUncancelable(testing.io);
+            defer run.proc.inbox.mutex.unlock(testing.io);
+            run.proc.inbox.reply = reply;
+            run.proc.inbox.version += 1;
+            run.proc.inbox.changed.broadcast(testing.io);
+        }
+    };
+    for ([_]struct { []const u8, ?Kind }{ .{ "ok", null }, .{ "unknown-event", .transport }, .{ "failed", .transport }, .{ "backpressure", .@"harness-backpressure" } }) |case| {
+        const outcome, const kind = case;
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.run.timeout_ms = 5000;
+        f.run.channels = &.{.{ .name = "cron", .driver = .cron, .mount = "cron" }};
+        var w: Wire = undefined;
+        try w.init(&f, .control);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        defer w.ch.sut_output.close(testing.io);
+        var reply: records.Record = .{ .channel = "control", .driver = .control, .op = "reply", .correlation = null, .fields = &.{.{ .name = "outcome", .value = outcome }} };
+        var sut = try testing.io.concurrent(Sut.answer, .{ &f.run, &w, &reply });
+        const tick: Run.Message = .{ .kind = .cron_tick, .method = "", .target = "beat", .headers = &.{}, .body = null };
+        const got = f.run.send("s", "cron", tick, &.{}, None{});
+        try sut.await(testing.io);
+        if (kind) |k| {
+            try testing.expectError(error.SpecFailed, got);
+            try f.expectFailure(k, try f.arena.allocator().print("  the SUT did not take tick:beat of cron: control reply outcome={s}\n", .{outcome}));
+        } else _ = try got;
+    }
+}
+
+test "a connection the SUT refuses or resets is its fault; one it leaves without an answer blocks the send" {
+    const Listener = struct {
+        fn reset(server: *std.Io.net.Server) void {
+            const stream = server.accept(testing.io) catch return;
+            stream.close(testing.io);
+        }
+        /// Opens `server` at `port` once the harness was refused.
+        fn late(server: *std.Io.net.Server, port: u16) anyerror!void {
+            try testing.io.sleep(.fromMilliseconds(2500), .awake);
+            const at: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+            server.* = try at.listen(testing.io, .{});
+        }
+    };
+    for ([_]enum { refuses, resets, waits, listens_late }{ .refuses, .resets, .waits, .listens_late }) |sut| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        // Windows tries a refused connection for 2 seconds.
+        f.run.timeout_ms = switch (sut) {
+            .refuses => 4000,
+            .listens_late => 6000,
+            else => 1000,
+        };
+        f.run.channels = &.{.{ .name = "public", .driver = .http, .mount = "public" }};
+        const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try any.listen(testing.io, .{});
+        f.run.proc.port = server.socket.address.getPort();
+        if (sut == .refuses or sut == .listens_late) server.deinit(testing.io);
+        defer if (sut != .refuses) server.deinit(testing.io);
+        var reset: ?std.Io.Future(void) = if (sut == .resets) try testing.io.concurrent(Listener.reset, .{&server}) else null;
+        defer if (reset) |*task| task.await(testing.io);
+        var late: ?std.Io.Future(anyerror!void) = if (sut == .listens_late) try testing.io.concurrent(Listener.late, .{ &server, f.run.proc.port }) else null;
+        const get: Run.Message = .{ .kind = .http_request, .method = "GET", .target = "/", .headers = &.{}, .body = null };
+        const got = f.run.send("s", "public", get, &.{}, None{});
+        if (late) |*task| try task.await(testing.io);
+        try testing.expectError(error.SpecFailed, got);
+        switch (sut) {
+            .refuses => try f.expectFailure(.transport, "  the SUT refused the connection for 4000 ms: it does not listen on 127.0.0.1:"),
+            .resets => try f.expectFailure(.transport, "  the request failed: "),
+            .waits => try f.expectFailure(.@"blocked-send", "  no response in 1000 ms\n"),
+            .listens_late => try f.expectFailure(.@"blocked-send", "  no response in 6000 ms\n"),
+        }
+    }
 }
 
 /// The bodies of the records `matching` gives an invariant's `await` of amqp.

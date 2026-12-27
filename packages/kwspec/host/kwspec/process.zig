@@ -70,12 +70,15 @@ pub const Inbox = struct {
     reply: ?*Record = null,
     /// Why the request of the `send` being answered failed.
     request_failed: ?anyerror = null,
+    /// The SUT refused its connection when it was last tried.
+    refused: bool = false,
     /// The bytes of every record so far: they are kept for the reports.
     held: usize = 0,
     limit: usize,
     overflowed: bool = false,
-    /// A stream that broke while the SUT ran.
-    broken: ?struct { channel: []const u8, err: anyerror } = null,
+    /// A stream that broke while the SUT ran, and what the harness was to do
+    /// with what came: that it cannot be "read", or "confirmed".
+    broken: ?struct { channel: []const u8, cannot_be: []const u8, err: anyerror } = null,
     /// The SUT closed its standard error: it has exited.
     exited: bool = false,
     /// The end of its standard error.
@@ -143,6 +146,8 @@ pub const Process = struct {
     dir_path: []const u8 = "",
     dir: ?std.Io.Dir = null,
     child: ?std.process.Child = null,
+    /// Why the SUT's executable did not start, when `start` failed of that.
+    not_started: ?anyerror = null,
     term: ?std.process.Child.Term = null,
     channels: []*Channel = &.{},
     inbox: Inbox,
@@ -176,7 +181,10 @@ pub const Process = struct {
         try self.dir.?.writeFile(io, .{ .sub_path = options.config_file, .data = config });
 
         // The SUT runs elsewhere, so a relative path is resolved here.
-        const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, options.path, arena);
+        const exe = std.Io.Dir.cwd().realPathFileAlloc(io, options.path, arena) catch |err| {
+            self.not_started = err;
+            return err;
+        };
 
         var channels: std.ArrayList(*Channel) = .empty;
         var given: std.ArrayList(File) = .empty;
@@ -198,6 +206,7 @@ pub const Process = struct {
             .create_no_window = true,
         }) catch |err| {
             for (given.items) |f| f.close(io);
+            self.not_started = err;
             return err;
         };
         // The SUT has its own now: a pipe ends when it closes them.
@@ -360,13 +369,18 @@ pub const Process = struct {
     };
 
     /// Sends `request` to the SUT's listener on a task of its own; the
-    /// response arrives in the inbox, or `request_failed` says why not.
+    /// response arrives in the inbox, or `request_failed` says why not. On an
+    /// error nothing is sent.
     pub fn sendRequest(self: *Process, request: Request) !void {
         self.endRequest();
         self.inbox.mutex.lockUncancelable(self.io);
         self.inbox.request_failed = null;
+        self.inbox.refused = false;
         self.inbox.mutex.unlock(self.io);
-        self.requesting = try self.io.concurrent(runRequest, .{ self, request });
+        const method = std.meta.stringToEnum(std.http.Method, request.method) orelse return error.UnknownMethod;
+        const url = try self.http_arena.allocator().print("http://127.0.0.1:{d}{s}", .{ self.port, request.target });
+        _ = try std.Uri.parse(url);
+        self.requesting = try self.io.concurrent(runRequest, .{ self, request, method, url });
     }
 
     pub fn endRequest(self: *Process) void {
@@ -374,13 +388,14 @@ pub const Process = struct {
         self.requesting = null;
     }
 
-    fn runRequest(self: *Process, request: Request) void {
+    fn runRequest(self: *Process, request: Request, method: std.http.Method, url: []const u8) void {
         const io = self.io;
         while (true) {
-            const record = self.exchange(request) catch |err| switch (err) {
+            const record = self.exchange(request, method, url) catch |err| switch (err) {
                 // It has not opened its listener yet. The `send` gives up,
                 // and the exit of a SUT that never will is seen.
                 error.ConnectionRefused => {
+                    self.setRefused(true);
                     io.sleep(.fromMilliseconds(20), .awake) catch return;
                     continue;
                 },
@@ -397,13 +412,17 @@ pub const Process = struct {
         }
     }
 
-    fn exchange(self: *Process, request: Request) !*Record {
+    fn setRefused(self: *Process, refused: bool) void {
+        self.inbox.mutex.lockUncancelable(self.io);
+        defer self.inbox.mutex.unlock(self.io);
+        self.inbox.refused = refused;
+    }
+
+    fn exchange(self: *Process, request: Request, method: std.http.Method, url: []const u8) !*Record {
         const io = self.io;
         const arena = self.http_arena.allocator();
         var client: std.http.Client = .{ .allocator = self.gpa, .io = io };
         defer client.deinit();
-        const url = try arena.print("http://127.0.0.1:{d}{s}", .{ self.port, request.target });
-        const method = std.meta.stringToEnum(std.http.Method, request.method) orelse return error.UnknownMethod;
         const id_text = try arena.print("{f}", .{request.correlation});
         var extra: std.ArrayList(std.http.Header) = .empty;
         try extra.append(arena, .{ .name = "x-correlation-id", .value = id_text });
@@ -416,6 +435,7 @@ pub const Process = struct {
             .headers = .{ .accept_encoding = .omit },
         });
         defer req.deinit();
+        self.setRefused(false); // it is connected
         if (request.body) |body| {
             try req.sendBodyComplete(try arena.dupe(u8, body));
         } else try req.sendBodiless();
@@ -467,24 +487,28 @@ pub const Process = struct {
         self.inbox.change(io);
     }
 
-    fn readChannel(self: *Process, ch: *Channel) void {
-        self.readRecords(ch) catch |err| {
+    /// Reads `ch` to its end, or until what comes cannot be read.
+    pub fn readChannel(self: *Process, ch: *Channel) void {
+        var cannot_be: []const u8 = "read";
+        self.readRecords(ch, &cannot_be) catch |err| {
             const io = self.io;
             self.inbox.mutex.lockUncancelable(io);
             defer self.inbox.mutex.unlock(io);
-            if (self.inbox.broken == null) self.inbox.broken = .{ .channel = ch.spec.name, .err = err };
+            if (self.inbox.broken == null) self.inbox.broken = .{ .channel = ch.spec.name, .cannot_be = cannot_be, .err = err };
             self.inbox.change(io);
         };
     }
 
-    fn readRecords(self: *Process, ch: *Channel) !void {
+    /// Puts the records of `ch` in the inbox until it ends. On an error
+    /// `cannot_be` is what the last one cannot be.
+    fn readRecords(self: *Process, ch: *Channel, cannot_be: *[]const u8) !void {
         const arena = ch.arena.allocator();
         const stream = try arena.create(tc.FrameStream);
         stream.init(self.io, ch.input);
         stream.header(ch.spec.driver.wireName()) catch |err| switch (err) {
             // It never used the channel (AMQP's fds open with the first
             // publish).
-            error.EndOfStream => return,
+            error.EndOfStream => return if (stream.file_reader.pos == 0) {} else error.TruncatedRecording,
             else => return err,
         };
         while (try stream.next(arena)) |frame| {
@@ -492,9 +516,9 @@ pub const Process = struct {
             // Read on when the harness holds too much, so that the SUT is
             // not blocked: the run has failed (§8.4), and says so.
             if (!try self.inbox.put(self.io, self.gpa, record)) continue;
-            if (ch.out == .broker) records.confirm(&ch.out.broker, record) catch |err| switch (err) {
-                error.WriteFailed => return, // the SUT is gone
-                else => return err,
+            if (ch.out == .broker) records.confirm(&ch.out.broker, record) catch |err| {
+                cannot_be.* = "confirmed";
+                return err;
             };
         }
     }
