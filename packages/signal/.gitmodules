@@ -1,0 +1,6 @@
+[submodule "vendor/core"]
+	path = vendor/core
+	url = https://git.kalelzar.xyz/kalelzar/kw-core.git
+[submodule "vendor/zettel"]
+	path = vendor/zettel
+	url = https://git.kalelzar.xyz/kalelzar/zettel.git
