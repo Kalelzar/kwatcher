@@ -1,0 +1,47 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; kw-core's schemas as a DFL package (zettel docs/package.md,
+;;; docs/migration-notes.md): `dfl lock` writes pkgdfl.lock and `zig build
+;;; ztl-lock` zettel.lock; `dfl build` / `dfl check` / `dfl test` compile and
+;;; verify the schemas with Zettel's project compiler. Zettel is the sibling
+;;; checkout ../zettel when there is one (the kwatcher workspace, an app's
+;;; flat vendor/), else the vendor/zettel submodule: both are lazy, so the
+;;; one not selected need not be there and pkgdfl.lock is the same in either
+;;; layout. The test is of the package file, as an uninitialised submodule
+;;; is an empty directory. build.zig runs the same project compiler to
+;;; generate the kw-core-schema module; README.md says how to get dfl.
+
+(module kw-core:package)
+(require pkgdfl)
+(require std:fs)
+
+(defpackage kw-core "kw-core"
+  "kwatcher's core schemas, versioned on the wire with Zettel."
+  (version "0.2.0")
+  (contents (schema-library)))
+
+(defdependency sibling-zettel local "../zettel" :lazy)
+(defdependency zettel local "vendor/zettel" :lazy)
+
+(defartifact schema "schema" "The schemas.")
+
+(defstep schema-library ()
+  "Compile the schemas with Zettel's runtime."
+  (pkgdfl:compile (schema)
+                  (if (std:fs:exists-p "../zettel/package.dfl") sibling-zettel zettel)))
+
+(export kw-core schema-library)

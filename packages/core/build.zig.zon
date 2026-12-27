@@ -1,0 +1,28 @@
+.{
+    .name = .kw_core,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xf270f8511e2c040a,
+    .dependencies = .{
+        .klib = .{
+            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
+            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "schema",
+        "tools",
+        "package.dfl",
+        "pkgdfl.lock",
+        "zettel.lock",
+        // Zettel's package files (zettel docs/package.md): what dfl compiler
+        // builds the project compiler from, and generated code's dfl_host.
+        "vendor/zettel/package.dfl",
+        "vendor/zettel/LICENSE",
+        "vendor/zettel/src",
+    },
+}

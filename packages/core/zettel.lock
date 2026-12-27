@@ -1,0 +1,41 @@
+(zettel-lock 2
+  (schema "client"
+    (v 1 "a9f8e1ad713fb068b83469433f268f65f80a5fffeaa78112f4a297c6a34d6426"
+      (closure "6e8f331a994e52bcbf3508d13bd0dd97ce66e9859550feb4f39869eaa0559d73")
+      (accept ((version "") (name "zpack-malformed")) "5a50434b0106636c69656e7401000000000f7a7061636b2d6d616c666f726d6564")
+      (accept ((version "a") (name "zpack-malformed")) "5a50434b0106636c69656e740100000001610f7a7061636b2d6d616c666f726d6564")
+      (accept ((version " ") (name "zpack-malformed")) "5a50434b0106636c69656e740100000001200f7a7061636b2d6d616c666f726d6564")
+      (accept ((version "unknown") (name "zpack-malformed")) "5a50434b0106636c69656e740100000007756e6b6e6f776e0f7a7061636b2d6d616c666f726d6564")
+      (accept ((version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e74010000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564"))
+    (v 2 "e3468de5910795e75b628602a6cbf72021107c3f135eaf8fa23230da42a4281e"
+      (closure "eb67fe5806c8b8314b04cb1f8f092e9e88e52d62af37b6779e759a100bd950df")
+      (accept ((id "") (version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e7402000000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((id "a") (version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e740200000001610f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((id " ") (version "zpack-malformed") (name "zpack-malformed")) "5a50434b0106636c69656e740200000001200f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((id "") (version "zpack-malformed") (name "user")) "5a50434b0106636c69656e7402000000000f7a7061636b2d6d616c666f726d65640475736572")
+      (accept ((id "a") (version "zpack-malformed") (name "schema_version")) "5a50434b0106636c69656e740200000001610f7a7061636b2d6d616c666f726d65640e736368656d615f76657273696f6e")
+      (accept ((id " ") (version "zpack-malformed") (name "schema_name")) "5a50434b0106636c69656e740200000001200f7a7061636b2d6d616c666f726d65640b736368656d615f6e616d65")
+      (accept ((id "unknown") (version "zpack-malformed") (name "hostname")) "5a50434b0106636c69656e740200000007756e6b6e6f776e0f7a7061636b2d6d616c666f726d656408686f73746e616d65")
+      (accept ((id "zpack-malformed") (version "zpack-malformed") (name "username")) "5a50434b0106636c69656e74020000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d656408757365726e616d65")))
+  (schema "metrics"
+    (v 1 "cb1d14756c17a8d6acff4526cc0d24881d944f1058726f86f82ef5e0f519ec8f"
+      (closure "db30b88d81bd1f231081f41da6723e2544fd2b6fb102d178a6597de183aa9523")
+      (accept ((timestamp -9.007199254740992e15) (client ((version "") (name "--"))) (user ((hostname "--") (username "unparsable-type") (id "list"))) (metrics "unparsable-type")) "5a50434b01076d65747269637301000000000000000000e07f00022d2d022d2d0f756e7061727361626c652d74797065046c6973740f756e7061727361626c652d74797065")
+      (accept ((timestamp 9.007199254740992e15) (client ((version "") (name "malformed-definition"))) (user ((hostname "malformed-definition") (username "unparsable-type") (id "alist"))) (metrics "unparsable-type")) "5a50434b01076d65747269637301000000000000000000208000146d616c666f726d65642d646566696e6974696f6e146d616c666f726d65642d646566696e6974696f6e0f756e7061727361626c652d7479706505616c6973740f756e7061727361626c652d74797065")
+      (accept ((timestamp 0) (client ((version "invalid-base64") (name "malformed-definition"))) (user ((hostname "malformed-definition") (username "string") (id "pair"))) (metrics "string")) "5a50434b01076d6574726963730100000000000000000000800e696e76616c69642d626173653634146d616c666f726d65642d646566696e6974696f6e146d616c666f726d65642d646566696e6974696f6e06737472696e67047061697206737472696e67")
+      (accept ((timestamp 7.852042254440004e15) (client ((version "invalid-base64") (name "malformed-definition"))) (user ((hostname "malformed-definition") (username "f32") (id "or"))) (metrics "f32")) "5a50434b01076d657472696373010000004456560d64e51b800e696e76616c69642d626173653634146d616c666f726d65642d646566696e6974696f6e146d616c666f726d65642d646566696e6974696f6e03663332026f7203663332")
+      (accept ((timestamp -2.793740540485753e15) (client ((version "invalid-base64") (name "malformed-definition"))) (user ((hostname "malformed-definition") (username "f64") (id "and"))) (metrics "f64")) "5a50434b01076d65747269637301000000875f7d971b13f67f0e696e76616c69642d626173653634146d616c666f726d65642d646566696e6974696f6e146d616c666f726d65642d646566696e6974696f6e0366363403616e6403663634")
+      (accept ((timestamp -1.249674865644809e15) (client ((version "invalid-base64") (name "unparsable-type"))) (user ((hostname "unparsable-type") (username "unparsable-type") (id "not"))) (metrics "unparsable-type")) "5a50434b01076d65747269637301000000f76a8c656d8ffb7f0e696e76616c69642d6261736536340f756e7061727361626c652d747970650f756e7061727361626c652d747970650f756e7061727361626c652d74797065036e6f740f756e7061727361626c652d74797065")
+      (accept ((timestamp -8.05419746292867e15) (client ((version "invalid-base64") (name "unparsable-type"))) (user ((hostname "unparsable-type") (username "unparsable-type") (id "fn"))) (metrics "unparsable-type")) "5a50434b01076d65747269637301000000e2724505c062e37f0e696e76616c69642d6261736536340f756e7061727361626c652d747970650f756e7061727361626c652d747970650f756e7061727361626c652d7479706502666e0f756e7061727361626c652d74797065")
+      (accept ((timestamp 7.977421191025138e15) (client ((version "--") (name "unparsable-type"))) (user ((hostname "unparsable-type") (username "list") (id ""))) (metrics "list")) "5a50434b01076d65747269637301000000f291501c6c571c80022d2d0f756e7061727361626c652d747970650f756e7061727361626c652d74797065046c69737400046c697374")))
+  (schema "user"
+    (v 1 "2dafa7038e54e62af6aa1347cfb169b246673d0eb1943347cf9d205aa1636343"
+      (closure "f9cabc968f6e5aa93c8ccc04c4fc434ca0b60cec664f2bebcf87f71c6c9f0a7d")
+      (accept ((hostname "") (username "zpack-malformed") (id "zpack-malformed")) "5a50434b01047573657201000000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((hostname "a") (username "zpack-malformed") (id "zpack-malformed")) "5a50434b0104757365720100000001610f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((hostname " ") (username "zpack-malformed") (id "zpack-malformed")) "5a50434b0104757365720100000001200f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d6564")
+      (accept ((hostname "") (username "zpack-malformed") (id "user")) "5a50434b01047573657201000000000f7a7061636b2d6d616c666f726d65640475736572")
+      (accept ((hostname "a") (username "zpack-malformed") (id "schema_version")) "5a50434b0104757365720100000001610f7a7061636b2d6d616c666f726d65640e736368656d615f76657273696f6e")
+      (accept ((hostname " ") (username "zpack-malformed") (id "schema_name")) "5a50434b0104757365720100000001200f7a7061636b2d6d616c666f726d65640b736368656d615f6e616d65")
+      (accept ((hostname "unknown") (username "zpack-malformed") (id "hostname")) "5a50434b0104757365720100000007756e6b6e6f776e0f7a7061636b2d6d616c666f726d656408686f73746e616d65")
+      (accept ((hostname "zpack-malformed") (username "zpack-malformed") (id "username")) "5a50434b010475736572010000000f7a7061636b2d6d616c666f726d65640f7a7061636b2d6d616c666f726d656408757365726e616d65"))))

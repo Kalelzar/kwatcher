@@ -1,0 +1,276 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) !void {
+    // Options
+    const build_all = b.option(bool, "all", "Build all components. You can still disable individual components") orelse false;
+    const build_static_library = b.option(bool, "lib", "Build a static library object") orelse build_all;
+    const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
+
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const o = b.addOptions();
+    o.addOption(bool, "enable_metrics", include_metrics);
+    // Keep generated option modules distinct when packages share the same flag.
+    o.addOption([]const u8, "metrics_package", "core");
+
+    const kw_core = b.addModule("kw-core", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    kw_core.addOptions("build_config", o);
+
+    const tests = b.addTest(.{
+        .root_module = kw_core,
+        .use_llvm = true,
+    });
+
+    // Artifacts:
+    const lib = b.addLibrary(.{
+        .name = "kw-core",
+        .root_module = kw_core,
+        .linkage = .static,
+        .use_llvm = true,
+    });
+    if (build_static_library) {
+        b.installArtifact(lib);
+    }
+
+    const run_tests = b.addRunArtifact(tests);
+
+    const install_docs = b.addInstallDirectory(
+        .{
+            .source_dir = lib.getEmittedDocs(),
+            .install_dir = .prefix,
+            .install_subdir = "docs",
+        },
+    );
+
+    const fmt = b.addFmt(.{
+        .paths = b.pathList(&.{
+            "src/",
+            "build.zig",
+            "build.zig.zon",
+        }),
+        .check = true,
+    });
+
+    // Steps:
+    const check = b.step("check", "Build without generating artifacts.");
+    check.dependOn(&lib.step);
+
+    const test_step = b.step("test", "Run the unit tests.");
+    test_step.dependOn(&run_tests.step);
+    lib.step.dependOn(&run_tests.step);
+
+    // ThreadSanitizer over the std-only lock-free primitives. Not part of
+    // `test`: TSan is glibc-flavored (no musl/alpine CI), and zig's bundled
+    // libtsan fails against some native header sets — hence the pinned
+    // -gnu target. Run locally: `zig build test-tsan`. TSan is a dynamic
+    // detector: it only flags an unsynchronized pair it actually observes,
+    // so treat a clean run as absence of evidence, not proof — the arm CI
+    // stress runs remain the authority for weak-memory bugs.
+    const tsan_target = b.resolveTargetQuery(.{ .os_tag = .linux, .abi = .gnu });
+    const tsan_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/queue.zig"),
+        .target = tsan_target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    const tsan_tests = b.addTest(.{ .root_module = tsan_mod });
+    const run_tsan_tests = b.addRunArtifact(tsan_tests);
+    const tsan_step = b.step("test-tsan", "Run concurrency tests under ThreadSanitizer (glibc hosts).");
+    tsan_step.dependOn(&run_tsan_tests.step);
+    // PoolAllocator's lock-free free list. Needs `build_config`, so it gets
+    // its own module rooted at src/ (its `../` imports must stay in-module).
+    const tsan_pool_mod = b.createModule(.{
+        .root_source_file = b.path("src/tsan_pool.zig"),
+        .target = tsan_target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    tsan_pool_mod.addOptions("build_config", o);
+    const tsan_pool_tests = b.addTest(.{ .root_module = tsan_pool_mod });
+    tsan_step.dependOn(&b.addRunArtifact(tsan_pool_tests).step);
+
+    // - fmt
+    const fmt_step = b.step("fmt", "Check formatting");
+    fmt_step.dependOn(&fmt.step);
+    check.dependOn(fmt_step);
+    b.getInstallStep().dependOn(fmt_step);
+
+    // - docs
+    const docs_step = b.step("docs", "Generate docs");
+    docs_step.dependOn(&install_docs.step);
+    docs_step.dependOn(&lib.step);
+
+    // Dependencies:
+    // 1st Party:
+    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
+
+    kw_core.addImport("klib", klib);
+
+    // Zettel schema codegen: schema/*.dfl -> the kw-core-schema module.
+    // Zettel has no Zig build API any more (zettel docs/migration-notes.md):
+    // package.dfl makes this a DFL package depending on Zettel, and its
+    // project compiler (`dfl compiler`: dfl with Zettel's extension) writes
+    // the module, verifying zettel.lock as it does. The whole std
+    // tree of dfl's lib directory is the program's std, as schemaModule
+    // gave it: kw-protocol's schemas reach std modules through this module.
+    // Nothing generated is checked in; dependents compile their schemas
+    // against these through the exported "schema-dir" named path, with
+    // the "zettel-compile" tool and the "dfl_host" module below.
+    // README.md says how to get dfl.
+    //
+    // Zettel is the sibling checkout or the vendored one: `dfl compiler`
+    // takes the one package.dfl's step selects, and dfl_host below is of the
+    // same one, by the same test (no .kw-workspace marker, which package.dfl
+    // can't know the place of).
+    const sibling_zettel = siblingPackage(b, "zettel");
+    const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
+    const zettel_compile = zettelCompileTool(b, b.path("tools/zettel_compile.zig"));
+    const lock_check = packageLockCheck(b, zettel_compile, b.path("."), "kw-core");
+    const gen = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core-schema");
+    gen.addArgs(&.{ "--cache=off", "--root", "kwatcher:core" });
+    gen.addDirectoryArg(schema_dir);
+    gen.addArg("--zettel:lockfile");
+    gen.addFileArg(b.path("zettel.lock"));
+    gen.addArg("-o");
+    // A copy, as Zig refuses a file that is in two modules of one program: an
+    // executable dfl builds of a package that depends on Zettel links Zettel's
+    // own file as a module (its package.dfl's runtime-host), and may link
+    // kw-core too, as a KWSPEC harness does.
+    const dfl_host_source = b.path(if (sibling_zettel) "../zettel/src/dfl_host.zig" else "vendor/zettel/src/dfl_host.zig");
+    const dfl_host = b.addModule("dfl_host", .{
+        .root_source_file = b.addWriteFiles().addCopyFile(dfl_host_source, "dfl_host.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const kw_core_schema = b.addModule("kw-core-schema", .{
+        .root_source_file = gen.addOutputFileArg("kw-core-schema.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kw_core_schema.addImport("dfl_host", dfl_host);
+    kw_core.addImport("kw-core-schema", kw_core_schema);
+    b.addNamedLazyPath("schema-dir", schema_dir);
+    b.addNamedLazyPath("zettel-compile", b.path("tools/zettel_compile.zig"));
+
+    // ZPack layout locking (zettel docs/zpack.md §9). ztl-lock locks new
+    // schema versions in zettel.lock (`dfl lock` resolves no lazy
+    // dependency, so it has no Zettel and writes pkgdfl.lock only);
+    // ztl-verify is the pre-push gate: the strict check, which fails when a
+    // locked version's wire layout or closure drifts from zettel.lock or a
+    // version is unlocked.
+    const lock = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core ztl-lock");
+    lock.has_side_effects = true;
+    lock.addArgs(&.{ "--check", "--lock", "--cache=off", "--root", "kwatcher:core" });
+    lock.addDirectoryArg(schema_dir);
+    lock.addArg("--zettel:lockfile");
+    lock.addFileArg(b.path("zettel.lock"));
+    lock.addPassthruArgs();
+    b.step("ztl-lock", "Lock new schema versions in zettel.lock (-- --zettel:relock NAME:V republishes one)").dependOn(&lock.step);
+
+    const verify = zettelCompile(b, zettel_compile, b.path("."), lock_check, "kw-core ztl-verify");
+    verify.addArgs(&.{ "--check", "--cache=off", "--root", "kwatcher:core" });
+    verify.addDirectoryArg(schema_dir);
+    verify.addArg("--zettel:lockfile");
+    verify.addFileArg(b.path("zettel.lock"));
+    verify.addArg("--zettel:check-locks");
+    verify.expectExitCode(0);
+    b.step("ztl-verify", "Check every schema version is locked in zettel.lock, with its layout and closure").dependOn(&verify.step);
+}
+
+/// The tool that runs a DFL package's project compiler (tools/zettel_compile.zig).
+fn zettelCompileTool(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "zettel-compile",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+}
+
+/// A run of the project compiler of the DFL package in `package_dir`, the
+/// arguments to be added by the caller. dfl is found when the build runs,
+/// in `zig build --search-prefix DIR`'s DIR/bin, else on PATH (README.md);
+/// its file, the package file, pkgdfl.lock and `lock_check` (which it runs
+/// after) are inputs of the run.
+fn zettelCompile(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+    lock_check: std.Build.LazyPath,
+    name: []const u8,
+) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tool);
+    run.setName(b.fmt("zettel-compile {s}", .{name}));
+    addZettelCompileArgs(b, run, package_dir);
+    run.addFileInput(package_dir.path(b, "package.dfl"));
+    run.addFileInput(package_dir.path(b, "pkgdfl.lock"));
+    run.addFileInput(lock_check);
+    return run;
+}
+
+/// `dfl compiler` in `package_dir`, which fails when pkgdfl.lock disagrees
+/// with the package files; gives the file of what it prints, the command of
+/// the project compiler, whose path is keyed by Zettel's extension sources.
+/// pkgdfl.lock doesn't pin those (Zettel is a lazy dependency) and no
+/// zettelCompile run has them as inputs, so a cached one sees them change by
+/// this file. The run has side effects: it runs on every build, as `dfl
+/// compiler` by hand would.
+fn packageLockCheck(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    package_dir: std.Build.LazyPath,
+    name: []const u8,
+) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
+    run.setName(b.fmt("dfl compiler {s} (pkgdfl.lock)", .{name}));
+    run.has_side_effects = true;
+    run.addArg("--command");
+    const command = run.addOutputFileArg("compiler-command");
+    addZettelCompileArgs(b, run, package_dir);
+    return command;
+}
+
+fn addZettelCompileArgs(
+    b: *std.Build,
+    run: *std.Build.Step.Run,
+    package_dir: std.Build.LazyPath,
+) void {
+    run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
+    run.addArg(b.graph.zig_exe);
+    run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
+}
+
+/// Whether `../NAME` is a DFL package, as package.dfl's step tests it. Zig
+/// keeps what build.zig decides: the directory whose entries say it is an
+/// input, so a sibling checked out or removed later is seen.
+fn siblingPackage(b: *std.Build, comptime name: []const u8) bool {
+    const io = b.graph.io;
+    const there = if (b.root.access(io, "../" ++ name, .{})) |_| true else |_| false;
+    b.dependOnDirectoryContents(b.path(if (there) "../" ++ name else ".."));
+    b.root.access(io, "../" ++ name ++ "/package.dfl", .{}) catch return false;
+    return true;
+}
