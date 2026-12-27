@@ -1,0 +1,49 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; kw-kwev's schemas as a DFL package (zettel docs/package.md). They are
+;;; compiled against kw-core's, whose Context and errors they share, so it
+;;; depends on kw-core and on Zettel, one package of each name in a program.
+;;; Each is the sibling checkout (../core, ../zettel) when there is one (the
+;;; kwatcher workspace, an app's flat vendor/), else the submodule vendor/core
+;;; or vendor/zettel, which is also the sibling that vendor/core selects. All
+;;; are lazy, so the ones not selected need not be there and pkgdfl.lock is
+;;; the same in either layout. build.zig runs the same project compiler to
+;;; generate the module; kw-protocol's README.md says how to get dfl.
+
+(module kw-kwev:package)
+(require pkgdfl)
+(require std:fs)
+
+(defpackage kw-kwev "kw-kwev"
+  "The messages that move kwev files between machines."
+  (version "0.2.0")
+  (contents (schema-library)))
+
+(defdependency sibling-zettel local "../zettel" :lazy)
+(defdependency zettel local "vendor/zettel" :lazy)
+(defdependency sibling-core local "../core" :lazy)
+(defdependency kw-core local "vendor/core" :lazy)
+
+(defartifact schema "schema" "The schemas.")
+
+(defstep schema-library ()
+  "Compile the schemas with kw-core's and Zettel's runtime."
+  (pkgdfl:compile (schema)
+                  (if (std:fs:exists-p "../zettel/package.dfl") sibling-zettel zettel)
+                  (if (std:fs:exists-p "../core/package.dfl") sibling-core kw-core)))
+
+(export kw-kwev schema-library)

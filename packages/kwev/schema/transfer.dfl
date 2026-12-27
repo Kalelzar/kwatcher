@@ -1,0 +1,197 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+(module kwatcher:kwev:transfer)
+(require kwatcher:core)
+(require std:traits:url)
+
+;;; Moving collected kwev files from kw-kwev-collector to kw-kwev-ingest. The
+;;; collector offers a file, ingest answers; whatever is lost on the way, the
+;;; collector offers the file again and gets its current state.
+;;;
+;;; Finding them again: whoever reads the stored files (kw-kwev-indexer) asks
+;;; with a list, which goes to every ingest there is, and each answers with a
+;;; listing of its own store. Nobody has to be told how many there are or where.
+;;;
+;;; Collectors hand files over in their own time. Whoever can't wait for that
+;;; sends a collect, which goes to every collector there is, and each says with
+;;; a collected that it has begun, and later how it went.
+
+(deftrait sha256-p (it string)
+  "A SHA-256 digest: 64 lowercase hex digits."
+  (and (string:match "[0-9a-f]+" it)
+       (= (length it) 64)))
+
+(deftrait service-p (it string)
+  "The name of a recorded service. It becomes a folder name, so it holds
+nothing that means something in a path."
+  (and (string:match "[A-Za-z0-9][A-Za-z0-9._-]*" it)
+       (<= (length it) 128)))
+
+(defstruct offer-info
+  "A collected file that its machine wants to hand over."
+  (token string "The machine's OAuth access token. Who offers the file is read
+from it, never from another field.")
+  (service service-p "The service the file's events are of.")
+  (sha256 sha256-p "The digest of the file's bytes. With the machine and the
+service it identifies the file.")
+  (bytes u64 "The size of the file.")
+  (records u64 "How many events the file holds."))
+
+(defschema offer offer-info "kwev.offer"
+  "Offers a collected file. Sent with a reply_to for the answer.
+Offering a file again is always safe."
+  (1 "Version 1 of the offer." token service sha256 bytes records))
+
+(defstruct grant
+  "Leave to upload one file once. It says everything about where the bytes
+go, so the sender needs to know nothing about the store behind it."
+  (ticket string "Names this upload in the uploaded that follows it.")
+  (method string "The HTTP method of the upload.")
+  (url (or std:traits:url:https-p std:traits:url:http-p) "Where to send the file.")
+  (headers (alist string string) "The headers to send with it.")
+  (send-token bool "Whether to add the OAuth token as the bearer token. False
+for a presigned URL, whose store must not see it.")
+  (expires-at-ms u64 "When the upload must have begun, in Unix milliseconds."))
+
+(defstruct wait
+  "Not now: the file is being checked, or ingest is busy."
+  (seconds u32 "When to offer the file again."))
+
+(defstruct stored
+  "The file was read back, checked and is safe. Only this allows the sender
+to delete its copy.")
+
+(defstruct rejected
+  "These bytes will never be accepted, so sending them again is useless."
+  (reason string "Why, for the log."))
+
+(defunion decision
+  "What the sender of a file is to do with it."
+  (upload grant "Send it, or send it again.")
+  (wait wait "Offer it again later.")
+  (stored stored "Delete it.")
+  (rejected rejected "Set it aside."))
+
+(defstruct answer-info
+  "The state of an offered file."
+  (service service-p "The service of the offer.")
+  (sha256 sha256-p "The digest of the offer.")
+  (decision decision "What to do with the file."))
+
+(defschema answer answer-info "kwev.answer"
+  "Answers a offer or a uploaded."
+  (1 "Version 1 of the answer." service sha256 decision))
+
+(defstruct uploaded-info
+  "An upload that has ended."
+  (ticket string "The ticket of the grant."))
+
+(defschema uploaded uploaded-info "kwev.uploaded"
+  "Says that a granted upload is complete, since a store may not. Sent with a
+reply_to for the answer."
+  (1 "Version 1 of the message." ticket))
+
+(deftrait store-p (it string)
+  "The name of a store, which no other ingest at the broker has."
+  (service-p it))
+
+(defstruct list-info
+  "What the sender knows already."
+  (positions (alist string string) "By store, the position of its last
+listing. A store that isn't in it, or doesn't know the position, begins at the
+start."))
+
+(defschema list-files list-info "kwev.list"
+  "Asks every store for the files that came after a position. Sent with a
+reply_to for the listings. Asking again is always safe."
+  (1 "Version 1 of the message." positions))
+
+(defstruct stored-file
+  "A file that was checked and stored."
+  (machine service-p "The machine that sent it.")
+  (service service-p "The service the file's events are of.")
+  (sha256 sha256-p "The digest of the file's bytes. With the machine and the
+service it identifies the file, in whichever store it is.")
+  (bytes u64 "The size of the file.")
+  (records u64 "How many events the file holds.")
+  (stored-at-ms u64 "When it was stored, in Unix milliseconds.")
+  (url string "Where to read it: file:// on the store's own machine, or
+http(s)://."))
+
+(defstruct listing-info
+  "A part of what one store holds, oldest first."
+  (store store-p "The store that answers.")
+  (after string "The position the listing begins after, as it was asked for;
+empty for the start. One that doesn't follow the listing before it is a
+repetition.")
+  (files (list stored-file) "The files.")
+  (position string "Where the next listing begins. It means something only to
+the store.")
+  (more bool "Whether there are more files already."))
+
+(defschema listing listing-info "kwev.listing"
+  "Answers a list. A store without new files answers too."
+  (1 "Version 1 of the listing." store after files position more))
+
+(defstruct collect-info
+  "Which request this is."
+  (request string "Names the request. The reports about it repeat it."))
+
+(defschema collect collect-info "kwev.collect"
+  "Asks every collector to collect and hand over now what its machine has
+recorded, also what is in files that are still being written. Asking again is
+always safe."
+  (1 "Version 1 of the message." request))
+
+(defstruct working
+  "It has the request and is at it.")
+
+(defstruct finished
+  "It has done what it can."
+  (stored u32 "How many files it handed over that are stored now.")
+  (left u32 "How many files it still has to hand over. It tries again by
+itself.")
+  (unread u32 "How many recordings are being written and could not be read."))
+
+(defstruct unable
+  "It could not collect at all."
+  (reason string "Why, for people."))
+
+(defunion progress
+  "How far a collector is with a request."
+  (working working "The report that ends it is still to come.")
+  (finished finished "The end.")
+  (unable unable "The end."))
+
+(defstruct collected-info
+  "How far one machine is."
+  (request string "The request of the collect.")
+  (machine service-p "The machine that reports.")
+  (progress progress "How far it is."))
+
+(defschema collected collected-info "kwev.collected"
+  "Reports about a collect: once when it arrives, and once at the end."
+  (1 "Version 1 of the report." request machine progress))
+
+(export sha256-p service-p store-p
+        offer offer-info
+        answer answer-info decision grant wait stored rejected
+        uploaded uploaded-info
+        list-files list-info
+        listing listing-info stored-file
+        collect collect-info
+        collected collected-info progress working finished unable)
