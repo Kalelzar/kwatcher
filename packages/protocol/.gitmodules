@@ -1,0 +1,12 @@
+[submodule "vendor/core"]
+	path = vendor/core
+	url = https://git.kalelzar.xyz/kalelzar/kw-core.git
+[submodule "vendor/amqp"]
+	path = vendor/amqp
+	url = https://git.kalelzar.xyz/kalelzar/kw-amqp.git
+[submodule "vendor/cache"]
+	path = vendor/cache
+	url = https://git.kalelzar.xyz/kalelzar/kw-cache.git
+[submodule "vendor/cron"]
+	path = vendor/cron
+	url = https://git.kalelzar.xyz/kalelzar/kw-cron.git

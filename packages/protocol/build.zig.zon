@@ -1,0 +1,34 @@
+.{
+    .name = .kw_protocol,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xceed3f32358890c,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .kw_core_vendored = .{ .path = "vendor/core" },
+        .kw_amqp = .{
+            .path = "../amqp",
+        },
+        .kw_amqp_vendored = .{ .path = "vendor/amqp" },
+        .kw_cron = .{
+            .path = "../cron",
+        },
+        .kw_cron_vendored = .{ .path = "vendor/cron" },
+        .klib = .{
+            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
+            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "schema",
+        "package.dfl",
+        "pkgdfl.lock",
+        "zettel.lock",
+    },
+}
