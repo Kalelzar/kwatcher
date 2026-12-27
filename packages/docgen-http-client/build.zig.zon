@@ -1,0 +1,18 @@
+.{
+    .name = .kw_docgen_http_client,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xda150dd86300b0ac,
+    .dependencies = .{
+        .kw_docindex = .{
+            .path = "../docindex",
+        },
+        .kw_docindex_vendored = .{ .path = "vendor/docindex" },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
