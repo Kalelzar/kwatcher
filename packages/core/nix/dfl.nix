@@ -25,7 +25,10 @@ rec {
       export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
       export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
       export TERM=dumb NO_COLOR=1
-      zig build install -p "$out" -j"$NIX_BUILD_CORES"
+      # Not for this machine's own CPU, Zig's default: the shared cache hands
+      # the result to others, which may lack its instructions. An aarch64 dfl
+      # that kalelarch built under qemu died with SIGILL on the Pis.
+      zig build install -Dcpu=baseline -p "$out" -j"$NIX_BUILD_CORES"
     '';
   };
 
