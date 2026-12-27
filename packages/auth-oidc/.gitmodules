@@ -1,0 +1,15 @@
+[submodule "vendor/core"]
+	path = vendor/core
+	url = https://git.kalelzar.xyz/kalelzar/kw-core.git
+[submodule "vendor/http"]
+	path = vendor/http
+	url = https://git.kalelzar.xyz/kalelzar/kw-http.git
+[submodule "vendor/cache"]
+	path = vendor/cache
+	url = https://git.kalelzar.xyz/kalelzar/kw-cache.git
+[submodule "vendor/zettel"]
+	path = vendor/zettel
+	url = https://git.kalelzar.xyz/kalelzar/zettel.git
+[submodule "vendor/http-client"]
+	path = vendor/http-client
+	url = https://git.kalelzar.xyz/kalelzar/kw-http-client.git
