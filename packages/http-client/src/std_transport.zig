@@ -67,9 +67,10 @@ pub const StdTransport = struct {
     /// transfer + decompression buffers (~72KiB), far too big for the pooled
     /// scope arenas the engine allocates from.
     allocator: std.mem.Allocator,
-    /// Runs the TLS dials that have a timeout, one thread each while they
-    /// last. Not tasks of `io`: the app may limit those, and then servers
-    /// that never answer would take them from other requests.
+    /// Runs the dials: one task each that has a timeout, one for the name's
+    /// lookup, and one per address. Not tasks of `io`: the app may limit
+    /// those, and then servers that never answer would take them from other
+    /// requests.
     dial_threads: std.Io.Threaded,
 
     /// `io` must be a `std.Io.Threaded`, or wrap one: it is also used from
@@ -79,7 +80,7 @@ pub const StdTransport = struct {
             .io = io,
             .client = .{ .allocator = allocator, .io = io },
             .allocator = allocator,
-            .dial_threads = .init(allocator, .{}),
+            .dial_threads = .init(allocator, .{ .async_limit = .unlimited }),
         };
         errdefer self.deinit();
 
@@ -116,8 +117,23 @@ pub const StdTransport = struct {
         };
     }
 
-    /// Opens a TLS connection, checking certificates against the current
-    /// time, and adds it to the client's pool as in use.
+    /// The Io of a dial: the app's, but its tasks run on `dial_threads`.
+    ///
+    /// std tries all addresses of a host at once with `Io.async`. Without a
+    /// task to spare, Threaded runs such a call on the calling thread, so an
+    /// Io as busy as an app's would try them one after another, and an
+    /// address that doesn't answer would hold up a connection already made.
+    fn dialIo(self: *StdTransport) std.Io {
+        const own = self.dial_threads.io();
+        // Only an Io with a Threaded behind it can start tasks with
+        // Threaded's function; what else it replaces expects a Threaded too.
+        if (self.io.vtable.async != own.vtable.async) return self.io;
+        return .{ .userdata = own.userdata, .vtable = self.io.vtable };
+    }
+
+    /// Opens a connection to the first address of `host` that accepts one,
+    /// and adds it to the client's pool as in use. Checks certificates
+    /// against the current time.
     ///
     /// std checks them against `client.now`, which it sets once and reads
     /// without a lock on the way into the handshake. A lock around that read
@@ -128,12 +144,12 @@ pub const StdTransport = struct {
     ///
     /// Fails with `error.Timeout`, the connection closed, when connecting
     /// and the handshake take longer than `timeout_ms`; 0 waits forever.
-    fn connectTls(self: *StdTransport, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.RequestError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
+    fn connect(self: *StdTransport, host: std.Io.net.HostName, port: u16, protocol: std.http.Client.Protocol, timeout_ms: u64) (std.http.Client.RequestError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
         const client = &self.client;
         var dialer: std.http.Client = .{
             .allocator = client.allocator,
-            .io = client.io,
-            .ca_bundle = try self.copyCaBundle(),
+            .io = self.dialIo(),
+            .ca_bundle = if (protocol == .tls) try self.copyCaBundle() else .empty,
             .now = std.Io.Clock.real.now(self.io),
             .ssl_key_log = client.ssl_key_log,
             // A connection's allocation is sized by its client's buffer
@@ -145,11 +161,13 @@ pub const StdTransport = struct {
         defer dialer.deinit();
 
         const conn = if (timeout_ms == 0)
-            try dialer.connectTcp(host, port, .tls)
+            try dialer.connectTcp(host, port, protocol)
         else
-            try self.dialWithin(&dialer, host, port, timeout_ms);
+            try self.dialWithin(&dialer, host, port, protocol, timeout_ms);
         dialer.connection_pool.used.remove(&conn.pool_node);
         conn.client = client;
+        conn.stream_reader.io = client.io;
+        conn.stream_writer.io = client.io;
         errdefer conn.destroy(self.io);
         try client.connection_pool.addUsed(self.io, conn);
         return conn;
@@ -159,14 +177,14 @@ pub const StdTransport = struct {
     /// one call and hands out the socket only afterwards, so the call runs
     /// on a thread of its own and is canceled at the deadline: that
     /// interrupts whatever it waits for, and it closes its socket.
-    fn dialWithin(self: *StdTransport, dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, timeout_ms: u64) (std.http.Client.ConnectTcpError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
+    fn dialWithin(self: *StdTransport, dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, protocol: std.http.Client.Protocol, timeout_ms: u64) (std.http.Client.ConnectTcpError || std.Io.Timeout.Error || std.Io.ConcurrentError)!*std.http.Client.Connection {
         const io = dialer.io;
         const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
             .raw = .fromMilliseconds(std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64)),
             .clock = .awake,
         });
         var done: std.Io.Event = .unset;
-        var dialing = try self.dial_threads.io().concurrent(dial, .{ dialer, host, port, &done });
+        var dialing = try self.dial_threads.io().concurrent(dial, .{ dialer, host, port, protocol, &done });
         // Zig 0.17.0 calls every early wake-up a timeout, and a cancelation is
         // one. Waiting again tells them apart.
         const waited = while (true) {
@@ -188,9 +206,9 @@ pub const StdTransport = struct {
         return result;
     }
 
-    fn dial(dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, done: *std.Io.Event) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
+    fn dial(dialer: *std.http.Client, host: std.Io.net.HostName, port: u16, protocol: std.http.Client.Protocol, done: *std.Io.Event) std.http.Client.ConnectTcpError!*std.http.Client.Connection {
         defer done.set(dialer.io);
-        return dialer.connectTcp(host, port, .tls);
+        return dialer.connectTcp(host, port, protocol);
     }
 
     /// Without configured CA files, loads the system's certificates first,
@@ -320,11 +338,7 @@ pub const StdTransport = struct {
             const holder = try self.allocator.create(Holder);
             holder.gpa = self.allocator;
             errdefer self.allocator.destroy(holder);
-            // `request` opens a plain connection itself.
-            const connection = pooled orelse switch (protocol) {
-                .tls => try self.connectTls(conn_host, conn_port, wire.timeout_ms),
-                .plain => null,
-            };
+            const connection = pooled orelse try self.connect(conn_host, conn_port, protocol, wire.timeout_ms);
             holder.req = self.client.request(method, uri, .{
                 .redirect_behavior = .unhandled,
                 .connection = connection,
@@ -340,10 +354,8 @@ pub const StdTransport = struct {
             }) catch |err| {
                 // `request` never took ownership; the acquired connection
                 // would otherwise be stranded on the pool's used list.
-                if (connection) |conn| {
-                    conn.closing = true;
-                    self.client.connection_pool.release(conn, self.io);
-                }
+                connection.closing = true;
+                self.client.connection_pool.release(connection, self.io);
                 return err;
             };
             var req_alive = true;
@@ -1729,6 +1741,125 @@ test "a handshake whose last write ends after the timeout, or never, fails and c
         Clog.stop();
         try expectOkOverTls(&tp, up.port, arena.allocator());
     }
+}
+
+/// An Io whose every host has two addresses: one that works, and one that
+/// nothing answers at, which gives up only after a while unless canceled.
+const DeadAddress = struct {
+    const dead: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0 } };
+
+    var inner: std.Io.VTable = undefined;
+    var vtable: std.Io.VTable = undefined;
+    var dead_first: bool = undefined;
+    var alive: bool = undefined;
+    var never: std.Io.Event = undefined;
+    var canceled: std.atomic.Value(usize) = undefined;
+    var gave_up: std.atomic.Value(usize) = undefined;
+
+    fn start(io: std.Io) std.Io {
+        inner = io.vtable.*;
+        vtable = inner;
+        vtable.netLookup = lookup;
+        vtable.netConnectIp = connect;
+        dead_first = true;
+        alive = true;
+        never = .unset;
+        canceled = .init(0);
+        gave_up = .init(0);
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn lookup(userdata: ?*anyopaque, host: std.Io.net.HostName, results: *std.Io.Queue(std.Io.net.HostName.LookupResult), options: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+        _ = userdata;
+        _ = host;
+        defer results.close(t.io);
+        const working: std.Io.net.IpAddress = .{ .ip4 = .loopback(options.port) };
+        const both = if (dead_first) [_]std.Io.net.IpAddress{ dead, working } else [_]std.Io.net.IpAddress{ working, dead };
+        for (both) |address| {
+            if (!alive and !address.eql(&dead)) continue;
+            results.putOne(t.io, .{ .address = address }) catch |err| switch (err) {
+                error.Closed => unreachable,
+                error.Canceled => |e| return e,
+            };
+        }
+    }
+
+    fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        if (!address.eql(&dead)) return inner.netConnectIp(userdata, address, options);
+        const give_up: std.Io.Clock.Timestamp = .fromNow(t.io, milliseconds(3_000).duration);
+        while (true) never.waitTimeout(t.io, .{ .deadline = give_up }) catch |err| switch (err) {
+            error.Canceled => |e| {
+                _ = canceled.fetchAdd(1, .monotonic);
+                return e;
+            },
+            // Early, it is a cancelation: see `dialWithin`.
+            error.Timeout => if (give_up.durationFromNow(t.io).raw.nanoseconds <= 0) break,
+        };
+        _ = gave_up.fetchAdd(1, .monotonic);
+        return error.NetworkUnreachable;
+    }
+};
+
+test "an address that doesn't answer holds up neither HTTP nor HTTPS, however few tasks the Io has" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var secure: tls_test.Server = undefined;
+    try secure.start(t.io);
+    defer secure.stop();
+    const H = struct {
+        fn handle(req: *std.http.Server.Request, port: u16) anyerror!void {
+            _ = port;
+            try req.respond("ok", .{});
+        }
+    };
+
+    for ([_]?std.Io.Limit{ null, .nothing }) |limit| {
+        var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = limit, .concurrent_limit = limit orelse .unlimited });
+        defer threaded.deinit();
+        const io = DeadAddress.start(TestClock.startOn(threaded.io(), tls_test.within_validity));
+        // Nothing is pooled, so every request connects.
+        var tp = try initPinned(io, 0);
+        defer tp.deinit();
+        for ([_]bool{ true, false }) |dead_first| for ([_]u64{ 0, 30_000 }) |timeout_ms| {
+            DeadAddress.dead_first = dead_first;
+            {
+                const ex = try openTlsWithin(&tp, secure.port, timeout_ms, a);
+                defer ex.release();
+                try t.expectEqualStrings("ok", try readAllBody(&ex, a));
+            }
+            {
+                const plain = try Upstream.start(1, H.handle);
+                defer plain.stop();
+                var wire = testWire(try a.print("http://127.0.0.1:{d}/", .{plain.port}), .none, .{ .max = 0, .cross_origin = false });
+                wire.timeout_ms = timeout_ms;
+                const ex = try tp.transport().open(wire, a);
+                defer ex.release();
+                try t.expectEqualStrings("ok", try readAllBody(&ex, a));
+            }
+        };
+        try t.expectEqual(@as(usize, 0), DeadAddress.gave_up.load(.monotonic));
+    }
+}
+
+test "connecting to a host that doesn't answer fails at the request's timeout, for HTTP too" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const io = DeadAddress.start(TestClock.startOn(threaded.io(), tls_test.within_validity));
+    DeadAddress.alive = false;
+    var tp = try initPinned(io, 4);
+    defer tp.deinit();
+
+    for ([_][]const u8{ "http://unanswered.invalid/", "https://unanswered.invalid/" }, 1..) |url, round| {
+        var wire = testWire(url, .none, .{ .max = 0, .cross_origin = false });
+        wire.timeout_ms = 200;
+        try t.expectError(error.Timeout, tp.transport().open(wire, arena.allocator()));
+        try t.expectEqual(round, DeadAddress.canceled.load(.monotonic));
+    }
+    try t.expectEqual(@as(usize, 0), DeadAddress.gave_up.load(.monotonic));
+    try t.expect(tp.client.connection_pool.used.first == null);
 }
 
 test "the largest timeout is accepted" {
