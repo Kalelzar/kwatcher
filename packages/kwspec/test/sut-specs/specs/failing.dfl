@@ -81,6 +81,15 @@
   (await (exactly-once amqp priced-order (priced-p raw))
     (check (= (.item it) "cup"))))
 
+;; `=` of two structs says where they differ, as `diff` does (§12.2).
+(defspec wrong-order () ()
+  "Expects an order of 2 mugs where 3 were ordered."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= it (make-priced-order :item "mug" :qty 2 :total 2500)))))
+
 (defspec wrong-status () ((driver.upstream.timeout_ms 300))
   "Checks a status the SUT does not give, as nothing answers its upstream's request."
   (send public (order "mug" 3)

@@ -152,6 +152,13 @@ const failing = [_]Failing{
             "     |      #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
             "     \"mug\"\n",
     } },
+    // `=` of two structs shows the slots in which they differ (`kwspec:diff`).
+    .{ .spec = "wrong-order", .kind = "check", .form = "(check ", .says = &.{
+        "  (= it (make-priced-order :item \"mug\" :qty 2 :total 2500))\n",
+        "  the two differ:\n" ++
+            "    .qty: 3 ≠ 2\n" ++
+            "    .total: 3750 ≠ 2500\n",
+    } },
     // It names the request no handler answered (§6.5), which is why. A
     // record has no printed form.
     .{ .spec = "wrong-status", .kind = "check", .form = "(check ", .says = &.{
