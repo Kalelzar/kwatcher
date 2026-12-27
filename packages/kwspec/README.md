@@ -1,11 +1,12 @@
 # kwspec
 
 Specifications of kwatcher applications, run against the application itself:
-KWSPEC's phase 2a, **the spike** (the KWSPEC design, `design.md` v0.4, §15.1).
-It exists to find out whether the design's semantics hold. What it found is in
-[docs/spike-findings.md](docs/spike-findings.md); phase 2b replaces the
-hand-written parts with a compiler extension, card by card
-([docs/delta/](docs/delta/)).
+KWSPEC's phase 2b (the KWSPEC design, `design.md` v0.5, §15.1). Phase 2a, the
+spike, found out whether the design's semantics hold
+([docs/spike-findings.md](docs/spike-findings.md)); phase 2b replaced its
+hand-written parts with a compiler extension, card by card. Where the design
+must say something else is in [docs/delta/](docs/delta/). Hold-out and
+integration executables and `kwspec:test` are phase 2c.
 
 A spec starts the application (the SUT) as a subprocess, talks to it over
 loopback HTTP, plays its upstream, its broker and its timers, and checks what
@@ -109,6 +110,22 @@ spec with arguments is a run.
   (await (some public (http:post-p raw "/orders"))
     (check (or (= (http:status raw) 201) (= (http:status raw) 502)))))
 ```
+
+What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
+spec of `test/sut-specs/` that shows it:
+
+| Item | Where it is | Card | Spec |
+|---|---|---|---|
+| `defspec`, `defsuite`, the generated `main`, CONFIG as DFL values | `ext/kwspec/{extension,form,registry}.zig`, `src/kwspec/main.dfl` | 2B-B1, 2B-B2 | `order-is-priced`, `specs/suite.dfl` |
+| generated arguments, shrinking and the failure ratio | `ext/kwspec/gen.zig`, `src/kwspec/gen.dfl`, `host/kwspec/search.zig` | 2B-G1, 2B-G2 | `any-order-is-priced`, `qty-below-100` |
+| `await-all` | `src/kwspec.dfl`, `host/kwspec/run.zig` | 2B-A2 | `order-effects-in-any-order`, `one-clause-unmet` |
+| `use` | `ext/kwspec/use.zig` | 2B-B5 | `uses-priced`, `precondition-fails` |
+| a `check` shows the values of its subexpressions (power-assert) | `src/kwspec/check.dfl`, `ext/kwspec/check.zig` | 2B-R2 | `wrong-total` |
+| `diff`, also of the two sides of a `check`'s `=` | `src/kwspec/diff.dfl`, `ext/kwspec/diff.zig` | 2B-R1, 2B-R2 | `wrong-order` |
+| `definvariant` | `ext/kwspec/invariant.zig` | 2B-I1 | `specs/invariants.dfl`, `breaks-an-invariant` |
+| a payload that does not decode is in the report | `src/kwspec.dfl`, `host/kwspec/run.zig` | 2B-A1 | `undecodable` |
+| channels checked against the suite; an `on` that comes too late is named | `ext/kwspec/channels.zig` | 2B-B3 | `late-handler` |
+| a handler ends with every enclosing body | `ext/kwspec/handlers.zig` | 2B-B4 | `a-handler-ends-with-its-let` |
 
 | Where | What |
 |---|---|

@@ -176,22 +176,42 @@ lambda's effect and as its error.
 
 ## What 2b should change
 
+Each item, and where it landed in 2b. The specs named are in
+`test/sut-specs/specs/`, the cards' deltas in [delta/](delta/).
+
 1. **Settle the four points at the top in the design** first; they change what
    specs mean.
+   - Landed: design v0.5 has all four ("Changes from 0.4"). `await-all` is
+     2B-A2 (`order-effects-in-any-order`).
 2. **The extension sees the whole spec.** Use it for: places, the note about a
    later `on`, `raw` and `it` bound only where used, handlers that end with
    every enclosing body, `let` included (§6.4 should say which forms count),
    and that outlive a `use`, the registry and `main` (half of
    `specs/main.dfl` is bookkeeping).
+   - Places: a form's needed no extension, `(dfull:location FORM)` gives it
+     (before 2b, see the friction table); the `defspec`'s own line is 2B-B2's.
+   - A later `on`: 2B-B3 (`late-handler`), narrowed by 2B-B4.
+   - `raw` and `it`: no extension either, `(declare (ignorable ...))` (before
+     2b).
+   - Handlers that end with every enclosing body: 2B-B4
+     (`a-handler-ends-with-its-let`, without the workaround of §6.4).
+   - Handlers that outlive a `use`: 2B-B5 (`used-handlers-last-to-the-end`).
+   - The registry and `main`: 2B-B2. `specs/main.dfl` is gone.
 3. **Keep the split between DFL and host.** Matching, handlers and `check` in
    DFL, everything with a clock or a file descriptor in Zig: 13 unit tests
    cover the semantics with no SUT, in under a second.
+   - Kept. What 2b added at compile time is the extension, `ext/kwspec/`; the
+     host Zig has 48 `test` blocks, which `dfl test` runs with no SUT.
 4. **`check` computes its operands a second time** to show them. That is sound,
    as they are pure, but power-assert should bind them once.
+   - Landed: 2B-R2, on 2B-R1's `diff` (`wrong-total`, `wrong-order`).
 5. **Payload types for `await` in the predicate's position** (`(exactly-once
    amqp priced-order PRED)`) read well. A record that does not decode counts
    as no match; the report should say so.
+   - Landed: 2B-A1 (`undecodable`).
 6. **CONFIG values are JSON text** here. The extension should take DFL values.
+   - Landed: 2B-B2, with `std:json:encode` (2B-K0's `dfl`):
+     `specs/suite.dfl`, `unmatched-request`.
 
 ## Not covered
 
