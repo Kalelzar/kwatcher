@@ -155,7 +155,7 @@
 (defspec that-divides ((n u32)) ()
   "Dividing by zero stops the harness."
   (when (= n 0) (return nil))
-  (kwspec:use wide :ms (/ 100 n)) ;! it may divide by zero, or read past an end, then
+  (kwspec:use wide :ms (/ 100 n)) ;! it may divide by zero then
   nil)
 
 (defspec by-a-local ((n u32)) ()
@@ -163,7 +163,7 @@
   (var some bool #f
     (when (> n 0) (setf some #t))
     (if some
-        (kwspec:use wide :ms (/ 100 n)) ;! it may divide by zero, or read past an end, then
+        (kwspec:use wide :ms (/ 100 n)) ;! it may divide by zero then
         nil)))
 
 ;;; Right for every input, in the same places.

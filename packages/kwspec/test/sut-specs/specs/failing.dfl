@@ -215,6 +215,17 @@
     (at-most-9 (use waits-longer :by (if (> n 9) (clamp u8 9) n)))
     ((progn (check (< n 10)) nil))))
 
+(defspec waits ((by u32)) ((driver.upstream.timeout_ms (+| u32 300 by)))
+  "Has a CONFIG that takes any number."
+  by)
+
+;; The CONFIG divides by n before the body tests it, and so tests it too.
+(defspec configures-by-a-quotient ((n u8)) ()
+  "Says that n is not 0."
+  (if (= n 0)
+      (progn (check (> n 0)) nil)
+      (use waits :by (if (= n 0) (clamp u32 100) (/ 101 n)))))
+
 (defspec awaits-an-order () ()
   "Awaits an order that nothing sends."
   (await (some amqp (priced-p raw) :timeout (ms 300))))

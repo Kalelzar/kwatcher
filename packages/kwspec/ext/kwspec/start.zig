@@ -24,13 +24,16 @@
 //! inputs alone, and gen.zig generates no others.
 //!
 //! What the type checker found of that function, `NAME%value-K` (registry.zig),
-//! tells it:
+//! tells it. Refused is a value
 //!
-//! - that it does not take all of an argument's type: refused, always;
-//! - that it is not known to be of the type of the used spec's argument, or not
-//!   to fail. Refused when an argument is given as it is, or when the body has
-//!   tested what the value is made of before it comes to the `use`: it may be
-//!   right only after that test. Else it fails in the body as well.
+//! - that the function has for some of an argument's type only;
+//! - that is not shown to be of the type of the used spec's argument;
+//! - with an operation, its own or of what it calls, that is not shown to work:
+//!   a check that DFL did not prove, a division, a read, an error (`Faults`).
+//!
+//! It is shown by the types of the arguments, and by what the value itself has
+//! tested on the way to where it is needed. What the body tests is no part of
+//! the function, and so shows nothing.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -42,36 +45,32 @@ const Env = Resolver.Environment;
 const EnvObject = Env.EnvObject;
 const EnvType = Env.EnvType;
 const IrNode = dfl.Ir.IrNode;
+const IntervalSet = dfl.IntervalSet.IntervalSet;
 
 const partial_argument: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "partial_argument", .description = "a CONFIG takes a value that is not right for every input, of the argument" } };
 
 /// Report what the `use`s of the spec `p` give a CONFIG and may not.
 pub fn check(a: std.mem.Allocator, module: *dfl.Resolver.PreparedModule, resolver: *Resolver, checker: *Checker, p: *form.Payload) !void {
     const id = p.function.function_definition.name;
-    const spec = resolver.root.lookupFn(id) orelse return;
     for (p.config(), 0..) |setting, k| {
         if (setting.takes.len == 0) continue;
         const name = try a.print("{s}%value-{d}", .{ module.function_table.get(id), k });
         const function = resolver.root.lookupFn(try module.function_table.add(name)) orelse continue;
-        const v: Value = .{ .a = a, .resolver = resolver, .checker = checker, .p = p, .spec = spec, .function = function };
+        const v: Value = .{ .a = a, .resolver = resolver, .checker = checker, .p = p, .function = function };
         try v.judge(setting.takes);
     }
 }
 
-/// The objects of a function that some of its arguments tell something of:
-/// made of one, or set only where one is tested.
+/// The objects of a function that one of them tells something of: made of it,
+/// or set only where it is tested.
 const Told = struct {
     a: std.mem.Allocator,
     objects: std.AutoHashMapUnmanaged(*const EnvObject, void) = .empty,
-    /// The binding whose value does not count.
-    except: ?u64,
     failed: bool = false,
 
-    fn by(a: std.mem.Allocator, function: *const EnvObject, arguments: []const u64, except: ?u64) !Told {
-        var t: Told = .{ .a = a, .except = except };
-        for (function.function.env.objects.items) |object| {
-            if (object.* == .argument and std.mem.findScalar(u64, arguments, object.argument.name) != null) try t.objects.put(a, object, {});
-        }
+    fn by(a: std.mem.Allocator, function: *const EnvObject, object: *const EnvObject) !Told {
+        var t: Told = .{ .a = a };
+        try t.objects.put(a, object, {});
         while (true) {
             const before = t.objects.count();
             _ = follow(function.function.body.items, .{ .t = &t, .tested = false });
@@ -89,7 +88,7 @@ const Told = struct {
             const tested = in.tested or t.testedBy(node);
             switch (node.*) {
                 .let => |let| for (let.bindings.items) |b| {
-                    if (b.object.local.name != t.except and (tested or t.isIn(b.init))) t.add(b.object);
+                    if (tested or t.isIn(b.init)) t.add(b.object);
                 },
                 .assign => |assign| if (tested or t.isIn(assign.value)) t.add(assign.target),
                 .foreach => |foreach| if (tested) t.add(foreach.element),
@@ -138,41 +137,32 @@ const Told = struct {
     fn isRead(nodes: []const *IrNode, t: *const Told) bool {
         for (nodes) |node| switch (node.*) {
             .ref => |ref| if (t.objects.contains(ref.target)) return true,
-            .let => |let| {
-                for (let.bindings.items) |b| if (b.object.local.name != t.except and t.isIn(b.init)) return true;
-                if (isRead(let.body.items, t) or isRead(let.cleanups.forms, t)) return true;
-            },
             else => if (handlers.anyPart(node, t, isRead)) return true,
         };
         return false;
     }
 };
 
-/// The value of a setting of the spec `p`: `function` gives it, `spec` is the
-/// function with the body.
+/// The value of a setting of the spec `p`, which `function` gives.
 const Value = struct {
     a: std.mem.Allocator,
     resolver: *Resolver,
     checker: *Checker,
     p: *const form.Payload,
-    spec: *const EnvObject,
-    function: *const EnvObject,
+    function: *EnvObject,
 
     fn judge(v: *const Value, takes: []const form.Taken) !void {
         const refused = try v.a.alloc(bool, takes.len);
         @memset(refused, false);
-        var arguments: std.ArrayList(u64) = .empty;
         for (v.p.what.spec.args, v.p.configure.function_definition.arglist.arg) |arg, param| {
             // One that a `use` does not give is as the used spec has it.
             if (arg.of_use) continue;
-            const id = param.value.arg.name;
-            try arguments.append(v.a, id);
             const object = for (v.function.function.env.objects.items) |object| {
-                if (object.* == .argument and object.argument.name == id) break object;
+                if (object.* == .argument and object.argument.name == param.value.arg.name) break object;
             } else continue;
             const only = v.checker.refinementFor(object);
             if (only == null and v.checker.guardedRefinementsFor(object).len == 0) continue;
-            const told: Told = try .by(v.a, v.function, &.{id}, null);
+            const told: Told = try .by(v.a, v.function, object);
             for (takes, refused) |taken, *is| if (told.isIn(bindingOf(v.function, taken.given).?.init)) {
                 is.* = true;
                 try v.refuse(taken, if (only) |set|
@@ -182,107 +172,492 @@ const Value = struct {
                 break;
             };
         }
-        for (takes, refused) |taken, is| if (!is) {
-            if (try v.unshown(taken.given, arguments.items)) |why| try v.refuse(taken, why);
-        };
+        var faults: Faults = .{ .v = v };
+        for (try faults.find()) |fault| {
+            // One in what a `use` gives is of that, else of what it is made of.
+            const of = for (takes, 0..) |taken, i| {
+                if (isAmong(&.{bindingOf(v.function, taken.given).?.init}, fault.at)) break i;
+            } else for (takes, 0..) |taken, i| {
+                const told: Told = try .by(v.a, v.function, bindingOf(v.function, taken.given).?.object);
+                if (told.isIn(fault.at)) break i;
+            } else continue;
+            if (refused[of]) continue;
+            refused[of] = true;
+            try v.refuse(takes[of], fault.why);
+        }
     }
 
     fn refuse(v: *const Value, taken: form.Taken, why: []const u8) !void {
         const detail = try v.a.print("{s} before the body has tested anything, and {s}: give the argument of `{s}` a type that says so, or test it in the value, as with a `typecase`", .{ taken.detail, why, v.p.name });
         try v.resolver.ctx.diagFullAt(partial_argument, .err, taken.loc, taken.arg, "", detail);
     }
+};
 
-    /// What is not known of the value given as `given`, when that is a reason
-    /// to refuse it. `arguments` are those of the spec.
-    fn unshown(v: *const Value, given: u64, arguments: []const u64) !?[]const u8 {
-        const binding = bindingOf(v.function, given).?;
-        var read: std.ArrayList(u64) = .empty;
-        var told: std.ArrayList(Told) = .empty;
-        for (arguments) |id| {
-            const by: Told = try .by(v.a, v.function, &.{id}, null);
-            if (!by.isIn(binding.init)) continue;
-            try read.append(v.a, id);
-            try told.append(v.a, by);
+/// What may go wrong as a value is computed, for some input, that neither it
+/// nor what it calls has made sure of where that runs. `at`: the node of the
+/// value's function that it comes from.
+const Fault = struct { at: *IrNode, why: []const u8 };
+
+/// Finds the faults of `v`. DFL says of its own checks which it did not prove
+/// (`Checker.strictSignaturesOf`: what `(declare (strict))` would refuse). It
+/// has none for what Zig stops at (`stops`), for a trait it has no set of
+/// numbers or lengths for in a `let` (`holdsType`), nor for an error.
+const Faults = struct {
+    v: *const Value,
+    found: std.ArrayList(Fault) = .empty,
+    /// Where DFL has a check that it did not prove and that is no fault: it is
+    /// proved here, or a `catch` takes its failure, as it raises. An argument
+    /// of a call whose check does raise, and is caught by none, has false.
+    settled: std.AutoHashMapUnmanaged(usize, bool) = .empty,
+    /// What was gone into from the node of the value's function being visited.
+    seen: std.AutoHashMapUnmanaged(struct { body: usize, caught: bool }, void) = .empty,
+    failed: ?anyerror = null,
+
+    const In = struct {
+        f: *Faults,
+        /// The node of the value's function that calls what is visited; null
+        /// for that function itself.
+        from: ?*IrNode = null,
+        /// The function or the trait visited, when it is another.
+        name: []const u8 = "",
+        catches: ?*const Catch = null,
+
+        fn catching(in: In, name: []const u8) bool {
+            var next = in.catches;
+            while (next) |c| : (next = c.outer) if (Checker.catchHandles(c.clauses, name)) return true;
+            return false;
         }
-        // The same for every input, and so in the body.
-        if (read.items.len == 0) return null;
-        const before: Told = try .by(v.a, v.spec, read.items, given);
-        const tested = isTested(v.spec.function.body.items, .{ .v = v, .told = &before, .given = given });
+    };
 
-        const t = binding.object.local.ltype;
-        var results: std.ArrayList(Result) = .empty;
-        try v.resultsOf(&results, binding.init, null);
-        const unknown = try v.isUndecided(t) or v.checker.runtimeCheckFor(binding.init) != null;
-        if (unknown or v.checker.storedLengthsFor(binding.init).len > 0) {
-            for (results.items) |result| {
-                const of_argument = result.node.* == .ref and result.node.ref.target.* == .argument;
-                switch (isTestedBy(told.items, result.node, result.tests)) {
-                    .is_not_told => continue,
-                    .no => if (!tested and !of_argument) continue,
-                    // DFL does not follow what a test says of a length.
-                    .yes => if (!tested or !unknown) continue,
-                }
-                const has = try v.checker.staticType(result.node);
-                if (has != null and try v.holds(has.?, t)) continue;
-                return try v.a.print("DFL does not know it to be of the type {s} then", .{try v.resolver.root.typeText(t)});
-            }
+    /// The `catch`es around a node, from the innermost.
+    const Catch = struct { clauses: []const IrNode.CatchClause, outer: ?*const Catch };
+
+    fn find(f: *Faults) ![]const Fault {
+        const function = f.v.function;
+        _ = walk(function.function.body.items, .{ .f = f });
+        if (f.failed) |err| return err;
+        for ((try f.v.checker.strictSignaturesOf(&.{function}))[0]) |hazard| {
+            const settled = if (hazard.kind == .trap) null else f.settled.get(hazard.origin);
+            if (settled == true or hazard.kind == .trap and callsValue(@ptrFromInt(hazard.origin))) continue;
+            try f.add(@ptrFromInt(hazard.via), if (hazard.kind == .trap)
+                try f.v.a.print("it may stop the harness then ({s})", .{hazard.what})
+            else if (settled != null)
+                "DFL does not know that what it calls takes what it is given then"
+            else
+                // After what is checked, which is in a function of a name made up.
+                try f.v.a.print("DFL does not know that it passes a check then ({s})", .{if (std.mem.cut(u8, hazard.what, ": ")) |parts| parts[1] else hazard.what}), hazard.path);
         }
-        if (!tested) return null;
-
-        var unproved: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        for (v.resolver.ctx.diagnostics.items) |d| if (d.kind == .needs_runtime_check) try unproved.put(v.a, d.site, {});
-        for (results.items) |result| _ = unproved.remove(@intFromPtr(result.node));
-        if (isAmong(&.{binding.init}, &unproved)) return "DFL does not know that what it calls takes what it is given then";
-        var errors: std.ArrayList([]const u8) = .empty;
-        try v.checker.nodeLeavingErrors(binding.init, &errors);
-        for (errors.items) |name| if (!dfl.Builtins.isBaseError(name)) return try v.a.print("it may raise :{s}", .{name});
-        if (mayStop(&.{binding.init}, .{ .v = v, .told = told.items, .tests = null })) return "it may divide by zero, or read past an end, then";
-        return null;
+        return f.found.items;
     }
 
-    /// A node a value may come from, and what is around it there.
-    const Result = struct { node: *IrNode, tests: ?*const Tests };
+    /// Whether `node` calls a function that is a value. DFL knows nothing of
+    /// such a function, but it is one of those written in what is visited, as
+    /// no input is one, and each was visited where it is.
+    fn callsValue(node: *const IrNode) bool {
+        return node.* == .call and node.call.target.* == .intrinsic and switch (node.call.target.intrinsic.kind) {
+            .funcall, .mapcar, .filter => true,
+            else => false,
+        };
+    }
 
-    fn resultsOf(v: *const Value, out: *std.ArrayList(Result), node: *IrNode, outer: ?*const Tests) !void {
-        const tests = try v.a.create(Tests);
-        tests.* = .{ .node = node, .outer = outer };
+    fn add(f: *Faults, at: *IrNode, why: []const u8, name: []const u8) !void {
+        const a = f.v.a;
+        try f.found.append(a, .{ .at = at, .why = if (name.len > 0) try a.print("{s}, in `{s}`", .{ why, name }) else why });
+    }
+
+    /// Always false, to see all of `nodes`.
+    fn walk(nodes: []const *IrNode, in: In) bool {
+        for (nodes) |node| in.f.visit(node, in) catch |err| {
+            in.f.failed = err;
+        };
+        return false;
+    }
+
+    fn visit(f: *Faults, node: *IrNode, in: In) anyerror!void {
+        const at = in.from orelse node;
         switch (node.*) {
-            .let, .block => {
-                const tail = node.valueTail();
-                if (tail != node) return v.resultsOf(out, tail, tests);
-            },
-            .cond => |cond| {
-                for (cond.clauses.items) |clause| try v.resultsOf(out, clause.value, tests);
-                return;
-            },
-            .typecase => |typecase| {
-                for (typecase.clauses.items) |clause| if (IrNode.bodyValue(clause.body.items, null)) |last| try v.resultsOf(out, last, tests);
-                if (typecase.default_body) |default| try v.resultsOf(out, default, tests);
-                return;
-            },
             .@"catch" => |c| {
-                try v.resultsOf(out, c.body, tests);
-                for (c.clauses.items) |clause| try v.resultsOf(out, clause.value, tests);
+                const around: Catch = .{ .clauses = c.clauses.items, .outer = in.catches };
+                var body = in;
+                body.catches = &around;
+                _ = walk(&.{c.body}, body);
+                for (c.clauses.items) |clause| _ = walk(&.{clause.value}, in);
                 return;
             },
-            .ref => |ref| if (ref.target.* == .local and !ref.target.local.assigned) {
-                if (bindingOf(v.function, ref.target.local.name)) |b| if (b.object == ref.target) return v.resultsOf(out, b.init, tests);
+            .call => |call| {
+                if (in.from == null) try f.raises(node, in);
+                // What raises in it panics, whatever is around it.
+                if (Checker.nothrowOperand(node)) |operand| {
+                    var body = in;
+                    body.catches = null;
+                    _ = walk(&.{operand}, body);
+                    return;
+                }
+                switch (call.target.*) {
+                    .intrinsic => |i| {
+                        if (try f.stops(i.kind, node)) |why| try f.add(at, why, in.name);
+                        if (stored(node)) |store| if (store.list) if (try f.v.checker.staticType(store.into)) |list| {
+                            // Of any other element DFL says whether it is.
+                            if (try f.v.resolver.root.sequenceOf(list)) |sequence| if (refinesParts(sequence.element)) try f.holdsType(store.element, sequence.element, at, in.name);
+                        };
+                    },
+                    .function => if (Env.literalOf(call.target)) |of| {
+                        try f.holdsSlots(of, call.arguments.items, at, in.name);
+                    } else {
+                        try f.settleArguments(call.target, call.arguments.items, at, in);
+                        try f.enter(call.target, at, in);
+                    },
+                    .variant_constructor => |variant| if (call.arguments.items.len == 1) {
+                        const payload = variant.owner.@"union".variants.items[variant.index].payload;
+                        if (refinesParts(payload)) try f.holdsType(call.arguments.items[0], payload, at, in.name);
+                    },
+                    .deferred => try f.add(at, "only as it runs is it known what it calls", in.name),
+                    else => {},
+                }
+            },
+            .func_ref => |ref| if (ref.target.* == .intrinsic) switch (ref.target.intrinsic.kind) {
+                .div, .floor_div, .split, .bytes_ref, .bytes_slice, .sum => try f.add(at, "it is not known what an operation is given then", in.name),
+                else => {},
+            } else try f.enter(ref.target, at, in),
+            .let => |let| for (let.bindings.items) |b| {
+                if (!b.object.local.inferred) try f.holdsType(b.init, b.object.local.ltype, in.from orelse b.init, in.name);
+            },
+            .struct_literal => |literal| try f.holdsSlots(literal.stype, literal.fields.items, at, in.name),
+            // What DFL has no set of numbers for. Of a number it says itself.
+            .assign => |assign| if (if (f.v.checker.assignmentCheck(node)) |check_| check_.test_type else if (try f.isUndecided(assign.target.local.ltype)) assign.target.local.ltype else null) |t| {
+                const lengths: []const Checker.LengthCheck = if (try f.v.checker.typeLengths(t)) |set| &.{.{ .path = &.{}, .set = set }} else &.{};
+                const shown = try f.isShown(assign.value, t, lengths);
+                if (!shown) try f.add(at, try f.notOfType(t), in.name);
+                try f.settled.put(f.v.a, @intFromPtr(node), shown);
+            },
+            .typecase => |typecase| for (typecase.clauses.items) |clause| try f.enterType(clause.ctype, at, in),
+            .trait_test => |t| try f.enterType(t.trait, at, in),
+            else => {},
+        }
+        _ = handlers.anyPart(node, in, walk);
+    }
+
+    /// Note which of the `arguments` of a call of `function` it takes, though
+    /// DFL does not know, and which it may refuse with no `catch` around that.
+    fn settleArguments(f: *Faults, function: *EnvObject, arguments: []const *IrNode, at: *IrNode, in: In) !void {
+        const caught = in.catching("refinement-violated");
+        for (arguments, 0..) |arg, i| {
+            const value = if (arg.* == .keyword_arg) arg.keyword_arg.value else arg;
+            const params = function.function.signature.function.args.items;
+            const param: ?*EnvType = if (arg.* == .keyword_arg) for (params) |param| {
+                if (param.arg_name == arg.keyword_arg.keyword) break param.arg_type;
+            } else null else if (i < params.len) params[i].arg_type else null;
+            if (param) |t| if (refinesParts(t)) {
+                try f.holdsType(value, t, at, in.name);
+                continue;
+            };
+            const shown = caught or arg.* != .keyword_arg and i < params.len and params[i].kind == .positional and for (function.function.env.objects.items) |object| {
+                if (object.* == .argument and object.argument.name == params[i].arg_name) break try f.isShown(value, params[i].arg_type, f.v.checker.entryLengthsFor(object));
+            } else false;
+            const entry = try f.settled.getOrPutValue(f.v.a, @intFromPtr(value), shown);
+            entry.value_ptr.* = entry.value_ptr.* and shown;
+        }
+    }
+
+    fn holdsSlots(f: *Faults, of: *EnvType, fields: []const *IrNode, at: *IrNode, name: []const u8) !void {
+        for (fields) |field| if (field.* == .keyword_arg) {
+            const t = f.v.checker.slotTypeNamed(of, field.keyword_arg.keyword) orelse continue;
+            try f.holdsType(field.keyword_arg.value, t, at, name);
+        };
+    }
+
+    /// Go into what `function` does, called or given at `at`.
+    fn enter(f: *Faults, function: *const EnvObject, at: *IrNode, in: In) !void {
+        if (function.* != .function or function.function.extern_effects != null) return;
+        if (in.from == null) f.seen.clearRetainingCapacity();
+        var inner = in;
+        inner.from = at;
+        inner.name = f.v.checker.functionName(function);
+        // What it checks as it is entered.
+        for (function.function.signature.function.args.items) |arg| {
+            try f.enterType(arg.arg_type, at, inner);
+            if (arg.default) |default| _ = walk(&.{default}, inner);
+        }
+        const returns = function.function.signature.function.return_type;
+        if (refinesParts(returns)) if (IrNode.bodyValue(function.function.body.items, null)) |last| try f.holdsType(last, returns, at, inner.name);
+        if (try f.isNew(@intFromPtr(function.function.signature), in)) _ = walk(function.function.body.items, inner);
+    }
+
+    /// Go into the predicates that a test for the type `t` at `at` runs.
+    fn enterType(f: *Faults, t: *EnvType, at: *IrNode, in: In) !void {
+        switch (t.*) {
+            .trait => |trait| {
+                if (in.from == null) f.seen.clearRetainingCapacity();
+                var inner = in;
+                inner.from = at;
+                inner.name = f.v.checker.symName(trait.name);
+                if (try f.isNew(@intFromPtr(trait.body), in)) _ = walk(&.{trait.body}, inner);
+                try f.enterType(trait.arg_type, at, inner);
+            },
+            .complement => |c| try f.enterType(c.inner, at, in),
+            inline .intersection, .type_union => |of| for (of.parts.items) |part| try f.enterType(part, at, in),
+            else => {},
+        }
+    }
+
+    fn isNew(f: *Faults, body: usize, in: In) !bool {
+        return !(try f.seen.getOrPut(f.v.a, .{ .body = body, .caught = in.catching("refinement-violated") })).found_existing;
+    }
+
+    /// The errors that the call `node` itself, and none of its arguments, lets
+    /// out of the value.
+    fn raises(f: *Faults, node: *IrNode, in: In) !void {
+        var errors: std.ArrayList([]const u8) = .empty;
+        var of_arguments: std.ArrayList([]const u8) = .empty;
+        try f.v.checker.nodeLeavingErrors(node, &errors);
+        for (node.call.arguments.items) |arg| try f.v.checker.nodeLeavingErrors(arg, &of_arguments);
+        for (errors.items) |name| {
+            if (in.catching(name)) continue;
+            for (of_arguments.items) |other| {
+                if (std.mem.eql(u8, name, other)) break;
+            } else try f.add(node, try f.v.a.print("it may raise :{s}", .{name}), "");
+        }
+    }
+
+    /// How the call `node` of the intrinsic `kind` may stop the harness, where
+    /// DFL says nothing of it, or says it where it may say another thing.
+    /// Null when it cannot.
+    fn stops(f: *Faults, kind: dfl.Builtins.Intrinsic, node: *IrNode) !?[]const u8 {
+        const checker = f.v.checker;
+        const operands = node.call.arguments.items;
+        switch (kind) {
+            .subseq => if (!checker.indicesProved(node)) return "it may read past an end then",
+            .div, .floor_div => for (operands[@min(1, operands.len)..]) |divisor| {
+                if (!try f.isNeverZero(divisor)) return "it may divide by zero then";
+            },
+            .split => if (operands.len > 0 and (try f.lengthsOf(operands[0])).contains(0)) return "it may split at an empty string then",
+            .bytes_ref, .bytes_slice => if (operands.len > 0) {
+                // The last byte or bound it asks for, and each before it.
+                const lengths = try f.lengthsOf(operands[0]);
+                var last: i129 = 0;
+                for (operands[1..]) |operand| {
+                    const n = checker.constantNum(operand) orelse return "it may read past an end then";
+                    if (n != .int or n.int < last) return "it may read past an end then";
+                    last = n.int;
+                }
+                if (kind == .bytes_ref) last += 1;
+                if (!try lengths.subsetOf(f.v.a, try .fromInterval(f.v.a, .{ .lo = .incl(last), .hi = .pos_inf }))) return "it may read past an end then";
+            },
+            // It adds up in 64 bits.
+            .sum => {
+                const fused = Checker.fusedSumArguments(operands) orelse return "a sum may be too large then";
+                const last = IrNode.bodyValue(fused.lambda.lambda.body.items, fused.lambda.lambda.result) orelse return null;
+                const int = checker.intTypeOf(last) orelse return if (try checker.floatKind(last) != null) null else "a sum may be too large then";
+                if (int.bits > 32) return "a sum may be too large then";
             },
             else => {},
         }
-        try out.append(v.a, .{ .node = node, .tests = outer });
+        return null;
+    }
+
+    /// Whether DFL proves, of what the path to `divisor` has tested, that it
+    /// is not 0. It would where a value enters an `(opaque T)`, so that is what
+    /// it is asked, of a function that is only a `let` of one.
+    fn isNeverZero(f: *Faults, divisor: *IrNode) !bool {
+        const a = f.v.a;
+        const checker = f.v.checker;
+        if (divisor.* == .call and divisor.call.target.* == .intrinsic and divisor.call.target.intrinsic.kind == .length) {
+            return !(try f.lengthsOf(divisor.call.arguments.items[0])).contains(0);
+        }
+        const divisors = f.v.resolver.root.lookupType(try f.v.resolver.root.source.symbol_table.add("kwspec:divisor")) orelse return error.NoDivisorType;
+        const t = try a.create(EnvType);
+        t.* = .{ .intersection = .{ .parts = .fromOwnedSlice(try a.dupe(*EnvType, &.{divisors})), .opaque_type = true } };
+        const object = try a.create(EnvObject);
+        object.* = .{ .local = .{ .name = divisors.trait.name, .ltype = t } };
+        const let = try a.create(IrNode);
+        let.* = .{ .let = .{
+            .env = f.v.function.function.env,
+            .bindings = .fromOwnedSlice(try a.dupe(IrNode.LetBinding, &.{.{ .object = object, .init = divisor }})),
+            .body = .empty,
+        } };
+        const function = try a.create(EnvObject);
+        function.* = f.v.function.*;
+        function.function.body = .fromOwnedSlice(try a.dupe(*IrNode, &.{let}));
+        for ((try checker.strictSignaturesOf(&.{function}))[0]) |hazard| if (hazard.origin == @intFromPtr(divisor)) return false;
+        return true;
+    }
+
+    /// The lengths `node`, a list, a string or a view of one, may have where
+    /// it is.
+    fn lengthsOf(f: *Faults, node: *IrNode) anyerror!IntervalSet {
+        const a = f.v.a;
+        const checker = f.v.checker;
+        var least: usize = 0;
+        if (dfl.Resolver.Resolver.Environment.constantString(node)) |text| return .singleton(a, text.len);
+        switch (node.*) {
+            .ref => |ref| {
+                var set: IntervalSet = try .fromInterval(a, .{ .lo = .incl(0), .hi = .pos_inf });
+                var object = ref.target;
+                while (true) {
+                    var path = checker.strict_narrow.get(@intFromPtr(node)) orelse null;
+                    while (path) |test_| : (path = test_.parent) switch (test_.kind) {
+                        .length => |length| if (length.obj == object) {
+                            set = try set.intersect(a, length.set);
+                        },
+                        else => {},
+                    };
+                    const t = switch (object.*) {
+                        .argument => |argument| argument.atype,
+                        // What a `let` binds is not held to the lengths of its type.
+                        .local => |local| if (checker.shadow_subjects.contains(object)) local.ltype else null,
+                        else => null,
+                    };
+                    if (t) |of| if (try checker.typeLengths(of)) |lengths| {
+                        set = try set.intersect(a, lengths);
+                    };
+                    object = checker.shadow_subjects.get(object) orelse break;
+                }
+                if (object.* == .local and !object.local.assigned and object.local.grows == .none) if (checker.local_inits.get(object)) |init| {
+                    set = try set.intersect(a, try f.lengthsOf(init));
+                };
+                return set;
+            },
+            .let, .block => {
+                const tail = node.valueTail();
+                if (tail != node) return f.lengthsOf(tail);
+            },
+            .call => |call| if (call.target.* == .intrinsic and call.arguments.items.len > 0) switch (call.target.intrinsic.kind) {
+                .string_to_bytes, .bytes_view => return f.lengthsOf(call.arguments.items[0]),
+                .concat => for (call.arguments.items) |part| {
+                    const lengths = try f.lengthsOf(part);
+                    if (lengths.intervals.len > 0 and lengths.intervals[0].lo.value == .int) least += @intCast(@max(0, lengths.intervals[0].lo.value.int));
+                },
+                .format => if (dfl.Resolver.Resolver.Environment.constantString(call.arguments.items[0])) |control| {
+                    var i: usize = 0;
+                    while (i < control.len) : (i += 1) {
+                        if (control[i] == '~') {
+                            i += 1;
+                            // What these write may be empty.
+                            if (i < control.len and std.mem.findScalar(u8, "aA&", control[i]) != null) continue;
+                        }
+                        least += 1;
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+        return .fromInterval(a, .{ .lo = .incl(least), .hi = .pos_inf });
+    }
+
+    /// See that `value` is known to be of the type `t` of what it is put in,
+    /// where that says more than DFL has proved. `at` and `name` are for the
+    /// fault when it is not.
+    fn holdsType(f: *Faults, value: *IrNode, t: *EnvType, at: *IrNode, name: []const u8) !void {
+        const lengths = f.v.checker.storedLengthsFor(value);
+        if (!try f.isUndecided(t) and lengths.len == 0 and f.v.checker.runtimeCheckFor(value) == null) return;
+        const shown = try f.isShown(value, t, lengths);
+        if (!shown) try f.add(at, try f.notOfType(t), name);
+        try f.settled.put(f.v.a, @intFromPtr(value), shown);
+    }
+
+    fn notOfType(f: *Faults, t: *EnvType) ![]const u8 {
+        return f.v.a.print("DFL does not know it to be of the type {s} then", .{try f.v.resolver.root.typeText(t)});
+    }
+
+    /// Whether each value `value` may have is known to be of the type `t`.
+    /// `lengths`: those that `t` asks for.
+    fn isShown(f: *Faults, value: *IrNode, t: *EnvType, lengths: []const Checker.LengthCheck) anyerror!bool {
+        const by_length = lengths.len > 0 and !try f.isUndecided(t);
+        var results: std.ArrayList(*IrNode) = .empty;
+        try f.resultsOf(&results, value);
+        for (results.items) |result| {
+            // The empty list.
+            if (result.* == .nil and refinesParts(t)) continue;
+            // The list itself, with an element that `visit` sees to.
+            if (stored(result)) |store| if (store.list) continue else return false;
+            if (try f.v.checker.staticType(result)) |has| if (try f.holds(has, t) and !(result.* == .call and result.call.target.* == .intrinsic and refinesParts(t))) continue;
+            if (try f.isTestedFor(result, t)) continue;
+            if (try f.isConstantOf(result, t)) continue;
+            if (!by_length) return false;
+            for (lengths) |length| if (length.path.len > 0 or !try (try f.lengthsOf(result)).subsetOf(f.v.a, length.set)) return false;
+        }
+        return true;
+    }
+
+    /// The nodes that the value of `node` may come from.
+    fn resultsOf(f: *Faults, out: *std.ArrayList(*IrNode), node: *IrNode) !void {
+        switch (node.*) {
+            .let, .block => {
+                const tail = node.valueTail();
+                if (tail != node) return f.resultsOf(out, tail);
+            },
+            .cond => |cond| {
+                for (cond.clauses.items) |clause| try f.resultsOf(out, clause.value);
+                return;
+            },
+            .typecase => |typecase| {
+                for (typecase.clauses.items) |clause| if (IrNode.bodyValue(clause.body.items, null)) |last| try f.resultsOf(out, last);
+                if (typecase.default_body) |default| try f.resultsOf(out, default);
+                return;
+            },
+            .@"catch" => |c| {
+                try f.resultsOf(out, c.body);
+                for (c.clauses.items) |clause| try f.resultsOf(out, clause.value);
+                return;
+            },
+            else => if (Resolver.Environment.neverYields(node)) return,
+        }
+        try out.append(f.v.a, node);
+    }
+
+    const Store = struct { list: bool, into: *IrNode, element: *IrNode };
+
+    /// What `node` puts in a list or an alist, when it changes one in place.
+    fn stored(node: *const IrNode) ?Store {
+        if (node.* != .call or node.call.target.* != .intrinsic) return null;
+        const operands = node.call.arguments.items;
+        return switch (node.call.target.intrinsic.kind) {
+            .push_back => if (operands.len == 2) .{ .list = true, .into = operands[0], .element = operands[1] } else null,
+            // After the index, or the key.
+            .nth_store => if (operands.len == 3) .{ .list = true, .into = operands[2], .element = operands[1] } else null,
+            .alist_put => if (operands.len == 3) .{ .list = false, .into = operands[2], .element = operands[1] } else null,
+            else => null,
+        };
+    }
+
+    /// Whether `t` is of lists or pairs, and says more of what is in one than
+    /// its base type. DFL checks no list for that where it is bound or given,
+    /// and takes what is read from it to be so.
+    fn refinesParts(t: *const EnvType) bool {
+        return switch (t.*) {
+            .apply => |apply| for (apply.args.items) |arg| {
+                if (refines(arg)) break true;
+            } else false,
+            .trait => |trait| refinesParts(trait.arg_type),
+            inline .type_union, .intersection => |of| for (of.parts.items) |part| {
+                if (refinesParts(part)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    fn refines(t: *const EnvType) bool {
+        return switch (t.*) {
+            .trait, .intersection, .complement => true,
+            .type_union => |either| for (either.parts.items) |part| {
+                if (refines(part)) break true;
+            } else false,
+            else => refinesParts(t),
+        };
     }
 
     /// Whether the type `t` says something of a value that the checker has no
     /// set of numbers or lengths for.
-    fn isUndecided(v: *const Value, t: *EnvType) !bool {
+    fn isUndecided(f: *Faults, t: *EnvType) !bool {
+        if (refinesParts(t)) return true;
         return switch (t.*) {
-            .trait => |trait| try v.checker.traitAcceptance(t) == .opaque_trait or try v.isUndecided(trait.arg_type),
+            .trait => |trait| try f.v.checker.traitAcceptance(t) == .opaque_trait or try f.isUndecided(trait.arg_type),
             .intersection => |both| both.opaque_type or for (both.parts.items) |part| {
-                if (try v.isUndecided(part)) break true;
+                if (try f.isUndecided(part)) break true;
             } else false,
             .type_union => |either| for (either.parts.items) |part| {
-                if (part.* == .trait or try v.isUndecided(part)) break true;
+                if (part.* == .trait or try f.isUndecided(part)) break true;
             } else false,
             .complement => true,
             else => false,
@@ -290,56 +665,86 @@ const Value = struct {
     }
 
     /// Whether every value of the type `has` is one of `t`, by their names.
-    fn holds(v: *const Value, has: *EnvType, t: *EnvType) error{OutOfMemory}!bool {
+    fn holds(f: *Faults, has: *EnvType, t: *EnvType) error{OutOfMemory}!bool {
         if (has == t) return true;
         // A name's text is without its module.
-        const root = v.resolver.root;
+        const root = f.v.resolver.root;
         if (Env.typeName(has) == Env.typeName(t) and std.mem.eql(u8, try root.typeText(has), try root.typeText(t))) return true;
         switch (has.*) {
             .type_union => |either| return for (either.parts.items) |part| {
-                if (!try v.holds(part, t)) break false;
+                if (!try f.holds(part, t)) break false;
             } else true,
-            .intersection => |both| for (both.parts.items) |part| if (try v.holds(part, t)) return true,
-            .trait => |trait| if (try v.holds(trait.arg_type, t)) return true,
+            .intersection => |both| for (both.parts.items) |part| if (try f.holds(part, t)) return true,
+            .trait => |trait| if (try f.holds(trait.arg_type, t)) return true,
             else => {},
         }
         return switch (t.*) {
             .type_union => |either| for (either.parts.items) |part| {
-                if (try v.holds(has, part)) break true;
+                if (try f.holds(has, part)) break true;
             } else false,
             .intersection => |both| for (both.parts.items) |part| {
-                if (!try v.holds(has, part)) break false;
+                if (!try f.holds(has, part)) break false;
             } else true,
             else => false,
         };
     }
+
+    /// Whether `node` is a name that a trait, called on it, has shown to be of
+    /// the type `t` on the path there.
+    fn isTestedFor(f: *Faults, node: *IrNode, t: *EnvType) !bool {
+        if (node.* != .ref) return false;
+        var path = f.v.checker.strict_narrow.get(@intFromPtr(node)) orelse null;
+        while (path) |test_| : (path = test_.parent) switch (test_.kind) {
+            .trait => |trait| if (trait.positive and trait.obj == node.ref.target and try f.holds(trait.trait, t)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// Whether `node` is the same for every input, and of the type `t`.
+    fn isConstantOf(f: *Faults, node: *IrNode, t: *EnvType) !bool {
+        const Float = struct {
+            fn kind(context: *anyopaque, of: *IrNode) ?dfl.ComptimeEval.Evaluator.FloatKind {
+                const checker: *Checker = @ptrCast(@alignCast(context));
+                return checker.floatKind(of) catch .unknown;
+            }
+        };
+        // As the program computes it, integers too.
+        var evaluator: dfl.ComptimeEval.Evaluator = .initWithSymbols(f.v.a, &f.v.resolver.root.source.symbol_table);
+        evaluator.track_inexact = true;
+        evaluator.exact_integers = true;
+        evaluator.float_test = .{ .context = f.v.checker, .floatKind = Float.kind };
+        return try fits(&evaluator, evaluator.valueOf(node) orelse return false, t) and !evaluator.isInexact();
+    }
+
+    fn fits(evaluator: *dfl.ComptimeEval.Evaluator, value: dfl.ComptimeEval.Value, t: *EnvType) anyerror!bool {
+        switch (t.*) {
+            .primitive => |primitive| return (primitive.kind == .nil) == (value == .nil),
+            .trait => |trait| {
+                var fuel: u32 = dfl.ComptimeEval.default_fuel;
+                return try fits(evaluator, value, trait.arg_type) and try evaluator.evalTrait(t, value, &fuel) == true;
+            },
+            .intersection => |both| {
+                for (both.parts.items) |part| if (!try fits(evaluator, value, part)) return false;
+                return true;
+            },
+            .type_union => |either| {
+                for (either.parts.items) |part| if (try fits(evaluator, value, part)) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
 };
 
-/// The nodes around one, from the innermost.
-const Tests = struct { node: *const IrNode, outer: ?*const Tests };
-
-/// Whether `tests` test an argument that `node` is made of. `told`: what each
-/// argument tells something of.
-fn isTestedBy(told: []const Told, node: *IrNode, tests: ?*const Tests) enum { is_not_told, no, yes } {
-    var is_told = false;
-    for (told) |*by| if (by.isIn(node)) {
-        is_told = true;
-        var next = tests;
-        while (next) |test_| : (next = test_.outer) if (by.testedBy(test_.node)) return .yes;
-    };
-    return if (is_told) .no else .is_not_told;
-}
-
-const Binding = std.meta.Elem(@FieldType(@FieldType(@FieldType(IrNode, "let"), "bindings"), "items"));
-
 /// The binding `name` in the body of `function`.
-fn bindingOf(function: *const EnvObject, name: u64) ?Binding {
-    var found: ?Binding = null;
+fn bindingOf(function: *const EnvObject, name: u64) ?IrNode.LetBinding {
+    var found: ?IrNode.LetBinding = null;
     _ = findBinding(function.function.body.items, .{ .name = name, .found = &found });
     return found;
 }
 
-fn findBinding(nodes: []const *IrNode, sought: struct { name: u64, found: *?Binding }) bool {
+fn findBinding(nodes: []const *IrNode, sought: struct { name: u64, found: *?IrNode.LetBinding }) bool {
     for (nodes) |node| {
         if (node.* == .let) for (node.let.bindings.items) |b| if (b.object.local.name == sought.name) {
             sought.found.* = b;
@@ -350,66 +755,9 @@ fn findBinding(nodes: []const *IrNode, sought: struct { name: u64, found: *?Bind
     return false;
 }
 
-/// Whether what `told` has is tested around the binding `given`, which is in
-/// `nodes`, or by what runs before it and may leave the body. `nodes` run one
-/// after the other.
-fn isTested(nodes: []const *IrNode, in: struct { v: *const Value, told: *const Told, given: u64 }) bool {
-    for (nodes, 0..) |node, i| {
-        var found: ?Binding = null;
-        if (!findBinding(&.{node}, .{ .name = in.given, .found = &found })) continue;
-        for (nodes[0..i]) |earlier| if (in.told.isIn(earlier) and mayLeave(in.v, earlier)) return true;
-        if (node.* == .let) for (node.let.bindings.items) |b| {
-            if (b.object.local.name != in.given and in.told.isIn(b.init) and mayLeave(in.v, b.init)) return true;
-        };
-        return in.told.testedBy(node) or handlers.anyPart(node, in, isTested);
-    }
-    return false;
-}
-
-/// Whether what comes after `node` may not run.
-fn mayLeave(v: *const Value, node: *IrNode) bool {
-    var errors: std.ArrayList([]const u8) = .empty;
-    v.checker.nodeLeavingErrors(node, &errors) catch return true;
-    return errors.items.len > 0 or hasReturn(&.{node}, {});
-}
-
-fn hasReturn(nodes: []const *IrNode, none: void) bool {
+/// Whether `sought` is one of `nodes`, or in one.
+fn isAmong(nodes: []const *IrNode, sought: *const IrNode) bool {
     return for (nodes) |node| {
-        if (node.returnedValue() != null or handlers.anyPart(node, none, hasReturn)) break true;
+        if (node == sought or handlers.anyPart(node, sought, isAmong)) break true;
     } else false;
-}
-
-fn isAmong(nodes: []const *IrNode, sites: *const std.AutoHashMapUnmanaged(usize, void)) bool {
-    return for (nodes) |node| {
-        if (sites.contains(@intFromPtr(node)) or handlers.anyPart(node, sites, isAmong)) break true;
-    } else false;
-}
-
-/// Whether `nodes`, parts of a value, have an operation that stops the program
-/// on some operands, of which the checker says nothing, on what the value does
-/// not test, of the arguments in `told`.
-fn mayStop(nodes: []const *IrNode, in: struct { v: *const Value, told: []const Told, tests: ?*const Tests }) bool {
-    for (nodes) |node| {
-        if (node.* == .call and node.call.target.* == .intrinsic) {
-            const operands = node.call.arguments.items;
-            switch (node.call.target.intrinsic.kind) {
-                .div, .floor_div => for (operands[@min(1, operands.len -| 1)..]) |divisor| {
-                    if (isTestedBy(in.told, divisor, in.tests) == .no and !isNeverZero(in.v, divisor)) return true;
-                },
-                .subseq, .bytes_ref => for (operands) |operand| if (isTestedBy(in.told, operand, in.tests) == .no) return true,
-                else => {},
-            }
-        }
-        const tests: Tests = .{ .node = node, .outer = in.tests };
-        var inner = in;
-        inner.tests = &tests;
-        if (handlers.anyPart(node, inner, mayStop)) return true;
-    }
-    return false;
-}
-
-fn isNeverZero(v: *const Value, node: *IrNode) bool {
-    const t = (v.checker.staticType(node) catch null) orelse return false;
-    const meaning = v.checker.interpretType(t) catch return false;
-    return meaning.set == .numeric and !meaning.set.numeric.contains(0);
 }

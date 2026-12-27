@@ -247,6 +247,12 @@ const failing = [_]Failing{
         "\n    n = 10\n  shrunk from\n    n = 255\n  fully minimal\n",
         "\n  (< n 10)\n     |\n     10\n",
     } },
+    // What it gives a CONFIG divides by an input, and has a value for 0 too:
+    // the harness gets to the check.
+    .{ .spec = "configures-by-a-quotient", .kind = "check", .form = "(check ", .says = &.{
+        "\n    n = 0\n",
+        "\n  (> n 0)\n     |\n     0\n",
+    } },
     .{ .spec = "precondition-times-out", .kind = "precondition", .form = "(await ", .in = "awaits-an-order", .use = "(use awaits-an-order)", .says = &.{
         "\n  precondition failed: `awaits-an-order`: await-timeout\n",
         "\n  after 300 ms 0 of 1 records match on amqp\n",
