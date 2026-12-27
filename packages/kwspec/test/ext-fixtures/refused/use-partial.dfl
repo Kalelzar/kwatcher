@@ -1,0 +1,231 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `use` gives a CONFIG, which the SUT starts with before the body tests
+;;; anything, is right for every input of the spec (KWSPEC design §14.2).
+
+(module kwspec-fixtures:use-partial)
+(require kwspec)
+(require kwspec:http)
+
+(deftrait tiny (it u8) "At most 9." (<= it 9))
+(deftrait even (it u8) "DFL has no set of numbers for this one." (= it (*% u8 2 (/ it 2))))
+(deftrait whole (it string) "Not empty." (> (length it) 0))
+(deftrait positive (it u32) "Above 0." (> it 0))
+
+(defspec timed ((timeout tiny)) ((driver.upstream.timeout_ms timeout))
+  "Has a CONFIG that takes a number of a range."
+  timeout)
+
+(defspec evened ((timeout even)) ((driver.upstream.timeout_ms timeout))
+  "One that DFL tests by a call only."
+  timeout)
+
+(defspec maybe ((timeout (or nil tiny))) ((driver.upstream.timeout_ms (or timeout 5)))
+  "One or nil."
+  timeout)
+
+(defspec named ((name whole)) ((driver.upstream.name name))
+  "A string of a length."
+  name)
+
+(defspec wide ((ms u32)) ((driver.upstream.timeout_ms ms))
+  "Any number."
+  ms)
+
+(defun plus-one ((n tiny))
+  "Takes some numbers."
+  (+| u32 n 1))
+
+(defun half ((n even))
+  "Takes some that DFL tests by a call only."
+  (clamp u32 (/ n 2)))
+
+(defun number-of ((s string))
+  "Raises."
+  (if (= s "") (raise :no-number) (clamp u32 (length s))))
+
+(defspec narrows ((t2 u8)) ((driver.upstream.timeout_ms (plus-one t2)))
+  "The CONFIG takes some numbers, whatever the argument's type."
+  t2)
+
+(defspec passes-on ((m tiny)) ()
+  "Uses one in its turn."
+  (kwspec:use timed :timeout m))
+
+;;; Right only for the inputs that the body comes to the use with.
+
+(defspec in-a-clause ((n u8)) ()
+  "The SUT would start with no other n, and none would be generated."
+  (typecase n
+    (tiny (kwspec:use timed :timeout n)) ;! a CONFIG takes a value that is not right for every input, of the argument 'timeout' — the CONFIG of `timed`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it before the body has tested anything, and it is right only when `n` is in [0, 9]: give the argument of `in-a-clause` a type that says so, or test it in the value, as with a `typecase`
+    (nil)))
+
+(defspec in-an-if ((n u8)) ()
+  "A comparison."
+  (if (< n 10)
+      (kwspec:use timed :timeout n) ;! it is right only when `n` is in [0, 9]
+      nil))
+
+(defspec after-a-check ((n u8)) ()
+  "A check."
+  (kwspec:check (< n 10))
+  (kwspec:use timed :timeout n)) ;! it is right only when `n` is in [0, 9]
+
+(defspec in-no-test ((n u8)) ()
+  "The spec would not have the inputs its argument says."
+  (kwspec:use timed :timeout n)) ;! it is right only when `n` is in [0, 9]
+
+(defspec through-another ((n u8)) ()
+  "What it uses gives it on."
+  (typecase n
+    (tiny (kwspec:use passes-on :m n)) ;! of the argument 'm' — the CONFIG of `passes-on`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it before the body has tested anything, and it is right only when `n` is in [0, 9]
+    (nil)))
+
+(defspec for-the-config ((n u8)) ()
+  "The CONFIG needs it, not the argument."
+  (typecase n
+    (tiny (kwspec:use narrows :t2 n)) ;! it is right only when `n` is in [0, 9]
+    (nil)))
+
+(defspec for-a-call ((n u8)) ()
+  "What is called in the value does."
+  (typecase n
+    (tiny (kwspec:use wide :ms (plus-one n))) ;! it is right only when `n` is in [0, 9]
+    (nil)))
+
+(defspec by-a-flag ((n u8) (flag bool)) ()
+  "The value tests something else."
+  (typecase n
+    (tiny (kwspec:use timed :timeout (if flag n (clamp u8 1)))) ;! DFL does not know it to be of the type tiny then
+    (nil)))
+
+(defspec for-a-call-by-a-flag ((n u8) (flag bool)) ()
+  "What is called needs it for some of the flags."
+  (typecase n
+    (tiny (kwspec:use wide :ms (if flag (plus-one n) (clamp u32 1)))) ;! it is not right for some values of `n`
+    (nil)))
+
+(defspec by-a-call ((n u8)) ()
+  "A trait that DFL has no set for."
+  (typecase n
+    (even (kwspec:use evened :timeout n)) ;! DFL does not know it to be of the type even then
+    (nil)))
+
+(defspec by-another-test ((n u8)) ()
+  "The value tests it, but not for that."
+  (typecase n
+    (even (kwspec:use evened :timeout (if (> n 3) n (clamp u8 2)))) ;! DFL does not know it to be of the type even then
+    (nil)))
+
+(defspec or-nil ((n u8)) ()
+  "One of a union."
+  (typecase n
+    (tiny (kwspec:use maybe :timeout n)) ;! DFL does not know it to be of the type (or nil tiny) then
+    (nil)))
+
+(defspec by-a-length ((s string)) ()
+  "A length."
+  (unless (= s "")
+    (kwspec:use named :name s))) ;! DFL does not know it to be of the type whole then
+
+(defspec for-a-call-by-a-call ((n u8)) ()
+  "What is called takes some that DFL tests by a call only."
+  (typecase n
+    (even (kwspec:use wide :ms (half n))) ;! DFL does not know that what it calls takes what it is given then
+    (nil)))
+
+(defspec that-raises ((s string)) ()
+  "The value raises for the others."
+  (if (= s "") nil (kwspec:use wide :ms (number-of s)))) ;! it may raise :no-number
+
+(defspec that-divides ((n u32)) ()
+  "Dividing by zero stops the harness."
+  (when (= n 0) (return nil))
+  (kwspec:use wide :ms (/ 100 n)) ;! it may divide by zero then
+  nil)
+
+(defspec by-a-local ((n u32)) ()
+  "What is tested is made of the argument."
+  (var some bool #f
+    (when (> n 0) (setf some #t))
+    (if some
+        (kwspec:use wide :ms (/ 100 n)) ;! it may divide by zero then
+        nil)))
+
+;;; Right for every input, in the same places.
+
+(defspec clamped ((n u8)) ()
+  "The value has its own test."
+  (typecase n
+    (tiny (kwspec:use timed :timeout (if (> n 9) (clamp u8 9) n)))
+    (nil)))
+
+(defspec clamped-for-another ((n u8)) ()
+  "For what the used spec uses."
+  (typecase n
+    (tiny (kwspec:use passes-on :m (if (> n 9) (clamp u8 9) n)))
+    (nil)))
+
+(defspec cased ((n u8)) ()
+  "Its own typecase, of the trait that DFL has no set for too."
+  (typecase n
+    (even (kwspec:use evened :timeout (typecase n (even n) ((clamp u8 2)))))
+    (nil)))
+
+(defspec cased-or-nil ((n u8)) ()
+  "Its own typecase, of a union."
+  (typecase n
+    (tiny (kwspec:use maybe :timeout (typecase n (tiny n) (nil))))
+    (nil)))
+
+(defspec with-another-name ((s string)) ()
+  "Its own test of a length."
+  (unless (= s "")
+    (kwspec:use named :name (if (> (length s) 0) s "x"))))
+
+(defspec divides-by-some ((n u32)) ()
+  "Its own test for zero."
+  (if (> n 0)
+      (kwspec:use wide :ms (typecase n (positive (/ 100 n)) ((clamp u32 1))))
+      nil))
+
+(defspec caught ((s string)) ()
+  "Its own catch."
+  (if (= s "") nil (kwspec:use wide :ms (catch (number-of s) (#t (clamp u32 1))))))
+
+(defspec of-the-type ((n tiny) (s whole)) ()
+  "The argument has the type."
+  (kwspec:check (> n 3))
+  (if (= s "a")
+      (kwspec:use named :name s)
+      "")
+  (kwspec:use timed :timeout n))
+
+(defspec not-of-what-is-tested ((s string) (n u8)) ()
+  "DFL does not know the length, but no test before the use is of s: the body would fail too."
+  (kwspec:check (< n 10))
+  (kwspec:use named :name (concat "a" s)))
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

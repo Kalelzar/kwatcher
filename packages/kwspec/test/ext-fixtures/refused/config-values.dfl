@@ -1,0 +1,53 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A CONFIG's VALUE is one `std:json:encode` takes (design §4.2): an error
+;;; about another is at the VALUE, and names its type.
+
+(module kwspec-fixtures:config-values)
+(require kwspec)
+
+(defun answers-p ((r kwspec:record))
+  "Whether R is one."
+  (declare (ignore r))
+  #t)
+
+(defun same ((n u32))
+  "Gives N."
+  n)
+
+(defun echoed ((s string))
+  "Gives S."
+  s)
+
+(defspec a-function () ((workers
+                         function answers-p)) ;! no method for the instantiation [(fn (record) bool)]
+  "Sets a function."
+  (kwspec:closed amqp))
+
+(defspec a-function-quoted () ((workers
+                                #'same)) ;! no method for the instantiation [(fn (u32) u32)]
+  "Sets a function, written with its sugar."
+  (kwspec:closed amqp))
+
+(defsuite suite ((amqp :inverted))
+  "Has a setting that is a function."
+  :config ((workers
+            function echoed))) ;! no method for the instantiation [(fn (string) string)]
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

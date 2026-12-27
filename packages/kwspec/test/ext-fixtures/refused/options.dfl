@@ -1,0 +1,50 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a defsuite's OPTIONs may not be (design §4.3).
+
+(module kwspec-fixtures:options)
+(require kwspec)
+
+(defsuite no-cases ()
+  "Has no cases."
+  :cases 0) ;! in defsuite no-cases: expected how many cases a spec has, a positive integer, found the number 0
+
+(defsuite negative-cases ()
+  "Has fewer."
+  :cases -1) ;! in defsuite negative-cases: expected how many cases a spec has, a positive integer, found the number -1
+
+(defsuite nameless-cases ()
+  "Does not say how many."
+  :cases) ;! in defsuite nameless-cases: expected how many cases a spec has, a positive integer, found the end of the form
+
+(defsuite unknown-option ()
+  "Has an option no suite has."
+  :parallel) ;! in defsuite unknown-option: expected an option, :holdout, :integration, :cases, :report-holdout, :config, found the keyword `:parallel`
+
+(defsuite option-twice ()
+  "Says it again."
+  :holdout
+  :holdout) ;! in defsuite option-twice: `:holdout` is given twice
+
+(defsuite report-all ()
+  "Reports what it may not."
+  :holdout
+  :report-holdout all) ;! in defsuite report-all: expected what is reported of a hold-out suite, count or none, found the symbol `all`
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

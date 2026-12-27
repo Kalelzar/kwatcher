@@ -1,0 +1,341 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What the generators and the shrinkers of a spec's arguments are made of
+;;; (KWSPEC design §7.1 to §7.3). The extension makes one of each for each type
+;;; (ext/kwspec/gen.zig), of these functions: a spec calls nothing here.
+;;;
+;;; A generator has candidates it takes in order, one for each case, and
+;;; after the last of them draws random ones, until one satisfies the type.
+;;; All it draws comes from the case's `std:random:rng`, in the order written,
+;;; so a seed gives the same inputs on every platform.
+
+(module kwspec:gen)
+(require std:io)
+(require std:random)
+
+(deferrors generation-error
+  "A type of which a generator found no value; it has said so."
+  :no-candidate)
+
+(defconstant attempts u64 1024
+  "How many random candidates a generator draws for one value: enough for a test that takes one of a hundred.")
+
+(defun case-seed ((seed u64) (index u64))
+  "The seed of the case INDEX (from 0) of a run with SEED: that draw of SEED's generator."
+  (let ((r std:random:rng (std:random:make seed))
+        (out u64 (std:random:next-u64! r)))
+    (foreach (range 0 index)
+      (declare (ignore it))
+      (setf out (std:random:next-u64! r)))
+    out))
+
+;;; Where a generator is.
+
+(defstruct walk
+  "Which of its candidates a generator takes."
+  (index u64 "How many it has passed: the case, for an argument.")
+  (place u64 "Which argument or slot it is for: of two side by side, one takes each two candidates the other way round, so that they are not both at their lowest and then both at their highest.")
+  (depth u64 "How many lists the value is in."))
+
+(defun argument ((index u64) (place u64))
+  "Where the generator of the argument PLACE starts in the case INDEX."
+  (make-walk :index index :place place :depth 0))
+
+(defun slot ((w walk) (i u64))
+  "W for the slot I of a struct."
+  (make-walk :index (.index w) :place (+| u64 (.place w) i) :depth (.depth w)))
+
+(defun again ((w walk) (tries u64))
+  "W after TRIES values of it were refused."
+  (make-walk :index (+| u64 (.index w) tries) :place (.place w) :depth (.depth w)))
+
+(defun present ((w walk))
+  "W for the value of an `(or T nil)` that is not nil."
+  (make-walk :index (-| u64 (.index w) 1) :place (.place w) :depth (.depth w)))
+
+(defun element ((w walk) (i u64))
+  "W for the element I of a list: each is a candidate further than the one before."
+  (make-walk :index (+| u64 (-| u64 (.index w) 1) i) :place (.place w) :depth (+| u64 (.depth w) 1)))
+
+(defun walks-p ((w walk) (candidates u64))
+  "Whether W is at one of so many CANDIDATES, and not past them."
+  (< (.index w) candidates))
+
+(defun at [t type] ((i u64) (xs (list t)))
+  "The element I of XS. :no-candidate past its end."
+  (let ((found (or t nil) (nth i xs)))
+    (typecase found
+      (nil (raise :no-candidate))
+      (found))))
+
+(defun pick [t type] ((name string) (w walk) (found (list t)) (pool (list t)))
+  "The value of the type NAME: the one of FOUND, which was drawn, or that of POOL, the candidates that satisfy the type, at W. :no-candidate when both are empty."
+  (let ((from (list t) (if (= (length found) 0) pool found))
+        (count u64 (length from))
+        (start u64 (.index w))
+        (other u64 (logxor start (logand (.place w) 1))))
+    (when (= count 0)
+      (catch (std:io:format-line std:io:err "harness: the generator of ~A has no value: none of its candidates satisfies the type, nor one of ~D random ones" name attempts)
+        (#t nil))
+      (raise :no-candidate))
+    (cond ((< other count) (at other from))
+          ((< start count) (at start from))
+          (#t (at (wrap u64 (- start (wrap u64 (* (/ start count) count)))) from)))))
+
+;;; What is drawn.
+
+(defun upto! ((r std:random:rng) (hi u128))
+  "A number in [0, HI], each equally likely."
+  (let ((mask u128 hi)
+        (out u128 0)
+        (drawn bool #f))
+    ;; The least 2^n - 1 that is not below HI: at most half are refused.
+    (foreach (range 0 7) (setf mask (logior mask (shr mask (shl 1 it)))))
+    (until drawn
+      (setf out (std:random:next-u64! r))
+      (when (> mask 18446744073709551615)
+        (setf out (logior (shl (wrap u64 out) 64) (std:random:next-u64! r))))
+      (setf out (logand mask out))
+      (setf drawn (<= out hi)))
+    out))
+
+(defun between! ((r std:random:rng) (lo u64) (hi u64))
+  "A number in [LO, HI], for a LO that is not above HI."
+  (+| u64 lo (wrap u64 (upto! r (-| u64 hi lo)))))
+
+(defun offset! ((r std:random:rng) (lo u128) (span u128))
+  "LO plus a number in [0, SPAN], modulo 2^128: an integer of any type from its two's complement."
+  (wrap u128 (+ lo (upto! r span))))
+
+(defun float! ((r std:random:rng) (lo f64) (hi f64))
+  "A number in [LO, HI)."
+  (+ lo (* (std:random:unit-f64! r) (- hi lo))))
+
+(defun any! [t type] ((r std:random:rng) (xs (list t)))
+  "One of XS, each equally likely. :no-candidate when it has none."
+  (when (= (length xs) 0) (raise :no-candidate))
+  (at (between! r 0 (-| u64 (length xs) 1)) xs))
+
+(defun absent! ((r std:random:rng) (w walk))
+  "Whether an `(or T nil)` is nil at W: first not, then nil, then either."
+  (cond ((= (.index w) 0) #f)
+        ((= (.index w) 1) #t)
+        (#t (= (upto! r 1) 0))))
+
+(defun length! ((r std:random:rng) (w walk))
+  "How long a list is at W: 0, 1 and 3 elements, then up to 8. A list in a list has half as many at most, and in four of them none, so that a struct may hold a list of its own type."
+  (let ((most u64 (shr 8 (.depth w)))
+        (wanted u64 (cond ((= (.index w) 0) 0)
+                          ((= (.index w) 1) 1)
+                          ((= (.index w) 2) 3)
+                          (#t (between! r 0 most)))))
+    (if (> wanted most) most wanted)))
+
+(defun repeated ((byte u8) (count u64))
+  "The string of COUNT times BYTE."
+  (let ((out string ""))
+    (foreach (range 0 count) (declare (ignore it)) (push-back out byte))
+    out))
+
+(defun text! ((r std:random:rng) (lo u64) (hi u64))
+  "A string of LO to HI printable ASCII characters."
+  (let ((out string "")
+        (count u64 (between! r lo hi)))
+    (foreach (range 0 count)
+      (declare (ignore it))
+      (push-back out (wrap u8 (between! r 32 126))))
+    out))
+
+(defun byte! ((r std:random:rng) (members string))
+  "One of the bytes of MEMBERS, which has some."
+  (wrap u8 (or (nth (between! r 0 (-| u64 (length members) 1)) members) 0)))
+
+;;; Strings of a pattern and a length.
+
+(defstruct place
+  "A place in a pattern: before the first byte, or after one that a class of it took."
+  (members string "The bytes of the class.")
+  (next string "For each place, a 1 where the next byte may lead to it."))
+
+(defun flag-p ((flags string) (i u64))
+  "Whether FLAGS has a 1 at I."
+  (= (or (nth i flags) 48) 49))
+
+(defun ends-after ((ends (list string)) (turn u64) (count u64))
+  "The row of ENDS for COUNT bytes: after the last of them, those from TURN on come again."
+  (let ((rows u64 (length ends))
+        (past u64 (-| u64 count turn))
+        (cycle u64 (-| u64 rows turn)))
+    (if (< count rows)
+        (at count ends)
+        (at (+| u64 turn (-| u64 past (wrap u64 (* (/ past cycle) cycle)))) ends))))
+
+(defun matching! ((r std:random:rng) (least u64) (greatest u64) (places (list place)) (ends (list string)) (turn u64))
+  "A string of LEAST to GREATEST bytes of the pattern that PLACES are of, the first of them its start. ENDS has, for each number of bytes still to come, a 1 for each place from which so many may end the string (`ends-after`). There is a string of GREATEST bytes. Each byte goes any way from which the length can still be had."
+  (let ((left u64 (between! r least greatest))
+        (here u64 0)
+        (out string ""))
+    (until (or (>= left greatest) (flag-p (ends-after ends turn left) 0))
+      (setf left (+| u64 left 1)))
+    (while (> left 0)
+      (setf left (-| u64 left 1))
+      (let ((from place (at here places))
+            (row string (ends-after ends turn left))
+            (ways u64 0))
+        (foreach (range 0 (length places))
+          (let ((to u64 (wrap u64 it)))
+            (when (and (flag-p (.next from) to) (flag-p row to)) (setf ways (+| u64 ways 1)))))
+        ;; Of so many, the one with as many after it as this draws.
+        (let ((after u64 (between! r 0 (-| u64 ways 1))))
+          (foreach (range 0 (length places))
+            (let ((to u64 (wrap u64 it)))
+              (when (and (flag-p (.next from) to) (flag-p row to))
+                (setf ways (-| u64 ways 1))
+                (when (= ways after) (setf here to)))))))
+      (let ((to place (at here places)))
+        (push-back out (byte! r (.members to)))))
+    out))
+
+;;; What the shrinkers are made of: the values one step smaller than one that
+;;; a generator made, the smallest first. The extension's code tests each
+;;; against the type.
+
+(defstruct span
+  "Elements of a list, or bytes of a string, side by side."
+  (from u64 "The first of them.")
+  (count u64 "How many."))
+
+(defun cuts ((count u64))
+  "What to leave out of COUNT elements: all, each half, each quarter and so on, down to each one while there are no more than 32 of a size. Else the first and the last one."
+  (let ((out (list span) nil)
+        (size u64 count))
+    (while (and (> size 0) (<= (/ count size) 32))
+      (let ((from u64 0))
+        (while (<= (+| u64 from size) count)
+          (push-back out (make-span :from from :count size))
+          (setf from (+| u64 from size))))
+      (setf size (shr size 1)))
+    (when (> size 0)
+      (push-back out (make-span :from 0 :count 1))
+      (push-back out (make-span :from (-| u64 count 1) :count 1)))
+    out))
+
+(defun without [[t type]] ((xs (list t)) (cut span))
+  "XS without its elements CUT."
+  (let ((out (list t) nil)
+        (i u64 0))
+    (foreach xs
+      (when (or (< i (.from cut)) (>= i (+| u64 (.from cut) (.count cut)))) (push-back out it))
+      (setf i (+| u64 i 1)))
+    out))
+
+(defun replaced [[t type]] ((xs (list t)) (i u64) (x t))
+  "XS with X for its element I."
+  (let ((out (list t) nil)
+        (at u64 0))
+    (foreach xs
+      (push-back out (if (= at i) x it))
+      (setf at (+| u64 at 1)))
+    out))
+
+(defun member-p [t type] ((x t) (xs (list t)))
+  "Whether X is one of XS."
+  (let ((out bool #f))
+    (foreach xs (when (= it x) (setf out #t)))
+    out))
+
+(defun smaller-strings ((s string) (pool (list string)))
+  "Those of POOL, the candidates of S's type from the shortest on, that are shorter than S, then S without some of its bytes; then those of POOL that are as long as S, unless S is one."
+  (let ((out (list string) nil))
+    (foreach pool (when (< (length it) (length s)) (push-back out it)))
+    (foreach (cuts (length s)) (push-back out (without [u8] s it)))
+    (unless (member-p s pool)
+      (foreach pool (when (= (length it) (length s)) (push-back out it))))
+    out))
+
+;; Integers of any type, in the two's complement of 128 bits.
+
+(defun distance ((n u128) (to u128) (above bool))
+  "How far N is from TO, which it is ABOVE or below."
+  (if above (wrap u128 (- n to)) (wrap u128 (- to n))))
+
+(defun closer ((n u128) (by u128) (above bool))
+  "The integer BY closer than N to one that N is ABOVE or below."
+  (if above (wrap u128 (- n by)) (wrap u128 (+ n by))))
+
+(defun steps ((far u128))
+  "How far to stay from a number that is FAR from the smallest one: first so that about the square root of FAR is left, when that is much less, so that a large number takes few steps to the size it fails from; then half of FAR, a quarter and so on to 1."
+  (let ((out (list u128) nil)
+        (left u128 far)
+        (root u128 1))
+    (when (>= far 256)
+      (while (< (*| u128 root root) far) (setf root (*| u128 root 2)))
+      (push-back out (-| u128 far root)))
+    (while (> left 1)
+      (setf left (shr left 1))
+      (push-back out left))
+    out))
+
+(defun size-of ((x f64))
+  "How far X is from 0."
+  (if (< x 0.0) (- 0.0 x) x))
+
+(defun closer-p ((x f64) (y f64))
+  "Whether X is closer to 0 than Y."
+  (< (size-of x) (size-of y)))
+
+(defun whole ((x f64))
+  "The whole number at X or next below it, for an X from 0 on."
+  (let ((out f64 0.0)
+        (step f64 4503599627370496.0))
+    ;; From 2^53 on each float is one.
+    (if (>= x 9007199254740992.0)
+        (setf out x)
+        (while (>= step 1.0)
+          (when (<= (+ out step) x) (setf out (+ out step)))
+          (setf step (/ step 2.0))))
+    out))
+
+(defun nearer-floats ((n f64) (to f64))
+  "Floats between N and TO: of a whole N those a whole number away that `steps` has for integers; of another one its whole part. Then what is half the way, unless N is whole and further than 1 away."
+  (let ((out (list f64) nil)
+        (away f64 (size-of (- n to)))
+        (part f64 (whole (size-of n)))
+        (left (list f64) nil)
+        (half f64 (whole (/ away 2.0)))
+        (root f64 1.0))
+    (if (= part (size-of n))
+        (progn
+          (when (>= away 256.0)
+            (while (< (* root root) away) (setf root (* root 2.0)))
+            (push-back left (whole (- away root))))
+          (foreach (range 0 64)
+            (declare (ignore it))
+            (when (>= half 1.0)
+              (push-back left half)
+              (setf half (whole (/ half 2.0)))))
+          (foreach left (push-back out (if (> n to) (- n it) (+ n it)))))
+        (when (> part 0.0) (push-back out (if (< n 0.0) (- 0.0 part) part))))
+    (when (or (<= away 1.0) (not (= part (size-of n))))
+      (push-back out (if (> n to) (- n (/ away 2.0)) (+ n (/ away 2.0)))))
+    out))
+
+(export generation-error attempts case-seed
+        walk argument slot again present element walks-p pick
+        between! offset! float! any! absent! length! repeated text! byte!
+        place matching!
+        span cuts without replaced member-p smaller-strings distance closer steps closer-p nearer-floats)

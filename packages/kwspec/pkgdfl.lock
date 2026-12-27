@@ -1,0 +1,16 @@
+;;; pkgdfl.lock: the packages the package kwspec depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
+;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
+(lockfile 4 :package kwspec)
+(package std:args :registry builtin :version "0.1.0" :hash "1b1e5c1743c63faabdc533db026ffbb9")
+(package std:fs :registry builtin :version "0.1.0" :hash "91de1acf25a6ad5993dc0937d10793b1")
+(package std:host :registry builtin :version "0.1.0" :hash "fd0a172817648f73907df051a2899dc1")
+(package std:io :registry builtin :version "0.1.0" :hash "dbbf237dc47ef94f388d3c5a1375c098")
+(package std:json :registry builtin :version "0.1.0" :hash "ceb3f9932e0d26bac9b15714c1372e0a")
+(package std:random :registry builtin :version "0.1.0" :hash "cb047223d6bdb42ee4d67198b506a861")
+(lazy kw-core :registry zig :path "vendor/core")
+(lazy kw-kwev :registry zig :path "vendor/kwev")
+(lazy kw-workspace :registry local :path "../../.kw-workspace")
+(lazy sibling-core :registry zig :path "../core")
+(lazy sibling-kwev :registry zig :path "../kwev")
+(extension kwspec :package kwspec :module "ext/kwspec/extension.zig" :api 2 :hash "7f68da18a0c7867d3316da6dea4bab4a")
+(expander dfull :packages (kwspec std:args))

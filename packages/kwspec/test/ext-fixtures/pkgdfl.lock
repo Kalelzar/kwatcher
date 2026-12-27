@@ -1,0 +1,12 @@
+;;; pkgdfl.lock: the packages the package kwspec-fixtures depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
+;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
+(lockfile 4 :package kwspec-fixtures)
+(package std:fs :registry builtin :version "0.1.0" :hash "91de1acf25a6ad5993dc0937d10793b1")
+(package std:io :registry builtin :version "0.1.0" :hash "dbbf237dc47ef94f388d3c5a1375c098")
+(lazy kw-core :registry zig :path "../../vendor/core")
+(lazy kw-kwev :registry zig :path "../../vendor/kwev")
+(lazy kw-workspace :registry local :path "../../../../.kw-workspace")
+(lazy kwspec :registry local :path "../..")
+(lazy sibling-core :registry zig :path "../../../core")
+(lazy sibling-kwev :registry zig :path "../../../kwev")
+(expander dfull :packages (kwspec-fixtures))

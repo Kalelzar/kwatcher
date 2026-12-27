@@ -1,0 +1,54 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Types no value is generated for (design §7.1): each is an error at the
+;;; argument.
+
+(module kwspec-fixtures:argument-types)
+(require kwspec)
+
+(defunion shape
+  "A union."
+  (dot nil "Nothing of it.")
+  (square u32 "Its side."))
+
+(defstruct holder "Has a slot of such a type." (n u8 "A number.") (items (list (pair u8 string)) "Pairs."))
+
+(deftrait odd (it u32) "An odd one." (= (logand it 1) 1))
+(deftrait doubled (it string) "Tested with a string made for it." (= (concat it it) "aa"))
+
+(defspec takes-a-function ((f (fn (u32) u32))) () ;! no value is generated for the argument 'f' — (fn (u32) u32) is a function's type
+  "Takes a function."
+  (kwspec:check (= (funcall f 1) 1)))
+
+(defspec takes-others ((qty u32)
+                       (shape shape) ;! no value is generated for the argument 'shape' — shape is a union
+                       (names (alist string u8)) ;! no value is generated for the argument 'names'
+                       (place (pair u8 u8)) ;! no value is generated for the argument 'place'
+                       (either (or u8 string)) ;! an `or` of more than a type and nil
+                       (mixed (and f64 odd)) ;! no value is generated for the argument 'mixed' — (and f64 odd) is an `and` of refinements of more than one type
+                       (made doubled) ;! no value is generated for the argument 'made' — doubled is a trait whose test allocates, which no typecase takes
+                       (h holder) ;! in the slot `items` of holder, (pair u8 string) is a pair
+                       (again holder)) () ;! in the slot `items` of holder, (pair u8 string) is a pair
+  "Takes one of each other kind."
+  (kwspec:check (= qty qty)))
+
+(defsuite suite ((public :real :driver http) (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

@@ -1,0 +1,53 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What is no definvariant, and the body forms an invariant has not: it looks
+;;; at a run that is over (design §6.9).
+
+(module kwspec-fixtures:invariant-forms)
+(require kwspec)
+(require kwspec:http)
+
+(definvariant) ;! in definvariant: expected the invariant's name, a symbol without a module's path, found the end of the form
+
+(definvariant undocumented nil) ;! in definvariant undocumented: expected the docstring, found `nil`
+
+(definvariant nothing-said "Has no form.") ;! in definvariant nothing-said: expected the form that checks it, found the end of the form
+
+(definvariant two-forms
+  "Has a form too many."
+  (kwspec:check #t)
+  (kwspec:check #t)) ;! in definvariant two-forms: expected the end of the form, found the list
+
+(definvariant sends
+  "Sends."
+  (kwspec:send public (kwspec:http:get "/"))) ;! in definvariant sends: an invariant looks at a run that is over: it has no `send`
+
+(definvariant every-other
+  "Has every other form it may not, wherever it is."
+  (kwspec:await (some amqp #t)
+    (kwspec:on idp #t (respond 200 "{}")) ;! in definvariant every-other: an invariant looks at a run that is over: it has no `on`
+    (kwspec:closed amqp) ;! it has no `closed`
+    (kwspec:use sends-nothing) ;! it has no `use`
+    (let ((n u32 1))
+      (kwspec:await-all ((some amqp (= n 1))))) ;! it has no `await-all`; write an `await` for each clause
+    (kwspec:await (some amqp #t :timeout (kwspec:ms 5))) ;! its `await` waits for nothing, and takes no :timeout
+    (kwspec:await (none amqp #t :timeout (kwspec:ms 5)) ;! its `await` waits for nothing, and takes no :timeout
+      (kwspec:check #t))))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

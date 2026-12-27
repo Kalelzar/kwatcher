@@ -1,0 +1,63 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; KWSPEC as a DFL package (README.md): the module kwspec, its driver
+;;; modules and the `main` of a suite's harness, with the host files in host/
+;;; and the compiler extension in ext/. `dfl build` compiles them; a suite is
+;;; a package of its own that depends on this one (test/sut-specs/).
+
+(module kwspec:package)
+(require pkgdfl)
+(require std:fs)
+
+(defpackage kwspec "kwspec"
+  "Specifications of kwatcher applications."
+  (version "0.1.0")
+  (extensions dfull)
+  (contents (library)))
+
+;; Each is the sibling checkout in a kw workspace (the umbrella's packages/),
+;; else the submodule in vendor/: both are lazy, so the one not selected need
+;; not be there and pkgdfl.lock is the same in either layout. kw-core has the
+;; arguments kw-kwev asks for it with, so that both use one instance of it.
+;; kw-workspace is the marker of such a workspace, no package: a step may only
+;; look at paths of artifacts and lazy dependencies, and none compiles it.
+(defdependency kw-workspace local "../../.kw-workspace" :lazy)
+(defdependency sibling-core zig "../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-core zig "vendor/core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency sibling-kwev zig "../kwev" :lazy :module "kw-kwev")
+(defdependency kw-kwev zig "vendor/kwev" :lazy :module "kw-kwev")
+
+(defextension kwspec "ext/kwspec/extension.zig"
+  "The compiler extension: the top-level forms defspec, defsuite and definvariant. A package that uses them lists it, (extensions dfull kwspec)."
+  (api 2))
+
+(defartifact sources "src" "The module kwspec, its driver modules and the harness's main.")
+
+(defstep library ()
+  "The module kwspec and its driver modules, with their host files."
+  ;; One choice for both, as kw-kwev takes the kw-core beside it, and only in
+  ;; a marked workspace, as it does (kwDependency in its build.zig; for
+  ;; vendor/kwev the mark is this package's own). The tests are of files, as
+  ;; an uninitialised submodule is an empty directory.
+  (let ((siblings bool (and (std:fs:exists-p "../../.kw-workspace")
+                            (std:fs:exists-p "../core/build.zig.zon")
+                            (std:fs:exists-p "../kwev/build.zig.zon"))))
+    (pkgdfl:compile (sources)
+                    (if siblings sibling-core kw-core)
+                    (if siblings sibling-kwev kw-kwev))))
+
+(export kwspec library)

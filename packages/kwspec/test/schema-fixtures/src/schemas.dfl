@@ -1,0 +1,75 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Arguments of the versions of schemas, and of structs that hold them. Each
+;;; spec writes its inputs; for a seed they are those of generated.txt.
+
+(module kwspec-schemas)
+(require kwspec)
+(require std:io)
+(require zettel)
+
+(deftrait small (it u16) "Below 100." (< it 100))
+
+(defstruct line
+  "A line of an order."
+  (item string "What.")
+  (qty (and u8 small) "How many.")
+  (note string "Is in no version."))
+
+(defschema ordered line "kwspec.ordered"
+  "What was ordered."
+  (1 "How many." qty)
+  (2 "And what." qty (:rename item name) (:computed boxes u16 "How many boxes." (+| u16 (.qty it) 1))))
+
+(defstruct envelope-data [p type]
+  "Something sent."
+  (sent u64 "When.")
+  (payload p "What."))
+
+(defschema envelope [t schema] (envelope-data t) "kwspec.envelope"
+  "Something sent, of any schema."
+  (1 "When and what." sent payload))
+
+(defstruct batch
+  "Holds versions."
+  (last ordered:v2 "The last one.")
+  (others (list ordered:v1) "Those before it."))
+
+(defsuite kwspec-schemas ((public :real :driver http) (http-client :inverted :mount "upstream") (amqp :inverted) (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :config ((driver.upstream.base_uri "http://suite.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(defstruct credentials
+  "How the SUT's AMQP driver logs in."
+  (username string "The user.")
+  (password string "The password."))
+
+(defspec versions ((first ordered:v1) (second ordered:v2)) ()
+  "Two versions of a schema."
+  (kwspec:check (< (.qty first) 100) (< (.qty second) 100))
+  (std:io:format-line std:io:err "~S ~S ~S ~S" (.qty first) (.qty second) (.name second) (.boxes second)))
+
+(defspec holders ((sent (envelope:v1 ordered:v1)) (batch batch) (maybe (or ordered:v1 nil))) ()
+  "A version of a schema of any other, and versions in a struct, a list and an `or`."
+  (std:io:format-line std:io:err "~S ~S ~S" sent batch maybe))
+
+(defspec below-50 ((line ordered:v1)) ()
+  "Fails for an input, which the report has."
+  (kwspec:check (< (.qty line) 50)))
+
+(export ordered envelope)

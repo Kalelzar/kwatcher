@@ -1,0 +1,171 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Where two values differ (KWSPEC design §12.2). A report prints values with
+;;; `format`'s `~S`, cut by `cut`.
+;;;
+;;; `diff` is over the generic `diff-at`, whose methods are here for the types
+;;; DFL has, and made by the extension for each struct, enum and union of the
+;;; program (ext/kwspec/diff.zig), which calls `line` and `joined` too. A type
+;;; that has none, such as a function's, does not compile.
+
+(module kwspec)
+
+(defun cut ((printed string))
+  "PRINTED, what `~S` printed, with each string in it of more than 120 bytes cut after the last character that ends within them, as \"...\"... (N bytes)."
+  (let ((out string "")
+        (rest string "") ; Of a string, what is after the cut.
+        (quoted bool #f)
+        (past bool #f) ; Whether a character of the string ended after 120 bytes.
+        (bytes u64 0) ; Those of the string so far.
+        (escape u8 0)) ; How many characters an escape, \n or \x07, still has.
+    (foreach printed
+      (let ((c u8 it))
+        (if (and (= c 34) (= escape 0))
+            (progn
+              (if (> bytes 120)
+                  (setf out (format "~A\"... (~D bytes)" out bytes))
+                  (setf out (concat out rest "\"")))
+              (setf quoted (not quoted))
+              (setf rest "")
+              (setf past #f)
+              (setf bytes 0))
+            (progn
+              (cond ((> escape 0) (setf escape (if (= c 120) 2 (-| u8 escape 1))))
+                    (quoted
+                     (progn
+                       (when (> (+| u64 bytes (cond ((< c 192) 1) ((< c 224) 2) ((< c 240) 3) (#t 4))) 120)
+                         (setf past #t))
+                       (setf bytes (+| u64 bytes 1))
+                       (when (= c 92) (setf escape 1))))
+                    (#t nil))
+              (if past (push-back rest c) (push-back out c))))))
+    out))
+
+(defgeneric diff-at [[t type] [p type]] ((a t) (b t) (path p)) :returns (list string)
+  "The lines of `diff` for A and B, which are at PATH, a string, of the values compared. Only the method for what no other takes leaves P open, so that each other one is narrower.")
+
+(defun diff [t type] ((a t) (b t))
+  "Where A and B differ, one line for each place, and none when they are equal: `.client.name: \"a\" ≠ \"b\"`. A place is the path from A and B to it, through slots (`.name`), elements (`[0]`), the values of an alist (`[\"key\"]`) and the halves of a pair (`.car`, `.cdr`)."
+  (diff-at a b ""))
+
+(defun line-of ((path string) (text string))
+  "The line that says TEXT of PATH, which is \"\" for the values compared."
+  (if (= path "") text (format "~A: ~A" path text)))
+
+(defun line ((path string) (a string) (b string))
+  "The one line for PATH, where one value is printed as A and the other as B."
+  (let ((out (list string) nil))
+    (push-back out (line-of path (format "~A ≠ ~A" (cut a) (cut b))))
+    out))
+
+(defun joined (&rest (parts (list string)))
+  "The lines of PARTS, in order."
+  (let ((out (list string) nil))
+    (foreach parts (foreach it (push-back out it)))
+    out))
+
+(defun present ((printed string))
+  "PRINTED, of a value that is not nil. An empty list, and a variant that holds nil, are printed as nil is."
+  (if (= printed "nil") "nil (an empty list, or a union's nil)" printed))
+
+(defmethod diff-at [[n (or i128 u128)]] ((a n) (b n) (path string))
+  "Of integers."
+  (if (= a b) (joined) (line path (format "~S" a) (format "~S" b))))
+
+(defmethod diff-at [[x f64]] ((a x) (b x) (path string))
+  "Of floats: a NaN differs from every number, itself included."
+  (if (= a b) (joined) (line path (format "~S" a) (format "~S" b))))
+
+(defmethod diff-at [[x f32]] ((a x) (b x) (path string))
+  "Of floats, as those of f64."
+  (if (= a b) (joined) (line path (format "~S" a) (format "~S" b))))
+
+(defmethod diff-at [[s string]] ((a s) (b s) (path string))
+  "Of strings."
+  (if (= a b) (joined) (line path (format "~S" a) (format "~S" b))))
+
+(defmethod diff-at [[p bool]] ((a p) (b p) (path string))
+  "Of bools."
+  (if (= a b) (joined) (line path (format "~S" a) (format "~S" b))))
+
+(defmethod diff-at [[n nil]] ((a n) (b n) (path string))
+  "Of nils, which are equal."
+  (declare (ignore a b path))
+  (joined))
+
+(defmethod diff-at [[t type]] ((a (or t nil)) (b (or t nil)) (path string))
+  "Of values that may be nil."
+  (typecase a
+    (nil (typecase b
+           (nil (joined))
+           ((line path "nil" (present (format "~S" b))))))
+    ((typecase b
+       (nil (line path (present (format "~S" a)) "nil"))
+       ((diff-at a b path))))))
+
+(defmethod diff-at [[t type]] ((a (list t)) (b (list t)) (path string))
+  "Of lists: their lengths, then the elements that differ, those only one has included."
+  (let ((out (list string) nil)
+        (i u64 0))
+    (unless (= (length a) (length b))
+      (push-back out (line-of path (format "length ~D ≠ ~D" (length a) (length b)))))
+    (while (or (< i (length a)) (< i (length b)))
+      (let ((x (or t nil) (nth i a))
+            (y (or t nil) (nth i b))
+            (place string (format "~A[~D]" path i)))
+        (foreach (cond ((>= i (length a)) (line place "nothing" (format "~S" y)))
+                       ((>= i (length b)) (line place (format "~S" x) "nothing"))
+                       (#t (diff-at x y place)))
+          (push-back out it)))
+      (setf i (+| u64 i 1)))
+    out))
+
+(defmethod diff-at [[k type] [v type]] ((a (alist k v)) (b (alist k v)) (path string))
+  "Of alists: the values of the keys that differ, those only one has included."
+  (let ((out (list string) nil))
+    (foreach (alist-keys (alist-merge a b))
+      (let ((key k it)
+            (x (or v nil) (alist-get key a))
+            (y (or v nil) (alist-get key b))
+            (place string (format "~A[~A]" path (cut (format "~S" key)))))
+        (foreach (cond ((not (alist-has-key key a)) (line place "nothing" (format "~S" y)))
+                       ((not (alist-has-key key b)) (line place (format "~S" x) "nothing"))
+                       (#t (diff-at x y place)))
+          (push-back out it))))
+    out))
+
+(defmethod diff-at [[k type] [v type]] ((a (pair k v)) (b (pair k v)) (path string))
+  "Of pairs."
+  (let ((first string (concat path ".car"))
+        (second string (concat path ".cdr")))
+    (joined (diff-at (car a) (car b) first)
+            (diff-at (cdr a) (cdr b) second))))
+
+(deftrait whole [[element type]] (l (list element))
+  "Any list. DFL finds ELEMENT for an argument of this type in any refinement of a list, and for a `(list element)` in none."
+  (declare (ignore l))
+  #t)
+
+(defun diff-refined-list [element type] ((a (whole (list element))) (b (whole (list element))) (path string))
+  "Of lists, by their type without what refines it."
+  (diff-at [(list element) string] a b path))
+
+(defmethod diff-at [[t type] [p type]] ((a t) (b t) (path p))
+  "Of what no other method takes: a refinement of a list, `(max 10 (list u8))`, which `(list t)` does not match. Of any other type, such as a function's, the call is an error."
+  (diff-refined-list a b path))
+
+(export cut diff)

@@ -1,0 +1,38 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The predicate of an await may only allocate (design §3.2).
+
+(module kwspec-fixtures:impure-predicate)
+(require kwspec)
+(require kwspec:host)
+(require std:io)
+
+(defun loud-p ((r kwspec:record))
+  "Whether R has a body, saying so."
+  (std:io:format-line std:io:err "asked")
+  (> (length (kwspec:host:body r)) 0))
+
+(defspec impure () ()
+  "Awaits with a predicate that writes."
+  (kwspec:await (some amqp (loud-p raw)))) ;! effect not allowed in ;! error not allowed in ;! effect outside its with-effects bound in 'kwspec-fixtures:impure-predicate:impure' — the call of kwspec-fixtures:impure-predicate:loud-p has io, but the with-effects around it allows alloc
+
+(defsuite suite ((public :real :driver http) (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)
