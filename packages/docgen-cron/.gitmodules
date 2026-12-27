@@ -1,0 +1,21 @@
+[submodule "vendor/docindex"]
+	path = vendor/docindex
+	url = https://git.kalelzar.xyz/kalelzar/kw-docindex.git
+[submodule "vendor/core"]
+	path = vendor/core
+	url = https://git.kalelzar.xyz/kalelzar/kw-core.git
+[submodule "vendor/http"]
+	path = vendor/http
+	url = https://git.kalelzar.xyz/kalelzar/kw-http.git
+[submodule "vendor/kw-http-template"]
+	path = vendor/kw-http-template
+	url = https://git.kalelzar.xyz/kalelzar/kw-http-template.git
+[submodule "vendor/cron"]
+	path = vendor/cron
+	url = https://git.kalelzar.xyz/kalelzar/kw-cron.git
+[submodule "vendor/cache"]
+	path = vendor/cache
+	url = https://git.kalelzar.xyz/kalelzar/kw-cache.git
+[submodule "vendor/zettel"]
+	path = vendor/zettel
+	url = https://git.kalelzar.xyz/kalelzar/zettel.git
