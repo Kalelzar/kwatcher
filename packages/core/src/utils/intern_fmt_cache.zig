@@ -17,6 +17,7 @@
 //! A facility for interning strings
 //! It supports interning a string by a fmt string
 //! and replacing the cached string when the parameters change.
+//! One cache is shared by all threads that run routes.
 
 const std = @import("std");
 const metac = @import("meta_compat.zig");
@@ -38,6 +39,12 @@ const InternEntry = struct {
 table: std.StringHashMapUnmanaged(InternEntry),
 /// The allocator that manages the cache's owned resources.
 allocator: std.mem.Allocator,
+/// Held while the table is read or changed, which is never for long.
+mutex: std.atomic.Mutex = .unlocked,
+
+fn lock(self: *InternFmtCache) void {
+    while (!self.mutex.tryLock()) std.Thread.yield() catch std.atomic.spinLoopHint();
+}
 
 /// Creates a new cache managed by the given allocator.
 pub fn init(allocator: std.mem.Allocator) InternFmtCache {
@@ -150,6 +157,8 @@ pub const Lease = struct {
 /// Intern or get a static comptime string into the cache.
 /// It goes in with a hash id of 0 and a key equal to the string.
 pub fn intern(self: *InternFmtCache, comptime string: []const u8) ![]const u8 {
+    self.lock();
+    defer self.mutex.unlock();
     if (self.table.get(string)) |entry| {
         return entry.string;
     }
@@ -230,6 +239,8 @@ pub fn internFmtWithLease(self: *InternFmtCache, comptime key: []const u8, compt
     std.hash.autoHashStrat(&hasher, args, .DeepRecursive);
 
     const hash = hasher.final();
+    self.lock();
+    defer self.mutex.unlock();
     if (self.table.getPtr(key)) |entry| {
         if (entry.id == hash) {
             return .{
@@ -311,12 +322,38 @@ pub fn willReintern(self: *InternFmtCache, comptime key: []const u8, args: anyty
 
     const hash = hasher.final();
 
+    self.lock();
+    defer self.mutex.unlock();
     if (self.table.get(key)) |entry| {
         if (entry.id == hash) {
             return false;
         }
     }
     return true;
+}
+
+test "threads that intern their first strings at the same time" {
+    const Worker = struct {
+        fn run(cache: *InternFmtCache, go: *std.atomic.Value(bool), comptime name: []const u8) void {
+            @setEvalBranchQuota(100_000);
+            while (!go.load(.acquire)) std.atomic.spinLoopHint();
+            inline for (0..40) |i| {
+                const key = comptime std.fmt.comptimePrint("{s}{d}", .{ name, i });
+                const string = cache.internFmt(key, "{s}", .{key}) catch unreachable;
+                std.debug.assert(std.mem.eql(u8, string, key));
+            }
+        }
+    };
+    for (0..200) |_| {
+        var cache = InternFmtCache.init(std.testing.allocator);
+        defer cache.deinit();
+        var go: std.atomic.Value(bool) = .init(false);
+        var threads: [4]std.Thread = undefined;
+        inline for (&threads, .{ "a", "b", "c", "d" }) |*t, name| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &cache, &go, name });
+        go.store(true, .release);
+        for (threads) |t| t.join();
+        try std.testing.expectEqual(4 * 40, cache.table.count());
+    }
 }
 
 // Ref all decls
