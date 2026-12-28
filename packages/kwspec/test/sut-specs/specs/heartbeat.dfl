@@ -30,8 +30,7 @@
   (amqp:publish-p r "amq.direct" "sut.heartbeat"))
 
 (defspec tick-publishes-one-heartbeat () ()
-  "A tick of the job heartbeat
-   publishes one heartbeat."
+  "A tick of the job heartbeat publishes one heartbeat."
   (closed amqp)
   (send cron (cron:tick "heartbeat"))
   (await (exactly-once amqp beat (beat-p raw))
