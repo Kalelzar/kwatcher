@@ -111,6 +111,13 @@ spec with arguments is a run.
     (check (or (= (http:status raw) 201) (= (http:status raw) 502)))))
 ```
 
+The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
+by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that
+reaches `net` otherwise, itself or in a function it calls, does not compile, and
+the error says by what way. So does the call of a function value whose type is
+written with `net`, even if the value only waits
+([docs/delta/2D-N1.md](docs/delta/2D-N1.md)).
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 

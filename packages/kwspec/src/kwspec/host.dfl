@@ -18,6 +18,10 @@
 ;;; have, and the externs host/kwspec/host.zig implements. The host keeps the
 ;;; SUT, its records, the window and the failure; the module kwspec, whose
 ;;; body forms call these, keeps the handlers. A spec calls nothing here.
+;;;
+;;; Those that wait (`send`, `await`, `await-all` and `end`) have `net`: a
+;;; handler may ask an upstream while they do (design §10). A spec has it
+;;; through them alone, and ext/kwspec/net.zig knows them by their names.
 
 (module kwspec:host)
 (require std:json)
@@ -111,19 +115,19 @@
 (extern :function send ((s sut) (site string) (later string) (channel string) (m message) (ids (list u32))
                         (dispatch (fn (u32 u32 record) (or response nil)))) record
   "Sends M, and waits for the response when the channel has one, running the handlers IDS."
-  :effects (alloc io time) :context :raises (:spec-failed))
+  :effects (alloc io net time) :context :raises (:spec-failed))
 
 (extern :function await ((s sut) (site string) (later string) (channel string) (quantifier quantifier) (count u32) (timeout (or u64 nil))
                          (predicate (fn (record) verdict)) (ids (list u32))
                          (dispatch (fn (u32 u32 record) (or response nil)))) record
   "Waits until the records of CHANNEL in the window that PREDICATE says match are as many as QUANTIFIER says, for TIMEOUT milliseconds (the default when nil) at most. The record that matched, for `some` and `exactly-once`."
-  :effects (alloc io time) :context :raises (:spec-failed))
+  :effects (alloc io net time) :context :raises (:spec-failed))
 
 (extern :function await-all ((s sut) (site string) (later string) (clauses (list clause)) (timeout (or u64 nil))
                              (predicate (fn (u32 record) verdict)) (ids (list u32))
                              (dispatch (fn (u32 u32 record) (or response nil)))) (list record)
   "Waits until each of CLAUSES holds in the window, as `await` does for one, for TIMEOUT milliseconds (the default when nil) at most. PREDICATE says what the clause of a number (from 0) makes of a record. For each clause the first record that matched it, an empty one when none did."
-  :effects (alloc io time) :context :raises (:spec-failed))
+  :effects (alloc io net time) :context :raises (:spec-failed))
 
 (extern :function check-failed ((s sut) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
   "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
@@ -189,7 +193,7 @@
 
 (extern :function end ((s sut) (ids (list u32)) (dispatch (fn (u32 u32 record) (or response nil)))) nil
   "The end of a spec that has not failed: waits until nothing more comes, running the handlers IDS. What it finds is the spec's failure; it does not raise it."
-  :effects (alloc io time) :context)
+  :effects (alloc io net time) :context)
 
 (extern :function kill ((s sut)) nil
   "Kills the SUT, as a crash would. For the specs of the harness itself."

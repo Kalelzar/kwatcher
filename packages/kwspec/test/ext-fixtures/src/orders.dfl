@@ -175,4 +175,4 @@
   "Has a CONFIG that raises: the SUT is not started."
   (kwspec:send public (order "mug" 1)))
 
-(export order-is-priced a-spec-in-a-spec closed-at-the-end payloads-differ)
+(export price-p priced-p order-is-priced a-spec-in-a-spec closed-at-the-end payloads-differ)

@@ -1,0 +1,56 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A spec that waits in every way but by a body form written in it. The forms
+;;; that wait have `net`, which its body has through them alone (design §3.2):
+;;; refused/net.dfl has what reaches it otherwise.
+
+(module kwspec-fixtures:waits)
+(require kwspec)
+(require kwspec:host)
+(require kwspec:http)
+(require kwspec-fixtures:orders)
+
+(defun place ((ex kwspec:executor) (qty u32))
+  "Orders QTY mugs, which must be priced."
+  (kwspec:send public (kwspec:http:post "/orders" :body (format "{\"item\":\"mug\",\"qty\":~D}" qty))
+    (kwspec:check (= (kwspec:http:status raw) 201))))
+
+(defun place-down-from ((ex kwspec:executor) (qty u32)) :returns nil
+  "Orders QTY mugs, then one less, to 1."
+  (when (> qty 0)
+    (place ex qty)
+    (place-down-from ex (-| u32 qty 1))))
+
+(defun await-published ((ex kwspec:executor))
+  "Waits for a priced order, by the host's function."
+  (kwspec:host:await (.sut ex) "src/waits.dfl:0: (await)" "" "amqp" kwspec:host:some 0 nil
+                     $(((r kwspec:record)) (kwspec:verdict (kwspec-fixtures:orders:priced-p r)))
+                     (.ids ex)
+                     $(((id u32) (n u32) (r kwspec:record)) (declare (ignore id n r)) nil)))
+
+(defspec waits-by-other-names () ()
+  "Waits in a function, one that calls itself, by another name, in a lambda, and by the host's function."
+  (kwspec:on http-client (kwspec-fixtures:orders:price-p raw)
+    (respond 200 "{\"price\":100}"))
+  (place-down-from ex 2)
+  (let ((by-name #'place)
+        (by-lambda $(((qty u32)) (place ex qty))))
+    (funcall by-name ex 3)
+    (funcall by-lambda 4))
+  (await-published ex))
+
+(export place)

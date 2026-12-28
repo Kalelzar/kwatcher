@@ -35,6 +35,7 @@
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
 //!   program by (§12.2), `check.zig` writes what gives the report of a
 //!   `kwspec:check` its values.
+//! - `net.zig` refuses a spec that reaches `net` but by waiting (§3.2).
 //! - Here: the rules that span the forms of a program, the lowering, and the
 //!   effects a spec and an invariant may have (§3.2).
 //!
@@ -57,6 +58,7 @@ const diff = @import("diff.zig");
 const form = @import("form.zig");
 const handlers = @import("handlers.zig");
 const gen = @import("gen.zig");
+const net = @import("net.zig");
 const registry = @import("registry.zig");
 const start = @import("start.zig");
 const use = @import("use.zig");
@@ -81,7 +83,8 @@ pub const extension: Extension.Extension = .{
     .prepareEmit = showValues,
 };
 
-/// The effect context of a spec: its body is the user's code (§3.2).
+/// The effect context of a spec: its body is the user's code (§3.2). It has
+/// `net` through the forms that wait alone, which `net.zig` sees to.
 const spec_context = "spec body";
 /// The effect context of an invariant, which only looks at what a run left.
 const invariant_context = "invariant body";
@@ -102,7 +105,7 @@ fn registerForms(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
 }
 
 fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
-    try pipeline.declareEffectContext(spec_context, .{ .alloc = true, .io = true, .time = true });
+    try pipeline.declareEffectContext(spec_context, .{ .alloc = true, .io = true, .net = true, .time = true });
     try pipeline.declareEffectContext(invariant_context, .{ .alloc = true });
     try pipeline.declareGeneratedContext(name, generated_context, .all, &gen.externs);
 }
@@ -631,6 +634,7 @@ fn explainNothing(_: []const u8) ?Extension.UnresolvedExplanation {
 fn checkSpecEffects(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const resolver = pipeline.resolver orelse return;
+    var specs: std.ArrayList(*Environment.EnvObject) = .empty;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         const context = switch (p.what) {
@@ -641,5 +645,7 @@ fn checkSpecEffects(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void
         if (!p.defined) continue;
         const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
         _ = try pipeline.checkEffectContext(context, .{ .object = function });
+        if (p.what == .spec) try specs.append(pipeline.allocator, function);
     }
+    try net.check(pipeline, specs.items);
 }

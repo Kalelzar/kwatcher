@@ -1,0 +1,114 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A spec's body has `net` through the forms that wait alone (design §3.2): what
+;;; reaches it otherwise is refused at the call, by whatever name or function
+;;; value. src/waits.dfl has what may.
+
+(module kwspec-fixtures:net)
+(require kwspec)
+(require kwspec:cron)
+(require std:net:http :as web)
+
+(defun ask ()
+  "The status of a page."
+  (web:response:status (web:fetch web:method:get "http://upstream.test/")))
+
+(defun ask-again ((n u32)) :returns u16
+  "Asks, after N calls of itself."
+  (if (> n 0) (ask-again (-| u32 n 1)) (ask)))
+
+(defun tick-and-ask ((ex kwspec:executor))
+  "Waits, which it may, and asks."
+  (kwspec:send cron (kwspec:cron:tick "job"))
+  (ask))
+
+(defun ask-if-0 ((n u32))
+  "Asks only when N is 0."
+  (if (= n 0) (ask) 200))
+
+(defun call ((f (fn nil u16 :effects (alloc net) :raises (web:http-error))))
+  "What F gives."
+  (funcall f))
+
+(defgeneric status-of [[t type]] ((x t)) :returns u16
+  "The status X stands for.")
+
+(defmethod status-of [[n (or u16 u32)]] ((x n))
+  "That of a page."
+  (declare (ignore x))
+  (ask))
+
+(defspec asks () ()
+  "Calls std:net itself, by the name its module has here."
+  (web:fetch web:method:get "http://upstream.test/")) ;! effect not allowed in 'kwspec-fixtures:net:asks' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: std:net:http:fetch
+
+(defspec asks-by-a-function () ()
+  "Calls a function that does."
+  (ask-again 2)) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-function' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask-again → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-after-waiting () ()
+  "The function it calls waits too."
+  (kwspec:send cron (kwspec:cron:tick "job"))
+  (tick-and-ask ex)) ;! effect not allowed in 'kwspec-fixtures:net:asks-after-waiting' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-by-a-name () ()
+  "Calls it by another name; the first error is where that is made."
+  (let ((f #'ask)) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-name' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask → std:net:http:fetch
+    (funcall f))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-name' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-by-a-lambda () ()
+  "Calls it in a lambda."
+  (let ((f $(((n u32)) (ask-if-0 n))))
+    (funcall f 1))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-lambda' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: a call through a value of type (fn (u32) u16)
+
+(defspec asks-by-a-type () ()
+  "Gives a function that asks to one that calls it."
+  (call ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-type' — a spec's body may have net only through kwspec's forms that wait, but net is reached: kwspec-fixtures:net:call → a call through a value of type (fn nil u16 :effects (alloc net)
+    #'ask)) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-type' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-by-a-method () ()
+  "Calls a generic one of whose methods asks."
+  (let ((n u16 1))
+    (status-of n))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-method' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:status-of → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-in-a-form () ()
+  "Asks for what a form sends, and in its body."
+  (kwspec:send cron
+    (kwspec:cron:tick (format "~D" (ask))) ;! effect not allowed in 'kwspec-fixtures:net:asks-in-a-form' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask → std:net:http:fetch
+    (ask))) ;! effect not allowed in 'kwspec-fixtures:net:asks-in-a-form' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec uses-one-that-asks () ()
+  "The error is that of the spec it uses."
+  (kwspec:use asks))
+
+(defspec only-names-it () ()
+  "Names a function that asks, and calls none."
+  (let ((f #'ask))
+    (declare (ignorable f))
+    nil))
+
+(defspec asks-in-a-predicate () ()
+  "A predicate has no effect but alloc, as before."
+  (kwspec:await (some amqp (= (ask) 200)))) ;! effect not allowed in 'kwspec-fixtures:net:asks-in-a-predicate' — the lambda has (net :connect) ;! error not allowed in ;! effect outside its with-effects bound in 'kwspec-fixtures:net:asks-in-a-predicate' — the call of kwspec-fixtures:net:ask has net, but the with-effects around it allows alloc (via std:net:http:fetch)
+
+(defsuite suite
+    ((public :real :driver http)
+     (amqp :inverted)
+     (cron :injected))
+  "What the program has besides.")
+
+(export ask)

@@ -31,7 +31,7 @@
   "Waits."
   (kwspec:await (some amqp #t)))
 
-(definvariant runs-a-spec ;! effect not allowed in 'kwspec-fixtures:invariants:runs-a-spec' — has io time, which effect context `invariant body` does not allow
+(definvariant runs-a-spec ;! effect not allowed in 'kwspec-fixtures:invariants:runs-a-spec' — has io net time, which effect context `invariant body` does not allow
   "Runs a spec, which waits."
   (waits ex))
 
