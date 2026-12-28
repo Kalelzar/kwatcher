@@ -76,8 +76,10 @@ pub fn check(pipeline: *dfl.Extension.Pipeline, specs: []const *EnvObject) !void
     }
 }
 
-/// Infer the effects of each function that has `net` again, as DFL's checker
-/// does (its `inferEffects`): the least fixpoint, from no effect at all.
+/// Infer the effects of each function again, as DFL's checker does (its
+/// `inferEffects`): the least fixpoint, from no effect at all. One that has no
+/// `net` by DFL may have it here: DFL knows no type of `(or f g)`, and so not
+/// what a call of it does.
 fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !void {
     const Again = struct {
         function: *const EnvObject,
@@ -92,7 +94,6 @@ fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !voi
         if (object.* != .function) continue;
         try by_signature.put(checker.allocator, object.function.signature, object);
         const effects = checker.function_effects.getPtr(object.function.signature) orelse continue;
-        if (!effects.effects.net) continue;
         if (object.function.extern_effects != null) {
             const name = resolver.source.function_table.get(object.function.name);
             for (waiting) |waits| if (std.mem.eql(u8, name, waits)) {
@@ -103,12 +104,9 @@ fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !voi
         try again.append(checker.allocator, .{ .function = object, .effects = effects });
     }
     var methods = checker.method_effects.iterator();
-    while (methods.next()) |method| {
-        if (method.value_ptr.effects.net) try again.append(checker.allocator, .{ .function = method.key_ptr.*, .effects = method.value_ptr });
-    }
+    while (methods.next()) |method| try again.append(checker.allocator, .{ .function = method.key_ptr.*, .effects = method.value_ptr });
     var guarded = checker.guarded_function_effects.iterator();
     while (guarded.next()) |entry| {
-        if (!entry.value_ptr.effects.net) continue;
         const function = entry.key_ptr.method orelse by_signature.get(entry.key_ptr.function) orelse continue;
         const guards = (checker.effect_guards.get(function) orelse continue) orelse continue;
         try again.append(checker.allocator, .{
@@ -247,7 +245,19 @@ const Values = struct {
             .func_ref => |reference| return if (reference.target.* == .function) v.function(reference.target) else value,
             .lambda => return v.function(try v.lambda(value)),
             .keyword_arg => |keyword| return v.known(keyword.value),
-            .ref => |ref| if (v.held.get(ref.target)) |held| return v.known(held),
+            .ref => |ref| {
+                if (ref.target.* == .constant) return v.known(ref.target.constant.body);
+                if (v.held.get(ref.target)) |held| return v.known(held);
+            },
+            .assign => |assign| return v.known(assign.value),
+            // Those that give an operand as it is.
+            .call => |c| if (c.target.* == .intrinsic) switch (c.target.intrinsic.kind) {
+                .id, .nothrow, .@"or" => {
+                    for (c.arguments.items) |operand| try any.append(v.a, try v.known(operand));
+                    return v.oneOf(any.items);
+                },
+                else => {},
+            },
             .cond => |cond| {
                 for (cond.clauses.items) |clause| try any.append(v.a, try v.known(clause.value));
                 return v.oneOf(any.items);
@@ -326,15 +336,15 @@ const Values = struct {
     }
 
     /// A function with the body of the lambda `node`. It is among the methods,
-    /// which DFL tells apart by the object and not by the name, and has `net`
-    /// until `inferWithoutWaiting` finds what it has.
+    /// which DFL tells apart by the object and not by the name;
+    /// `inferWithoutWaiting` finds what it has.
     fn lambda(v: *Values, node: *IrNode) !*EnvObject {
         if (v.lambdas.get(node)) |object| return object;
         const l = node.lambda;
         const object = try v.a.create(EnvObject);
         object.* = .{ .function = .{ .name = v.name, .docstring = "", .signature = l.signature, .env = l.env, .body = l.body } };
         try v.lambdas.put(v.a, node, object);
-        try v.checker.method_effects.put(v.checker.allocator, object, .{ .effects = .{ .net = true } });
+        try v.checker.method_effects.put(v.checker.allocator, object, .{});
         // The one in a type may be a copy of the one in the program.
         if (bindingsIn(l.body.items, v) or callsIn(l.body.items, v)) return v.failed.?;
         return object;

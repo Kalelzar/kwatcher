@@ -63,6 +63,9 @@
   (declare (effects alloc io time (if p (net) ())))
   (when p (place ex 1)))
 
+(defconstant placing (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'place-one
+  "The function, by a constant.")
+
 (defspec waits-by-known-values () ()
   "The type of a value that is called has `net`, or the guards of what it calls do; the value only waits."
   (kwspec:on http-client (kwspec-fixtures:orders:price-p raw)
@@ -74,7 +77,11 @@
       (funcall guarded #t)
       (funcall typed ex)
       (funcall declared ex)
-      (funcall again ex)))
+      (funcall again ex)
+      (funcall (id typed) ex)
+      (funcall (nothrow (id again)) ex)
+      (funcall (or typed again) ex)
+      (funcall placing ex)))
   (await-published ex))
 
 (export place)
