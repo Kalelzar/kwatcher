@@ -87,8 +87,8 @@ pub const Inbox = struct {
     stderr: std.ArrayList(u8) = .empty,
     /// The traces the spec started.
     roots: std.ArrayList(CorrelationID) = .empty,
-    /// When in-scope events were read from the KWEV log, in order: one time
-    /// for all that a poll found.
+    /// When events that restart the settle period were read from the KWEV
+    /// log, in order: one time for all that a poll found.
     logged: std.ArrayList(i64) = .empty,
 
     const stderr_kept = 4096;
@@ -105,6 +105,25 @@ pub const Inbox = struct {
         const got = id orelse return false;
         for (roots) |root| if (root.sameTrace(got)) return true;
         return false;
+    }
+
+    /// Something the SUT did.
+    pub const Sign = union(enum) {
+        record: *const Record,
+        /// An event of its KWEV log, by its correlation.
+        event: ?CorrelationID,
+    };
+
+    /// Whether `sign` restarts the settle period (§6.3): the one rule, for
+    /// `await`, `await-all` and the end of a spec. What is in one of the
+    /// spec's traces does, and nothing uncorrelated; before the spec's first
+    /// send everything does. AMQP's housekeeping never does; the KWEV log has
+    /// no events of it.
+    pub fn restarts(roots: []const CorrelationID, sign: Sign) bool {
+        return switch (sign) {
+            .record => |r| !r.housekeeping() and inScope(roots, r.correlation),
+            .event => |id| inScope(roots, id),
+        };
     }
 
     /// Adds `record`; false when the harness holds too much already.
@@ -540,7 +559,7 @@ pub const Process = struct {
                 self.inbox.mutex.lockUncancelable(self.io);
                 defer self.inbox.mutex.unlock(self.io);
                 for (self.log.fresh.items) |id| {
-                    if (!Inbox.inScope(self.inbox.roots.items, id)) continue;
+                    if (!Inbox.restarts(self.inbox.roots.items, .{ .event = id })) continue;
                     self.inbox.logged.append(self.gpa, nowMs(self.io)) catch |err| {
                         std.log.warn("kwspec: reading the SUT's KWEV log: {t}", .{err});
                         return;
@@ -761,6 +780,31 @@ test "the log of a SUT that was stopped before it wrote any has no record, and i
     try log.poll(.final);
     try testing.expectEqual(2, log.files.items.len);
     try testing.expectEqual(0, log.fresh.items.len);
+}
+
+test "what restarts the settle period: the spec's traces, all before its first send, AMQP's housekeeping never" {
+    const io = testing.io;
+    const root: CorrelationID = .newSyntheticRoot(io, 0, 1);
+    const own = root.hop(io, 2);
+    const other: CorrelationID = .newRoot(io, 0, 1);
+    for ([_]struct { ?CorrelationID, bool, bool }{
+        // Its correlation; whether it does before the first send, and after.
+        .{ own, true, true },
+        .{ other, true, false },
+        .{ null, true, false },
+    }) |case| {
+        const id, const before, const after = case;
+        for ([_]struct { []const CorrelationID, bool }{ .{ &.{}, before }, .{ &.{ .newSyntheticRoot(io, 0, 1), root }, after } }) |sent| {
+            const roots, const want = sent;
+            try testing.expectEqual(want, Inbox.restarts(roots, .{ .event = id }));
+            for ([_]struct { records.Driver, []const u8 }{ .{ .http, "response" }, .{ .http_client, "request" }, .{ .cron, "scheduled" }, .{ .amqp, "publish" } }) |r| {
+                try testing.expectEqual(want, Inbox.restarts(roots, .{ .record = &.{ .channel = "", .driver = r[0], .op = r[1], .correlation = id } }));
+            }
+            for ([_][]const u8{ "open_channel", "close_channel", "declare_ephemeral_queue", "declare_durable_queue", "bind", "unbind", "ack", "nack" }) |op| {
+                try testing.expect(!Inbox.restarts(roots, .{ .record = &.{ .channel = "", .driver = .amqp, .op = op, .correlation = id } }));
+            }
+        }
+    }
 }
 
 test "past its limit the inbox takes no record, and says so" {
