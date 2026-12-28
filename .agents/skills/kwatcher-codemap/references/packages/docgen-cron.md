@@ -7,7 +7,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`, forwarded to `kw_core`/`kw_http`/`kw_http_template`/`kw_cron`), `.all` (`bool`, default `false`), `.lib` (`bool`, default `.all` — installs static lib `kw-docgen--cron`)
 - **Build Steps**: `check` (depends on static `lib` + `fmt`; `lib` depends on `run_tests`), `test` (tests `kw-docgen--cron` only, `use_llvm = true`), `fmt` (checks `src/`, `build.zig`, `build.zig.zon`; attached to `check` and install), `docs` (installs `lib` docs to `docs/`)
-- **Per-Module Internal Dependencies** (sibling-or-vendored via `kwDependency`, gated on `../../.kw-workspace`):
+- **Per-Module Internal Dependencies**:
   - `kw-docgen--cron`: **`kw-docindex` only** (keeps build-time docgen host free of `kw-core`/`kw-http`/`kw-cron`/`zmpl`)
   - `kw-introspect--cron`: `kw-core`, `kw-http`, `kw-http-template`, `kw-cron` (not compiled/tested standalone; consumers inject wired `kw-http-template` templates and comptime `Docs`)
 
@@ -82,7 +82,7 @@ All routes except `view` set `Cache-Control: no-cache`. Next-fire timestamps for
 
 ## File Map (`packages/docgen-cron/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--cron` and `kw-introspect--cron`, optional static lib (`-Dlib`), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kwDependency` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--cron` and `kw-introspect--cron`, optional static lib (`-Dlib`), `check`/`test`/`fmt`/`docs` steps, path dependencies on the packages beside it
 - `src/root.zig` — `kw-docgen--cron` entrypoint: no-op `docgen(...)` + `emitRuntime` re-export
 - `src/runtime.zig` — `emitRuntime` manifest projection (`CronSchedule`/`CronJob`/`CronDocument`/`cron_documents`), `firstSentence` + 2 unit tests
 - `src/meta_compat.zig` — Self-contained Zig 0.17 `@typeInfo` struct-of-arrays helper copy (used here only for `refAllDeclsRecursive` in `runtime.zig`)

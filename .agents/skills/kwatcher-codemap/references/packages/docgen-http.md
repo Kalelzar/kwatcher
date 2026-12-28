@@ -4,7 +4,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.all` (`bool`, default `false`), `.lib` (`bool`, default = `all`), `.metrics` (`bool`, default `false`), `.openapi_version` (`[]const u8`, default `"3.2.0"`)
 - **Build Steps**: `check` (builds static lib `kw-docgen--http`, runs unit tests, checks `fmt`), `test` (runs `kw-docgen--http` tests with `use_llvm = true`), `fmt` (attached to default install step), `docs` (`zig-out/docs`). `kw-introspect--http` compiles only inside a consumer graph that wires `kw-http-template` templates and passes `Docs`.
-- **Internal Dependencies** (sibling-or-vendored via `kwDependency`):
+- **Internal Dependencies**:
   - `kw-docgen--http` -> `kw-docindex`, `kw-docschema` & `kw-docexample` (from `kw_docgen`), plus `build_config` options (`enable_metrics`, `metrics_package = "docgen-http"`, `openapi_version`). Deliberately **zero** `kw-core`/`kw-http`/`kw-http-template` imports so the host docgen binary stays decoupled.
   - `kw-introspect--http` -> `kw-core`, `kw-http`, `kw-http-template`. Receives generated `kw-gen--docs` as a comptime `Docs` parameter rather than `@import`ing it (avoids a build cycle).
 
@@ -86,7 +86,7 @@ Called once for `"http"` by `kw-docgen`: filters `Drivers` to `@tagName(Drv.kind
 
 ## File Map (`packages/docgen-http/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--http` and `kw-introspect--http`, `openapi_version`/`metrics`/`lib`/`all` options, sibling-or-vendored `kwDependency`
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--http` and `kw-introspect--http`, `openapi_version`/`metrics`/`lib`/`all` options, path dependencies on the packages beside it
 - `src/root.zig` — `kw-docgen--http` exports (`docgen`, `emitRuntime`) and package test aggregator
 - `src/{extract,model,openapi,version,runtime}.zig` — Structural route extractor, neutral HTTP model, OpenAPI version registry/dispatcher, runtime `manifest.zig` projector
 - `src/emit/v3_2_0.zig` — OpenAPI 3.2.0 / JSON Schema 2020-12 JSON serializer

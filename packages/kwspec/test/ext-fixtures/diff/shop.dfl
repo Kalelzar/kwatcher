@@ -1,0 +1,76 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Types of a module that does not require kwspec: a payload's need not. Some
+;;; are named as others of main.dfl, or as their own module, and one has a
+;;; function in a slot, which is no error while no two of it are compared.
+
+(module shop)
+
+(defenum size u8 "How large an item is." small large)
+
+(defstruct client
+  "Who orders."
+  (name string "The name.")
+  (age (or u8 nil) "The age, when it is known."))
+
+(defstruct cash "Paid in cash." (cents u64 "How much, in cents."))
+
+(defstruct owed "Not paid yet.")
+
+(defunion shop
+  "How an order is paid."
+  (cash cash "In cash.")
+  (card string "By card: its number.")
+  (voucher string "By voucher: its code.")
+  (later owed "Not yet.")
+  (free nil "Never."))
+
+(deftrait dozen-p (n u32) "At most twelve." (<= n 12))
+(deftrait adult (c client) "A client whose age is known." (not (= (.age c) nil)))
+(deftrait packable (s size) "A size that fits a box." (not (= s large)))
+(deftrait settled (s shop) "Any way but not yet." (typecase s (shop:later #f) (#t)))
+
+(defstruct item
+  "What is ordered."
+  (name string "The name.")
+  (qty dozen-p "How many.")
+  (size size "How large.")
+  (packed (or packable nil) "How large its box is, when it has one."))
+
+(defstruct box [[t type] [note string]]
+  "Something with a note."
+  (it t "What is in it.")
+  (note note "The note."))
+
+(defstruct order
+  "An order."
+  (client client "Who orders.")
+  (items (list item) "What.")
+  (paid settled "How it is paid.")
+  (gift (or client nil) "Whom it is for, when it is a gift.")
+  (tags (or (list string) nil) "What it is tagged with.")
+  (labels (alist string (or u8 nil)) "What it is labelled with.")
+  (place (pair f64 f32) "Where it goes.")
+  (wrapped (box (list client) (nonempty string)) "A box of clients.")
+  (after (list order) "The orders that wait for it.")
+  (rush bool "Whether it is urgent."))
+
+(defstruct unprinted
+  "A struct that has no diff."
+  (f (fn (u8) u8) "A function."))
+
+(export size client cash owed shop dozen-p adult packable settled item box order unprinted)

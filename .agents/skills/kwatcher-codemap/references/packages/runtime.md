@@ -4,7 +4,7 @@
 - **Layer**: 3 (Core Consumers & Transport)
 - **Build Options**: `.metrics` (`bool`, default `false`; forwarded to `kw-core` and `kw-kwev`, exposed internally as `build_config.{ enable_metrics, metrics_package = "runtime" }`), `.test-client` (`bool`, default `false`: the KWSPEC control channel, `build_config.test_client`, read only by `src/control.zig`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `test` runs the unit tests in **both** builds whatever `-Dtest-client` says
-- **Dependencies**: `kw-core`, `kw-kwev` (sibling-or-vendored via `kwDependency`), `klib`
+- **Dependencies**: `kw-core`, `kw-kwev`, `klib`
 
 Generic runtime engine assembled by the consumer app (nothing in `packages/` depends on it): event-loop `Server`, default DI helpers, and driver-agnostic route middleware.
 
@@ -113,7 +113,7 @@ Generic runtime engine assembled by the consumer app (nothing in `packages/` dep
 
 ## File Map (`packages/runtime/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kwatcher` module (`v0.2.0`), `check`/`test`/`fmt`/`docs` steps, `build_config` options, sibling-or-vendored `kw_core`/`kw_kwev` + `klib`
+- `build.zig`, `build.zig.zon` — Exposes `kwatcher` module (`v0.2.0`), `check`/`test`/`fmt`/`docs` steps, `build_config` options, path dependencies on `kw_core`/`kw_kwev` + `klib`
 - `src/root.zig` — Re-exports `server`, `default`, `allocator_metrics`, `middleware` (`latency`, `enable_if`)
 - `src/server.zig` — `Root`, `Config`, `Server` (DI binding, 1024-slot MPMC queue, worker/watch groups, lifecycle/shutdown, `kwev` static + per-worker recording, control channel + `inject`)
 - `src/control.zig` — `Endpoint` (`Live`/`Absent`), `Channel`, `Ops`, `Outcome`, `writeCall`/`writeReply`, `Harness`/`Reply` (tests)

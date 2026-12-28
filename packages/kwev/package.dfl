@@ -1,0 +1,42 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; kw-kwev's schemas as a DFL package (zettel docs/package.md). They are
+;;; compiled against kw-core's, whose Context they share, so it depends
+;;; on kw-core and on Zettel, the packages beside this one. Both are lazy, as
+;;; only such a path may leave this package's directory, and so pkgdfl.lock
+;;; doesn't change with them. build.zig runs the same project compiler, with
+;;; kw-core's schemas as a foreign import (--import kw-core-schema=...), to
+;;; generate the module; kw-core's README.md says how to get dfl.
+
+(module kw-kwev:package)
+(require pkgdfl)
+
+(defpackage kw-kwev "kw-kwev"
+  "The messages that move kwev files between machines."
+  (version "0.2.0")
+  (contents (schema-library)))
+
+(defdependency zettel local "../zettel" :lazy)
+(defdependency kw-core local "../core" :lazy)
+
+(defartifact schema "schema" "The schemas.")
+
+(defstep schema-library ()
+  "Compile the schemas with kw-core's and Zettel's runtime."
+  (pkgdfl:compile (schema) zettel kw-core))
+
+(export kw-kwev schema-library)

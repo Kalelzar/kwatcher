@@ -1,0 +1,47 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The specs of examples/kwspec-sut, as a package that depends on kwspec by
+;;; path, as a user's does: a suite (specs/suite.dfl) and its specs, those
+;;; that must fail in specs/failing.dfl. zig/specs_test.zig runs them.
+
+(module kwspec-sut-specs:package)
+(require pkgdfl)
+
+(defpackage kwspec-sut-specs "kwspec-sut's specs"
+  "The suite of examples/kwspec-sut."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../.." :lazy)
+
+;; What kwspec's host files import, as in kwspec's package file.
+(defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
+
+(defartifact specs "specs" "The suite of examples/kwspec-sut and its specs.")
+
+(defstep harness ()
+  "The harness: harness --spec NAME [--seed S] --sut PATH."
+  (pkgdfl:executable (pkgdfl:compile (specs) kwspec
+                                     kw-core
+                                     kw-kwev)
+                     :main "kwspec-sut-specs:main"
+                     :name "harness"))
+
+(export kwspec-sut-specs harness)

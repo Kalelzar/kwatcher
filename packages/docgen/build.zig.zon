@@ -1,0 +1,34 @@
+.{
+    .name = .kw_docgen,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x15bbf125395b4269,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .kwatcher = .{
+            .path = "../runtime",
+        },
+        .kw_docindex = .{
+            .path = "../docindex",
+        },
+        .kw_auth_oidc = .{
+            .path = "../auth-oidc",
+        },
+        .kw_http = .{
+            .path = "../http",
+        },
+        .kw_http_template = .{
+            .path = "../kw-http-template",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build_docgen.zig",
+        "build.zig.zon",
+        "src",
+        "templates",
+    },
+}

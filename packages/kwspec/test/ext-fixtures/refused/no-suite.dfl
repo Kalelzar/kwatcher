@@ -1,0 +1,32 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A program with a spec has a suite.
+
+(module kwspec-fixtures:no-suite)
+(require kwspec)
+
+(defspec suiteless () () ;! a spec in a program without a defsuite: 'suiteless'
+  "Is in no suite."
+  (kwspec:closed amqp))
+
+(defspec suiteless-too () ()
+  "Is in none either, which is said once."
+  (kwspec:closed amqp))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

@@ -1,0 +1,37 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A spec's body may have the effects io, time and alloc (design §3.2).
+
+(module kwspec-fixtures:effects)
+(require kwspec)
+(require std:fs)
+(require std:io)
+
+(defspec reads-a-file () () ;! effect not allowed in 'kwspec-fixtures:effects:reads-a-file' — has fs-read, which effect context `spec body` does not allow
+  "Looks at a file."
+  (std:fs:exists-p "package.dfl"))
+
+(defspec says-so () ()
+  "Writes to the standard error, which it may."
+  (std:io:format-line std:io:err "said"))
+
+(defsuite suite ((public :real :driver http) (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

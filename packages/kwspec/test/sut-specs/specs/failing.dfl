@@ -1,0 +1,277 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that must fail: zig/specs_test.zig checks what each reports.
+
+(module kwspec-sut-specs:failing)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:cron :as cron)
+(require kwspec:host :as host)
+(require kwspec:http :as http)
+(require kwspec:http-client :as http-client)
+(require kwspec-sut-specs:orders :use)
+
+(defstruct shipped-order
+  "A priced order with a slot the SUT's publish lacks."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents.")
+  (carrier string "Who ships it."))
+
+(defspec qty-below-100 ((qty u32)) ()
+  "Says that a u32 is below 100."
+  (check (< qty 100)))
+
+(defun min-of ((x small-qty) (most small-qty))
+  "The least of the two."
+  (if (< x most) x most))
+
+(defspec none-of-0 ((qty i32)) ()
+  "Says that an i32 is above -100, and of 0 what no await finds."
+  (when (= qty 0)
+    (await (some amqp (priced-p raw) :timeout (ms 50))))
+  (check (> qty -100)))
+
+;; 1 fails at the second check, which has the line and the text of the first.
+(defspec checks-of-a-line ((n u8)) ()
+  "Fails for any but 0, from 100 on at a check of its own."
+  (when (> n 0) (if (>= n 100) (check #f) (check #f))))
+
+(defspec undecodable () ()
+  "Awaits a priced order as a type with a slot the publish lacks."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp shipped-order (priced-p raw) :timeout (seconds 2))))
+
+(defspec refused-as-decoded () ()
+  "Awaits a total the priced order, which decodes, does not have."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (= (.total it) 9999) :timeout (seconds 2))))
+
+(defspec wrong-total () ()
+  "Checks a total the SUT does not give."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.qty it) 3) (= (.total it) 9999))))
+
+(defspec wrong-item () ()
+  "Checks an item the SUT does not give."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.item it) "cup"))))
+
+;; `=` of two structs says where they differ, as `diff` does (§12.2).
+(defspec wrong-order () ()
+  "Expects an order of 2 mugs where 3 were ordered."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= it (make-priced-order :item "mug" :qty 2 :total 2500)))))
+
+(defspec wrong-status () ((driver.upstream.timeout_ms 300))
+  "Checks a status the SUT does not give, as nothing answers its upstream's request."
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 201))))
+
+(defspec unmatched-request () ((driver.upstream.timeout_ms (* 3 100)))
+  "Leaves the upstream's request unanswered, on a closed channel. The SUT gives up on it (its config)."
+  (closed http-client)
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 502))))
+
+(defspec blocked () ((driver.upstream.timeout_ms 60000))
+  "Leaves the upstream's request unanswered, and the SUT waits for it longer than the send does (its config)."
+  (send public (order "mug" 3)))
+
+(defspec late-handler () ((driver.upstream.timeout_ms 60000))
+  "Answers the upstream's request only after the send that waits for it."
+  ;; Before the send, though it answers nothing: the report does not name it.
+  (on http-client (http-client:get-p raw "/stock")
+    (respond 200 "{}"))
+  (send public (order "mug" 3))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec late-handler-await () ((driver.upstream.timeout_ms 300))
+  "The SUT gives up on the upstream (its config); its request is still waiting when an await times out, and only after that is it answered."
+  ;; As in late-handler: not named.
+  (on http-client (http-client:get-p raw "/stock")
+    (respond 200 "{}"))
+  (send public (order "mug" 3))
+  (await (some amqp (priced-p raw) :timeout (ms 700)))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec late-handler-await-all () ((driver.upstream.timeout_ms 300))
+  "As late-handler-await, with an await-all."
+  (send public (order "mug" 3))
+  (await-all ((some amqp (priced-p raw))) :timeout (ms 700))
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec other-branch-handler () ((driver.upstream.timeout_ms 300))
+  "The upstream is answered only in the branch that does not run."
+  (if #t
+      (progn (send public (order "mug" 3))
+             (await (some amqp (priced-p raw) :timeout (ms 700)))
+             nil)
+      (progn (on http-client (price-p raw)
+               (respond 200 "{\"price\":1250}"))
+             nil)))
+
+(defspec never-published () ()
+  "Awaits a priced order where there is only a heartbeat."
+  (send cron (cron:tick "heartbeat"))
+  (await (some amqp (priced-p raw) :timeout (ms 700))))
+
+(defspec published-after-all () ()
+  "Says a priced order is not published."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await (none amqp (priced-p raw))))
+
+(defspec one-clause-unmet () ()
+  "Awaits a priced order, which comes, and a heartbeat, which does not."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await-all ((exactly-once amqp priced-order (priced-p raw))
+              (some amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+    :timeout (seconds 2)))
+
+(defspec one-clause-violated () ()
+  "Says the upstream is asked for a price, and a priced order is not published."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (await-all ((some http-client (price-p raw))
+              (none amqp (priced-p raw)))))
+
+(defspec breaks-an-invariant () ()
+  "Orders more than an invariant allows. Nothing in it is wrong."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" 3))
+  (send public (order "mug" 60)))
+
+;; The other specs, those with a generated quantity too, order 50 at most.
+(definvariant orders-are-small
+  "No priced order is of 60 or more."
+  (await (some amqp priced-order (priced-p raw))
+    (check (< (.qty it) 60))))
+
+;; What fails in a used spec is a precondition of the one that runs, and the
+;; report has its form.
+(defspec below-20 ((qty small-qty)) ()
+  "Says that a quantity is below 20."
+  (check (< qty 20)))
+
+(defspec precondition-fails () ()
+  "Uses it with 30."
+  (use below-20 :qty 30))
+
+(defspec precondition-of-a-generated ((qty small-qty)) ()
+  "Uses it with what is generated, beside an argument of its own of the same name."
+  (use below-20 :qty (min-of qty 19))
+  (use below-20))
+
+(defspec uses-below-20 ((qty small-qty)) ()
+  "Uses it too."
+  (use below-20 :qty 1)
+  (use below-20)
+  (check (> qty 0)))
+
+(defspec precondition-in-a-used () ()
+  "Uses what uses it: that is what it needs."
+  (use uses-below-20 :qty 7))
+
+(deftrait at-most-9 (it u8)
+  "Of one digit."
+  (<= it 9))
+
+(defspec waits-longer ((by at-most-9)) ((driver.upstream.timeout_ms (+| u32 300 by)))
+  "Has a CONFIG that takes few numbers."
+  by)
+
+;; The value is right for each n, so all are generated, and not only those the
+;; use is for.
+(defspec configures-for-any ((n u8)) ()
+  "Uses it with some, and says that there are no others."
+  (typecase n
+    (at-most-9 (use waits-longer :by (if (> n 9) (clamp u8 9) n)))
+    ((progn (check (< n 10)) nil))))
+
+(defspec waits ((by u32)) ((driver.upstream.timeout_ms (+| u32 300 by)))
+  "Has a CONFIG that takes any number."
+  by)
+
+;; The CONFIG divides by n before the body tests it, and so tests it too.
+(defspec configures-by-a-quotient ((n u8)) ()
+  "Says that n is not 0."
+  (if (= n 0)
+      (progn (check (> n 0)) nil)
+      (use waits :by (if (= n 0) (clamp u32 100) (/ 101 n)))))
+
+(defspec awaits-an-order () ()
+  "Awaits an order that nothing sends."
+  (await (some amqp (priced-p raw) :timeout (ms 300))))
+
+(defspec precondition-times-out () ()
+  "Uses it."
+  (send cron (cron:tick "heartbeat"))
+  (use awaits-an-order))
+
+(defspec closes-amqp () ()
+  "Closes a channel, and publishes nothing."
+  (closed amqp))
+
+(defspec closed-by-a-used () ()
+  "Publishes after a used spec what no form matches: its closed is of the whole run."
+  (use closes-amqp)
+  (send cron (cron:tick "heartbeat")))
+
+(defspec fails-after-a-use () ()
+  "Its own check fails, once the use is over."
+  (use below-20 :qty 19)
+  (check (= (length (.ids ex)) 1)))
+
+(defspec fails-in-what-it-gives () ()
+  "A check in what it gives fails, before the use begins."
+  (use below-20 :qty (progn (check (= (length (.ids ex)) 2)) 19)))
+
+(defspec crash () ()
+  "The SUT ends while an await waits."
+  (send cron (cron:tick "heartbeat"))
+  ;; Settles, so its KWEV log is written.
+  (await (exactly-once amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")))
+  (host:kill (.sut ex))
+  (await (some amqp (priced-p raw))))
+
+(defspec crash-at-startup () ((workers "none"))
+  "The SUT refuses its config."
+  (send public (order "mug" 3)))
+
+(export shipped-order)

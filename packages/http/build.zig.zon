@@ -1,0 +1,30 @@
+.{
+    .name = .kw_http,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xe8570ac62c74f73,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .kw_http_core = .{
+            .path = "../http-core",
+        },
+        .kw_cache = .{
+            .path = "../cache",
+        },
+        .klib = .{
+            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
+            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
+        },
+        // Local http.zig with deferred completion (res.park/res.finish),
+        // branch kw-deferred off upstream e8272bf.
+        .httpz = .{ .path = "vendor/httpz" },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

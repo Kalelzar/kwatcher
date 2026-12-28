@@ -1,36 +1,42 @@
 name: Build and Test
 on:
+  push:
+    branches:
+      - 'v2'
   pull_request:
     types: [opened, synchronize, reopened]
 jobs:
+  # Runs on the host, with its nix-daemon (infra common/forgejo-runner.nix).
+  # No actions/checkout or other JavaScript actions: Node can't start in the
+  # runner's sandbox, and Nix fetches the sources itself.
   build:
-    runs-on: docker
-    container:
-      image: git.kalelzar.xyz/kalelzar/kwatcher-build:0.3-alpine-25.5
-      credentials:
-        username: ${{secrets.USER}}
-        password: ${{secrets.TOKEN}}
+    runs-on: nix
+    env:
+      # The same source as an application's flake input, so that the store paths
+      # are the ones that its build asks for. A build of a checkout (.#) has others.
+      FLAKE: git+ssh://git@git.kalelzar.xyz/${{forge.repository}}.git?exportIgnore=1&ref=${{forge.ref}}&rev=${{forge.sha}}
+      # The flake inputs are ssh:// URLs, the submodules https:// ones.
+      GIT_CONFIG_COUNT: 2
+      GIT_CONFIG_KEY_0: url.https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/.insteadOf
+      GIT_CONFIG_VALUE_0: ssh://git@git.kalelzar.xyz/
+      GIT_CONFIG_KEY_1: url.https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/.insteadOf
+      GIT_CONFIG_VALUE_1: https://git.kalelzar.xyz/
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          token: ${{secrets.FETCH_TOKEN}}
-      - name: Bootstrap submodules
+      - name: Pins
+        # The submodules and the flake's inputs name the same commits.
         run: |
-          git config --global url."https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/".insteadOf "https://git.kalelzar.xyz/"
-          ./bootstrap.sh
-      - name: Get Zig
-        uses: https://github.com/mlugg/setup-zig@v2
-      - name: Get dfl
-        # kw-core and kw-protocol compile their schemas with dfl: the one
-        # their Zettel pins (packages/core/README.md, "Getting dfl"), built
-        # from Zettel's vendor/dataflow-lisp submodule.
-        run: |
-          git -C packages/zettel submodule update --init vendor/dataflow-lisp
-          cd packages/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl"
-      - name: Check
-        run: zig build check --summary all --search-prefix "$HOME/.local/dfl"
+          git init -q pins && cd pins
+          git fetch -q --depth 1 "https://git.kalelzar.xyz/${{forge.repository}}.git" "${{forge.sha}}"
+          git checkout -q FETCH_HEAD
+          nix/scripts/check-pins.sh
       - name: Test
-        run: zig build test --summary all --search-prefix "$HOME/.local/dfl"
-
-
+        # A check per package, each with only the packages that it depends on: what
+        # a commit doesn't affect is in the cache and is skipped.
+        run: |
+          system="$(nix eval --raw --impure --expr builtins.currentSystem)"
+          nix-fast-build --no-nom --skip-cached --eval-workers 1 --flake "$FLAKE#checks.$system"
+      - name: Build
+        # What gets deployed from here.
+        run: |
+          system="$(nix eval --raw --impure --expr builtins.currentSystem)"
+          nix build -L --no-link "$FLAKE#packages.$system.kwev-cross-aarch64" "$FLAKE#packages.$system.kwev-cross-x86_64"

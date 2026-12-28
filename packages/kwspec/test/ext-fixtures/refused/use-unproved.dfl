@@ -1,0 +1,305 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `use` gives a CONFIG is computed for every input before the body
+;;; runs. Whatever may fail in it is shown not to by its types, or by what the
+;;; value itself has tested where it is, not by a test of the same argument for
+;;; something else, nor by one in the body (KWSPEC design §14.2).
+
+(module kwspec-fixtures:use-unproved)
+(require kwspec)
+(require kwspec:http)
+
+(deftrait tiny (it u8) "At most 9." (<= it 9))
+(deftrait even (it u8) "DFL has no set of numbers for this one." (= it (*% u8 2 (/ it 2))))
+(deftrait divides (it u8) "Its test divides by it." (= (*% u8 it (/ 100 it)) 100))
+(deftrait whole (it string) "Not empty." (> (length it) 0))
+(deftrait short (it string) "At most 5 bytes." (<= (length it) 5))
+(deftrait positive (it u32) "Above 0." (> it 0))
+
+(defspec wide ((ms u32)) ((driver.upstream.timeout_ms ms))
+  "Any number."
+  ms)
+
+(defspec timed ((timeout tiny)) ((driver.upstream.connect_ms timeout))
+  "One of a range."
+  timeout)
+
+(defspec evened ((timeout even)) ((driver.upstream.timeout_ms timeout))
+  "One that DFL tests by a call only."
+  timeout)
+
+(defspec named ((name whole)) ((driver.upstream.name name))
+  "A string of a length."
+  name)
+
+(defspec shortened ((name short)) ((driver.upstream.name name))
+  "One of another."
+  name)
+
+(defspec rate ((per-s u32)) ((driver.upstream.timeout_ms (/ 1000 per-s)))
+  "Its CONFIG divides by what it is given."
+  per-s)
+
+(defspec rated ((ms u32) (per-s u32)) ((driver.upstream.timeout_ms (+| u32 ms (/ 1000 per-s))))
+  "Its CONFIG divides by the other."
+  (+| u32 ms per-s))
+
+(defspec counted ((name string)) ((driver.upstream.timeout_ms (number-of name)))
+  "Its CONFIG raises."
+  name)
+
+(defun number-of ((s string))
+  "Raises for one."
+  (if (= s "") (raise :no-number) (clamp u32 (length s))))
+
+(defun percent ((n u8))
+  "Divides by any."
+  (/ 100 n))
+
+(defun percent-or-1 ((n u8))
+  "Tests it."
+  (if (= n 0) (clamp u8 1) (/ 100 n)))
+
+(defun percent-of ((n positive))
+  "Takes those it may divide by."
+  (/ 100 n))
+
+(defun half ((n even))
+  "Takes some."
+  (clamp u32 (/ n 2)))
+
+(defun half-of ((n u8))
+  "Gives it any."
+  (half n))
+
+(defun first-byte ((s string))
+  "Reads one that may not be there."
+  (car s))
+
+;;; Dividing.
+
+(defspec divides-in-the-wrong-branch ((n u8)) ()
+  "The body leaves 0 out. The value tests n too, but divides by 0 and by 1."
+  (if (= n 0)
+      nil
+      (kwspec:use wide :ms (if (> n 1) (clamp u32 100) (/ 101 n))))) ;! a CONFIG takes a value that is not right for every input, of the argument 'ms' — the CONFIG of `wide`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it before the body has tested anything, and it may divide by zero then: give the argument of `divides-in-the-wrong-branch` a type that says so, or test it in the value, as with a `typecase`
+
+(defspec divides-in-the-right-branch ((n u8)) ()
+  "The same with a test for 0."
+  (if (= n 0)
+      nil
+      (kwspec:use wide :ms (if (= n 0) (clamp u32 100) (/ 101 n)))))
+
+(defspec divides-by-any ((n u8)) ()
+  "The body does not test it either."
+  (kwspec:use wide :ms (/ 101 n))) ;! it may divide by zero then
+
+(defspec divides-by-another ((n u8) (m u8)) ()
+  "What is tested is another."
+  (kwspec:use wide :ms (if (> m 0) (/ 101 n) (clamp u32 1)))) ;! it may divide by zero then
+
+(defspec divides-in-a-call ((n u8)) ()
+  "What it calls divides."
+  (kwspec:use wide :ms (percent n))) ;! it may divide by zero then, in `kwspec-fixtures:use-unproved:percent`
+
+(defspec divides-in-a-call-that-tests ((n u8)) ()
+  "What it calls tests first, or takes no 0."
+  (kwspec:use wide :ms (percent-or-1 n))
+  (kwspec:use timed :timeout (typecase n (positive (if (> (percent-of n) 9) (clamp u8 9) (clamp u8 1))) ((clamp u8 0)))))
+
+(defspec divides-in-a-test ((n u8)) ()
+  "The predicate of a trait divides."
+  (kwspec:use wide :ms (typecase n (divides (clamp u32 1)) ((clamp u32 2))))) ;! it may divide by zero then, in `kwspec-fixtures:use-unproved:divides`
+
+(defspec divides-in-a-loop ((xs (list u8))) ()
+  "By each element."
+  (kwspec:use wide :ms (fold-left xs (clamp u32 0) (+| u32 acc (/ 100 it))))) ;! it may divide by zero then
+
+(defspec divides-in-a-loop-that-tests ((xs (list u8))) ()
+  "By those that are not 0."
+  (kwspec:use wide :ms (fold-left xs (clamp u32 0) (if (= it 0) acc (+| u32 acc (/ 100 it))))))
+
+(defspec divides-by-what-is-set ((n u8)) ()
+  "A local that is set to one that is not 0, and to one that may be."
+  (kwspec:use wide :ms (let ((d u8 n)) (when (= d 0) (setf d 1)) (/ 100 d)))
+  (kwspec:use timed :timeout (let ((d u8 1)) (when (> n 9) (setf d (- n 10))) (if (> (/ 100 d) 9) (clamp u8 9) (clamp u8 1))))) ;! it may divide by zero then
+
+(defspec divides-in-a-catch ((n u8)) ()
+  "It is no error that a catch takes."
+  (kwspec:use wide :ms (catch (/ 100 n) (#t (clamp u8 1))))) ;! it may divide by zero then
+
+(defspec divides-in-the-config ((n u32)) ()
+  "The CONFIG divides by what it gives."
+  (if (= n 0) nil (kwspec:use rate :per-s n))) ;! it may divide by zero then
+
+(defspec divides-in-the-config-by-more ((n u8)) ()
+  "What it gives is never 0."
+  (kwspec:use rate :per-s (+| u8 n 1)))
+
+(defspec divides-in-the-config-by-the-other ((n u32)) ()
+  "What it does not give is as the used spec has it."
+  (kwspec:use rated :ms n))
+
+;;; Narrowing.
+
+(defspec narrows-by-another-test ((n u8)) ()
+  "It tests n, but not for 9."
+  (kwspec:use timed :timeout (if (> n 3) n (clamp u8 1)))) ;! DFL does not know it to be of the type tiny then
+
+(defspec narrows-by-its-test ((n u8)) ()
+  "For 9, and for a trait, by a call of it too."
+  (kwspec:use timed :timeout (if (<= n 9) n (clamp u8 9)))
+  (kwspec:use wide :ms (let ((e even (if (even n) n (clamp u8 4)))) (half e))))
+
+(defspec narrows-to-a-call ((n u8)) ()
+  "No test in the body, and one in the value for something else."
+  (kwspec:use evened :timeout (if (> n 3) n (clamp u8 2)))) ;! DFL does not know it to be of the type even then
+
+(defspec narrows-to-a-wrong-one ((n u8)) ()
+  "3 is not even."
+  (kwspec:use evened :timeout (typecase n (even n) ((clamp u8 3))))) ;! DFL does not know it to be of the type even then
+
+(defspec narrows-in-the-value ((n u8)) ()
+  "A let of its own says what is not so."
+  (kwspec:use wide :ms (let ((e even n)) (half e)))) ;! DFL does not know it to be of the type even then
+
+(defspec narrows-for-a-call ((n u8)) ()
+  "What it calls calls one that takes some."
+  (kwspec:use wide :ms (half-of n))) ;! DFL does not know that what it calls takes what it is given then, in `kwspec-fixtures:use-unproved:half-of`
+
+(defspec narrows-for-a-call-in-a-catch ((n u8)) ()
+  "That is an error, which a catch takes."
+  (kwspec:use wide :ms (catch (half-of n) (:refinement-violated (clamp u32 1)))))
+
+(defspec narrows-to-a-wrong-length ((s string)) ()
+  "It tests the length, for another."
+  (kwspec:use named :name (if (< (length s) 3) s "x"))) ;! DFL does not know it to be of the type whole then
+
+(defspec narrows-to-what-may-be-empty ((s string)) ()
+  "Two of none are none."
+  (kwspec:use named :name (concat s s))) ;! DFL does not know it to be of the type whole then
+
+(defspec narrows-to-a-length ((s string) (n u8)) ()
+  "Its own test, and what is never empty."
+  (kwspec:use shortened :name (if (<= (length s) 5) s "abc"))
+  (kwspec:use timed :timeout (if (= n 0) (clamp u8 1) (clamp u8 2))))
+
+(defspec narrows-to-what-has-some ((s string) (n u8)) ()
+  "What is never empty."
+  (kwspec:use named :name (if (> n 3) (format "~D" n) (concat s "-" s))))
+
+;;; Reading.
+
+(defspec reads-the-first ((s string)) ()
+  "There may be none."
+  (kwspec:use wide :ms (car s))) ;! DFL does not know that it passes a check then (could not prove the argument's length lies in [1, inf))
+
+(defspec reads-the-first-if-any ((s string)) ()
+  "Its own test, for a value or in it."
+  (kwspec:use wide :ms (if (> (length s) 0) (car s) (clamp u8 1)))
+  (kwspec:use timed :timeout (if (> (or (nth 0 s) (clamp u8 1)) 9) (clamp u8 9) (clamp u8 1))))
+
+(defspec reads-past-its-test ((s string)) ()
+  "It tests for two and reads the third."
+  (kwspec:use wide :ms (if (>= (length s) 2) (car (cdr (cdr s))) (clamp u8 1)))) ;! DFL does not know that it passes a check then
+
+(defspec reads-in-a-call ((s string)) ()
+  "What it calls reads. The body has tested it."
+  (if (= s "") nil (kwspec:use wide :ms (first-byte s)))) ;! DFL does not know that it passes a check then (could not prove the argument's length lies in [1, inf)), in `kwspec-fixtures:use-unproved:first-byte`
+
+(defspec reads-a-part ((s string)) ()
+  "Of three bytes."
+  (kwspec:use wide :ms (clamp u32 (length (subseq s 0 3))))) ;! it may read past an end then
+
+(defspec reads-a-part-if-any ((s string)) ()
+  "Of one that has them."
+  (kwspec:use wide :ms (if (>= (length s) 3) (clamp u32 (length (subseq s 0 3))) (clamp u32 1))))
+
+(defspec reads-a-byte ((s string)) ()
+  "Of a view."
+  (kwspec:use wide :ms (bytes-ref (string->bytes s) 0))) ;! it may read past an end then
+
+(defspec reads-a-byte-of-some ((s whole)) ()
+  "Of one that has it."
+  (kwspec:use wide :ms (bytes-ref (string->bytes s) 0)))
+
+(defspec splits-at-any ((s string)) ()
+  "At what may be empty."
+  (kwspec:use wide :ms (clamp u32 (length (split s "a,b"))))) ;! it may split at an empty string then
+
+(defspec splits-at-a-comma ((s string)) ()
+  "At what is not."
+  (kwspec:use wide :ms (clamp u32 (length (split "," s)))))
+
+;;; What a list has. DFL checks no element as the list is bound or given.
+
+(deftrait at-least-1 (it u8) "Above 0." (> it 0))
+
+(defun divides-by-the-first ((xs (list at-least-1)))
+  "Takes those it may divide by."
+  (let ((x (nth 0 xs)))
+    (typecase x
+      (nil (clamp u32 1))
+      ((clamp u32 (/ 100 x))))))
+
+(defspec lists-any-in-a-let ((ns (list u8))) ()
+  "Says of them what is not so."
+  (kwspec:use wide :ms (let ((xs (list at-least-1) ns)) (divides-by-the-first xs)))) ;! DFL does not know it to be of the type (list at-least-1) then
+
+(defspec lists-any-for-a-call ((ns (list u8))) ()
+  "No catch takes what may go wrong."
+  (kwspec:use wide :ms (catch (divides-by-the-first ns) (#t (clamp u32 1))))) ;! DFL does not know it to be of the type (list at-least-1) then
+
+(defspec lists-those-that-are ((ns (list u8)) (xs (list at-least-1))) ()
+  "Generated so, or tested one by one."
+  (kwspec:use wide :ms (divides-by-the-first xs))
+  (kwspec:use timed :timeout
+              (let ((ys (list at-least-1) nil))
+                (foreach ns (when (> it 0) (push-back ys it)))
+                (if (> (divides-by-the-first ys) 9) (clamp u8 9) (clamp u8 1)))))
+
+;;; The rest.
+
+(defspec adds-up-any ((xs (list u64))) ()
+  "Two of them may be too much."
+  (kwspec:use wide :ms (clamp u32 (sum (map! xs $(((x u64)) x)))))) ;! a sum may be too large then
+
+(defspec adds-up-small-ones ((xs (list u8))) ()
+  "No list has so many."
+  (kwspec:use wide :ms (clamp u32 (sum (map! xs $(((x u8)) x))))))
+
+(defspec raises-one-of-the-base ((n u8)) ()
+  "One that needs no declaring."
+  (kwspec:use wide :ms (if (= n 0) (raise :out-of-memory) (clamp u32 1)))) ;! it may raise :out-of-memory
+
+(defspec raises-in-the-config ((s string)) ()
+  "The CONFIG raises for what the body leaves out."
+  (if (= s "") nil (kwspec:use counted :name s))) ;! it may raise :no-number
+
+(defspec panics ((n u8)) ()
+  "For one."
+  (kwspec:use wide :ms (if (= n 0) (panic "no 0") (clamp u32 1)))) ;! it may stop the harness then (a panic)
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

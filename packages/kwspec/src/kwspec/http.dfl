@@ -1,0 +1,65 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The driver module of inbound HTTP (KWSPEC design §9.2), bound `:real`: the
+;;; harness is a client of the SUT's own listener, over loopback.
+
+(module kwspec:http)
+(require kwspec:host)
+
+(defun request ((method string) (path string) (content-type (or string nil)) (body (or string nil)))
+  "The request METHOD PATH, which asks for JSON (design §6.8), with BODY of CONTENT-TYPE when there is one."
+  (let ((headers (list kwspec:host:header) nil))
+    (push-back headers (kwspec:host:make-header :name "accept" :value "application/json"))
+    (typecase content-type
+      (nil nil)
+      ((push-back headers (kwspec:host:make-header :name "content-type" :value content-type))))
+    (kwspec:host:make-message :kind kwspec:host:http-request :method method :target path
+                                  :headers headers :body body)))
+
+(defun get ((path string))
+  "The request GET PATH."
+  (request "GET" path nil nil))
+
+(defun post ((path string) &keyword (body string))
+  "The request POST PATH with the JSON text BODY."
+  (request "POST" path "application/json" (or body "")))
+
+(defun answers-p ((r kwspec:host:record) (method string) (at string))
+  "Whether R answers a request METHOD of the path AT, whatever its query."
+  (and (= (or (kwspec:host:field r "method") "") method) (= (or (kwspec:host:field r "path") "") at)))
+
+(defun get-p ((r kwspec:host:record) (at string))
+  "Whether R answers a GET of the path AT."
+  (answers-p r "GET" at))
+
+(defun post-p ((r kwspec:host:record) (at string))
+  "Whether R answers a POST to the path AT."
+  (answers-p r "POST" at))
+
+(defun status ((r kwspec:host:record))
+  "The status of the response R."
+  (kwspec:host:status r))
+
+(defun header ((name string) (r kwspec:host:record))
+  "The header NAME of R, nil when it has none."
+  (kwspec:host:record-header r name))
+
+(defun body ((r kwspec:host:record))
+  "The body of R."
+  (kwspec:host:body r))
+
+(export request get post answers-p get-p post-p status header body)

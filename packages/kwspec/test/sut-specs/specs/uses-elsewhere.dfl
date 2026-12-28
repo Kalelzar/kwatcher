@@ -1,0 +1,54 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that use those of another module, whose names this one has not.
+
+(module kwspec-sut-specs:uses-elsewhere)
+(require kwspec)
+(require kwspec-sut-specs:orders :use)
+(require kwspec-sut-specs:uses :as other)
+
+(defspec uses-one-of-another-module () ()
+  "Its arguments, given and generated, are of a type that only its module names."
+  (let ((q u32 (kwspec:use other:priced :qty 3))
+        (any u32 (kwspec:use other:priced)))
+    (kwspec:check (= q 3) (>= any 1) (<= any 50) (= (length (.ids (kwspec::in-force ex))) 2))))
+
+(defspec sets-what-another-module-says ((more u8)) ()
+  "Its CONFIG takes what is given."
+  (kwspec:use other:gives-up :qty (if (> more 9) 9 7)))
+
+(defspec sets-what-is-generated () ()
+  "Its CONFIG takes what is generated."
+  (kwspec:use other:gives-up))
+
+(defspec uses-one-that-uses-another-module () ()
+  "What that one leaves out is generated here; what its let used is handed on by it."
+  (kwspec:use uses-one-of-another-module)
+  (kwspec:check (= (length (.ids (kwspec::in-force ex))) 2)))
+
+(defspec uses-one-its-module-does-not-export () ()
+  "Its name is written as DFL wants it, and one of this module with its path. The handler of the last answers all, so nothing is ordered after it."
+  (kwspec:use kwspec-sut-specs:uses-elsewhere:uses-one-of-another-module)
+  (let ((said string (kwspec:use other::returns-early :n 10 :item "d")))
+    (kwspec:check (= said "d!")))
+  (kwspec:check (= (length (.ids (kwspec::in-force ex))) 3)))
+
+(defspec uses-a-spec-by-its-bare-name () ()
+  "It is of a module that this one takes its names of."
+  (kwspec:use order-is-priced))
+
+(export uses-one-of-another-module)

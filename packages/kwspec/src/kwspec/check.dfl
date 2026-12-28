@@ -1,0 +1,188 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; `check`, whose report has the values of the subexpressions (KWSPEC design
+;;; §12.2, power-assert):
+;;;
+;;;     (= (.total it) 9999)
+;;;        |       |
+;;;        |       #S(order :item "mug" :total 3750)
+;;;        3750
+;;;
+;;; An EXPR stays as it is written, so that DFL checks it as it would anywhere
+;;; else. Beside it the macro writes a mark for each subexpression whose value
+;;; the report has:
+;;;
+;;;     (setf VALUES (note VALUES AT PLACE TEXT (unshown PATH)))
+;;;
+;;; Once the program is checked, the extension (ext/kwspec/check.zig) moves
+;;; each mark to its subexpression X, which becomes `(let ((v X)) MARK v)`,
+;;; and writes `(format "~S" v)` for the `unshown`. So the value noted is the
+;;; one the expression goes on with, computed once and where it stands.
+;;; Without the extension the marks do nothing.
+;;;
+;;; Which subexpressions: the arguments of a function's call, and of the calls
+;;; in them. A form that is no function's call (`and`, `if`, `let`, a macro's)
+;;; is noted as a whole, and nothing in it. A literal is not noted.
+
+(module kwspec)
+(require dfull)
+(require kwspec:host)
+
+(defalias subexpression kwspec:host:subexpression "A subexpression of a `check` that was evaluated.")
+
+(defun check-failed ((ex executor) (site string) (expression string) (values (list subexpression)) (differences (list string)))
+  "The failure of a `check` in the body of EX: EXPRESSION is false."
+  (kwspec:host:check-failed (.sut ex) site expression values differences))
+
+(defun invariant-check-failed ((ex executor) (about (or record nil)) (site string) (expression string) (values (list subexpression)) (differences (list string)))
+  "What the extension makes of `check-failed` in a `definvariant` (ext/kwspec/invariant.zig): the failure of a `check` ABOUT the record of the `await` it is in."
+  (kwspec:host:invariant-check-failed (.sut ex) about site expression values differences))
+
+(defun note ((values (list subexpression)) (at u32) (place string) (text string) (printed (or string nil)))
+  "VALUES, then the subexpression TEXT, written at PLACE and at AT of the expression's text, whose value is PRINTED; VALUES when it has no printed form."
+  (let ((out (list subexpression) nil))
+    (foreach values (push-back out it))
+    (typecase printed
+      (nil nil)
+      ((push-back out (kwspec:host:make-subexpression :at at :place place :text text :value (cut printed)))))
+    out))
+
+(defun unshown ((path string))
+  "Where the extension writes the value of the subexpression at PATH, as `~S` prints it. PATH is the way there from the expression: for each call on it `I/N`, the argument I, from 0, of N."
+  (declare (ignore path))
+  nil)
+
+(defun uncompared ()
+  "Where the extension writes the lines of `diff` for the operands of the expression, an `=` of two structs."
+  (joined))
+
+;;; The forms of DFL, for which no macro can ask: it sees names.
+
+(defun one-of ((name string) (names string))
+  "Whether NAME is one of NAMES, which has a space on each side of each."
+  (let ((found bool #f))
+    (foreach (split " " names) (when (= it name) (setf found #t)))
+    (and found (not (= name "")))))
+
+(defun no-value-p ((head string))
+  "Whether a form that starts with HEAD gives no value to print: a function, or nothing, as it leaves the expression."
+  (one-of head " lambda function quote quasiquote raise return panic "))
+
+(defun evaluates-its-own-way-p ((head string))
+  "Whether a form that starts with HEAD is no call: it evaluates some of its parts, or some more than once, or binds names in them."
+  (one-of head " and or if when unless cond typecase catch let var with progn foreach while until map filter reduce fold-left --> thread-first ->> thread-last -|> thread-with -some-> thread-first-if -some>> thread-last-if -some|> thread-with-if setf inc dec push-back alist-put nothrow with-effects narrow-effects macrolet symbol-macrolet range "))
+
+(defun typed-arithmetic-p ((head string))
+  "Whether HEAD is arithmetic in the type its first argument is, which to DFL is a `wrap` or a `clamp` of the arithmetic."
+  (one-of head " +% -% *% +| -| *| "))
+
+(defun call-p ((f dfull:form))
+  "Whether F is a list that calls a function."
+  (let ((head string (head-of f)))
+    (cond ((not (dfull:listp f)) #f)
+          ((= head "") #f)
+          ((or (no-value-p head) (evaluates-its-own-way-p head)) #f)
+          ;; Not a macro's: what it evaluates of its arguments only it knows.
+          (#t (= (text-of (dfull:macroexpand-1 f)) (text-of f))))))
+
+;;; The marks of an expression.
+
+(defun argument-p ((call dfull:form) (index u64))
+  "Whether the item at INDEX of CALL starts an argument: it is not the head, the type a conversion takes, a keyword, the types of a generic's call, or the NAME of a `function NAME`."
+  (let ((f (or dfull:form nil) (nth index (dfull:items call)))
+        (before (or dfull:form nil) (nth (-| u64 index 1) (dfull:items call)))
+        (first u64 (if (or (typed-arithmetic-p (head-of call)) (one-of (head-of call) " wrap clamp ")) 2 1)))
+    (and (>= index first)
+         (typecase f (nil #f) ((not (or (dfull:keywordp f) (dfull:bracketp f)))))
+         (typecase before (nil #f) ((not (= (name-of before) "function")))))))
+
+(defun shown-p ((f dfull:form))
+  "Whether F, an argument, may have a value to show: it is a name or a list, and gives one."
+  (or (and (dfull:symbolp f) (not (= (name-of f) "function")))
+      (and (dfull:listp f) (not (= (length (dfull:items f)) 0)) (not (no-value-p (head-of f))))))
+
+(defun place-of ((f dfull:form))
+  "Where F is written, \"specs/orders.dfl:42:7\"; \"\" when it is written nowhere."
+  (let ((at (or dfull:location nil) (dfull:location f)))
+    (typecase at (nil "") ((format "~A:~D:~D" (.file at) (.line at) (.column at))))))
+
+(defun unused-name ((name string) (f dfull:form))
+  "NAME, with as many `%` more as F has it, so that a binding of it around F takes the place of none of F's names."
+  (let ((out string name))
+    (while (> (length (split out (text-of f))) 1)
+      (setf out (concat out "%")))
+    out))
+
+(defun mark-form ((f dfull:form) (at u64) (path string) (values string))
+  "The mark of F, which is at AT of the text and at PATH. VALUES names those noted."
+  (let ((out (list dfull:form) nil))
+    (push-back out (dfull:form:sym (dfull:intern "mark" "kwspec")))
+    (push-back out (symbol-form values))
+    (push-back out (dfull:form:literal (dfull:literal:integer (format "~D" at))))
+    (push-back out (string-form (place-of f)))
+    (push-back out (string-form (text-of f)))
+    (push-back out (string-form path))
+    (dfull:form:list out)))
+
+(defun marks-in ((call dfull:form) (at u64) (path string) (values string))
+  "The marks of the arguments of CALL, which is at AT of the text and at PATH, and of those in them; none for a form that is no call."
+  (let ((out (list dfull:form) nil)
+        (items (list dfull:form) (dfull:items call))
+        (inner string (if (typed-arithmetic-p (head-of call)) (concat path "0/1 ") path))
+        (count u64 0)
+        (index u64 0)
+        (argument u64 0)
+        (start u64 (+| u64 at 1)))
+    (when (call-p call)
+      (foreach (range 0 (length items)) (when (argument-p call (clamp u64 it)) (setf count (+| u64 count 1))))
+      (foreach items
+        (when (argument-p call index)
+          (let ((here string (format "~A~D/~D " inner argument count)))
+            (when (shown-p it) (push-back out (mark-form it start here values)))
+            (foreach (marks-in it start here values) (push-back out it)))
+          (setf argument (+| u64 argument 1)))
+        (setf start (+| u64 start (length (text-of it)) 1))
+        (setf index (+| u64 index 1))))
+    out))
+
+(defmacro mark (values at place text path)
+  "(mark VALUES AT PLACE TEXT PATH): the mark of a subexpression of the `check` around it, whose values are in VALUES."
+  (declare (transparent))
+  `(setf ,values (note ,values ,at ,place ,text (unshown ,path))))
+
+(defmacro check (&whole form &rest forms)
+  "(check EXPR...): each EXPR, which has no effect but `alloc`, must be true. For one that is not, the report has the values of the arguments in it, and where two structs that are not `=` differ."
+  (declare (transparent))
+  (let ((site dfull:form (site-of "check" form forms))
+        (out (list dfull:form) nil))
+    (foreach forms
+      ;; The expression sees what is bound here.
+      (let ((name string (unused-name "values%" it))
+            (values dfull:form (symbol-form name))
+            (differences dfull:form (symbol-form (unused-name "differences%" it)))
+            (marks (list dfull:form) (marks-in it 0 "" name)))
+        (when (and (= (head-of it) "=") (= (length (dfull:items it)) 3))
+          (push-back marks `(setf ,differences (uncompared))))
+        (push-back out
+                   `(let ((,values (list subexpression) nil)
+                          (,differences (list string) nil))
+                      ,@marks
+                      (unless (with-effects (alloc) ,it)
+                        (check-failed ,(symbol-form "ex") ,site ,(string-form (text-of it)) ,values ,differences))))))
+    `(progn ,@out nil)))
+
+(export check check-failed subexpression note mark unshown uncompared)

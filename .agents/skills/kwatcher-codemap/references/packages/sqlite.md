@@ -108,7 +108,7 @@ Call `@import("kw_sqlite").build_migrations.wire(b, app, "migrations")` in root 
 
 ## File Map (`packages/sqlite/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-sqlite` module and `pub const build_migrations`, `check`/`test`/`fmt`/`docs` steps (`.use_llvm = true` on `lib`/`tests`; `lib` depends on `run_tests`), sibling-or-vendored resolution for `kw_core` and `kw_orm_sqlite`
+- `build.zig`, `build.zig.zon` — Exposes `kw-sqlite` module and `pub const build_migrations`, `check`/`test`/`fmt`/`docs` steps (`.use_llvm = true` on `lib`/`tests`; `lib` depends on `run_tests`), path dependencies on `kw_core` and `kw_orm_sqlite`
 - `build_migrations.zig` — `wire(b, app, migrations_dir)` snapshot & embedded migration generator
 - `src/driver.zig` — `orm`, `Db`, `kind`, `CallCtx`, `Config`, `Driver`, `DriverBuilder`, `TableCarrier`, `MigrationSource`, `Migrations`, `From`, `CapabilityType`/`Capability`, `Meta`, `RouteBase`, `RouteParser`, `QueryResult`, `RunResult`, `rawQuery`, `DbShim`, `DbBridge`, `BridgeShimCtx`, `defaultFor`, unit tests
 

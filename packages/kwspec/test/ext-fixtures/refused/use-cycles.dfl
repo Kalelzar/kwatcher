@@ -1,0 +1,51 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; `use`s that would never end (KWSPEC design §14.2).
+
+(module kwspec-fixtures:use-cycles)
+(require kwspec)
+
+(defspec itself () ()
+  "Uses itself."
+  (kwspec:use itself)) ;! a cycle of `use`s, of the spec 'itself' — `itself` uses `itself`
+
+(defspec first () ()
+  "Uses what uses it, by another."
+  (when #t
+    (kwspec:use second)))
+
+(defspec second () ()
+  "Uses the third."
+  (kwspec:use third))
+
+(defspec third () ()
+  "Uses the first."
+  (kwspec:use first)) ;! a cycle of `use`s, of the spec 'first' — `first` uses `second`, which uses `third`, which uses `first`
+
+(defspec beside () ()
+  "Uses one of a cycle, and is in none."
+  (kwspec:use third))
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

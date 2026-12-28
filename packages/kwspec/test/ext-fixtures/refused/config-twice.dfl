@@ -1,0 +1,36 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A CONFIG sets a PATH once. The suite's and a spec's may both set it: the
+;;; spec's value is the one the SUT takes.
+
+(module kwspec-fixtures:config-twice)
+(require kwspec)
+
+(defspec twice () ((driver.upstream.timeout_ms 100)
+                   (workers 1)
+                   (driver.upstream.timeout_ms 200)) ;! in defspec twice: the PATH `driver.upstream.timeout_ms` is set twice, first at line 23
+  "Sets a path twice."
+  (kwspec:closed amqp))
+
+(defsuite suite ((amqp :inverted))
+  "Sets a path twice."
+  :config ((workers 1)
+           (workers 1))) ;! in defsuite suite: the PATH `workers` is set twice, first at line 31
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

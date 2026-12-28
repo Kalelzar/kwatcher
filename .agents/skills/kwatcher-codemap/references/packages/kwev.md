@@ -4,7 +4,7 @@
 - **Executable**: `kwev` (unconditionally installed so consumers can resolve `dependency.artifact("kwev")`)
 - **Layer**: 3 (Core Consumers & Transport)
 - **Build Options**: `.metrics` (`bool`, default `false` -> `build_config.enable_metrics`), `.lib`, `.all`
-- **Internal Dependencies**: `kw-core` (sibling-or-vendored)
+- **Internal Dependencies**: `kw-core`
 - **Third-Party Dependencies**: `zstd` (`vendor/zstd`, always built `ReleaseFast` with `legacy-support = 0`, `multi-thread = false`)
 
 Binary/ZON event trace format (`*-static.kwev` definitions linked to rolling `SEVT` event logs), runtime mmap recorder library, streaming/in-memory codecs, headless analysis APIs (`kwev.tools`), and the `kwev` CLI.

@@ -1,0 +1,250 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The executor's host half (KWSPEC design §5, §6): the types a spec's values
+;;; have, and the externs host/kwspec/host.zig implements. The host keeps the
+;;; SUT, its records, the window and the failure; the module kwspec, whose
+;;; body forms call these, keeps the handlers. A spec calls nothing here.
+
+(module kwspec:host)
+(require std:json)
+
+(deferrors spec-error
+  "A spec that failed: the host has the report, and `finish` prints it."
+  :spec-failed)
+
+(extern :struct sut
+  "The running SUT and everything the harness heard of it. A copy is the same one.")
+
+(extern :struct outcome
+  "What became of a run of a spec: that it passed, or how it failed. The first call it is given to takes it.")
+
+(extern :struct search
+  "What the harness makes of a case (design §7.3, §7.4): nothing when it passed or did not run; else the smallest inputs that fail as it did, and how often they fail. A copy is the same one.")
+
+(extern :struct record
+  "A record of a channel: what the SUT sent (an upstream request, a publish), or a response to a `send`. The driver modules read it.")
+
+;;; What a suite and a spec are configured with.
+
+(defstruct channel
+  "A channel of the suite (design §4.3): the name the body forms write, bound to a mount of the SUT."
+  (name string "The name in the body forms: `public`.")
+  (driver string "`http` (:real), `http-client` or `amqp` (:inverted), `cron` (:injected).")
+  (mount string "The mount's key, which names its fds, KW_TEST_CLIENT_<MOUNT>, and the DRIVER of `inject`; for `http`, its config, driver.<MOUNT>."))
+
+(defstruct setting
+  "A (PATH VALUE) of a CONFIG (design §4.2)."
+  (path string "Where in the SUT's config file: member names with dots between them, `driver.upstream.timeout_ms`.")
+  (json string "The value, as JSON text."))
+
+;;; Messages and responses, which the driver modules build.
+
+(defstruct header
+  "A header of a request or a response."
+  (name string "Its name.")
+  (value string "Its value."))
+
+(defenum message-kind u8
+  "What a message is, which says the driver that takes it."
+  http-request cron-tick)
+
+(defstruct message
+  "What `send` sends."
+  (kind message-kind "What it is.")
+  (method string "The request's method; \"\" for a tick.")
+  (target string "The request's path and query, or the job's name.")
+  (headers (list header) "The request's headers.")
+  (body (or string nil) "The request's body."))
+
+(defstruct response
+  "What an `on` handler answers a request with."
+  (status u16 "The status.")
+  (headers (list header) "The headers.")
+  (body string "The body."))
+
+(defenum quantifier u8
+  "How many matching records an `await` wants (design §4.5)."
+  some exactly-once count none)
+
+(defstruct verdict
+  "What the predicate of an `await` makes of a record."
+  (matches bool "Whether the record is one the `await` waits for.")
+  (expected string "The `await`'s TYPE as written; \"\" when it has none.")
+  (undecodable (or std:json:failure nil) "Why the record's body writes no TYPE, and then it does not match; nil when it writes one, or there is no TYPE."))
+
+(defstruct clause
+  "A clause of an `await-all`."
+  (text string "The clause as written, for the reports.")
+  (channel string "The channel whose records it counts.")
+  (quantifier quantifier "How many of them it wants.")
+  (count u32 "The N of `(count N)`; 0 for another quantifier."))
+
+(defstruct subexpression
+  "A subexpression of a `check`'s expression."
+  (at u32 "Where it starts in the expression's text, in bytes from 0.")
+  (place string "Where it is written, `specs/orders.dfl:42:7`: its file, line and column.")
+  (text string "It, as text.")
+  (value string "Its value, for the report."))
+
+(extern :function start ((path string) (name string) (doc string) (site string) (seed u64) (inputs string) (channels (list channel)) (config (list setting))) sut
+  "Starts the SUT binary PATH for the spec NAME (docstring DOC, defined at SITE), whose generated arguments the report gives as the lines INPUTS (none when \"\"): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
+  :effects (alloc io fs-read fs-write fs-create net proc random time))
+
+(extern :function install ((s sut) (site string) (channel string)) u32
+  "The number of a new handler on CHANNEL, for the records of the window now and those that follow."
+  :effects (io) :raises (:spec-failed))
+
+(extern :function send ((s sut) (site string) (later string) (channel string) (m message) (ids (list u32))
+                        (dispatch (fn (u32 u32 record) (or response nil)))) record
+  "Sends M, and waits for the response when the channel has one, running the handlers IDS."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function await ((s sut) (site string) (later string) (channel string) (quantifier quantifier) (count u32) (timeout (or u64 nil))
+                         (predicate (fn (record) verdict)) (ids (list u32))
+                         (dispatch (fn (u32 u32 record) (or response nil)))) record
+  "Waits until the records of CHANNEL in the window that PREDICATE says match are as many as QUANTIFIER says, for TIMEOUT milliseconds (the default when nil) at most. The record that matched, for `some` and `exactly-once`."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function await-all ((s sut) (site string) (later string) (clauses (list clause)) (timeout (or u64 nil))
+                             (predicate (fn (u32 record) verdict)) (ids (list u32))
+                             (dispatch (fn (u32 u32 record) (or response nil)))) (list record)
+  "Waits until each of CLAUSES holds in the window, as `await` does for one, for TIMEOUT milliseconds (the default when nil) at most. PREDICATE says what the clause of a number (from 0) makes of a record. For each clause the first record that matched it, an empty one when none did."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function check-failed ((s sut) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
+  "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
+  :effects (alloc io time) :context :raises (:spec-failed))
+
+;;; What stands around the call of a used spec's function (design §14), which
+;;; the extension writes for a `use` (ext/kwspec/use.zig).
+
+(extern :function use ((s sut) (site string) (spec string) (depth u32)) u32
+  "Begins the `use` at SITE of the spec SPEC, in a body that is DEPTH deep: until `used`, what fails is a precondition. How many others it is in."
+  :effects (io))
+
+(extern :function leave ((s sut) (ids (list u32)) (handlers (list (fn (u32 record) (or response nil)))) (depth u32)) nil
+  "The end of a body that is DEPTH deep and in another, with the handlers in force at its top: IDS, and HANDLERS, their functions. Those of a used spec are kept, to the end of the run; no other extern keeps what it is given."
+  :effects (io))
+
+(extern :function in-force ((s sut) (own (list u32))) (list u32)
+  "The handlers in force where those of the body are OWN: these, and what each `use` before has handed on."
+  :effects (alloc))
+
+(extern :function functions-of ((s sut) (ids (list u32)) (own (list u32)) (handlers (list (fn (u32 record) (or response nil))))) (list (fn (u32 record) (or response nil)))
+  "The functions of IDS, which `in-force` gave for OWN, whose functions are HANDLERS."
+  :effects (alloc))
+
+(extern :function used ((s sut) (outer u32)) nil
+  "The end of the `use` that is in OUTER others."
+  :effects (io))
+
+(extern :function use-raised ((s sut)) nil
+  "The body of the used spec raised the error `raised` was told of: a failure, unless the run has one."
+  :effects (io))
+
+;;; What a body form of an invariant calls (design §6.9). They read a run that
+;;; is over and wait for nothing, so they have no effect but `alloc`.
+
+(extern :function matching ((s sut) (site string) (channel string) (quantifier quantifier) (count u32) (predicate (fn (record) verdict))) (list record)
+  "The records of CHANNEL, of the whole run, that PREDICATE says match. They must be as many as QUANTIFIER says; `some` takes any number, none too. They are not matched for `closed`."
+  :effects (alloc) :context :raises (:spec-failed))
+
+(extern :function invariant-check-failed ((s sut) (about (or record nil)) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
+  "`check-failed` in an invariant, ABOUT the record of the `await` it is in. It names no request: the run is over."
+  :effects (alloc) :context :raises (:spec-failed))
+
+(extern :function judge ((s sut) (name string) (doc string) (site string)) bool
+  "Holds the run of S, which has ended, to the invariant NAME (docstring DOC, defined at SITE) until `judged`: what fails is the invariant's. #f, and nothing is held to it, when the run has failed."
+  :effects (alloc) :context)
+
+(extern :function judged ((s sut) (ended bool)) nil
+  "The end of the invariant `judge` began, which raised nothing when ENDED."
+  :effects (alloc))
+
+(extern :function traced () nil
+  "Makes room for the trace of an error that the function this is called in catches later, more than Zig itself does. Called only before the body whose error `raised` is told of."
+  :effects ())
+
+(extern :function raised ((s sut)) nil
+  "Notes where the error came from that the body of a spec or of an invariant raised. Called only where that error is caught: the host reads the trace Zig keeps for the function that catches it."
+  :effects (alloc))
+
+(extern :function closed ((s sut) (site string) (channel string)) nil
+  "At the end of the spec, each record of CHANNEL in the spec's traces must have been matched."
+  :effects (io) :raises (:spec-failed))
+
+(extern :function end ((s sut) (ids (list u32)) (dispatch (fn (u32 u32 record) (or response nil)))) nil
+  "The end of a spec that has not failed: waits until nothing more comes, running the handlers IDS. What it finds is the spec's failure; it does not raise it."
+  :effects (alloc io time) :context)
+
+(extern :function kill ((s sut)) nil
+  "Kills the SUT, as a crash would. For the specs of the harness itself."
+  :effects (io))
+
+(extern :function finish ((s sut) (ended bool)) outcome
+  "Checks the closed channels, stops the SUT and removes its directory. What became of the spec, whose body raised nothing when ENDED. S is no more."
+  :effects (alloc io fs-read fs-write fs-create proc))
+
+;;; After a case, the harness (kwspec:main) looks for smaller inputs of one
+;;; that failed, runs it again, and reports it.
+
+(extern :function follow ((o (or outcome nil))) search
+  "The search that starts from O, a case's; nil of one that did not run."
+  :effects (alloc))
+
+(extern :function failed-p ((s search)) bool
+  "Whether the case of S failed.")
+
+(extern :function round-p ((s search)) bool
+  "Whether to go through the smaller inputs, once more: not when the case has not failed, none of the last round was taken, or there may be no more."
+  :effects (mutable))
+
+(extern :function may-p ((s search)) bool
+  "Whether one more of the smaller inputs may be run."
+  :effects (mutable))
+
+(extern :function take ((s search) (o (or outcome nil))) bool
+  "Whether O, what became of a run with smaller inputs, takes the place of what S has: only when it failed the same way, with the same kind of failure at the same form."
+  :effects (alloc mutable))
+
+(extern :function again ((s search) (o (or outcome nil))) nil
+  "Counts O, what became of one more run with the inputs S has."
+  :effects (alloc mutable))
+
+(extern :function report ((s search) (case string)) u8
+  "Prints the report of S, whose case failed; CASE is its line that says which case it is, \"\" for a spec without arguments. The exit status, which is not 0. S is no more."
+  :effects (alloc io))
+
+;;; What the driver modules read a record with.
+
+(extern :function field ((r record) (name string)) (or string nil)
+  "The field NAME of R (`url`, `routing-key`), nil when it has none.")
+
+(extern :function record-header ((r record) (name string)) (or string nil)
+  "The first header NAME of R, whatever the case of its letters; nil when it has none.")
+
+(extern :function status ((r record)) u16
+  "The status of R, a response; 0 for another record.")
+
+(extern :function body ((r record)) string
+  "The body of R.")
+
+(export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
+        start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
+        matching invariant-check-failed judge judged traced raised
+        follow failed-p round-p may-p take again report
+        field record-header status body)

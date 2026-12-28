@@ -1,0 +1,59 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `use` of another module's spec, whose argument is of a trait of that
+;;; module, where this one has a trait of the same name.
+
+(module kwspec-fixtures:use-partial-modules)
+(require kwspec)
+(require kwspec:http)
+(require kwspec-fixtures:use-partial-modules:other)
+
+(deftrait even (it u8) "By 2." (= it (*% u8 2 (/ it 2))))
+
+(defspec in-a-clause ((n u8)) ()
+  "The body tests it."
+  (typecase n
+    (kwspec-fixtures:use-partial-modules:other:even
+     (kwspec:use kwspec-fixtures:use-partial-modules:other:evened :timeout n)) ;! a CONFIG takes a value that is not right for every input, of the argument 'timeout'
+    (nil)))
+
+(defspec of-the-name ((n even)) ()
+  "That is another trait."
+  (kwspec:use kwspec-fixtures:use-partial-modules:other:evened :timeout n)) ;! a CONFIG takes a value that is not right for every input, of the argument 'timeout'
+
+(defspec cased ((n u8)) ()
+  "The value tests it."
+  (typecase n
+    (kwspec-fixtures:use-partial-modules:other:even
+     (kwspec:use kwspec-fixtures:use-partial-modules:other:evened
+       :timeout (typecase n (kwspec-fixtures:use-partial-modules:other:even n) ((clamp u8 4)))))
+    (nil)))
+
+(defspec of-the-type ((n kwspec-fixtures:use-partial-modules:other:even)) ()
+  "The argument has the type."
+  (kwspec:check (> n 0))
+  (kwspec:use kwspec-fixtures:use-partial-modules:other:evened :timeout n))
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

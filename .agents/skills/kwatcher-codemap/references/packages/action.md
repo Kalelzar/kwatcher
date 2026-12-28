@@ -59,7 +59,7 @@ In-process callable route driver (`.listen(false).jobs(0)`) for decoupled async 
 
 ## File Map (`packages/action/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-action` module, `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-action` module, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_core`
 - `src/action.zig` — Full driver implementation (`kind`, `Driver`, `DriverBuilder`, `From`, `RouteBase`, `RouteParser`, `CapabilityType`/`Capability`, unit tests)
 
 ## Related Packages

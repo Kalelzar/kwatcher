@@ -1,0 +1,183 @@
+#+TITLE: AMQP Runtime Configuration
+#+AUTHOR: Kalelzar
+
+* Overview
+
+The AMQP driver reads its runtime settings from the subtree named by the
+driver's =.config()= path. The subtree is =BaseConfig=-shaped, so a driver
+declared as:
+
+#+begin_src zig
+amqp.Driver.new(.amqp).config("driver.amqp")
+#+end_src
+
+reads its broker settings from =driver.amqp= in the application's
+configuration:
+
+#+begin_src json
+{
+  "driver": {
+    "amqp": {
+      "server": {
+        "host": "rabbit.internal",
+        "port": 5672
+      },
+      "credentials": {
+        "username": "kwatcher",
+        "password": "hunter2"
+      }
+    }
+  }
+}
+#+end_src
+
+The path is resolved by =Resolver=, which walks it segment by segment; each
+segment may be either a field or a declaration on the type it is resolved
+against. A path segment that matches nothing is a compile error naming the
+offending segment and container type.
+
+* Keys the AMQP driver reads
+
+** =server=
+
+| Key               | Type        | Default       | Effect                                     |
+|-------------------+-------------+---------------+--------------------------------------------|
+| =server.host=     | =[]const u8= | ="localhost"= | Broker hostname                            |
+| =server.port=     | =i32=       | =5672=        | Broker port                                |
+| =server.heartbeat= | =i32=      | =5=           | AMQP heartbeat in seconds; =0= turns it off |
+
+rabbitmq-c only sends and checks heartbeats while a client is in use. Consumers
+always are; the driver services idle pooled clients so that theirs go out too.
+The broker drops a client that has been silent for about two heartbeats, and
+hands its open deliveries to others.
+
+** =credentials=
+
+| Key                     | Type        | Default    | Effect                     |
+|-------------------------+-------------+------------+----------------------------|
+| =credentials.username=  | =[]const u8= | (required) | SASL PLAIN username        |
+| =credentials.password=  | =[]const u8= | (required) | SASL PLAIN password        |
+
+Both are required — =BaseConfig.credentials= has no defaults, so a config
+missing them fails to parse. Authentication failure surfaces as
+=error.AuthFailed=.
+
+The vhost is hardcoded to =/= and cannot be configured.
+
+** =config=
+
+| Key                          | Type       | Default        | Effect                                      |
+|------------------------------+------------+----------------+---------------------------------------------|
+| =config.recording_dir=       | =[]const u8= | =".recording"= | Where recordings are written and replayed from |
+| =config.recording_max_bytes= | =u64=      | =1048576= (1 MiB) | Rotate the active recording past this size |
+| =config.timeout.seconds=     | =i32=      | =60=           | Socket open timeout                         |
+| =config.timeout.microseconds= | =i32=     | =0=            | Socket open timeout, sub-second part        |
+| =config.debug=               | =bool=     | =false=        | Framework-wide debug flag                   |
+
+=config.timeout= is only applied to the initial socket open. The per-poll
+consume timeout is hardcoded, and the replay lock staleness
+threshold to five minutes.
+
+=config.prefetch= (=u16=, default 200) is how many unsettled deliveries the broker
+sends each channel. Deliveries are settled after their handler, so this also
+bounds how many a slow process holds back from others.
+
+Other =config.*= keys exist in =BaseConfig= (=heartbeat_interval= and
+=polling_interval=) but belong to the framework's own scheduling, not to
+this driver.
+
+* A note on layering
+
+The subtree at the driver's config path is a *complete* =BaseConfig=, not a
+patch — but in practice you only populate the keys that differ from the root.
+Whether unspecified keys fall back to the root config or to the =BaseConfig=
+defaults is a property of kw-core's config loader, not of this driver.
+
+The example application keeps user identity and framework intervals at the
+root and puts only =server= and =credentials= under =driver.amqp=. That is the
+arrangement to copy.
+
+* What is not configurable
+
+A fair number of operationally interesting values are hardcoded. They are
+listed here so you do not go looking for keys that do not exist.
+
+| Value                        | Setting                        | Where                        |
+|------------------------------+--------------------------------+------------------------------|
+| Client pool size             | 4                              | =src/amqp/default.zig= (TODO) |
+| Pool lease timeout           | 1 ms                           | =src/amqp/default.zig= (TODO) |
+| Breaker failure threshold    | 3 connectivity failures        | =circuit_breaker_client.zig= |
+| Breaker recovery timeout     | 30 s                           | =circuit_breaker_client.zig= |
+| Breaker half-open successes  | 3                              | =circuit_breaker_client.zig= |
+| Channel names                | =__rpc=, =__publish=, =__consume= | =amqp_client.zig=         |
+| Dead-letter exchange         | =kw.grave= (durable, headers)  | =amqp_client.zig=            |
+| Virtual host                 | =/=                            | =amqp_client.zig=            |
+| Consume poll timeout         | 1 s, 10 ms while handlers run  | =src/amqp.zig=               |
+| Shutdown wait for handlers   | 10 s                           | =src/amqp.zig=               |
+| Event queue push timeout     | 1 ms                           | =src/amqp.zig=               |
+| Replay schedule              | every 15 min                   | =src/replay/timers.zig=      |
+| Replay claim staleness       | 5 min                          | =src/recording/replay.zig=   |
+| Publish delivery mode        | 2 (persistent)                 | =amqp_client.zig=            |
+| Publish content type         | =application/json=             | =amqp_client.zig=            |
+| Publish mandatory flag       | =true=                         | =amqp_client.zig=            |
+
+* The recording directory
+
+=config.recording_dir= is the one setting with ongoing operational
+consequences, because it is a directory the driver reads, writes and deletes
+from at runtime. It is created on demand.
+
+** File states
+
+| Suffix        | Meaning                                                          |
+|---------------+------------------------------------------------------------------|
+| =.rcd.part=   | Recording currently being written. Ignored by replay.            |
+| =.rcd=        | Finalized recording, awaiting replay.                            |
+| =.rcd.lock=   | A replayer has claimed this file. Broken if older than 5 min.    |
+| =.rcd.checkpoint= | Byte offset reached by an interrupted replay.                |
+| =.rcd.bad=    | Quarantined: the recording is corrupt and will never be replayed. |
+
+Names are =<unix_timestamp>_<client_id>.rcd= and replay processes them oldest
+first, ordered by that timestamp prefix.
+
+** Sizing
+
+Recordings rotate at =recording_max_bytes=, so the directory grows as a
+function of outage duration times publish rate — not bounded by that setting.
+There is no retention policy and no cap on total directory size. A long outage
+on a chatty service will fill the disk.
+
+=.bad= files are never cleaned up automatically. They are small, but they
+accumulate; a monitoring check on their count is worthwhile, since each one is
+a batch of messages that was silently discarded.
+
+** Multi-process use
+
+The directory is safe to share between processes. Claiming uses an atomically
+created =.lock= sentinel, a claim older than five minutes is assumed to belong
+to a crashed replayer and is broken, and a file claimed by someone else is
+skipped rather than waited on.
+
+Sharing a recording directory between services that publish *different*
+schemas is fine — a recording only contains the operations of the client that
+wrote it.
+
+** Delivery semantics
+
+Replay is at-least-once. An interrupted pass writes a checkpoint and resumes
+from it; publishes before the checkpoint are skipped, but topology operations
+(channel opens, queue declarations, binds) are re-executed on resume because
+the anchor table that maps recorded names to broker-assigned ones has to be
+rebuilt.
+
+A crash between a successful publish and its checkpoint write means that
+message is published twice. Handlers on the receiving end should be
+idempotent.
+
+** Turning it off
+
+There is no configuration flag to disable recording. The nearest equivalents:
+
+- Mark individual publish routes =publish!:= so they are never recorded.
+- Never register a replay trigger, in which case recordings accumulate but are
+  never delivered. This is a leak, not a feature.
