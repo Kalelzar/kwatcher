@@ -48,7 +48,7 @@ let
       });
       cross = arch: target: lib.nameValuePair "cross-${arch}" (build "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
     in
-    {
+    rec {
       packages = {
         default = build "" buildFlags;
         with-ui = build "-with-ui" withUiFlags;
@@ -60,12 +60,21 @@ let
       // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-${linuxAbi}") (cross "aarch64" "aarch64-linux-${linuxAbi}") ]
         ++ lib.optional windows (cross "windows" "x86_64-windows"));
 
+      # `zig build check test` for a platform, on any machine. Windows is left to
+      # cross-windows.
+      tests = lib.genAttrs [ "x86_64" "aarch64" ] (platform:
+        zb.mkZigCheck { pname = name; inherit platform; inherit (common) version workspace relPath zigDeps; });
+
+      legacyPackages.ci = lib.mapAttrs (platform: check: {
+        test = zb.passedAnywhere { inherit check; reference = outputs.x86_64-linux.tests.${platform}; };
+      }) tests;
+
       checks = {
         build = build "" buildFlags;
-        test = zb.mkZigCheck { pname = name; inherit (common) version workspace relPath zigDeps; };
+        inherit (legacyPackages.ci.${lib.removeSuffix "-linux" system}) test;
       };
 
       devShells.default = zb.mkDevShell;
     });
 in
-lib.genAttrs [ "packages" "checks" "devShells" ] (kind: lib.mapAttrs (_: o: o.${kind}) outputs)
+lib.genAttrs [ "packages" "checks" "legacyPackages" "devShells" ] (kind: lib.mapAttrs (_: o: o.${kind}) outputs)

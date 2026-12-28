@@ -77,7 +77,8 @@ The application has this repo as the submodule `vendor/kwatcher`, for plain
 `vendor/` has files of the application's own).
 
 The outputs are `packages.<system>.{default,with-ui,cross-x86_64,cross-aarch64}`,
-with `windows = true` also `cross-windows`, `checks.<system>.{build,test}` and a
+with `windows = true` also `cross-windows`, `checks.<system>.{build,test}`,
+`legacyPackages.<system>.ci.{x86_64,aarch64}.test`, which any machine can run, and a
 `devShells.<system>.default`. Deploy `cross-<arch>`, not `default`, which is built
 for the CPU of the machine that builds it. The other arguments are at the top of
 `lib/mk-kw-app.nix`.
