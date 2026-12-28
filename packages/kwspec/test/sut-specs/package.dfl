@@ -37,7 +37,7 @@
 (defartifact specs "specs" "The suite of examples/kwspec-sut and its specs.")
 
 (defstep harness ()
-  "The harness: harness --spec NAME [--seed S] --sut PATH."
+  "The harness: harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]."
   (pkgdfl:executable (pkgdfl:compile (specs) kwspec
                                      kw-core
                                      kw-kwev)

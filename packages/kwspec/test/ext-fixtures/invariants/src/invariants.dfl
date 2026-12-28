@@ -97,6 +97,17 @@
   (kwspec:send cron (kwspec:cron:tick "heartbeat"))
   (kwspec:await (exactly-once amqp (beat-p raw))))
 
+(defun send-nowhere ((ex kwspec:executor))
+  "Sends on a channel the suite has not, which a defun is not checked for."
+  (kwspec:body
+    (kwspec:send nowhere (order "mug" 1))))
+
+;; Between others, which a suite run goes on with. Its docstring has two lines.
+(defspec sends-nowhere () ()
+  "Is wrong itself:
+   a harness error."
+  (send-nowhere ex))
+
 (defspec names-in-a-spec () ()
   "The names in an await's predicate and in a check are what they are around it, as in an invariant."
   (let ((decoded%2 u64 9) (value%3 beat (make-beat :n 42)) (used%4 u64 8) (values% u64 7) (values%% u64 6) (differences% u64 5)

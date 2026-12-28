@@ -164,24 +164,47 @@ cd packages/kwspec
 dfl build                                         # the library
 dfl test                                          # the executor's unit tests
 (cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
+(cd test/sut-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
-On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S]
-[--cases N] --sut PATH` says on the standard error what became of the spec, and
-exits with
+On Windows the SUT is `kwspec-sut.exe`. A harness is called as
+
+```
+harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]
+```
+
+`--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
+`NAME<TAB>FILE:LINE<TAB>DOCSTRING` for each to the standard output, and needs no
+SUT. What became of a spec is said on the standard error. `--all` runs the specs
+in the order of `--list`, one after the other and to the last whatever fails,
+all with one seed. On the standard output it writes a line for each as it ends,
+and then how many there were:
+
+```
+order-is-priced	passed
+wrong-total	failed check
+sends-nowhere	harness error
+3 specs: 1 passed, 1 failed, 1 harness error, 0 environment; seed 7
+```
+
+A tab is between the name and `passed`, `failed KIND`, `harness error` or
+`environment`; the last line has none. `--all --seed` with that seed makes the
+same inputs again. The harness exits with
 
 | Status | When | Who can fix it |
 |---|---|---|
 | 0 | the spec passed | |
 | 1 | it failed: `spec NAME: failed: KIND` and a report | who writes the SUT |
-| 2 | the arguments are wrong: no spec or no SUT is named, there is no such spec or option, or S or N is no such number | who runs the harness |
+| 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
-With 3 there is no verdict: nothing is said of the SUT. What the SUT does wrong
-once it has started is a failure: it exits (`crash`), or refuses or resets a
-connection, tears a record, takes no answer or closes the channel it was to
-answer on (`transport`).
+With `--all` it is the greatest of what the specs alone would give. With 3 there
+is no verdict: nothing is said of the SUT. What the SUT does wrong once it has
+started is a failure: it exits (`crash`), or refuses or resets a connection,
+tears a record, takes no answer or closes the channel it was to answer on
+(`transport`).
 
-A spec added to `test/sut-specs/specs/` is in the harness with no further line.
+A spec added to `test/sut-specs/specs/` is in the harness with no further line,
+and `zig/specs_test.zig` fails until one of its lists says how it ends.

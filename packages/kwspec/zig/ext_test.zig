@@ -24,7 +24,8 @@
 //! - `checks/`: a `kwspec:check` calls each function in it once, and tells
 //!   the host where each subexpression is written;
 //! - `invariants/`, a package too: its specs hold its suite's invariants, or
-//!   break the ones they must;
+//!   break the ones they must; with `--all` each spec runs, those after one
+//!   that is wrong too;
 //! - both packages again, optimized: what such a harness does not know of an
 //!   error a body raised, its report does not say;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
@@ -355,6 +356,30 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
     if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
     r.expect(spec, got.stderr, "spec heartbeat-left: failed: closed-violation\n");
+
+    // Of a suite, 3 comes before 1.
+    const all = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(all.term, .{ .exited = 3 })) r.wrong("--all: {f}\n{s}", .{ all.term, all.stderr });
+    if (!std.mem.eql(u8, all.stdout, "order-is-priced\tfailed invariant\n" ++
+        "order-then-error\tfailed invariant\n" ++
+        "order-is-refused\tpassed\n" ++
+        "no-order\tpassed\n" ++
+        "sends-nowhere\tharness error\n" ++
+        "names-in-a-spec\tpassed\n" ++
+        "three-ticks\tfailed invariant\n" ++
+        "some-ticks\tfailed invariant\n" ++
+        "any-order-is-refused\tpassed\n" ++
+        "four-ticks\tfailed invariant\n" ++
+        "order-of-a-cup\tfailed invariant\n" ++
+        "orders-of-glasses\tfailed invariant\n" ++
+        "heartbeat-left\tfailed closed-violation\n" ++
+        "13 specs: 4 passed, 8 failed, 1 harness error, 0 environment; seed 7\n")) r.wrong("--all says\n{s}{s}", .{ all.stdout, all.stderr });
+    r.expect("--all", all.stderr, "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n");
+    // A docstring is on one line, whatever it has.
+    const list = try r.run(&.{ harness, "--list" }, ".");
+    if (!std.meta.eql(list.term, .{ .exited = 0 })) r.wrong("--list: {f}\n{s}", .{ list.term, list.stderr });
+    const nowhere = std.mem.find(u8, source, "(defspec sends-nowhere ").?;
+    r.expect("--list", list.stdout, try r.arena.print("\nsends-nowhere\t{s}:{d}\tIs wrong itself: a harness error.\n", .{ file, lineOf(source, nowhere) }));
 }
 
 /// An optimized harness does not know where an error was raised, in a body or

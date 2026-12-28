@@ -300,6 +300,10 @@ pub fn again(s: Search, outcome: anytype) void {
     s.of.?.again(failureOf(outcome));
 }
 
+pub fn summary(s: Search) []const u8 {
+    return s.of.?.first.summary();
+}
+
 pub fn report(s: Search, case: []const u8) u8 {
     const of = s.of.?;
     var buf: [1024]u8 = undefined;

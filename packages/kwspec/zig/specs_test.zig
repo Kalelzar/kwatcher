@@ -26,6 +26,9 @@
 //! - a spec with arguments runs for ten cases, or as many as `--cases` says,
 //!   until one fails, whose inputs are in the report, and the smallest found
 //!   that fail the same way;
+//! - `--list` names every spec there is, each in one of the lists here, and
+//!   where it is; `--all` runs them all in that order, and each ends as its
+//!   list says, with the report it has when it runs alone;
 //! - a harness asked for no spec, for one there is not, or given no SUT, exits
 //!   with 2;
 //! - one given a SUT that is not there or does not start exits with 3, and
@@ -83,6 +86,23 @@ const passing = [_][]const u8{
     "gives-its-own-it",
     "gives-what-it-narrows",
     "gives-in-a-clause",
+};
+/// Those that are there for others to use. Only the suite run runs them by
+/// themselves, and `summary` is what it says of each.
+const used = [_]struct { spec: []const u8, summary: []const u8 }{
+    .{ .spec = "installs-some", .summary = "passed" },
+    .{ .spec = "installs-for", .summary = "passed" },
+    .{ .spec = "hands-on-one", .summary = "passed" },
+    .{ .spec = "fails-once", .summary = "passed" },
+    .{ .spec = "returns-early", .summary = "passed" },
+    .{ .spec = "used-in-a-used", .summary = "passed" },
+    .{ .spec = "gives-up", .summary = "passed" },
+    .{ .spec = "below-20", .summary = "failed check" },
+    .{ .spec = "uses-below-20", .summary = "failed precondition" },
+    .{ .spec = "waits-longer", .summary = "passed" },
+    .{ .spec = "waits", .summary = "passed" },
+    .{ .spec = "awaits-an-order", .summary = "failed await-timeout" },
+    .{ .spec = "closes-amqp", .summary = "passed" },
 };
 /// Those of `passing` that have inputs, their own or a used spec's.
 const generated = [_][]const u8{
@@ -321,6 +341,8 @@ const fixtures = [_]Fixture{
     } },
 };
 
+const usage = "usage: harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]\n";
+
 const Runner = struct {
     arena: std.mem.Allocator,
     io: std.Io,
@@ -344,6 +366,69 @@ const Runner = struct {
         return std.mem.countScalar(u8, source[0..at], '\n') + 1;
     }
 };
+
+/// What the summary of a suite run says of `spec`, by the lists above; null
+/// when none has it.
+fn summaryOf(arena: std.mem.Allocator, spec: []const u8) !?[]const u8 {
+    for (passing) |name| if (std.mem.eql(u8, name, spec)) return "passed";
+    for (failing) |f| if (std.mem.eql(u8, f.spec, spec)) return try arena.print("failed {s}", .{f.kind});
+    for (used) |u| if (std.mem.eql(u8, u.spec, spec)) return u.summary;
+    return null;
+}
+
+/// The specs `--list` names, in its order. Each is in one of the lists above
+/// and each of those is there, once, with its place and its docstring.
+fn listed(r: *Runner, harness: []const u8) ![]const []const u8 {
+    const got = try r.run(&.{ harness, "--list" });
+    if (!std.meta.eql(got.term, .{ .exited = 0 }) or got.stderr.len > 0) r.wrong("--list: {f}\n{s}", .{ got.term, got.stderr });
+    var names: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, got.stdout, '\n');
+    while (lines.next()) |line| {
+        var parts = std.mem.splitScalar(u8, line, '\t');
+        const name = parts.first();
+        const site = parts.next() orelse "";
+        const doc = parts.next() orelse "";
+        for (names.items) |other| if (std.mem.eql(u8, name, other)) r.wrong("--list names {s} twice", .{name});
+        try names.append(r.arena, name);
+        if (try summaryOf(r.arena, name) == null) r.wrong("{s} ({s}) is in no list of specs_test.zig", .{ name, site });
+        const file = std.mem.cutScalar(u8, site, ':') orelse .{ site, "" };
+        const source = std.Io.Dir.cwd().readFileAlloc(r.io, try r.arena.print("{s}/{s}", .{ package, file[0] }), r.arena, .unlimited) catch "";
+        const at = std.mem.find(u8, source, try r.arena.print("(defspec {s} (", .{name})) orelse 0;
+        const wanted = try r.arena.print("{d}", .{Runner.lineOf(source, at)});
+        const has_doc = doc.len > 0 and std.mem.findPos(u8, source, at, try r.arena.print("\n  \"{s}\"", .{doc})) != null;
+        if (!std.mem.eql(u8, file[1], wanted) or !has_doc or parts.next() != null) r.wrong("--list: not the place and the docstring of {s}: {s}", .{ name, line });
+    }
+    const wanted = passing.len + failing.len + used.len;
+    if (names.items.len != wanted) r.wrong("--list has {d} specs, and the lists of specs_test.zig {d}:\n{s}", .{ names.items.len, wanted, got.stdout });
+    return names.items;
+}
+
+/// Runs the suite once; what it says on its standard error.
+fn suite(r: *Runner, harness: []const u8, sut: []const u8, specs: []const []const u8) ![]const u8 {
+    const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut });
+    if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("--all: {f}", .{got.term});
+    var passes: usize = 0;
+    var lines = std.mem.splitScalar(u8, got.stdout, '\n');
+    for (specs) |spec| {
+        const summary = try summaryOf(r.arena, spec) orelse continue;
+        if (std.mem.eql(u8, summary, "passed")) passes += 1;
+        const wanted = try r.arena.print("{s}\t{s}", .{ spec, summary });
+        const line = lines.next() orelse "";
+        if (!std.mem.eql(u8, line, wanted)) r.wrong("--all: not \"{s}\" but \"{s}\"", .{ wanted, line });
+    }
+    const totals = try r.arena.print("{d} specs: {d} passed, {d} failed, 0 harness error, 0 environment; seed 7\n", .{ specs.len, passes, specs.len - passes });
+    if (!std.mem.eql(u8, lines.rest(), totals)) r.wrong("--all: not \"{s}\" at the end but \"{s}\"", .{ totals, lines.rest() });
+    if (r.failures > 0) std.debug.print("specs_test: --all says\n{s}{s}", .{ got.stdout, got.stderr });
+    return got.stderr;
+}
+
+/// Of the report of `spec` in `text`, the lines up to that of the form which
+/// failed: its inputs too, and nothing that another run says otherwise.
+fn reportOf(arena: std.mem.Allocator, text: []const u8, spec: []const u8) ![]const u8 {
+    const start = std.mem.find(u8, text, try arena.print("spec {s}: failed: ", .{spec})) orelse return "";
+    const at = std.mem.findPos(u8, text, start, "\nat ") orelse return "";
+    return text[start .. std.mem.findScalarPos(u8, text, at + 1, '\n') orelse text.len];
+}
 
 /// As the SUT of a harness, whose control channel `fds` names: closes the end
 /// it would answer on, and nothing else, and outlives the 10 seconds a `send`
@@ -386,6 +471,9 @@ pub fn main(init: std.process.Init) !u8 {
     const dir = built.stderr[at..std.mem.findScalarPos(u8, built.stderr, at, ')').?];
     const harness = try arena.print("{s}/{s}/zig-out/bin/harness{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
 
+    const specs = try listed(&r, harness);
+    const together = try suite(&r, harness, sut, specs);
+
     for (0..rounds) |_| for (passing) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut });
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
@@ -410,6 +498,10 @@ pub fn main(init: std.process.Init) !u8 {
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.spec, got.term, got.stderr });
         r.expect(f.spec, got.stderr, try arena.print("spec {s}: failed: {s}\n", .{ f.spec, f.kind }));
         r.expect(f.spec, got.stderr, "\n  seed 7\n");
+        // No spec before it changes what it does.
+        const alone = try reportOf(arena, got.stderr, f.spec);
+        const with_others = try reportOf(arena, together, f.spec);
+        if (alone.len == 0 or !std.mem.eql(u8, alone, with_others)) r.wrong("{s}: alone it says\n{s}\nand of --all\n{s}", .{ f.spec, alone, with_others });
         const defspec = std.mem.find(u8, source, try arena.print("(defspec {s} ", .{f.spec})).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  defspec at specs/failing.dfl:{d}\n", .{Runner.lineOf(source, defspec)}));
         const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})).? else defspec;
@@ -432,15 +524,20 @@ pub fn main(init: std.process.Init) !u8 {
     // D8, C3: no `--spec` or no `--sut` is usage.
     for ([_]struct { argv: []const []const u8, says: []const u8 }{
         .{ .argv = &.{ harness, "--spec", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
-        .{ .argv = &.{ harness, "--sut", sut }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
-        .{ .argv = &.{harness}, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
-        .{ .argv = &.{ harness, "--spec", "order-is-priced" }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
-        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut" }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
-        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sat", sut }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{ harness, "--sut", sut }, .says = usage },
+        .{ .argv = &.{harness}, .says = usage },
+        .{ .argv = &.{ harness, "--spec", "order-is-priced" }, .says = usage },
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut" }, .says = usage },
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sat", sut }, .says = usage },
         .{ .argv = &.{ harness, "--spec", "nope" }, .says = "harness: no spec is named 'nope'\n" },
+        .{ .argv = &.{ harness, "--all" }, .says = usage },
+        .{ .argv = &.{ harness, "--all", "--spec", "order-is-priced", "--sut", sut }, .says = usage },
+        .{ .argv = &.{ harness, "--all", "--list", "--sut", sut }, .says = usage },
+        .{ .argv = &.{ harness, "--list", "--spec", "order-is-priced" }, .says = usage },
+        .{ .argv = &.{ harness, "--all", "--seed", "x", "--sut", sut }, .says = "harness: --seed wants a number from 0 " },
     }) |case| {
         const got = try r.run(case.argv);
-        if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("no such spec: {f}\n{s}", .{ got.term, got.stderr });
+        if (!std.meta.eql(got.term, .{ .exited = 2 }) or got.stdout.len > 0) r.wrong("no such spec: {f}\n{s}{s}", .{ got.term, got.stdout, got.stderr });
         r.expect("no such spec", got.stderr, case.says);
     }
 
@@ -457,6 +554,17 @@ pub fn main(init: std.process.Init) !u8 {
             if (!std.mem.startsWith(u8, got.stderr, start) or why <= start.len or !std.mem.eql(u8, got.stderr[why..], try arena.print("\n{s}at the start of the SUT\n", .{inputs})))
                 r.wrong("{s}: not \"{s}...\\n{s}at the start of the SUT\\n\" but\n{s}", .{ spec, start, inputs, got.stderr });
         }
+    }
+
+    // Each spec of a suite is tried, whatever became of the one before.
+    {
+        const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", "no-such-sut" });
+        var wanted: std.ArrayList(u8) = .empty;
+        for (specs) |spec| try wanted.print(arena, "{s}\tenvironment\n", .{spec});
+        try wanted.print(arena, "{0d} specs: 0 passed, 0 failed, 0 harness error, {0d} environment; seed 7\n", .{specs.len});
+        if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stdout, wanted.items)) r.wrong("--all without a SUT: {f}\n{s}", .{ got.term, got.stdout });
+        const times = std.mem.count(u8, got.stderr, "the SUT no-such-sut cannot be started: ");
+        if (times != specs.len) r.wrong("--all without a SUT: {d} specs say so, not {d}", .{ times, specs.len });
     }
 
     // D-env: the SUT runs on, so it is no `crash`, and can answer no more, so
@@ -500,6 +608,6 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("specs_test: {d} failures\n", .{r.failures});
         return 1;
     }
-    std.debug.print("specs_test: {d} specs passed {d} times, {d} failed as they must, and {d} fixtures did not compile\n", .{ passing.len, rounds, failing.len, fixtures.len });
+    std.debug.print("specs_test: {d} specs passed {d} times, {d} failed as they must, those and {d} more did in a suite run, and {d} fixtures did not compile\n", .{ passing.len, rounds, failing.len, used.len, fixtures.len });
     return 0;
 }

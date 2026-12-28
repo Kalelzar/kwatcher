@@ -232,6 +232,9 @@
   "Counts O, what became of one more run with the inputs S has."
   :effects (alloc mutable))
 
+(extern :function summary ((s search)) string
+  "What the summary of a suite run says of the case of S, which did not pass: `failed KIND`, `harness error` or `environment`.")
+
 (extern :function report ((s search) (case string)) u8
   "Prints the report of S, whose case did not pass; CASE is its line that says which case it is, \"\" for a spec without arguments. The exit status: 1 when it failed, 3 when it came to no verdict. S is no more."
   :effects (alloc io))
@@ -253,5 +256,5 @@
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again report
+        follow passed-p failed-p round-p may-p take again summary report
         field record-header status body)

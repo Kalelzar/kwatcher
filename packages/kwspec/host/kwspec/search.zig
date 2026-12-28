@@ -89,6 +89,14 @@ pub const Failed = struct {
         return if (f.isVerdict()) 1 else 3;
     }
 
+    /// What the summary of a suite run says of it (§5.1).
+    pub fn summary(f: *const Failed) []const u8 {
+        return switch (f.kind orelse return "harness error") {
+            .environment => "environment",
+            inline else => |kind| "failed " ++ @tagName(kind),
+        };
+    }
+
     /// Whether `f` and `other` failed the same way: another way is another
     /// fault, whatever else they have in common. Of two errors of one body
     /// nobody can say, when the place of either is not known.
@@ -304,6 +312,21 @@ test "a candidate is taken when it fails with the kind and at the site the case 
         \\  what
         \\
     );
+}
+
+test "a summary names the kind of a failure, and what is no verdict" {
+    for ([_]struct { ?run_.Kind, []const u8, u8 }{
+        .{ .check, "failed check", 1 },
+        .{ .@"await-timeout", "failed await-timeout", 1 },
+        .{ .environment, "environment", 3 },
+        .{ run_.harness_error, "harness error", 3 },
+    }) |case| {
+        const kind, const says, const status = case;
+        const failed = try failing("1", kind, "x.dfl:3: (check #f)");
+        defer failed.destroy(testing.allocator);
+        try testing.expectEqualStrings(says, failed.summary());
+        try testing.expectEqual(status, failed.exitStatus());
+    }
 }
 
 test "a form is told from another at its place and with its text, and the report has the place and the text alone" {
