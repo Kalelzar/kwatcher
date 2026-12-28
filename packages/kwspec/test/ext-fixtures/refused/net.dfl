@@ -49,6 +49,11 @@
   (declare (effects alloc io (if p (net) (net time))))
   (if p (progn (ask) nil) (progn (tick ex) nil)))
 
+(defun ask-quietly ((ex kwspec:executor)) :returns nil
+  "Asks, and raises nothing."
+  (declare (ignore ex))
+  (catch (progn (ask) nil) (#t nil)))
+
 (defun call ((f (fn nil u16 :effects (alloc net) :raises (web:http-error))))
   "What F gives."
   (funcall f))
@@ -104,6 +109,12 @@
   (let ((f (fn (kwspec:executor) u16 :effects (alloc io net time) :raises (:spec-failed web:http-error))
           (if p $(((ex kwspec:executor)) (tick ex) 200) #'tick-and-ask))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-one-of-two' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
     (funcall f ex))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-one-of-two' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-once-assigned () ()
+  "DFL lets the name take what does no more than tick does, by its effects: that has net too."
+  (let ((f #'tick))
+    (setf f #'ask-quietly) ;! effect not allowed in 'kwspec-fixtures:net:asks-once-assigned' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask-quietly → kwspec-fixtures:net:ask → std:net:http:fetch
+    (funcall f ex))) ;! effect not allowed in 'kwspec-fixtures:net:asks-once-assigned' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask-quietly → kwspec-fixtures:net:ask → std:net:http:fetch
 
 (defspec asks-by-a-type () ()
   "Gives a function that asks to one that calls it."

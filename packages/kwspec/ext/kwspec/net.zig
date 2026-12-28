@@ -153,8 +153,11 @@ const Values = struct {
     /// its effects, without that: DFL has them for the effects of its value.
     lambdas: std.AutoHashMapUnmanaged(*const IrNode, *EnvObject) = .empty,
     undeclared: std.AutoHashMapUnmanaged(*const EnvObject, *EnvObject) = .empty,
-    /// The types of several functions being gone through: one may hold itself.
-    joins: std.AutoHashMapUnmanaged(*const EnvType, void) = .empty,
+    /// What has a type DFL inferred (`identity`) but is another function: DFL
+    /// lets a binding of the type of `#'f` be set to what does no more than f.
+    others: std.AutoHashMapUnmanaged(usize, std.ArrayList(*IrNode)) = .empty,
+    /// The types being gone through: one may hold itself.
+    visiting: std.AutoHashMapUnmanaged(usize, void) = .empty,
     arguments: std.ArrayList(struct { at: **IrNode, was: *IrNode }) = .empty,
     targets: std.ArrayList(struct { call: *IrNode, was: *EnvObject }) = .empty,
     failed: ?anyerror = null,
@@ -169,6 +172,11 @@ const Values = struct {
         for (resolver.root.functions.items) |object| if (object.* == .function) try functions.append(v.a, object);
         var methods = v.checker.method_effects.keyIterator();
         while (methods.next()) |method| try functions.append(v.a, method.*);
+        for (v.checker.fn_bound_values.keys(), v.checker.fn_bound_values.values()) |node, given| {
+            if (given.ftype.* != .function) continue;
+            const others = try v.others.getOrPutValue(v.a, identity(given.ftype) orelse continue, .empty);
+            try others.value_ptr.append(v.a, node);
+        }
         inline for (.{ bindingsIn, callsIn }) |walk| for (functions.items) |object| {
             _ = walk(object.function.body.items, v);
             for (object.function.signature.function.args.items) |arg| if (arg.default) |default| {
@@ -260,21 +268,33 @@ const Values = struct {
     }
 
     fn ofType(v: *Values, t: *EnvType) anyerror!*IrNode {
-        if (t.function.bound == null) switch (t.function.origin) {
-            .none => {},
-            .definition => |definition| return v.function(definition),
-            .lambda => |node| return v.function(try v.lambda(node)),
-            .join => |parts| {
-                if ((try v.joins.getOrPut(v.a, t)).found_existing) return v.oneOf(&.{});
-                defer _ = v.joins.remove(t);
-                var any: std.ArrayList(*IrNode) = .empty;
-                for (parts) |part| try any.append(v.a, try v.ofType(part));
-                return v.oneOf(any.items);
-            },
+        const id = identity(t) orelse {
+            const local = try v.a.create(EnvObject);
+            local.* = .{ .local = .{ .name = v.name, .ltype = t } };
+            return v.make(.{ .ref = .{ .target = local } });
         };
-        const local = try v.a.create(EnvObject);
-        local.* = .{ .local = .{ .name = v.name, .ltype = t } };
-        return v.make(.{ .ref = .{ .target = local } });
+        if ((try v.visiting.getOrPut(v.a, id)).found_existing) return v.oneOf(&.{});
+        defer _ = v.visiting.remove(id);
+        var any: std.ArrayList(*IrNode) = .empty;
+        switch (t.function.origin) {
+            .none => unreachable,
+            .definition => |definition| try any.append(v.a, try v.function(definition)),
+            .lambda => |node| try any.append(v.a, try v.function(try v.lambda(node))),
+            .join => |parts| for (parts) |part| try any.append(v.a, try v.ofType(part)),
+        }
+        if (v.others.get(id)) |others| for (others.items) |other| try any.append(v.a, try v.known(other));
+        return v.oneOf(any.items);
+    }
+
+    /// What tells the function type `t`, which DFL inferred, from others: the
+    /// functions it is of. Null for one that is written.
+    fn identity(t: *const EnvType) ?usize {
+        if (t.function.bound != null) return null;
+        return switch (t.function.origin) {
+            .none => null,
+            .join => @intFromPtr(t),
+            inline .definition, .lambda => |of| @intFromPtr(of),
+        };
     }
 
     fn oneOf(v: *Values, values: []const *IrNode) !*IrNode {
