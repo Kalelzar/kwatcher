@@ -1,0 +1,20 @@
+;;; A package that depends on Zettel and has nothing else: nix/lib/dfl.nix locks
+;;; it to get the project compiler that every package with schemas uses.
+
+(module kwatcher-seed:package)
+(require pkgdfl)
+
+(defpackage kwatcher-seed "kwatcher-seed"
+  "Only for its project compiler."
+  (version "0.1.0")
+  (contents (schema-library)))
+
+(defdependency zettel local "../zettel" :lazy)
+
+(defartifact schema "schema" "No schemas.")
+
+(defstep schema-library ()
+  "What names Zettel."
+  (pkgdfl:compile (schema) zettel))
+
+(export kwatcher-seed schema-library)

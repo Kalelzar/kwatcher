@@ -1,16 +1,17 @@
-# Low-level builders shared by mkKwFlake and mkKwUmbrella.
+# Low-level builders shared by framework.nix and mk-kw-app.nix.
 #
-# The central trick is the "synthetic workspace": instead of letting a
-# standalone checkout fall back to its recursive vendor/ submodules, we
-# reassemble the umbrella layout (.kw-workspace marker + packages/<dir> for
-# the whole transitive closure) inside the sandbox, so kwDependency in every
-# build.zig takes the same sibling-resolution path it takes in the umbrella.
+# Each build gets a workspace of its own: packages/ with the packages that it
+# depends on and no others, side by side as in the repo.
 # Trees are always deep-copied, never symlinked: `..` through a symlink
 # resolves into /nix/store and breaks sibling lookups.
-{ pkgs }:
+{ pkgs, dataflow-lisp, zettel }:
 let
   lib = pkgs.lib;
   zig = pkgs.zig_0_17;
+
+  # The packages' schemas are compiled with it.
+  dflPin = import ./dfl.nix { inherit pkgs zig dataflow-lisp zettel; };
+  inherit (dflPin) dfl;
 
   # zig compiles its build driver (the "maker") into the global cache the
   # first time `zig build` runs — about a minute of CPU — and every
@@ -79,6 +80,14 @@ let
     export NO_COLOR=1
   '';
 
+  # For what compiles, not for the downloads: dfl's cache with the project
+  # compiler ready in it.
+  dflEnv = ''
+    cp -r ${dflPin.cache} "$TMPDIR/dfl-global"
+    chmod -R u+w "$TMPDIR/dfl-global"
+    export DFL_GLOBAL_CACHE_DIR="$TMPDIR/dfl-global"
+  '';
+
   unpackWorkspace = workspace: relPath: ''
     cp -r ${workspace} ws
     chmod -R u+w ws
@@ -87,7 +96,8 @@ let
   '';
 in
 rec {
-  inherit zig;
+  inherit zig dfl;
+  dflCache = dflPin.cache;
 
   # Copy a repo source, graft vendored sources into it, and make sure every
   # non-sibling zon path-dep target at least exists: zig tolerates an empty
@@ -122,58 +132,16 @@ rec {
       fi
     '';
 
-  # closure: attrset dirName -> srcFlat for the full transitive kw closure.
-  mkWorkspace = { name, closure }:
+  # closure: package name -> its source, for everything the build depends on.
+  # root: what lies around the packages (an application), if anything. Only the
+  # closure's own folders are replaced in it, never packagesDir wholesale.
+  mkWorkspace = { name, closure, root ? null, packagesDir ? "packages" }:
     pkgs.runCommandLocal "${name}-workspace" { } ''
-      mkdir -p $out/packages
-      touch $out/.kw-workspace
+      ${if root == null then "mkdir $out" else "cp -r ${root} $out; chmod -R u+w $out"}
+      mkdir -p $out/${packagesDir}
       ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
-        cp -r ${src} $out/packages/${dir}
-      '') closure)}
-    '';
-
-  # Downstream-app variant (kwatcher-secret and friends). packagesDir is the
-  # directory the app's zon deps expect the kw packages in:
-  # "../kwatcher/packages" for the legacy sit-next-to-an-umbrella-checkout
-  # layout, or an in-tree dir like "vendor" when the app vendors the packages
-  # as flat submodules. Either way the closure assembled from the flake
-  # inputs replaces whatever the checkout carries (submodule stubs included),
-  # with app source at app/ and the .kw-workspace marker in packagesDir's
-  # parent — where kwDependency's sibling resolution looks for it.
-  # Only the closure's own dirs are replaced, never packagesDir wholesale:
-  # an in-tree vendor/ can also hold tracked files the app needs
-  # (kwatcher-afk-v2's prebuilt vendor/libxcb/*/*.a).
-  mkAppWorkspace = { name, srcFlat, closure, packagesDir ? "../kwatcher/packages" }:
-    let
-      dest =
-        if lib.hasPrefix "../" packagesDir
-        then "$out/${lib.removePrefix "../" packagesDir}"
-        else "$out/app/${packagesDir}";
-    in
-    pkgs.runCommandLocal "${name}-workspace" { } ''
-      mkdir -p $out
-      cp -r ${srcFlat} $out/app
-      chmod -R u+w $out/app
-      mkdir -p ${dest}
-      touch "$(dirname ${dest})/.kw-workspace"
-      ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
-        rm -rf ${dest}/${dir}
-        cp -r ${src} ${dest}/${dir}
-      '') closure)}
-    '';
-
-  # Umbrella variant: the root repo source sits at the workspace root and its
-  # packages/ (empty submodule stubs when fetched without submodules) is
-  # replaced wholesale by the closure assembled from the flake inputs.
-  mkUmbrellaWorkspace = { name, srcFlat, closure }:
-    pkgs.runCommandLocal "${name}-workspace" { } ''
-      cp -r ${srcFlat} $out
-      chmod -R u+w $out
-      rm -rf $out/packages
-      mkdir -p $out/packages
-      touch $out/.kw-workspace
-      ${lib.concatStrings (lib.mapAttrsToList (dir: src: ''
-        cp -r ${src} $out/packages/${dir}
+        rm -rf $out/${packagesDir}/${dir}
+        cp -r ${src} $out/${packagesDir}/${dir}
       '') closure)}
     '';
 
@@ -191,7 +159,7 @@ rec {
   # path is a function of (name, hash) only, so after a toolchain bump an
   # unchanged depsHash would silently resolve to the previous toolchain's
   # already-built output instead of re-running the fetch.
-  mkZigDeps = { name, workspace, relPath, depsHash }:
+  mkZigDeps = { name, workspace, relPaths, depsHash }:
     if depsHash == null then emptyZigDeps
     else
       pkgs.stdenvNoCC.mkDerivation {
@@ -203,14 +171,28 @@ rec {
         dontFixup = true;
         SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         buildCommand = ''
-          ${unpackWorkspace workspace relPath}
-          zig build --fetch=all
+          ${unpackWorkspace workspace "."}
+          top="$PWD"
           mkdir -p $out/p
-          if [ -d zig-pkg ]; then
-            cp -r zig-pkg/. "$out/p/"
-          fi
+          for dir in ${lib.escapeShellArgs relPaths}; do
+            cd "$top/$dir"
+            zig build --fetch=all
+            if [ -d zig-pkg ]; then
+              cp -rn zig-pkg/. "$out/p/"
+            fi
+          done
         '';
       };
+
+  # Several of them as one. Zig names a download by its hash, so the same name
+  # in two is the same package.
+  joinZigDeps = name: all: pkgs.runCommandLocal "${name}-zig-deps-all" { } ''
+    mkdir -p $out/p
+    for deps in ${toString all}; do
+      cp -rn "$deps/p/." $out/p/
+      chmod u+w $out/p
+    done
+  '';
 
   # --system must be given a RELATIVE directory: 0.17 resolves a fetched
   # package's own path dependencies (zmpl's ./vendor/zmd, ./vendor/zul) by
@@ -245,9 +227,10 @@ rec {
       # llvm-strip rather than binutils' strip: it handles every target the
       # cross-<arch> outputs are built for, where the host strip silently
       # left foreign-arch binaries unstripped.
-      nativeBuildInputs = [ zig pkgs.llvmPackages.bintools-unwrapped ];
+      nativeBuildInputs = [ zig dfl pkgs.llvmPackages.bintools-unwrapped ];
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
+        ${dflEnv}
         ${stageZigDeps zigDeps}
         optionalFlags=()
         ${lib.optionalString (optionalBuildFlags != [ ]) ''
@@ -282,20 +265,28 @@ rec {
         // lib.optionalAttrs (mainProgram != null) { inherit mainProgram; };
     };
 
+  # `check` (which includes the formatting) and `test`, those that it has.
   mkZigCheck = { pname, version, workspace, relPath, zigDeps }:
     pkgs.stdenvNoCC.mkDerivation {
       pname = "${pname}-test";
       inherit version;
-      nativeBuildInputs = [ zig ];
+      nativeBuildInputs = [ zig dfl ];
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
+        ${dflEnv}
         ${stageZigDeps zigDeps}
-        zig build test --system zig-pkg -j"$NIX_BUILD_CORES"
+        steps=()
+        declared="$(zig build --system zig-pkg -l)"
+        for step in check test; do
+          if grep -qE "^  $step( |$)" <<<"$declared"; then steps+=("$step"); fi
+        done
+        [ ''${#steps[@]} -gt 0 ] || { echo "no check and no test step"; exit 1; }
+        zig build "''${steps[@]}" --system zig-pkg --summary all -j"$NIX_BUILD_CORES"
         touch $out
       '';
     };
 
   mkDevShell = pkgs.mkShellNoCC {
-    packages = [ zig ];
+    packages = [ zig dflPin.stock ];
   };
 }
