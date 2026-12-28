@@ -439,11 +439,12 @@ pub const Run = struct {
         return @intCast(run.handlers.items.len - 1);
     }
 
-    /// Answers each request that waits and that a handler of `ids` takes:
-    /// the first, in installation order. `dispatch.call(id, n, record)` is
-    /// the handler's response to its `n`th match, null when it is none.
-    fn handle(run: *Run, site: []const u8, ids: []const u32, dispatch: anytype) !void {
-        for (run.seen.items, 0..) |*entry, i| {
+    /// Answers each request that waits, of the records at `from` up to `to`,
+    /// and that a handler of `ids` takes: the first, in installation order.
+    /// `dispatch.call(id, n, record)` is the handler's response to its `n`th
+    /// match, null when it is none.
+    fn handle(run: *Run, site: []const u8, from: usize, to: usize, ids: []const u32, dispatch: anytype) !void {
+        for (run.seen.items[from..to], from..) |*entry, i| {
             if (entry.answered or !entry.record.synchronous()) continue;
             for (ids) |id| {
                 const handler = &run.handlers.items[id];
@@ -591,7 +592,7 @@ pub const Run = struct {
         var at = run.window;
         while (true) {
             const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
+            try run.handle(site, 0, run.seen.items.len, ids, dispatch);
             while (at < run.seen.items.len) : (at += 1) {
                 const entry = &run.seen.items[at];
                 if (entry.record.driver != .http) continue;
@@ -602,7 +603,7 @@ pub const Run = struct {
             if (nowMs(run.proc.io) >= start + run.timeout_ms) return if (s.refused)
                 run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port })
             else
-                run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(), try run.comesLater() });
+                run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -619,7 +620,7 @@ pub const Run = struct {
         };
         while (true) {
             const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
+            try run.handle(site, 0, run.seen.items.len, ids, dispatch);
             if (s.reply) |reply| {
                 const outcome = reply.field("outcome") orelse "";
                 if (std.mem.eql(u8, outcome, "ok")) return .{ .r = reply };
@@ -627,7 +628,7 @@ pub const Run = struct {
                 return run.fail(kind, site, "  the SUT did not take {s} of {s}: {f}\n", .{ event, spec.mount, reply });
             }
             if (s.control_ended) return run.cutOff(site, "  the SUT closed the control channel and did not answer {s} of {s}\n", .{ event, spec.mount });
-            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater() });
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater(run.seen.items.len) });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -651,7 +652,9 @@ pub const Run = struct {
     /// It looks at the records and at the KWEV log's events one by one, each
     /// at the time it came, so that where it ends does not depend on how many
     /// had come when it looked. `at` is then the first record it did not take,
-    /// or the one that exceeded its clause.
+    /// or the one that exceeded its clause. The handlers `ids` answer the
+    /// requests it took and those before them: a later one is the next form's,
+    /// where other handlers may be in force.
     fn settle(run: *Run, site: []const u8, clauses: []const Clause, limit: i64, found: []Found, at: *usize, predicate: anytype, ids: []const u32, dispatch: anytype) !Ended {
         const start = nowMs(run.proc.io);
         const deadline = start + limit;
@@ -667,7 +670,7 @@ pub const Run = struct {
             // Before `take`, which then has every record that came by `now`.
             const now = nowMs(run.proc.io);
             const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
+            try run.handle(site, 0, at.*, ids, dispatch);
             while (true) {
                 const next: ?Entry = if (at.* < run.seen.items.len) run.seen.items[at.*] else null;
                 const event: ?i64 = if (log < run.logged.items.len and (next == null or run.logged.items[log] <= next.?.at_ms)) run.logged.items[log] else null;
@@ -688,6 +691,7 @@ pub const Run = struct {
                     run.proc.waitChange(s.version, 1 + if (all) @min(settled, deadline) else deadline);
                     break;
                 };
+                try run.handle(site, at.*, at.* + 1, ids, dispatch);
                 if (Inbox.restarts(run.proc.inbox.roots.items, .{ .record = entry.record })) last = @max(last, time);
                 for (clauses, found, 0..) |c, *f, i| {
                     if (!run.visible(entry.record, c.channel)) continue;
@@ -731,7 +735,7 @@ pub const Run = struct {
                     if (run.visible(entry.record, channel)) try run.note(&found[0], i, try predicate.call(.{ .r = entry.record }));
                 }
                 return run.fail(.@"await-violation", site, "  {d} records match, and {d} may:\n{s}{s}", .{
-                    matches.items.len, clause.wanted(), try run.listed(matches.items), try run.waiting(),
+                    matches.items.len, clause.wanted(), try run.listed(matches.items), try run.waiting(at + 1),
                 });
             },
             .timed_out => return run.timedOut(site, clause, from, at, limit, &found[0]),
@@ -786,7 +790,7 @@ pub const Run = struct {
             .exceeded => |i| {
                 const matches = found[i].matches.items;
                 return run.fail(.@"await-violation", site, "  {s}: {d} records match, and {d} may:\n{s}{s}", .{
-                    clauses[i].text, matches.len, clauses[i].wanted(), try run.listed(matches), try run.waiting(),
+                    clauses[i].text, matches.len, clauses[i].wanted(), try run.listed(matches), try run.waiting(at + 1),
                 });
             },
             .timed_out => return run.allTimedOut(site, clauses, from, at, limit, found),
@@ -804,8 +808,8 @@ pub const Run = struct {
     const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
 
     fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, to: usize, limit: i64, found: *const Found) Error {
-        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n{s}", .{ clause.wanted(), limit, try run.comesLater() });
-        return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, to, found), try run.waiting(), try run.comesLater() });
+        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n{s}", .{ clause.wanted(), limit, try run.comesLater(to) });
+        return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, to, found), try run.waiting(to), try run.comesLater(to) });
     }
 
     fn allTimedOut(run: *Run, site: []const u8, clauses: []const Clause, from: usize, to: usize, limit: i64, found: []const Found) Error {
@@ -817,7 +821,7 @@ pub const Run = struct {
             each.writer.print("  {s}: {s}: {s}", .{ if (holds) "met" else "unmet", c.text, try run.counted(c, from, to, f) }) catch return error.OutOfMemory;
         }
         return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}\n{s}{s}{s}", .{
-            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(), try run.comesLater(),
+            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(to), try run.comesLater(to),
         });
     }
 
@@ -869,11 +873,12 @@ pub const Run = struct {
         return out.written();
     }
 
-    /// The SUT's requests no handler has answered (§6.5), for a report.
-    fn waiting(run: *Run) error{OutOfMemory}![]const u8 {
+    /// The SUT's requests no handler has answered (§6.5), of the records up to
+    /// `to`, for a report.
+    fn waiting(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         const now = nowMs(run.proc.io);
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
-        for (run.seen.items) |entry| {
+        for (run.seen.items[0..to]) |entry| {
             if (entry.answered or !entry.record.synchronous()) continue;
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
         }
@@ -881,13 +886,14 @@ pub const Run = struct {
     }
 
     /// The `on`s of `later` whose channel has a request no handler has
-    /// answered, for the report of a form that timed out (§6.5).
-    fn comesLater(run: *Run) error{OutOfMemory}![]const u8 {
+    /// answered, of the records up to `to`, for the report of a form that
+    /// timed out (§6.5).
+    fn comesLater(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
         var lines = std.mem.tokenizeScalar(u8, run.later, '\n');
         while (lines.next()) |line| {
             const channel, const place = std.mem.cutScalar(u8, line, ' ') orelse continue;
-            for (run.seen.items) |entry| {
+            for (run.seen.items[0..to]) |entry| {
                 if (entry.answered or !entry.record.synchronous() or !std.mem.eql(u8, entry.record.channel, channel)) continue;
                 out.writer.print("  an `on` for {s} comes after this form, at {s}\n", .{ channel, place }) catch return error.OutOfMemory;
                 break;
@@ -910,7 +916,7 @@ pub const Run = struct {
         if (differences.len > 0) out.writer.writeAll("  the two differ:\n") catch return error.OutOfMemory;
         for (differences) |line| out.writer.print("    {s}\n", .{line}) catch return error.OutOfMemory;
         if (about) |r| out.writer.print("  of the record\n    {f}\n", .{r.r}) catch return error.OutOfMemory;
-        return run.fail(.check, site, "{s}{s}", .{ out.written(), if (run.invariant == null) try run.waiting() else "" });
+        return run.fail(.check, site, "{s}{s}", .{ out.written(), if (run.invariant == null) try run.waiting(run.seen.items.len) else "" });
     }
 
     /// `expression`, and under it each of `values` where it starts:
@@ -1445,6 +1451,135 @@ test "what comes once the end has settled is in no invariant and no closed, thou
     try f.run.end(&.{}, None{});
     try testing.expectEqualStrings("a ", try matched(&f, .some, 0, Any{}));
     try f.run.checkClosed();
+}
+
+/// Answers every request, and counts them.
+const Counted = struct {
+    calls: usize = 0,
+    fn call(c: *Counted, _: u32, _: u32, _: Record) error{}!?Response {
+        c.calls += 1;
+        return .{ .status = 200, .headers = &.{}, .body = "" };
+    }
+};
+
+test "a form's handlers answer the requests that came until it completed, and leave a later one to the next form's" {
+    const Form = enum { await_none, await_exactly_once, await_some, await_all_none, await_all_some, end };
+    // One with no correlation cannot be answered (`records.respond`).
+    for (std.enums.values(Form)) |form| for ([_]bool{ true, false }) |sent| for ([_]Of{ .own, .other }) |of| for ([_]bool{ false, true }) |late| {
+        if (of == .own and !sent) continue;
+        errdefer std.debug.print("{t}, sent {}, {t}, late {}\n", .{ form, sent, of, late });
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .http_client);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        defer w.ch.sut_output.close(testing.io);
+        const root: ?CorrelationID = if (sent) try f.run.proc.newRoot("a-spec") else null;
+        f.run.quiet_ms = 10_000;
+        f.run.timeout_ms = 60_000;
+        const first = try f.run.install("s", "http-client");
+        const now = nowMs(testing.io);
+        // `some` completes at a, those that settle at 12000. All is here when
+        // they look.
+        if (!late) try f.putAt(now + 1_000, .http_client, "request", "r", of.id(root));
+        try f.putAt(now + 2_000, .amqp, "publish", "a", root);
+        if (late) try f.putAt(now + 13_000, .http_client, "request", "r", of.id(root));
+        try f.putAt(now + 40_000, .amqp, "ack", "", null);
+
+        var old: Counted = .{};
+        const ids = [_]u32{first};
+        var held: [1]Record = undefined;
+        const none = [_]Clause{onAmqp(.none, 0, "x")};
+        const some = [_]Clause{onAmqp(.some, 0, "a")};
+        switch (form) {
+            .await_none => _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &ids, &old),
+            .await_exactly_once => _ = try f.run.awaitRecords("s", "amqp", .exactly_once, 0, null, Is{ .body = "a" }, &ids, &old),
+            .await_some => _ = try f.run.awaitRecords("s", "amqp", .some, 0, null, Is{ .body = "a" }, &ids, &old),
+            .await_all_none => try f.run.awaitAll("s", &none, null, Each{ .clauses = &none }, &ids, &old, &held),
+            .await_all_some => try f.run.awaitAll("s", &some, null, Each{ .clauses = &some }, &ids, &old, &held),
+            .end => try f.run.end(&ids, &old),
+        }
+        try testing.expectEqual(@intFromBool(!late), old.calls);
+        if (form == .end) {
+            try testing.expectEqual(@as(usize, if (late) 1 else 2), f.run.seen.items.len);
+            continue;
+        }
+
+        // The first handler has ended: the request is one for the next `on`.
+        // This form starts at 0 too, and is to see 13000.
+        f.run.quiet_ms = 20_000;
+        const next = try f.run.install("s", "http-client");
+        var new: Counted = .{};
+        _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{next}, &new);
+        try testing.expectEqual(@intFromBool(late), new.calls);
+    };
+}
+
+test "each form that settles answers a request from before its window that an `on` still reaches" {
+    for ([_]enum { await_none, await_all_none, end }{ .await_none, .await_all_none, .end }) |form| {
+        errdefer std.debug.print("{t}\n", .{form});
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .http_client);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        defer w.ch.sut_output.close(testing.io);
+        try f.put(.http_client, "request", "r", try f.run.proc.newRoot("a-spec"));
+        _ = try f.run.awaitRecords("s", "http-client", .some, 0, null, Is{ .body = "r" }, &.{}, None{});
+        try testing.expectEqual(1, f.run.window);
+        const ids = [_]u32{try f.run.install("s", "http-client")};
+        var counted: Counted = .{};
+        const none = [_]Clause{onAmqp(.none, 0, "x")};
+        var held: [1]Record = undefined;
+        switch (form) {
+            .await_none => _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &ids, &counted),
+            .await_all_none => try f.run.awaitAll("s", &none, null, Each{ .clauses = &none }, &ids, &counted, &held),
+            .end => try f.run.end(&ids, &counted),
+        }
+        try testing.expectEqual(1, counted.calls);
+    }
+}
+
+test "a form that fails neither answers nor names a request that came after its failure" {
+    for ([_]Quantifier{ .some, .none }) |quantifier| for ([_]bool{ false, true }) |all| for ([_]bool{ false, true }) |late| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.run.later = "http-client x.dfl:4\n";
+        f.run.timeout_ms = 50;
+        const now = nowMs(testing.io);
+        // `none` is violated by b, `some` times out.
+        if (!late) try f.put(.http_client, "request", "r", null);
+        try f.publish("b");
+        if (late) try f.putAt(now + 20_000, .http_client, "request", "r", null);
+        const id = try f.run.install("s", "http-client");
+        // Takes only what is late, which it must not be asked for.
+        const Late = struct {
+            late: bool,
+            calls: usize = 0,
+            fn call(l: *@This(), _: u32, _: u32, _: Record) error{}!?Response {
+                l.calls += @intFromBool(l.late);
+                return null;
+            }
+        };
+        var asked: Late = .{ .late = late };
+        const body = if (quantifier == .none) "b" else "a";
+        const clauses = [_]Clause{onAmqp(quantifier, 0, body)};
+        var held: [1]Record = undefined;
+        const got = if (all)
+            f.run.awaitAll("s", &clauses, null, Each{ .clauses = &clauses }, &.{id}, &asked, &held)
+        else if (f.run.awaitRecords("s", "amqp", quantifier, 0, null, Is{ .body = body }, &.{id}, &asked)) |_| {} else |err| err;
+        try testing.expectError(error.SpecFailed, got);
+        try f.expectFailure(if (quantifier == .none) .@"await-violation" else .@"await-timeout", "");
+        const text = f.run.failure.?.text;
+        try testing.expectEqual(!late, std.mem.find(u8, text, "with no handler") != null);
+        try testing.expectEqual(!late and quantifier == .some, std.mem.find(u8, text, "comes after this form") != null);
+        try testing.expectEqual(0, asked.calls);
+    };
 }
 
 test "an await-all that settles waits for it, and a shorter timeout shortens it" {
