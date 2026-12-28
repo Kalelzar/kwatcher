@@ -51,6 +51,7 @@ let
   # would bring all of Zig to every machine.
   kwev = { pname ? "kwev", buildFlags ? [ ] }: zb.mkZigBuild (package "kwev" // {
     inherit pname buildFlags;
+    optionalBuildFlags = [ "-Dstrip=true" ];
     mainProgram = "kwev";
     description = "The tool for kwev recordings";
   });

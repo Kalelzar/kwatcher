@@ -23,7 +23,11 @@ pub fn build(b: *std.Build) !void {
     const include_metrics = b.option(bool, "metrics", "Include metrics generation in code.") orelse false;
 
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // `small` is for apps that are mostly idle. What they do with recordings
+    // isn't: this package is `fast` in those too.
+    const requested = b.standardOptimizeOption(.{});
+    const optimize: std.lang.Optimize = if (requested == .small) .fast else requested;
+    const strip = b.option(bool, "strip", "Leave out the debug info, about a quarter of the compile time");
 
     const o = b.addOptions();
     o.addOption(bool, "enable_metrics", include_metrics);
@@ -40,7 +44,7 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core_dep = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    const kw_core_dep = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = requested });
     const kw_core = kw_core_dep.module("kw-core");
 
     // 3rd Party:
@@ -138,6 +142,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = false,
         .omit_frame_pointer = false,
     });
+    kwev_exe_mod.strip = strip;
     kwev_exe_mod.addImport("kw-kwev", kw_kwev_tool);
     kwev_exe_mod.addImport("kw-core", kw_core_tool);
 

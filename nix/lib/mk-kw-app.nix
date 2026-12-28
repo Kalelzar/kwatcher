@@ -11,7 +11,10 @@
 , vendorGrafts ? { }       # "vendor/<x>" -> a source, for submodules of the application's own
 , buildFlags ? [ "-Dall" ]
 , withUiFlags ? [ "-Dall" "-Dui=true" ]
-, optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped if build.zig doesn't declare them
+, optionalBuildFlags ? [ "-Dmetrics=true" "-Dstrip=true" ]   # dropped if build.zig doesn't declare them
+, optimize ? "small"       # of the programs. An application is mostly idle, and `small`
+                           # compiles in half the time; "fast" for one that computes.
+                           # kw-kwev and the C libraries are fast in either.
 , windows ? false          # adds cross-windows, for kalpack
 , linuxAbi ? "musl"        # of cross-<arch>; "gnu" for a program that has to use the
                            # system's C library. Those need a loader in /lib64 or /lib.
@@ -54,12 +57,12 @@ let
       docs = zb.mkZigDocs {
         pname = "${name}-docs";
         inherit (common) version workspace relPath zigDeps;
-        inherit buildFlags optionalBuildFlags;
+        inherit optimize buildFlags optionalBuildFlags;
       };
       build = docs: suffix: flags: zb.mkZigBuild (common // {
         pname = name + suffix;
         buildFlags = flags;
-        inherit optionalBuildFlags docs;
+        inherit optimize optionalBuildFlags docs;
       });
       cross = arch: target: lib.nameValuePair "cross-${arch}" (build docs "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
     in

@@ -231,7 +231,7 @@ rec {
   # documents, and the manifest that is compiled into the program. It is the same
   # for every target, so the builds of all of them can take it from here (`docs`
   # of mkZigBuild). Empty for an application without a generator.
-  mkZigDocs = { pname, version, workspace, relPath, zigDeps, buildFlags ? [ ], optionalBuildFlags ? [ ] }:
+  mkZigDocs = { pname, version, workspace, relPath, zigDeps, optimize ? "fast", buildFlags ? [ ], optionalBuildFlags ? [ ] }:
     pkgs.stdenvNoCC.mkDerivation {
       inherit pname version;
       nativeBuildInputs = [ zig dfl ];
@@ -246,7 +246,7 @@ rec {
         if grep -qE "^  docgen( |$)" <<<"$steps"; then
           ${declaredFlags optionalBuildFlags}
           zig build docgen --system zig-pkg \
-            -Doptimize=fast \
+            -Doptimize=${optimize} \
             ${lib.escapeShellArgs buildFlags} \
             "''${optionalFlags[@]}" \
             --prefix "$out" --summary all -j"$NIX_BUILD_CORES"
@@ -263,6 +263,7 @@ rec {
     , zigDeps
     , buildFlags ? [ ]
     , optionalBuildFlags ? [ ]   # see declaredFlags
+    , optimize ? "fast"
     , docs ? null                # mkZigDocs with the same flags; null to generate them here
     , mainProgram ? null
     , description ? null
@@ -282,7 +283,7 @@ rec {
           if [ -d ${docs}/docgen ]; then optionalFlags+=("-Dgenerated-docs=${docs}/docgen"); fi
         ''}
         zig build --system zig-pkg \
-          -Doptimize=fast \
+          -Doptimize=${optimize} \
           ${lib.escapeShellArgs buildFlags} \
           "''${optionalFlags[@]}" \
           --prefix "$out" --summary all -j"$NIX_BUILD_CORES"
