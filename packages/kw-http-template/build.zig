@@ -57,6 +57,8 @@ pub fn build(b: *std.Build) !void {
     // Artifacts / steps:
     const tests = b.addTest(.{ .root_module = kw_http_template, .use_llvm = true });
     const run_tests = b.addRunArtifact(tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_tests.skip_foreign_checks = target.result.os.tag == .windows;
 
     const fmt = b.addFmt(.{
         .paths = b.pathList(&.{ "src/", "build.zig", "build_templates.zig", "build.zig.zon" }),

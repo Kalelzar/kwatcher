@@ -299,7 +299,10 @@ pub fn build(b: *std.Build) !void {
         .use_llvm = sut_use_llvm,
     });
     const kwspec_sut_test_step = b.step("kwspec-sut-test", "Run the app tests of examples/kwspec-sut (test-client build).");
-    kwspec_sut_test_step.dependOn(&b.addRunArtifact(kwspec_sut_tests).step);
+    const run_kwspec_sut_tests = b.addRunArtifact(kwspec_sut_tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_kwspec_sut_tests.skip_foreign_checks = target.result.os.tag == .windows;
+    kwspec_sut_test_step.dependOn(&run_kwspec_sut_tests.step);
 
     const fmt = b.addFmt(.{
         .paths = b.pathList(&.{
@@ -425,6 +428,8 @@ pub fn build(b: *std.Build) !void {
         .use_llvm = !(target.result.cpu.arch == .x86_64 and target.result.abi == .musl and optimize == .debug),
     });
     const run_example_tests = b.addRunArtifact(example_tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_example_tests.skip_foreign_checks = target.result.os.tag == .windows;
     const test_step = b.step("test", "Run the test suites over the example app graph.");
     test_step.dependOn(&run_example_tests.step);
     test_step.dependOn(docs.docgen_tests);
