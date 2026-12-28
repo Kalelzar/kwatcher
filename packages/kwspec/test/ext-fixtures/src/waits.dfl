@@ -53,4 +53,28 @@
     (funcall by-lambda 4))
   (await-published ex))
 
+(defun place-one ((ex kwspec:executor))
+  "Orders a mug. It says that it has `net`, as DFL has it."
+  (declare (effects alloc io net time))
+  (place ex 1))
+
+(defun place-if ((ex kwspec:executor) (p bool)) :returns nil
+  "Orders a mug if P; only then it has `net`."
+  (declare (effects alloc io time (if p (net) ())))
+  (when p (place ex 1)))
+
+(defspec waits-by-known-values () ()
+  "The type of a value that is called has `net`, or the guards of what it calls do; the value only waits."
+  (kwspec:on http-client (kwspec-fixtures:orders:price-p raw)
+    (respond 200 "{\"price\":100}"))
+  (let ((guarded $(((p bool)) (declare (ignore p)) (place-if ex #t)))
+        (typed (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'place-one)
+        (declared #'place-one))
+    (let ((again (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) typed))
+      (funcall guarded #t)
+      (funcall typed ex)
+      (funcall declared ex)
+      (funcall again ex)))
+  (await-published ex))
+
 (export place)

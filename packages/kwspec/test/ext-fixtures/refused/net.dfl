@@ -40,6 +40,15 @@
   "Asks only when N is 0."
   (if (= n 0) (ask) 200))
 
+(defun tick ((ex kwspec:executor))
+  "Waits."
+  (kwspec:send cron (kwspec:cron:tick "job")))
+
+(defun ask-or-tick ((ex kwspec:executor) (p bool)) :returns nil
+  "Asks if P, else waits."
+  (declare (effects alloc io (if p (net) (net time))))
+  (if p (progn (ask) nil) (progn (tick ex) nil)))
+
 (defun call ((f (fn nil u16 :effects (alloc net) :raises (web:http-error))))
   "What F gives."
   (funcall f))
@@ -73,7 +82,28 @@
 (defspec asks-by-a-lambda () ()
   "Calls it in a lambda."
   (let ((f $(((n u32)) (ask-if-0 n))))
-    (funcall f 1))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-lambda' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: a call through a value of type (fn (u32) u16)
+    (funcall f 1))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-lambda' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: a lambda → kwspec-fixtures:net:ask-if-0 → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-under-a-guard () ()
+  "Calls one that asks as its guard says, in a lambda; what the other guard gives is fine."
+  (let ((asks $(((n u32)) (declare (ignore n)) (ask-or-tick ex #t)))
+        (waits $(((n u32)) (declare (ignore n)) (ask-or-tick ex #f))))
+    (ask-or-tick ex #f)
+    (funcall waits 1)
+    (funcall asks 1))) ;! effect not allowed in 'kwspec-fixtures:net:asks-under-a-guard' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: a lambda → kwspec-fixtures:net:ask-or-tick → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-by-a-typed-name () ()
+  "The type of the name has net; what it holds says whether that is by waiting."
+  (let ((asks (fn (kwspec:executor) u16 :effects (alloc io net time) :raises (:spec-failed web:http-error)) #'tick-and-ask) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-typed-name' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
+        (waits (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'tick))
+    (funcall waits ex)
+    (funcall asks ex))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-typed-name' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
+
+(defspec asks-by-one-of-two ((p bool)) ()
+  "One of the functions that the name may hold asks."
+  (let ((f (fn (kwspec:executor) u16 :effects (alloc io net time) :raises (:spec-failed web:http-error))
+          (if p $(((ex kwspec:executor)) (tick ex) 200) #'tick-and-ask))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-one-of-two' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
+    (funcall f ex))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-one-of-two' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:tick-and-ask → kwspec-fixtures:net:ask → std:net:http:fetch
 
 (defspec asks-by-a-type () ()
   "Gives a function that asks to one that calls it."

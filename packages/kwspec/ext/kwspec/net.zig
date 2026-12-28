@@ -21,13 +21,22 @@
 //! effects DFL inferred do not say which `net` is the spec's own. They are
 //! inferred here once more, as if the externs that wait had none; what still
 //! has `net` then reaches it otherwise, by whatever name or function value.
+//!
+//! A function value has the effects its type says, and a type that is written
+//! with `net` says so of a value that only waits. So where the program shows
+//! which functions a value can be, a call of it is taken for a call of those
+//! (`Values`).
 
 const std = @import("std");
 const dfl = @import("dfl");
+const handlers = @import("handlers.zig");
 const Checker = dfl.Typecheck.Checker;
 const Effects = dfl.Builtins.Effects;
 const EffectSet = dfl.Builtins.EffectSet;
-const EnvObject = dfl.Resolver.Resolver.Environment.EnvObject;
+const Environment = dfl.Resolver.Resolver.Environment;
+const EnvObject = Environment.EnvObject;
+const EnvType = Environment.EnvType;
+const IrNode = dfl.Ir.IrNode;
 
 /// The externs that wait (src/kwspec/host.dfl).
 const waiting = [_][]const u8{ "kwspec:host:send", "kwspec:host:await", "kwspec:host:await-all", "kwspec:host:end" };
@@ -37,17 +46,25 @@ const waiting = [_][]const u8{ "kwspec:host:send", "kwspec:host:await", "kwspec:
 /// name of a function (`#'f`) for a call of it, its inference does not: a spec
 /// that has no such `net` by the latter has no error.
 pub fn check(pipeline: *dfl.Extension.Pipeline, specs: []const *EnvObject) !void {
+    if (specs.len == 0) return;
     const resolver = pipeline.resolver orelse return;
     const checker = pipeline.checker orelse return;
     const a = pipeline.allocator;
-    // The program is emitted by the effects it has.
+    // The program is emitted by the code and the effects it has.
     const functions = checker.function_effects;
     const methods = checker.method_effects;
+    const guarded = checker.guarded_function_effects;
     defer checker.function_effects = functions;
     defer checker.method_effects = methods;
+    defer checker.guarded_function_effects = guarded;
     checker.function_effects = try functions.clone(checker.allocator);
     checker.method_effects = try methods.clone(checker.allocator);
+    checker.guarded_function_effects = try guarded.clone(checker.allocator);
+    var values: Values = .{ .a = a, .checker = checker, .name = try resolver.source.function_table.add("a lambda") };
+    defer values.restore();
+    try values.follow(resolver);
     try inferWithoutWaiting(checker, resolver);
+    try values.leaveOutGuarded();
 
     const allowed: EffectSet = .{ .effects = Effects.all.without(.{ .net = true }) };
     // Each is held to this itself: one that uses another says nothing of it.
@@ -65,10 +82,15 @@ fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !voi
     const Again = struct {
         function: *const EnvObject,
         effects: *EffectSet,
+        /// Set for the effects it has when the guards of those it declares,
+        /// `(if p (net) ())`, hold or not as this says.
+        filter: @FieldType(Checker, "effect_filter") = null,
     };
     var again: std.ArrayList(Again) = .empty;
+    var by_signature: std.AutoHashMapUnmanaged(*const EnvType, *const EnvObject) = .empty;
     for (resolver.root.functions.items) |object| {
         if (object.* != .function) continue;
+        try by_signature.put(checker.allocator, object.function.signature, object);
         const effects = checker.function_effects.getPtr(object.function.signature) orelse continue;
         if (!effects.effects.net) continue;
         if (object.function.extern_effects != null) {
@@ -84,11 +106,24 @@ fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !voi
     while (methods.next()) |method| {
         if (method.value_ptr.effects.net) try again.append(checker.allocator, .{ .function = method.key_ptr.*, .effects = method.value_ptr });
     }
+    var guarded = checker.guarded_function_effects.iterator();
+    while (guarded.next()) |entry| {
+        if (!entry.value_ptr.effects.net) continue;
+        const function = entry.key_ptr.method orelse by_signature.get(entry.key_ptr.function) orelse continue;
+        const guards = (checker.effect_guards.get(function) orelse continue) orelse continue;
+        try again.append(checker.allocator, .{
+            .function = function,
+            .effects = entry.value_ptr,
+            .filter = .{ .guards = guards, .valuation = entry.key_ptr.valuation },
+        });
+    }
     for (again.items) |one| one.effects.* = .{};
+    defer checker.effect_filter = null;
     var changed = true;
     while (changed) {
         changed = false;
         for (again.items) |one| {
+            checker.effect_filter = one.filter;
             var found = one.effects.*;
             for (one.function.function.body.items) |node| found = try .join(checker.allocator, found, try checker.nodeEffectSet(node));
             for (one.function.function.signature.function.args.items) |arg| {
@@ -100,3 +135,213 @@ fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !voi
         }
     }
 }
+
+/// Puts in each call through a function value the functions it can be, where
+/// the program shows them: a `#'f` or a lambda, through the bindings that hold
+/// it and the branches that give it, or by the type DFL inferred. Another value
+/// keeps its type, and what that allows. `restore` puts back what was there.
+const Values = struct {
+    a: std.mem.Allocator,
+    checker: *Checker,
+    /// The name of a lambda in the way to an effect.
+    name: u64,
+    /// What each binding that nothing assigns holds.
+    held: std.AutoHashMapUnmanaged(*const EnvObject, *IrNode) = .empty,
+    /// The calls of the program.
+    calls: std.AutoArrayHashMapUnmanaged(*IrNode, void) = .empty,
+    /// The function made of each lambda, and of each function that declares
+    /// its effects, without that: DFL has them for the effects of its value.
+    lambdas: std.AutoHashMapUnmanaged(*const IrNode, *EnvObject) = .empty,
+    undeclared: std.AutoHashMapUnmanaged(*const EnvObject, *EnvObject) = .empty,
+    /// The types of several functions being gone through: one may hold itself.
+    joins: std.AutoHashMapUnmanaged(*const EnvType, void) = .empty,
+    arguments: std.ArrayList(struct { at: **IrNode, was: *IrNode }) = .empty,
+    targets: std.ArrayList(struct { call: *IrNode, was: *EnvObject }) = .empty,
+    failed: ?anyerror = null,
+
+    fn restore(v: *Values) void {
+        for (v.arguments.items) |argument| argument.at.* = argument.was;
+        for (v.targets.items) |target| target.call.call.target = target.was;
+    }
+
+    fn follow(v: *Values, resolver: *dfl.Resolver.Resolver) !void {
+        var functions: std.ArrayList(*const EnvObject) = .empty;
+        for (resolver.root.functions.items) |object| if (object.* == .function) try functions.append(v.a, object);
+        var methods = v.checker.method_effects.keyIterator();
+        while (methods.next()) |method| try functions.append(v.a, method.*);
+        inline for (.{ bindingsIn, callsIn }) |walk| for (functions.items) |object| {
+            _ = walk(object.function.body.items, v);
+            for (object.function.signature.function.args.items) |arg| if (arg.default) |default| {
+                _ = walk(&.{default}, v);
+            };
+            if (v.failed) |err| return err;
+        };
+    }
+
+    /// Note what each binding in `nodes` holds. The name that a `typecase`
+    /// tests is a binding of its own in each clause.
+    fn bindingsIn(nodes: []const *IrNode, v: *Values) bool {
+        for (nodes) |node| {
+            v.bindings(node) catch |err| {
+                v.failed = err;
+                return true;
+            };
+            if (handlers.anyPart(node, v, bindingsIn)) return true;
+        }
+        return false;
+    }
+
+    fn bindings(v: *Values, node: *IrNode) !void {
+        switch (node.*) {
+            .let => |let| for (let.bindings.items) |binding| {
+                if (!Environment.isAssignedLocal(binding.object)) try v.held.put(v.a, binding.object, binding.init);
+            },
+            .typecase => |typecase| if (typecase.subject_obj != null) {
+                if (typecase.default_shadow) |shadow| try v.held.put(v.a, shadow, typecase.subject);
+                for (typecase.clauses.items) |clause| if (clause.shadow) |shadow| try v.held.put(v.a, shadow, typecase.subject);
+            },
+            else => {},
+        }
+    }
+
+    fn callsIn(nodes: []const *IrNode, v: *Values) bool {
+        for (nodes) |node| {
+            if (node.* == .call) v.call(node) catch |err| {
+                v.failed = err;
+                return true;
+            };
+            if (handlers.anyPart(node, v, callsIn)) return true;
+        }
+        return false;
+    }
+
+    fn call(v: *Values, node: *IrNode) !void {
+        if ((try v.calls.getOrPut(v.a, node)).found_existing) return;
+        const callable = Checker.calledCallable(node) orelse return;
+        // The body of a lambda written in the call is in the caller's.
+        if (callable.* == .lambda) return;
+        // Evaluating the value has effects too, so it stays there.
+        var forms: std.ArrayList(*IrNode) = .empty;
+        try forms.appendSlice(v.a, &.{ callable, try v.known(callable) });
+        const both = try v.make(.{ .block = forms });
+        for (node.call.arguments.items) |*argument| if (argument.* == callable) {
+            try v.arguments.append(v.a, .{ .at = argument, .was = callable });
+            argument.* = both;
+            return;
+        };
+    }
+
+    /// A value that is the functions that the one of `node` can be.
+    fn known(v: *Values, node: *IrNode) anyerror!*IrNode {
+        const value = node.valueTail();
+        var any: std.ArrayList(*IrNode) = .empty;
+        switch (value.*) {
+            .func_ref => |reference| return if (reference.target.* == .function) v.function(reference.target) else value,
+            .lambda => return v.function(try v.lambda(value)),
+            .keyword_arg => |keyword| return v.known(keyword.value),
+            .ref => |ref| if (v.held.get(ref.target)) |held| return v.known(held),
+            .cond => |cond| {
+                for (cond.clauses.items) |clause| try any.append(v.a, try v.known(clause.value));
+                return v.oneOf(any.items);
+            },
+            .typecase => |typecase| {
+                for (typecase.clauses.items) |clause| if (clause.body.getLastOrNull()) |last| try any.append(v.a, try v.known(last));
+                if (typecase.default_body) |default| try any.append(v.a, try v.known(default));
+                return v.oneOf(any.items);
+            },
+            .@"catch" => |c| {
+                try any.append(v.a, try v.known(c.body));
+                for (c.clauses.items) |clause| try any.append(v.a, try v.known(clause.value));
+                return v.oneOf(any.items);
+            },
+            else => {},
+        }
+        return v.ofType((try v.checker.fnTypeOf(value)) orelse return value);
+    }
+
+    fn ofType(v: *Values, t: *EnvType) anyerror!*IrNode {
+        if (t.function.bound == null) switch (t.function.origin) {
+            .none => {},
+            .definition => |definition| return v.function(definition),
+            .lambda => |node| return v.function(try v.lambda(node)),
+            .join => |parts| {
+                if ((try v.joins.getOrPut(v.a, t)).found_existing) return v.oneOf(&.{});
+                defer _ = v.joins.remove(t);
+                var any: std.ArrayList(*IrNode) = .empty;
+                for (parts) |part| try any.append(v.a, try v.ofType(part));
+                return v.oneOf(any.items);
+            },
+        };
+        const local = try v.a.create(EnvObject);
+        local.* = .{ .local = .{ .name = v.name, .ltype = t } };
+        return v.make(.{ .ref = .{ .target = local } });
+    }
+
+    fn oneOf(v: *Values, values: []const *IrNode) !*IrNode {
+        var clauses: std.ArrayList(IrNode.CondClause) = .empty;
+        for (values) |value| try clauses.append(v.a, .{ .condition = try v.make(.nil), .value = value });
+        return v.make(.{ .cond = .{ .clauses = clauses } });
+    }
+
+    /// A value of the type that only `definition` has.
+    fn function(v: *Values, definition: *EnvObject) !*IrNode {
+        var object = definition;
+        if (definition.function.declared_effects != null) {
+            const entry = try v.undeclared.getOrPut(v.a, definition);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = try v.a.create(EnvObject);
+                entry.value_ptr.*.* = definition.*;
+                entry.value_ptr.*.function.declared_effects = null;
+                if (v.checker.method_effects.get(definition)) |effects| try v.checker.method_effects.put(v.checker.allocator, entry.value_ptr.*, effects);
+            }
+            object = entry.value_ptr.*;
+        }
+        const t = try v.a.create(EnvType);
+        t.* = definition.function.signature.*;
+        t.function.bound = null;
+        t.function.origin = .{ .definition = object };
+        const local = try v.a.create(EnvObject);
+        local.* = .{ .local = .{ .name = v.name, .ltype = t } };
+        return v.make(.{ .ref = .{ .target = local } });
+    }
+
+    /// A function with the body of the lambda `node`. It is among the methods,
+    /// which DFL tells apart by the object and not by the name, and has `net`
+    /// until `inferWithoutWaiting` finds what it has.
+    fn lambda(v: *Values, node: *IrNode) !*EnvObject {
+        if (v.lambdas.get(node)) |object| return object;
+        const l = node.lambda;
+        const object = try v.a.create(EnvObject);
+        object.* = .{ .function = .{ .name = v.name, .docstring = "", .signature = l.signature, .env = l.env, .body = l.body } };
+        try v.lambdas.put(v.a, node, object);
+        try v.checker.method_effects.put(v.checker.allocator, object, .{ .effects = .{ .net = true } });
+        // The one in a type may be a copy of the one in the program.
+        if (bindingsIn(l.body.items, v) or callsIn(l.body.items, v)) return v.failed.?;
+        return object;
+    }
+
+    /// Make each call that has no `net` by what is known of its function's
+    /// guards one of an extern without it: the check would go into the
+    /// function whatever they are.
+    fn leaveOutGuarded(v: *Values) !void {
+        for (v.calls.keys()) |node| {
+            if (node.call.target.* != .function or !v.checker.call_guards.contains(node)) continue;
+            const arguments = node.call.arguments;
+            node.call.arguments = .empty;
+            const reaches = v.checker.nodeEffects(node).net;
+            node.call.arguments = arguments;
+            if (reaches) continue;
+            const object = try v.a.create(EnvObject);
+            object.* = node.call.target.*;
+            object.function.extern_effects = .{};
+            try v.targets.append(v.a, .{ .call = node, .was = node.call.target });
+            node.call.target = object;
+        }
+    }
+
+    fn make(v: *Values, node: IrNode) !*IrNode {
+        const made = try v.a.create(IrNode);
+        made.* = node;
+        return made;
+    }
+};
