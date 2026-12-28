@@ -345,37 +345,38 @@ pub fn build(b: *std.Build) !void {
     else
         b.graph.host;
 
+    // In debug whatever the application is built in: they run once, for a moment.
     const kw_docgen_http = b.dependency("kw_docgen_http", .{
         .metrics = include_metrics,
         .target = gen_target,
-        .optimize = optimize,
+        .optimize = .debug,
         .openapi_version = openapi_version,
     }).module("kw-docgen--http");
 
     const kw_docgen_amqp = b.dependency("kw_docgen_amqp", .{
         .metrics = include_metrics,
         .target = gen_target,
-        .optimize = optimize,
+        .optimize = .debug,
         .asyncapi_version = asyncapi_version,
     }).module("kw-docgen--amqp");
 
-    const kw_docgen_cron = testClientDependency(b, "kw_docgen_cron", include_metrics, test_client, gen_target, optimize).module("kw-docgen--cron");
+    const kw_docgen_cron = testClientDependency(b, "kw_docgen_cron", include_metrics, test_client, gen_target, .debug).module("kw-docgen--cron");
 
     const kw_docgen_signal = b.dependency("kw_docgen_signal", .{
         .metrics = include_metrics,
         .target = gen_target,
-        .optimize = optimize,
+        .optimize = .debug,
     }).module("kw-docgen--signal");
 
     const kw_docgen_sqlite = b.dependency("kw_docgen_sqlite", .{
         .metrics = include_metrics,
         .target = gen_target,
-        .optimize = optimize,
+        .optimize = .debug,
     }).module("kw-docgen--sqlite");
 
     const kw_docgen_http_client = b.dependency("kw_docgen_http_client", .{
         .target = gen_target,
-        .optimize = optimize,
+        .optimize = .debug,
     }).module("kw-docgen--http_client");
 
     // Dedicated copy of the app graph for the generators to introspect, at the
@@ -384,7 +385,7 @@ pub fn build(b: *std.Build) !void {
     // "derive from the consumer" cheap path for native builds no longer
     // applies.
     const entrypoint: ?*std.Build.Module =
-        wireApp(b, gen_target, optimize, openapi_version, build_ui, include_metrics, test_client, app_opts_mod);
+        wireApp(b, gen_target, .debug, openapi_version, build_ui, include_metrics, test_client, app_opts_mod);
 
     // Docgen: wired after the example's imports are in place so the helper can mirror
     // them onto the host-target entrypoint it derives internally. This also adds the
@@ -407,18 +408,11 @@ pub fn build(b: *std.Build) !void {
     const docs = docgen.wire(b, .{
         .metrics = include_metrics,
         .target = gen_target,
-        .optimize = optimize,
+        .optimize = .debug,
         .consumer = kwatcher_example,
         .entrypoint = entrypoint,
         .backends = backends,
     });
-
-    example.step.dependOn(&docs.docgen_step.step);
-
-    // The docgen-package test suite still runs on every build and still fails
-    // it on regression — but as a sibling of the codegen chain, not a gate in
-    // front of it, so its app-graph compile happens in parallel.
-    b.getInstallStep().dependOn(docs.docgen_tests);
 
     // Top-level `test` (the CI entry point): the example module's own test
     // block (refAllDecls over the whole framework surface) plus the docgen

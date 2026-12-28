@@ -76,7 +76,7 @@ The application has this repo as the submodule `vendor/kwatcher`, for plain
 `.gitattributes` has `/vendor export-ignore` (one line for each submodule, if
 `vendor/` has files of the application's own).
 
-The outputs are `packages.<system>.{default,with-ui,cross-x86_64,cross-aarch64}`,
+The outputs are `packages.<system>.{default,with-ui,docs,cross-x86_64,cross-aarch64}`,
 with `windows = true` also `cross-windows`, `checks.<system>.{build,test}`,
 `legacyPackages.<system>.ci.{x86_64,aarch64}.test`, which any machine can run, and a
 `devShells.<system>.default`. Deploy `cross-<arch>`, not `default`, which is built

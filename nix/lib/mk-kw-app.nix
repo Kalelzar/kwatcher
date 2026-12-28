@@ -50,17 +50,24 @@ let
         relPath = ".";
         zigDeps = zb.joinZigDeps name [ framework.zigDeps ownDeps ];
       };
-      build = suffix: flags: zb.mkZigBuild (common // {
+      # One run of the docs generator for `default` and every cross-<arch>.
+      docs = zb.mkZigDocs {
+        pname = "${name}-docs";
+        inherit (common) version workspace relPath zigDeps;
+        inherit buildFlags optionalBuildFlags;
+      };
+      build = docs: suffix: flags: zb.mkZigBuild (common // {
         pname = name + suffix;
         buildFlags = flags;
-        inherit optionalBuildFlags;
+        inherit optionalBuildFlags docs;
       });
-      cross = arch: target: lib.nameValuePair "cross-${arch}" (build "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
+      cross = arch: target: lib.nameValuePair "cross-${arch}" (build docs "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
     in
     rec {
       packages = {
-        default = build "" buildFlags;
-        with-ui = build "-with-ui" withUiFlags;
+        default = build docs "" buildFlags;
+        with-ui = build null "-with-ui" withUiFlags;
+        inherit docs;
         zigDeps = ownDeps;
         inherit workspace;
       }
@@ -79,7 +86,7 @@ let
       }) tests;
 
       checks = {
-        build = build "" buildFlags;
+        build = build docs "" buildFlags;
         inherit (legacyPackages.ci.${lib.removeSuffix "-linux" system}) test;
       };
 

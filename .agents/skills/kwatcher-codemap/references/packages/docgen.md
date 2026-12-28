@@ -20,19 +20,20 @@ Build-time documentation orchestrator, protocol-agnostic JSON Schema & example s
 
 - **`Backend`**: `struct { kind: []const u8, module: *std.Build.Module }` — maps `@tagName(Driver.kind)` to a `kw-docgen--<kind>` module. Kinds without an entry are skipped with an info log.
 - **`Options`**:
-  - `metrics: bool = false`, `target: std.Build.ResolvedTarget`, `optimize: std.lang.Optimize`
+  - `metrics: bool = false`, `target: std.Build.ResolvedTarget`, `optimize: std.lang.Optimize = .debug` (the generator's, not the app's; backends and an explicit `entrypoint` must match it)
   - `consumer: *std.Build.Module` — receives the generated `"kw-gen--docs"` import; its own imports must already be wired before calling `wire`.
   - `entrypoint: ?*std.Build.Module = null` — host-target copy of the app to introspect (must NOT import `kw-gen--docs`). When `null`, `deriveEntrypoint` clones `consumer`'s root source, `import_table`, `link_libc`, and `omit_frame_pointer` onto `b.graph.host` with `.optimize = .debug` (and `.dwarf_format = .@"64"` on ELF).
   - `app_source_root: []const u8 = "src"`, `backends: []const Backend`, `docgen_dep_name: []const u8 = "kw_docgen"`.
 - **`Result`**:
-  - `build_step: *std.Build.Step.Compile` (`kw-docgen` exe), `docgen_step: *std.Build.Step.Run`, `install_docs: *std.Build.Step.InstallDir`, `docgen_path: std.Build.LazyPath`, `docgen_tests: *std.Build.Step` (not gated ahead of codegen; attach to a parallel step like install).
+  - `build_step: *std.Build.Step.Compile` (`kw-docgen` exe), `docgen_step: *std.Build.Step.Run`, `install_docs: *std.Build.Step.InstallDir`, `docgen_path: std.Build.LazyPath`, `docgen_tests: *std.Build.Step` (not gated ahead of codegen; attach to the app's `test` step, not to install).
 - **`wire(b, opts)`**:
   1. Instantiates `opts.docgen_dep_name` with `.all = true`.
   2. Attaches `entrypoint` to `kw-docgen`, and injects `dummy` (`isDocgen = true`) as `"kw-gen--docs"` into `entrypoint` to break the self-referential cycle.
   3. Generates `modules.zig` via `b.addWriteFiles()` (`pub const <kind> = @import("kw-docgen--<kind>");`) and attaches it as `"kw-gen--modules"` on `kw-docgen`.
   4. Runs `kw-docgen` with `addOutputDirectoryArg2("kw-docgen", .{})`, `opts.app_source_root`, and every non-empty `build_root` in `@import("root").dependencies.packages`.
   5. Installs `*.json`, `*.sql`, `*.zon` (excluding `manifest.zig`) to `zig-out/docs` on `b.getInstallStep()`.
-  6. Creates a module at `docgen_path.path(b, "manifest.zig")` and attaches it as `"kw-gen--docs"` on `opts.consumer`.
+  6. Adds the step `docgen` (everything, `manifest.zig` included, into `PREFIX/docgen`) and the option `-Dgenerated-docs=DIR`, with which a build takes such a directory instead of running the generator.
+  7. Creates a module at `docgen_path.path(b, "manifest.zig")` and attaches it as `"kw-gen--docs"` on `opts.consumer`.
 
 ---
 

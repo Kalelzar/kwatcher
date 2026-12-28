@@ -34,7 +34,10 @@ pub const Backend = struct {
 pub const Options = struct {
     metrics: bool = false,
     target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
+    /// Of the generator, not of the app: it runs once, for a fraction of a
+    /// second, so optimizing it only costs time. The backends and an explicit
+    /// `entrypoint` have to be built in the same mode.
+    optimize: std.lang.Optimize = .debug,
     /// Module that consumes the emitted docs; receives the `kw-gen--docs` anon import.
     /// Its imports must already be wired when `wire` is called (the derived entrypoint
     /// mirrors them — see `entrypoint`).
@@ -62,9 +65,8 @@ pub const Result = struct {
     /// candidate migration files) — for steps that consume the artifacts.
     docgen_path: std.Build.LazyPath,
     /// The docgen-package test suite. It compiles the consumer's full app
-    /// graph, so it is NOT a gate on the generator exe — hang it off a step
-    /// that runs concurrently with the codegen chain (e.g. the install step)
-    /// to keep the regression signal without serializing it.
+    /// graph, so it is NOT a gate on the generator exe, and doesn't belong in
+    /// the install step either: hang it off the app's `test` step.
     docgen_tests: *std.Build.Step,
 };
 
@@ -116,7 +118,20 @@ pub fn wire(b: *std.Build, opts: Options) Result {
 
     const docgen = b.addRunArtifact(kw_docgen);
 
-    const docgen_path = docgen.addOutputDirectoryArg2("kw-docgen", .{});
+    const generated = docgen.addOutputDirectoryArg2("kw-docgen", .{});
+    // The generator looks into a copy of the app for the build host, whatever the
+    // target is, so builds for several targets can share one run of it.
+    const docgen_path: std.Build.LazyPath = if (b.option(
+        []const u8,
+        "generated-docs",
+        "Take the docs from this directory, the PREFIX/docgen of a `zig build docgen` with the same options, instead of generating them",
+    )) |dir| .{ .cwd_relative = dir } else generated;
+    const install_generated = b.addInstallDirectory(.{
+        .source_dir = docgen_path,
+        .install_dir = .prefix,
+        .install_subdir = "docgen",
+    });
+    b.step("docgen", "Only generate the docs and their manifest, into PREFIX/docgen").dependOn(&install_generated.step);
     // Source roots for doc-comment mining (kw-docindex), walked at generation time.
     // The app's own sources, plus every package in the build graph (transitive,
     // path- and fetched-deps alike) so routes/types defined in dependencies are

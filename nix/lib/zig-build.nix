@@ -208,6 +208,53 @@ rec {
     chmod -R u+w zig-pkg
   '';
 
+  # -D flags that are passed only when the package declares the option. Zig
+  # fails hard on an undeclared -D, and fleet-wide toggles like -Dmetrics
+  # aren't declared by every package.
+  declaredFlags = flags: ''
+    optionalFlags=()
+    ${lib.optionalString (flags != [ ]) ''
+      # `zig build -h` lists declared options as "  -D<name>=[<type>]".
+      # The compiled build runner is cached, so the real build reuses it.
+      help="$(zig build --system zig-pkg -h)"
+      for flag in ${lib.escapeShellArgs flags}; do
+        if grep -q -- "^  ''${flag%%=*}=\[" <<<"$help"; then
+          optionalFlags+=("$flag")
+        else
+          echo "note: not passing $flag (option not declared by this package)"
+        fi
+      done
+    ''}
+  '';
+
+  # What the docs generator writes for an application, in $out/docgen: the
+  # documents, and the manifest that is compiled into the program. It is the same
+  # for every target, so the builds of all of them can take it from here (`docs`
+  # of mkZigBuild). Empty for an application without a generator.
+  mkZigDocs = { pname, version, workspace, relPath, zigDeps, buildFlags ? [ ], optionalBuildFlags ? [ ] }:
+    pkgs.stdenvNoCC.mkDerivation {
+      inherit pname version;
+      nativeBuildInputs = [ zig dfl ];
+      # With the flags of the builds, the mode too, since options can default to
+      # what goes with it. The generator is always built in debug.
+      buildCommand = ''
+        ${unpackWorkspace workspace relPath}
+        ${dflEnv}
+        ${stageZigDeps zigDeps}
+        mkdir -p $out
+        steps="$(zig build --system zig-pkg -l)"
+        if grep -qE "^  docgen( |$)" <<<"$steps"; then
+          ${declaredFlags optionalBuildFlags}
+          zig build docgen --system zig-pkg \
+            -Doptimize=fast \
+            ${lib.escapeShellArgs buildFlags} \
+            "''${optionalFlags[@]}" \
+            --prefix "$out" --summary all -j"$NIX_BUILD_CORES"
+          test -s "$out/docgen/manifest.zig"
+        fi
+      '';
+    };
+
   mkZigBuild =
     { pname
     , version
@@ -215,10 +262,8 @@ rec {
     , relPath
     , zigDeps
     , buildFlags ? [ ]
-      # -D flags passed only when the package declares that option. Zig
-      # fails hard on an undeclared -D, and fleet-wide toggles like
-      # -Dmetrics aren't declared by every package.
-    , optionalBuildFlags ? [ ]
+    , optionalBuildFlags ? [ ]   # see declaredFlags
+    , docs ? null                # mkZigDocs with the same flags; null to generate them here
     , mainProgram ? null
     , description ? null
     }:
@@ -232,24 +277,15 @@ rec {
         ${unpackWorkspace workspace relPath}
         ${dflEnv}
         ${stageZigDeps zigDeps}
-        optionalFlags=()
-        ${lib.optionalString (optionalBuildFlags != [ ]) ''
-          # `zig build -h` lists declared options as "  -D<name>=[<type>]".
-          # The compiled build runner is cached, so the real build reuses it.
-          help="$(zig build --system zig-pkg -h)"
-          for flag in ${lib.escapeShellArgs optionalBuildFlags}; do
-            if grep -q -- "^  ''${flag%%=*}=\[" <<<"$help"; then
-              optionalFlags+=("$flag")
-            else
-              echo "note: not passing $flag (option not declared by this package)"
-            fi
-          done
+        ${declaredFlags optionalBuildFlags}
+        ${lib.optionalString (docs != null) ''
+          if [ -d ${docs}/docgen ]; then optionalFlags+=("-Dgenerated-docs=${docs}/docgen"); fi
         ''}
         zig build --system zig-pkg \
           -Doptimize=fast \
           ${lib.escapeShellArgs buildFlags} \
           "''${optionalFlags[@]}" \
-          --prefix "$out" -j"$NIX_BUILD_CORES"
+          --prefix "$out" --summary all -j"$NIX_BUILD_CORES"
         mkdir -p $out
         # buildCommand bypasses the stdenv fixup phase, so nothing strips
         # for us — and zig keeps full debug info in ReleaseFast (the
