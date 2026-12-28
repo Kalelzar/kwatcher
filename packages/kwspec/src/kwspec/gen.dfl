@@ -49,27 +49,47 @@
   "Which of its candidates a generator takes."
   (index u64 "How many it has passed: the case, for an argument.")
   (place u64 "Which argument or slot it is for: of two side by side, one takes each two candidates the other way round, so that they are not both at their lowest and then both at their highest.")
-  (depth u64 "How many lists the value is in."))
+  (depth u64 "How many lists the value is in.")
+  (trials u64 "0 in an argument that can hold no union. In one that can it is 1, and one more in each part that is left out when no value is found for it."))
 
 (defun argument ((index u64) (place u64))
   "Where the generator of the argument PLACE starts in the case INDEX."
-  (make-walk :index index :place place :depth 0))
+  (make-walk :index index :place place :depth 0 :trials 0))
 
 (defun slot ((w walk) (i u64))
   "W for the slot I of a struct."
-  (make-walk :index (.index w) :place (+| u64 (.place w) i) :depth (.depth w)))
+  (make-walk :index (.index w) :place (+| u64 (.place w) i) :depth (.depth w) :trials (.trials w)))
 
 (defun again ((w walk) (tries u64))
   "W after TRIES values of it were refused."
-  (make-walk :index (+| u64 (.index w) tries) :place (.place w) :depth (.depth w)))
+  (make-walk :index (+| u64 (.index w) tries) :place (.place w) :depth (.depth w) :trials (.trials w)))
 
 (defun present ((w walk))
   "W for the value of an `(or T nil)` that is not nil."
-  (make-walk :index (-| u64 (.index w) 1) :place (.place w) :depth (.depth w)))
+  (make-walk :index (-| u64 (.index w) 1) :place (.place w) :depth (.depth w) :trials (.trials w)))
 
 (defun element ((w walk) (i u64))
   "W for the element I of a list: each is a candidate further than the one before."
-  (make-walk :index (+| u64 (-| u64 (.index w) 1) i) :place (.place w) :depth (+| u64 (.depth w) 1)))
+  (make-walk :index (+| u64 (-| u64 (.index w) 1) i) :place (.place w) :depth (+| u64 (.depth w) 1) :trials (.trials w)))
+
+(defun trial ((w walk))
+  "W for an argument that can hold a union, or in one for a part that is left out when no value is found for it."
+  (make-walk :index (.index w) :place (.place w) :depth (.depth w) :trials (+| u64 (.trials w) 1)))
+
+(defun room-p ((w walk) (depths string))
+  "Whether to make a part that has a value at the DEPTHS with a 1, the first of them 0. In an argument that can hold no union it is made anywhere, and has none."
+  (or (= (.trials w) 0) (flag-p depths (.depth w))))
+
+(defun unsure-p ((w walk) (depths string))
+  "Whether a part may turn out to have no value at W, as at the DEPTHS with a 1, and can then be left out."
+  (and (> (.trials w) 0) (flag-p depths (.depth w))))
+
+(defun attempts-at ((w walk) (depths string))
+  "How many random candidates to draw at W for a value which may not exist, as at the DEPTHS with a 1: fewer the more parts around it are on trial, since each of those draws as often again."
+  (cond ((or (< (.trials w) 2) (not (flag-p depths (.depth w)))) attempts)
+        ((= (.trials w) 2) 64)
+        ((= (.trials w) 3) 4)
+        (#t 1)))
 
 (defun walks-p ((w walk) (candidates u64))
   "Whether W is at one of so many CANDIDATES, and not past them."
@@ -89,8 +109,10 @@
         (start u64 (.index w))
         (other u64 (logxor start (logand (.place w) 1))))
     (when (= count 0)
-      (catch (std:io:format-line std:io:err "harness: the generator of ~A has no value: none of its candidates satisfies the type, nor one of ~D random ones" name attempts)
-        (#t nil))
+      ;; What is on trial is left out, and no fault.
+      (when (< (.trials w) 2)
+        (catch (std:io:format-line std:io:err "harness: the generator of ~A has no value: none of its candidates satisfies the type, nor one of ~D random ones" name attempts)
+          (#t nil)))
       (raise :no-candidate))
     (cond ((< other count) (at other from))
           ((< start count) (at start from))
@@ -155,6 +177,19 @@
       (setf here (+| u64 here 5))
       (setf count (+| u64 count 1)))
     (if (= (length open) 0) (between! r 0 (-| u64 count 1)) (any! r open))))
+
+(defun variant-p ((w walk) (which u64) (fits string))
+  "Whether FITS, as `variant!` takes it, has a 1 for the variant WHICH at W."
+  (flag-p fits (+| u64 (*| u64 which 5) (.depth w))))
+
+(defun without-variant ((which u64) (fits string))
+  "FITS, as `variant!` takes it, with the variant WHICH nowhere."
+  (let ((out string "")
+        (i u64 0))
+    (foreach fits
+      (push-back out (if (= (/ i 5) which) 48 it))
+      (setf i (+| u64 i 1)))
+    out))
 
 (defun repeated ((byte u8) (count u64))
   "The string of COUNT times BYTE."
@@ -354,7 +389,7 @@
     out))
 
 (export generation-error attempts case-seed
-        walk argument slot again present element walks-p pick
-        between! offset! float! any! absent! length! variant! repeated text! byte!
+        walk argument slot again present element trial room-p unsure-p attempts-at walks-p pick at
+        between! offset! float! any! absent! length! variant! variant-p without-variant repeated text! byte!
         flag-p place matching!
         span cuts without replaced member-p firsts smaller-strings distance closer steps closer-p nearer-floats)

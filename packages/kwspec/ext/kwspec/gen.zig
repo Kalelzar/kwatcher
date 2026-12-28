@@ -150,7 +150,7 @@ pub const Generators = struct {
     const Made = struct { type: *EnvType, within: ?IntervalSet, name: []const u8, shrinkers: std.ArrayList(Shrinker) = .empty };
     /// The shrinker of a type for its values inside one of each of `inside`.
     const Shrinker = struct { inside: []const *EnvType, name: []const u8 };
-    const Fitting = struct { type: *EnvType, depth: u3, loose: bool, fits: bool };
+    const Fitting = struct { type: *EnvType, depth: u3, how: Certainty, fits: bool };
     const Text = std.ArrayList(u8);
     pub const Error = anyerror;
 
@@ -173,7 +173,9 @@ pub const Generators = struct {
                 },
                 else => |e| return e,
             };
-            try bindings.print(g.a, " (a{0d} {1s} ({2s} r (kwspec:main:argument c {0d})))", .{ i, try g.typeText(param.arg_type), generator });
+            const at = try g.a.print("(kwspec:main:argument c {d})", .{i});
+            const start = if (try g.mayHold(param.arg_type, .any_union)) try g.a.print("(kwspec:gen:trial {s})", .{at}) else at;
+            try bindings.print(g.a, " (a{d} {s} ({s} r {s}))", .{ i, try g.typeText(param.arg_type), generator, start });
             try params.print(g.a, " (a{d} {s})", .{ i, try g.typeText(param.arg_type) });
             try names.print(g.a, " a{d}", .{i});
             inputs = try g.a.print("(kwspec:main:with-input {s} \"{s}\" (format \"~S\" a{d}))", .{ inputs, arg.name, i });
@@ -290,7 +292,12 @@ pub const Generators = struct {
         }
         // A refinement of a type made of parts: values of that type, until
         // one satisfies it.
-        if (tests.items.len > 0) return g.leaf(t, base, tests.items, null, "", try g.a.print("({s} r (kwspec:gen:again w tries))", .{try g.of(base, null)}));
+        if (tests.items.len > 0) {
+            const draw = try g.a.print("({s} r (kwspec:gen:again w tries))", .{try g.of(base, null)});
+            const unsure = if (try g.mayHold(base, .any_union)) try g.whereUnsure(t) else null;
+            const attempts = if (unsure) |there| try g.a.print("(kwspec:gen:attempts-at w {s})", .{there}) else every_attempt;
+            return g.leafWithin(t, base, tests.items, null, "", draw, attempts);
+        }
         return switch (base.*) {
             .@"struct" => g.structure(base),
             .type_union => |u| g.optional(base, u.parts.items),
@@ -389,12 +396,18 @@ pub const Generators = struct {
     /// The body of a generator that tests what it takes: `push` puts its
     /// candidates in `candidates`, and `draw` is a random one.
     fn leaf(g: *Generators, t: *EnvType, base: *EnvType, tests: []const []const u8, guard: ?[]const u8, push: []const u8, draw: []const u8) Error![]const u8 {
+        return g.leafWithin(t, base, tests, guard, push, draw, every_attempt);
+    }
+    const every_attempt = "kwspec:gen:attempts";
+
+    /// `leaf`, which draws no more than `attempts` random ones.
+    fn leafWithin(g: *Generators, t: *EnvType, base: *EnvType, tests: []const []const u8, guard: ?[]const u8, push: []const u8, draw: []const u8, attempts: []const u8) Error![]const u8 {
         return g.a.print(
             \\(let ((candidates (list {0s}) nil) (pool (list {0s}) nil) (found (list {0s}) nil) (tries u64 0))
             \\  {1s}
             \\  (foreach candidates (let ((x {0s} it)) (declare (ignorable x)) {2s}))
             \\  (unless (kwspec:gen:walks-p w (length pool))
-            \\    (while (and (= (length found) 0) (< tries kwspec:gen:attempts))
+            \\    (while (and (= (length found) 0) (< tries {7s}))
             \\      (let ((drawn {0s} {3s}) (x {0s} drawn)) (declare (ignorable x)) {4s})
             \\      (setf tries (+| u64 tries 1))))
             \\  (let ((x {0s} (kwspec:gen:pick {5s} w found pool))) {6s}))
@@ -406,6 +419,7 @@ pub const Generators = struct {
             try g.tested(tests, guard, "(push-back found drawn)", "nil"),
             try g.literal(try g.env().typeText(t)),
             try g.tested(tests, null, "x", "(raise :no-candidate)"),
+            attempts,
         });
     }
 
@@ -1057,45 +1071,88 @@ pub const Generators = struct {
         if (first_nil == isNil(parts[1])) return g.refuse(t, "an `or` of more than a type and nil");
         const part = parts[@intFromBool(first_nil)];
         const generator = try g.of(part, null);
-        const absent = if (try g.where(part, 0)) |there| try g.a.print("(or (not {s}) (kwspec:gen:absent! r w))", .{there}) else "(kwspec:gen:absent! r w)";
-        return g.a.print("(if {s} nil (let ((x {s} ({s} r (kwspec:gen:present w)))) x))", .{ absent, try g.typeText(part), generator });
+        const absent = if (try g.whereRoom(part, 0)) |there| try g.a.print("(or (not (kwspec:gen:room-p w {s})) (kwspec:gen:absent! r w))", .{there}) else "(kwspec:gen:absent! r w)";
+        const of_part = try g.typeText(part);
+        const unsure = try g.whereUnsure(part) orelse
+            return g.a.print("(if {s} nil (let ((x {s} ({s} r (kwspec:gen:present w)))) x))", .{ absent, of_part, generator });
+        return g.a.print(
+            \\(let ((out (or {1s} nil) nil))
+            \\  (unless {0s}
+            \\    (let ((tried bool (kwspec:gen:unsure-p w {2s})) (here kwspec:gen:walk (kwspec:gen:present w)))
+            \\      (catch (let ((x {1s} ({3s} r (if tried (kwspec:gen:trial here) here)))) (setf out x))
+            \\        (:no-candidate (unless tried (raise :no-candidate))))))
+            \\  (let ((v (or {1s} nil) out)) (typecase v (nil nil) ((let ((x {1s} v)) x)))))
+        , .{ absent, of_part, unsure, generator });
     }
 
-    /// The test whether `part` is made `deeper` lists below `w` (`isMade`);
-    /// null when it is everywhere.
-    fn where(g: *Generators, part: *EnvType, deeper: u3) Error!?[]const u8 {
+    /// The depths `deeper` lists below which `part` may have a value, as
+    /// `kwspec:gen:flag-p` takes them; null when it is all of them.
+    fn whereRoom(g: *Generators, part: *EnvType, deeper: u3) Error!?[]const u8 {
         // The last lists have no elements.
         var there: [depths]bool = @splat(true);
-        for (there[0 .. depths - deeper], deeper..) |*flag, depth| flag.* = try g.isMade(part, @intCast(depth));
-        if (std.mem.allEqual(bool, &there, true)) return null;
-        return try g.a.print("(kwspec:gen:flag-p {s} (.depth w))", .{try g.flags(&there)});
+        for (there[0 .. depths - deeper], deeper..) |*flag, depth| flag.* = try g.fits(part, @intCast(depth), .possible);
+        return if (std.mem.allEqual(bool, &there, true)) null else try g.flags(&there);
+    }
+
+    /// The depths at which `t` may have a value or none; null when there is
+    /// no such.
+    fn whereUnsure(g: *Generators, t: *EnvType) Error!?[]const u8 {
+        var there: [depths]bool = undefined;
+        for (&there, 0..) |*flag, depth| flag.* = try g.isUnsure(t, @intCast(depth));
+        return if (std.mem.allEqual(bool, &there, false)) null else try g.flags(&there);
+    }
+
+    fn isUnsure(g: *Generators, t: *EnvType, depth: u3) Error!bool {
+        return try g.fits(t, depth, .possible) and !try g.fits(t, depth, .sure);
     }
 
     /// A value of a variant of the union `t`, each equally likely of those
-    /// that have one where it is. A variant that has none anywhere is among
-    /// them, as its generator then says so.
+    /// that may have one where it is. When the one drawn turns out to have
+    /// none, another is drawn of the rest; when all have none, any is, and
+    /// its generator says so. So does that of a variant that has none
+    /// anywhere, which is among them everywhere.
     fn anyVariant(g: *Generators, t: *EnvType) Error![]const u8 {
         const variants = t.@"union".variants.items;
-        var there: std.ArrayList(bool) = .empty;
-        var clauses: Text = .empty;
-        for (variants, 0..) |variant, i| {
-            const make = g.module.symbol_table.get(variant.name);
-            if (isNil(variant.payload)) {
-                try there.appendNTimes(g.a, true, depths);
-                try clauses.print(g.a, " ((= which {d}) ({s} nil))", .{ i, make });
-                continue;
-            }
-            const generator = g.of(variant.payload, null) catch |err| {
+        const generators = try g.a.alloc([]const u8, variants.len);
+        var possible: std.ArrayList(bool) = .empty;
+        var unsure: std.ArrayList(bool) = .empty;
+        for (variants, generators) |variant, *generator| {
+            if (!isNil(variant.payload)) generator.* = g.of(variant.payload, null) catch |err| {
                 if (err == error.Refused) g.why = try g.a.print("in the variant `{s}` of {s}, {s}", .{ Resolver.lastComponent(g.module.symbol_table.get(variant.tag)), try g.env().typeText(t), g.why });
                 return err;
             };
-            const nowhere = try g.deepest(variant.payload, false) == null;
-            for (0..depths) |depth| try there.append(g.a, nowhere or try g.fits(variant.payload, @intCast(depth), false));
-            try clauses.print(g.a, " ((= which {d}) (let ((x {s} ({s} r w))) ({s} x)))", .{ i, try g.typeText(variant.payload), generator, make });
+            const nowhere = try g.deepest(variant.payload, .possible) == null;
+            for (0..depths) |at| {
+                const depth: u3 = @intCast(at);
+                try possible.append(g.a, nowhere or try g.fits(variant.payload, depth, .possible));
+                try unsure.append(g.a, try g.isUnsure(variant.payload, depth));
+            }
+        }
+        const is_sure = std.mem.allEqual(bool, unsure.items, false);
+        var clauses: Text = .empty;
+        for (variants, generators, 0..) |variant, generator, i| {
+            const make = g.module.symbol_table.get(variant.name);
+            if (isNil(variant.payload)) {
+                try clauses.print(g.a, " ((= which {d}) ({s} nil))", .{ i, make });
+                continue;
+            }
+            try clauses.print(g.a, " ((= which {d}) (let ((x {s} ({s} r {s}))) ({s} x)))", .{ i, try g.typeText(variant.payload), generator, if (is_sure) "w" else "here", make });
         }
         // Nothing reaches the last clause. It says that a generator may raise,
         // which the `catch` around it is to handle, also where no payload's does.
-        return g.a.print("(let ((which u64 (kwspec:gen:variant! r w {s}))) (cond{s} (#t (raise :no-candidate))))", .{ try g.flags(there.items), clauses.items });
+        const value = try g.a.print("(cond{s} (#t (raise :no-candidate)))", .{clauses.items});
+        const all = try g.flags(possible.items);
+        if (is_sure) return g.a.print("(let ((which u64 (kwspec:gen:variant! r w {s}))) {s})", .{ all, value });
+        return g.a.print(
+            \\(let ((out (list {0s}) nil) (left string {1s}))
+            \\  (while (= (length out) 0)
+            \\    (let ((which u64 (kwspec:gen:variant! r w left))
+            \\          (tried bool (and (kwspec:gen:variant-p w which left) (kwspec:gen:variant-p w which {2s})))
+            \\          (here kwspec:gen:walk (if tried (kwspec:gen:trial w) w)))
+            \\      (catch (let ((made {0s} {3s})) (push-back out made))
+            \\        (:no-candidate (if tried (setf left (kwspec:gen:without-variant which left)) (raise :no-candidate))))))
+            \\  (kwspec:gen:at 0 out))
+        , .{ try g.typeText(t), all, try g.flags(unsure.items), value });
     }
 
     fn isNil(t: *const EnvType) bool {
@@ -1112,12 +1169,23 @@ pub const Generators = struct {
         }
         const item = apply.args.items[0];
         const generator = try g.of(item, null);
-        const wanted = if (try g.where(item, 1)) |there| try g.a.print("(if {s} (kwspec:gen:length! r w) 0)", .{there}) else "(kwspec:gen:length! r w)";
+        const wanted = if (try g.whereRoom(item, 1)) |there| try g.a.print("(if (kwspec:gen:room-p w {s}) (kwspec:gen:length! r w) 0)", .{there}) else "(kwspec:gen:length! r w)";
+        const of_item = try g.typeText(item);
+        const unsure = try g.whereUnsure(item) orelse return g.a.print(
+            \\(let ((out {s} nil) (wanted u64 {s}))
+            \\  (while (< (length out) wanted)
+            \\    (let ((x {s} ({s} r (kwspec:gen:element w (length out))))) (push-back out x)))
+            \\  out)
+        , .{ try g.typeText(t), wanted, of_item, generator });
+        // It ends before an element that turns out to have no value.
         return g.a.print(
             \\(let ((out {s} nil) (wanted u64 {s}))
-            \\  (while (< (length out) wanted) (let ((x {s} ({s} r (kwspec:gen:element w (length out))))) (push-back out x)))
+            \\  (while (< (length out) wanted)
+            \\    (let ((here kwspec:gen:walk (kwspec:gen:element w (length out))) (tried bool (kwspec:gen:unsure-p here {s})))
+            \\      (catch (let ((x {s} ({s} r (if tried (kwspec:gen:trial here) here)))) (push-back out x))
+            \\        (:no-candidate (if tried (setf wanted 0) (raise :no-candidate))))))
             \\  out)
-        , .{ try g.typeText(t), wanted, try g.typeText(item), generator });
+        , .{ try g.typeText(t), wanted, unsure, of_item, generator });
     }
 
     // -- Where a value has room -------------------------------------------
@@ -1126,81 +1194,86 @@ pub const Generators = struct {
     /// value is in: at the last every list is empty (`kwspec:gen:length!`).
     const depths = 5;
 
-    /// The last depth at which the generator of `t` has a value, if any.
-    fn deepest(g: *Generators, t: *EnvType, loose: bool) Error!?u3 {
+    /// How certain it is that a type has a value at a depth, as far as the
+    /// checker can tell. A list which may have no elements has one anywhere,
+    /// and so has an `(or T nil)`.
+    const Certainty = enum {
+        /// Its generator finds one. A test of more than a length is taken for
+        /// one that wants an element, when what it is of may have a list, and
+        /// one of a union for one that may want any variant.
+        sure,
+        /// As `sure`, but a test of a union takes some variant that has a
+        /// value there.
+        likely,
+        /// No length that a type states is more than a list has there: what a
+        /// test wants is left open.
+        possible,
+    };
+
+    /// The last depth at which `t` has a value, if any.
+    fn deepest(g: *Generators, t: *EnvType, how: Certainty) Error!?u3 {
         var depth: u3 = depths;
         while (depth > 0) {
             depth -= 1;
-            if (try g.fits(t, depth, loose)) return depth;
+            if (try g.fits(t, depth, how)) return depth;
         }
         return null;
     }
 
-    /// Whether the generator of `t` has a value at `depth`, as far as the
-    /// checker can tell. A test of more than a length is taken for one that
-    /// wants an element, when `t` may have a list, and, unless `loose`, for
-    /// one that may want any variant of a union.
-    fn fits(g: *Generators, t: *EnvType, depth: u3, loose: bool) Error!bool {
-        for (g.fitting.items) |one| if (one.depth == depth and one.loose == loose and Env.sameType(one.type, t)) return one.fits;
+    /// Whether `t` has a value at `depth`.
+    fn fits(g: *Generators, t: *EnvType, depth: u3, how: Certainty) Error!bool {
+        for (g.fitting.items) |one| if (one.depth == depth and one.how == how and Env.sameType(one.type, t)) return one.fits;
         const at = g.fitting.items.len;
         // False meanwhile: only a type that no host can hold asks for itself.
-        try g.fitting.append(g.a, .{ .type = t, .depth = depth, .loose = loose, .fits = false });
-        const out = try g.hasRoom(t, depth, loose);
+        try g.fitting.append(g.a, .{ .type = t, .depth = depth, .how = how, .fits = false });
+        const out = try g.hasRoom(t, depth, how);
         g.fitting.items[at].fits = out;
         return out;
     }
 
-    fn hasRoom(g: *Generators, t: *EnvType, depth: u3, loose: bool) Error!bool {
+    fn hasRoom(g: *Generators, t: *EnvType, depth: u3, how: Certainty) Error!bool {
         var tests: std.ArrayList([]const u8) = .empty;
         // One is refused where it is made, if not yet.
         const base = g.layers(t, &tests) catch |err| return if (err == error.Refused) true else err;
         if (Env.isStringType(base)) return true;
+        const refined = tests.items.len > 0;
         const most = @as(u8, 8) >> depth;
         if (base.* == .apply) {
-            const item = base.apply.args.items[0];
-            const least = if (tests.items.len == 0) 0 else try g.fewest(t);
-            if (least == 0 and (most == 0 or !try g.isMade(item, depth + 1))) return true;
-            return least <= most and try g.fits(item, depth + 1, loose);
+            const least = if (refined) try g.fewest(t, how) else 0;
+            return least == 0 or (least <= most and try g.fits(base.apply.args.items[0], depth + 1, how));
         }
-        const refined = tests.items.len > 0;
-        if (refined and most == 0 and try g.mayHold(base, .list)) return false;
+        if (refined and how != .possible and most == 0 and try g.mayHold(base, .list)) return false;
         switch (base.*) {
             .@"struct" => |s| for (s.slots.items) |slot| {
-                if (g.slotName(s.slots.items, slot) != null and !try g.fits(slot.slot_type, depth, loose)) return false;
+                if (g.slotName(s.slots.items, slot) != null and !try g.fits(slot.slot_type, depth, how)) return false;
             },
             .@"union" => |u| {
-                // Loosely, as a variant may hold a `t`. One that has no value
-                // anywhere is not wanted.
-                if (refined and !loose) for (u.variants.items) |variant| {
-                    if (!try g.fits(variant.payload, depth, true) and try g.deepest(variant.payload, true) != null) return false;
+                // Only `likely`, as a variant may hold a `t`. One that has no
+                // value anywhere is not wanted.
+                if (refined and how == .sure) for (u.variants.items) |variant| {
+                    if (!try g.fits(variant.payload, depth, .likely) and try g.deepest(variant.payload, .likely) != null) return false;
                 };
                 return for (u.variants.items) |variant| {
-                    if (try g.fits(variant.payload, depth, loose)) break true;
+                    if (try g.fits(variant.payload, depth, how)) break true;
                 } else false;
             },
-            .type_union => |u| for (u.parts.items) |part| {
-                if (try g.isMade(part, depth) and !try g.fits(part, depth, loose)) return false;
+            // A test may want the other than nil.
+            .type_union => |u| if (refined and how != .possible) for (u.parts.items) |part| {
+                if (!try g.fits(part, depth, how)) return false;
             },
             else => {},
         }
         return true;
     }
 
-    /// Whether an element `part` of a list, or the `part` of an `(or T nil)`,
-    /// is made at `depth`, and the list not left empty, nor the other nil: not
-    /// where it surely has no value. One that holds no union is made there
-    /// too, and has none.
-    fn isMade(g: *Generators, part: *EnvType, depth: u3) Error!bool {
-        return !try g.mayHold(part, .any_union) or try g.fits(part, depth, true);
-    }
-
     /// The fewest elements that a list of the type `t` may have.
-    fn fewest(g: *Generators, t: *EnvType) Error!i129 {
+    fn fewest(g: *Generators, t: *EnvType, how: Certainty) Error!i129 {
         const model = try g.modelOf(t);
         const exact = try g.lengthsOf(model);
         const set = exact orelse if (model == .all and model.all[0] == .length) model.all[0].length else (try g.lengthsOf(.always)).?;
+        const wanted = @intFromBool(exact == null and how != .possible);
         for (set.intervals) |interval| {
-            const least = @max(@intFromBool(exact == null), wholeAt(interval.lo, true) orelse 0);
+            const least = @max(wanted, wholeAt(interval.lo, true) orelse 0);
             if (least <= wholeAt(interval.hi, false) orelse least) return least;
         }
         return std.math.maxInt(i129);
@@ -1465,12 +1538,12 @@ pub const Generators = struct {
             first.* = null;
             if (isNil(variant.payload)) continue;
             const holds_one = try g.mayHold(variant.payload, .{ .one = t });
-            const depth = if (holds_one) try g.deepest(variant.payload, false) orelse continue else 0;
+            const depth = if (holds_one) try g.deepest(variant.payload, .sure) orelse try g.deepest(variant.payload, .possible) orelse continue else 0;
             if (holds_one and depth < depths - 1) {
                 if (in_itself) continue;
                 around = try std.mem.concat(g.a, *EnvType, &.{ inside, &.{t} });
             }
-            first.* = try g.a.print("(kwspec:gen:firsts [{0s}] $(((i u64)) (let ((r std:random:rng (std:random:make 0)) (x {0s} ({1s} r (kwspec:gen:make-walk :index i :place 0 :depth {2d})))) x)) {3d})", .{
+            first.* = try g.a.print("(kwspec:gen:firsts [{0s}] $(((i u64)) (let ((r std:random:rng (std:random:make 0)) (x {0s} ({1s} r (kwspec:gen:make-walk :index i :place 0 :depth {2d} :trials 1)))) x)) {3d})", .{
                 try g.typeText(variant.payload), g.madeOf(variant.payload, null).?.name, depth, @as(u8, if (holds_one) 1 else 3),
             });
         }

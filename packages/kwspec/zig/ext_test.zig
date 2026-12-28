@@ -377,7 +377,7 @@ fn lineOf(source: []const u8, at: usize) usize {
 /// The inputs of the specs of src/generated.dfl and src/shrunk.dfl: for a seed
 /// those of generated.txt and shrunk.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "variants-in-lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "variants-in-lists", "variants-without-room", "pairs-in-a-list", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
     try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
         "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",

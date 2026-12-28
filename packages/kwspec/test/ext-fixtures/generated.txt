@@ -152,19 +152,47 @@ parts, card ",+2x-57R[", card "`>XM\\wCORs", card "S=.'EI,>2" | line #S(kwspec-f
 later #S(kwspec-fixtures:generated:owed) | one cash 34 | never, none; line #S(kwspec-fixtures:generated:line :item "n\\_?t`Xk&r{$" :qty 23 :note "epa-dmg"); gift red; parts, card "^^TZ!tK=e\\x["; one card "Fx\".p6^z4J" | (all (all (some (some 21) (some 248)) 8 (some 183 (some 115)) (all (all 39))) (some (all)) (some (some (all 124) (some (all))) (all) (some (some (all)) (some (all))) (some (all) (all (all)))) 13 (all (all) (all (some (all))) (some (all) (some (all)))))
 spec unions: passed
   cases 12, seed 7
-0 | (fork (row 0) (shelf 0)) | 1 | 1
+0 | (fork (row 0) (row 0)) | 1 | 1
 (shelf 1) | (fork (row 0) (row 0)) | 1 | 1
-(branch (branch (fork (shelf 0) 1)) 1 (row 2)) | (fork (row 0) (row 0)) | 3 | 3
-(row 3) | (fork 0 (row 0)) | 4 | 2
-(shelf 3) | (fork (shelf 0) (shelf 0)) | 4 | 6
-(bed (fork (fork (shelf 0) (shelf 0)) 109 240 (shelf 1)) (fork (fork 146 (shelf 0)) 123)) | (fork 192 136) | 6 | 6
-(bed (fork (branch 150 (shelf 0)) (fork 141 149)) (fork 206 (fork (row 0) (branch (row 0))) (branch 214 (branch (shelf 0))) (branch (branch 244) (shelf 0))) (fork (branch (shelf 0) (branch (row 0))) (shelf 0) (shelf 1) (shelf 0)) (fork 21 (fork (shelf 0) (row 0)) 188) (fork (branch (branch (shelf 0)) (branch (row 0))) 39) (fork (branch (row 0)) 83 (branch (branch (shelf 0)) (row 0))) (fork (branch (shelf 0)) (shelf 2) 118 (fork 183 151)) (fork (branch 122) 13)) | (fork (branch (row 0)) (branch (shelf 0))) | 3 | 7
-(bed (fork (fork (row 0) (row 0)) (fork (row 0) (shelf 0))) (fork (shelf 1) 160 45) (fork (shelf 2) (branch (row 0)) (fork (row 0) (row 0)))) | (fork 98 31) | 6 | 3
-(bed (fork (branch (row 0)) (branch (branch (row 0)) (shelf 0))) (fork 107 (branch 225 (branch 63)) (fork 43 (shelf 0)) (branch (row 0) (shelf 0))) (fork 106 (branch (branch (shelf 0)))) (fork 21 (branch (branch (row 0))) (fork (shelf 0) (branch 43)) (shelf 0)) (fork (fork (branch (row 0)) (branch (row 0))) 224)) | (fork (branch 52) 196) | 3 | 6
-(branch (shelf 1) (branch 73 (branch (row 0) 222) (branch (branch 16)) (branch (branch 82) (branch (row 0)))) (fork (fork (row 0) (shelf 0)) (fork (branch 27) (branch (shelf 0)))) (shelf 1) (shelf 2)) | (fork 158 (branch (row 0))) | 6 | 5
-(bed (fork (branch 245 (shelf 0)) 53) (fork (branch (shelf 0) (row 0)) (branch (row 0) (branch (shelf 0)))) (fork 9 (fork (shelf 0) (branch (shelf 0))) (branch (row 0)))) | (fork 51 (branch (shelf 0))) | 1 | 4
-(fork (bed (fork 251 (branch 216))) (shelf 0)) | (fork 200 25) | 8 | 2
+(branch (branch 0) 1 127) | (fork (shelf 0) (row 0)) | 3 | 3
+(row 3) | (fork (shelf 0) (branch (shelf 0))) | 3 | 6
+(shelf 3) | (fork 130 (branch (row 0))) | 4 | 3
+(bed (fork (branch 240) (branch (branch 53) (branch (row 0))) (branch (shelf 0) (shelf 0))) (fork (fork (shelf 0) (shelf 0)) 10)) | (fork 6 (branch (row 0))) | 8 | 3
+(bed (fork (shelf 0) (shelf 2) (shelf 2)) (fork (shelf 0) (shelf 2) (fork (branch (shelf 0)) 249)) (fork (row 0) (branch 238)) (fork (fork 194 (shelf 0)) (shelf 2) (row 0) 207) (fork (fork (branch (row 0)) (shelf 0)) (branch 78 (shelf 0))) (fork (branch (branch 210)) (shelf 1)) (fork 124 (row 0) 63) (fork (fork (shelf 0) (row 0)) (fork (row 0) 196))) | (fork (row 0) (branch 3)) | 8 | 6
+(bed (fork 176 (row 0) (row 0)) (fork (row 0) (shelf 1)) (fork (fork (shelf 0) (shelf 0)) (shelf 0) (branch (shelf 0) 83))) | (fork (branch 182) 54) | 7 | 6
+(bed (fork (row 0) (branch 238 (branch (row 0))) (branch 24) (row 0)) (fork (fork 247 6) (branch (shelf 0)) (row 0)) (fork (row 0) (branch (branch (shelf 0)) 146) (row 0) (branch (branch 224))) (fork (row 0) (fork (shelf 0) (row 0)) 214) (fork (fork 99 176) (row 0) 214 (row 0))) | (fork (shelf 0) 24) | 3 | 7
+(branch (shelf 1) (row 1) (branch 111 (branch (row 0) (shelf 0)) 92 (row 0)) (row 4) (fork 50 (row 0) 68)) | (fork (shelf 0) (row 0)) | 8 | 4
+(bed (fork (fork (branch (row 0)) (branch (row 0))) (row 0)) (fork (branch (row 0) 119) 119 65) (fork (fork (branch (row 0)) 86) (row 0) (shelf 0) (fork (branch (row 0)) 123))) | (fork (shelf 0) (shelf 0)) | 4 | 4
+(fork (bed (fork (branch 100) 69)) (fork (branch (shelf 0)) (fork (branch 11) 9))) | (fork (shelf 0) 36) | 8 | 1
 spec variants-in-lists: passed
+  cases 12, seed 7
+1 1 1 1 1, fork
+1 1 1 1 1, leaves 1
+3 3 3 3 3, cells 0, gap, fork, bare 0, count, cells 0
+4 3 1 4 3, bare 0, bare 0, leaves 2, leaves 2, cells 0, gap, bare 0, count, forks 0, cells 0
+2 5 3 6 6, fork, fork, gap, cells 0, leaves 1, count, forks 0, bare 0, gap
+6 7 8 2 2, leaves 2, count, count
+3 8 6 4 6, gap, leaves 2, count, count, bare 0, forks 0, forks 0, count, forks 0, leaves 1, cells 0, fork, bare 0, cells 0, forks 0, bare 0, leaves 2
+3 8 4 1 8, bare 0, bare 0, forks 0, cells 0, bare 0, forks 0, fork, bare 0, count, bare 0, count, gap, forks 0, gap, gap, leaves 1, fork, forks 0, fork, count
+5 1 8 4 5, forks 0, count, count, bare 0
+8 7 4 6 1, forks 0, bare 0, leaves 1, leaves 2, cells 0, cells 0, count, bare 0, count, leaves 1, gap, gap, fork, bare 0, forks 0, cells 0
+3 6 7 4 8, bare 0, count
+1 4 5 7 1, leaves 1, leaves 2, bare 0, count, gap, bare 0
+spec variants-without-room: passed
+  cases 12, seed 7
+1, pairs 1
+1, count
+3, bare 0, gap, cells 0
+4, pairs 3, leaves 4, gap, pairs 4
+2, leaves 4, forks 1
+6, cells 0, fork, bare 0, forks 3, bare 0, bare 0
+3, bare 0, bare 0, bare 0
+3, cells 0, bare 0, bare 0
+5, bare 0, cells 0, count, fork, fork
+8, fork, bare 0, count, cells 0, leaves 2, forks 1, pairs 4, count
+3, cells 0, leaves 4, count
+1, count
+spec pairs-in-a-list: passed
   cases 12, seed 7
 2 8 4
 9 2 1

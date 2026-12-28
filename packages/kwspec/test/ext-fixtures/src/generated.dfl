@@ -229,6 +229,59 @@
                       (plant-of (or (nth 0 (or (nth 0 forks) nil)) (plant:leaf 0)))
                       (length branches) (length shelves)))
 
+;; Below the last list in which there is a fork: a variant that can do without
+;; one is empty there, or nil, and one for which another plant will do has that.
+;; Only one whose elements have no room at all is not drawn there.
+(deftrait leafy (p plant) "A leaf." (typecase p (plant:leaf #t) (#f)))
+(defunion garden
+  "Of plants."
+  (bare (max 0 (list forked)) "Without any.")
+  (forks (list forked) "Of any number of forks.")
+  (gap (or forked nil) "A fork or none.")
+  (cells (max 0 (list (min 2 (list u16)))) "Without any that needs two elements.")
+  (leaves (min 1 (list leafy)) "Of one leaf at least.")
+  (pairs (min 1 (list (min 2 (list u16)))) "Of one at least that needs two elements.")
+  (count u8 "A number."))
+
+(defun garden-of ((g garden))
+  "The variant of G, and how many it has."
+  (typecase g
+    (garden:bare (format "bare ~D" (length g)))
+    (garden:forks (format "forks ~D" (length g)))
+    (garden:gap (typecase g (nil "gap") ("fork")))
+    (garden:cells (format "cells ~D" (length g)))
+    (garden:leaves (format "leaves ~D" (length g)))
+    (garden:pairs (format "pairs ~D" (length g)))
+    ("count")))
+
+(deftrait bare-p (g garden) "Of no forks." (typecase g (garden:bare #t) (#f)))
+(deftrait forks-p (g garden) "Of forks." (typecase g (garden:forks #t) (#f)))
+(deftrait gap-p (g garden) "A gap." (typecase g (garden:gap #t) (#f)))
+(deftrait cells-p (g garden) "Of no cells." (typecase g (garden:cells #t) (#f)))
+(deftrait leaves-p (g garden) "Of leaves." (typecase g (garden:leaves #t) (#f)))
+
+(defspec variants-without-room ((bare (min 1 (list (min 1 (list bare-p)))))
+                                (forks (min 1 (list (min 1 (list forks-p)))))
+                                (gaps (min 1 (list (min 1 (list (min 1 (list gap-p)))))))
+                                (cells (min 1 (list (min 1 (list cells-p)))))
+                                (leaves (min 1 (list (min 1 (list leaves-p)))))
+                                (gardens (min 1 (list (min 1 (list garden)))))) ()
+  "Each variant in two lists, or three, but that of pairs, which has room in one."
+  (let ((all string "") (pairs bool #f))
+    (foreach gardens
+      (foreach it
+        (let ((g garden it))
+          (setf all (format "~A, ~A" all (garden-of g)))
+          (typecase g (garden:pairs (setf pairs #t)) (nil)))))
+    (kwspec:check (not pairs))
+    (std:io:format-line std:io:err "~D ~D ~D ~D ~D~A" (length bare) (length forks) (length gaps) (length cells) (length leaves) all)))
+
+(defspec pairs-in-a-list ((gardens (min 1 (list garden)))) ()
+  "Pairs have room in one list."
+  (let ((all string ""))
+    (foreach gardens (setf all (format "~A, ~A" all (garden-of it))))
+    (std:io:format-line std:io:err "~D~A" (length gardens) all)))
+
 ;; What DFL infers that a body or a CONFIG takes of its argument's type is all
 ;; that is generated: a call with another value would raise.
 (defun hundreds ((n (and (min 2 u16) (max 9 u16))))
