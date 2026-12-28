@@ -35,7 +35,8 @@ pub const Failed = struct {
     seed: u64,
     /// A line of the report for each generated argument.
     inputs: []const u8,
-    kind: run_.Kind,
+    /// Or `run_.harness_error`.
+    kind: ?run_.Kind,
     /// The form that failed: its place and text, which the report has, and
     /// the line that tells it from another with the same (`Failure.site`).
     site: []const u8,
@@ -77,6 +78,17 @@ pub const Failed = struct {
         f.arena.promote(gpa).deinit();
     }
 
+    /// Whether it says anything of the SUT. Else no smaller input is looked
+    /// for, and it does not run again.
+    pub fn isVerdict(f: *const Failed) bool {
+        return run_.isVerdict(f.kind);
+    }
+
+    /// The harness's (§5.1).
+    pub fn exitStatus(f: *const Failed) u8 {
+        return if (f.isVerdict()) 1 else 3;
+    }
+
     /// Whether `f` and `other` failed the same way: another way is another
     /// fault, whatever else they have in common. Of two errors of one body
     /// nobody can say, when the place of either is not known.
@@ -84,6 +96,13 @@ pub const Failed = struct {
         if (f.kind != other.kind or !std.mem.eql(u8, f.invariant, other.invariant) or !std.mem.eql(u8, f.within, other.within)) return .no;
         if (f.placed and other.placed) return if (std.mem.eql(u8, f.site, other.site)) .yes else .no;
         return if (std.mem.eql(u8, f.shown(), other.shown())) .unknown else .no;
+    }
+
+    /// Says why the spec has no verdict, for whoever runs the harness.
+    fn reportNoVerdict(f: *const Failed, case: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s}: the spec '{s}': {s}", .{ if (f.kind) |kind| @tagName(kind) else "harness error", f.name, std.mem.trimStart(u8, f.text, " ") });
+        if (case.len > 0) try w.print("{s}{s}  seed {d}\n", .{ case, f.inputs, f.seed });
+        try w.print("at {s}\n", .{f.shown()});
     }
 
     /// What the report has of `site`.
@@ -114,6 +133,8 @@ pub const Search = struct {
     other: u32 = 0,
     unknown: u32 = 0,
     runs: u32 = 0,
+    /// The re-runs that came to no verdict, which `runs` leaves out.
+    no_verdict: u32 = 0,
 
     /// How many candidates are run at most, as in DFL's own property tests.
     pub const most_tries = 256;
@@ -131,9 +152,9 @@ pub const Search = struct {
     /// Whether to go through the candidates once more. After the last round
     /// none of the candidates of `best` is known to fail as the case did,
     /// unless the search was cut short. There is no round when no candidate
-    /// could be told to.
+    /// could be told to, nor for a case without a verdict.
     pub fn round(s: *Search) bool {
-        if (!s.taken or s.cut_short or !s.first.placed) return false;
+        if (!s.first.isVerdict() or !s.taken or s.cut_short or !s.first.placed) return false;
         s.taken = false;
         return true;
     }
@@ -144,7 +165,8 @@ pub const Search = struct {
         return !s.cut_short;
     }
 
-    /// What became of a candidate, `got` null when it passed or did not run;
+    /// What became of a candidate, `got` null when it passed or did not run.
+    /// One that came to no verdict is not taken, like one that did not run;
     /// `got` is the search's from here on. Whether it takes the place of
     /// `best`.
     pub fn take(s: *Search, got: ?*Failed) bool {
@@ -164,9 +186,16 @@ pub const Search = struct {
 
     /// What became of a re-run of `best`, as `take` is told it.
     pub fn again(s: *Search, got: ?*Failed) void {
-        s.runs += 1;
-        const failed = got orelse return;
+        const failed = got orelse {
+            s.runs += 1;
+            return;
+        };
         defer failed.destroy(s.gpa);
+        if (!failed.isVerdict()) {
+            s.no_verdict += 1;
+            return;
+        }
+        s.runs += 1;
         switch (failed.sameWay(s.first)) {
             .yes => s.same += 1,
             .no => s.other += 1,
@@ -178,7 +207,8 @@ pub const Search = struct {
     /// for a spec without arguments, which has no inputs either.
     pub fn report(s: *const Search, case: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const f = s.best;
-        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\n", .{ f.name, f.kind, f.doc, f.defspec, f.seed });
+        if (!f.isVerdict()) return f.reportNoVerdict(case, w);
+        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\n", .{ f.name, f.kind.?, f.doc, f.defspec, f.seed });
         if (case.len > 0) {
             try w.print("{s}{s}", .{ case, f.inputs });
             // Not told by their text: `kwspec:cut` leaves out some of it.
@@ -206,6 +236,7 @@ pub const Search = struct {
             try w.print("  raised an error in {d} of {d} re-runs, not known to be the same one", .{ s.unknown, s.runs });
         if (s.other > 0) try w.print(", and {d} another way", .{s.other});
         if (s.first.placed and s.unknown > 0) try w.print(", and {d} by an error not known to be the same one", .{s.unknown});
+        if (s.no_verdict > 0) try w.print(", and {d} more came to no verdict", .{s.no_verdict});
         try w.writeAll(if (s.same + s.unknown < s.runs) ": likely race\n" else "\n");
         if (!s.first.placed or s.unknown > 0) try w.writeAll("  (a debug build knows where an error was raised, unless it came through thousands of calls)\n");
     }
@@ -216,12 +247,12 @@ pub const Search = struct {
 const testing = std.testing;
 
 /// The failure of a run of a spec with the argument `qty`.
-fn failing(qty: []const u8, kind: run_.Kind, site: []const u8) !*Failed {
+fn failing(qty: []const u8, kind: ?run_.Kind, site: []const u8) !*Failed {
     return breaking(qty, kind, site, "");
 }
 
 /// As `failing`, of the invariant `invariant`.
-fn breaking(qty: []const u8, kind: run_.Kind, site: []const u8, invariant: []const u8) !*Failed {
+fn breaking(qty: []const u8, kind: ?run_.Kind, site: []const u8, invariant: []const u8) !*Failed {
     var inputs_buf: [64]u8 = undefined;
     const run: run_.Run = .{
         .gpa = testing.allocator,
@@ -433,6 +464,42 @@ test "a case that does not fail each time it runs again is a likely race" {
         try s.ratio(&w);
         try testing.expectEqualStrings(wanted, w.buffered());
     }
+}
+
+test "a run without a verdict is not searched, and what is said of it is why" {
+    for ([_]struct { ?run_.Kind, []const u8 }{
+        .{ .environment, "environment" },
+        .{ run_.harness_error, "harness error" },
+    }) |case| {
+        const kind, const called = case;
+        var s: Search = .init(testing.allocator, try failing("5", kind, "x.dfl:3: (send nope m)\n9 form%0"));
+        defer s.deinit();
+        try testing.expect(!s.round());
+        try testing.expectEqual(3, s.first.exitStatus());
+        var buf: [256]u8 = undefined;
+        try expectReport(&s, "", try std.fmt.bufPrint(&buf, "{s}: the spec 'a-spec': what\nat x.dfl:3: (send nope m)\n", .{called}));
+        try expectReport(&s, "  case 2 of 10\n", try std.fmt.bufPrint(&buf, "{s}: the spec 'a-spec': what\n  case 2 of 10\n    qty = 5\n  seed 7\nat x.dfl:3: (send nope m)\n", .{called}));
+    }
+    // Every other kind is one.
+    for (std.enums.values(run_.Kind)) |kind| {
+        const failed = try failing("5", kind, "s");
+        defer failed.destroy(testing.allocator);
+        try testing.expectEqual(@as(u8, if (kind == .environment) 3 else 1), failed.exitStatus());
+    }
+}
+
+test "a candidate or a re-run without a verdict is neither the case's failure nor another" {
+    var s: Search = .init(testing.allocator, try failing("5", .check, "s"));
+    defer s.deinit();
+    try testing.expect(!s.take(try failing("1", run_.harness_error, "s")));
+    try testing.expect(!s.take(try failing("1", .environment, "s")));
+    for (0..8) |_| s.again(try failing("5", .check, "s"));
+    s.again(try failing("5", .environment, "s"));
+    s.again(try failing("5", run_.harness_error, "s"));
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try s.ratio(&w);
+    try testing.expectEqualStrings("  failed 8 of 8 re-runs, and 2 more came to no verdict\n", w.buffered());
 }
 
 test "a search ends after most_tries candidates, and says that it did not finish only when one was left" {

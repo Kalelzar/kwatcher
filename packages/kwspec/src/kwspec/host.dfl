@@ -37,7 +37,7 @@
   "What became of a run of a spec: that it passed, or how it failed. The first call it is given to takes it.")
 
 (extern :struct search
-  "What the harness makes of a case (design §7.3, §7.4): nothing when it passed or did not run; else the smallest inputs that fail as it did, and how often they fail. A copy is the same one.")
+  "What the harness makes of a case (design §7.3, §7.4): nothing when it passed or did not run; why, when it came to no verdict; else the smallest inputs that fail as it did, and how often they fail. A copy is the same one.")
 
 (extern :struct record
   "A record of a channel: what the SUT sent (an upstream request, a publish), or a response to a `send`. The driver modules read it.")
@@ -105,7 +105,7 @@
   (value string "Its value, for the report."))
 
 (extern :function start ((path string) (name string) (doc string) (site string) (seed u64) (inputs string) (channels (list channel)) (config (list setting))) sut
-  "Starts the SUT binary PATH for the spec NAME (docstring DOC, defined at SITE), whose generated arguments the report gives as the lines INPUTS (none when \"\"): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: a SUT that cannot be started is the failure of the first form that waits for it."
+  "Starts the SUT binary PATH for the spec NAME (docstring DOC, defined at SITE), whose generated arguments the report gives as the lines INPUTS (none when \"\"): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: that the SUT cannot be started is what became of the run, and its first form fails."
   :effects (alloc io fs-read fs-write fs-create net proc random time))
 
 (extern :function install ((s sut) (site string) (channel string)) u32
@@ -210,11 +210,14 @@
   "The search that starts from O, a case's; nil of one that did not run."
   :effects (alloc))
 
+(extern :function passed-p ((s search)) bool
+  "Whether the case of S passed, or did not run.")
+
 (extern :function failed-p ((s search)) bool
-  "Whether the case of S failed.")
+  "Whether the case of S failed, and so runs again: not when it came to no verdict (design §12.1), as the SUT did not start or the spec is wrong.")
 
 (extern :function round-p ((s search)) bool
-  "Whether to go through the smaller inputs, once more: not when the case has not failed, none of the last round was taken, or there may be no more."
+  "Whether to go through the smaller inputs, once more: not when `failed-p` says no, none of the last round was taken, or there may be no more."
   :effects (mutable))
 
 (extern :function may-p ((s search)) bool
@@ -230,7 +233,7 @@
   :effects (alloc mutable))
 
 (extern :function report ((s search) (case string)) u8
-  "Prints the report of S, whose case failed; CASE is its line that says which case it is, \"\" for a spec without arguments. The exit status, which is not 0. S is no more."
+  "Prints the report of S, whose case did not pass; CASE is its line that says which case it is, \"\" for a spec without arguments. The exit status: 1 when it failed, 3 when it came to no verdict. S is no more."
   :effects (alloc io))
 
 ;;; What the driver modules read a record with.
@@ -250,5 +253,5 @@
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow failed-p round-p may-p take again report
+        follow passed-p failed-p round-p may-p take again report
         field record-header status body)

@@ -269,7 +269,10 @@ rec {
   # platform: null for this machine as it is, or one of x86_64, aarch64 (both
   # Linux) and windows. Any machine can check each of them: the tests of the
   # other architecture run in QEMU, those for Windows are only compiled.
-  mkZigCheck = { pname, version, workspace, relPath, zigDeps, platform ? null }:
+  # large: compiling one of its programs takes over 2 GB. Several at once get a
+  # Pi's nix-daemon to its memory limit, where they crawl for hours instead of
+  # failing. One for every 6 GB of the machine then.
+  mkZigCheck = { pname, version, workspace, relPath, zigDeps, platform ? null, large ? false, tools ? [ ] }:
     let
       windows = platform == "windows";
       foreign = platform != null && !windows && platform != pkgs.stdenv.hostPlatform.parsed.cpu.name;
@@ -280,18 +283,20 @@ rec {
     pkgs.stdenvNoCC.mkDerivation {
       pname = "${pname}-test" + lib.optionalString (platform != null) "-${platform}";
       inherit version;
-      nativeBuildInputs = [ zig dfl ] ++ lib.optional foreign pkgs.qemu-user;
+      nativeBuildInputs = [ zig dfl ] ++ lib.optional foreign pkgs.qemu-user ++ tools;
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         ${dflEnv}
         ${stageZigDeps zigDeps}
-        steps=()
+        ${lib.optionalString large ''
+          jobs="$(awk -v max="$NIX_BUILD_CORES" '/^MemTotal/ { n = int($2 / 6000000); if (n > max) n = max; if (n < 1) n = 1; print n }' /proc/meminfo)"
+        ''}steps=()
         declared="$(zig build --system zig-pkg -l)"
         for step in check test; do
           if grep -qE "^  $step( |$)" <<<"$declared"; then steps+=("$step"); fi
         done
         [ ''${#steps[@]} -gt 0 ] || { echo "no check and no test step"; exit 1; }
-        zig build "''${steps[@]}"${flags} --system zig-pkg --summary all -j"$NIX_BUILD_CORES"
+        zig build "''${steps[@]}"${flags} --system zig-pkg --summary all -j${if large then "\"$jobs\"" else "\"$NIX_BUILD_CORES\""}
         touch $out
       '';
     };

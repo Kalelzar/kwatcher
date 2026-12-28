@@ -291,6 +291,7 @@ pub fn build(b: *std.Build) !void {
     });
     const kwspec_sut_options = b.addOptions();
     kwspec_sut_options.addOptionPath("exe", kwspec_sut_spawned.getEmittedBin());
+    kwspec_sut_options.addOption(bool, "foreign", target.result.cpu.arch != b.graph.host.result.cpu.arch);
     kwspec_sut_test_module.addOptions("sut_options", kwspec_sut_options);
     kwspec_sut_test_module.addImport("kw-kwev", b.dependency("kw_kwev", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-kwev"));
     const kwspec_sut_tests = b.addTest(.{

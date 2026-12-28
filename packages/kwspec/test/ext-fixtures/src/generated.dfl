@@ -162,4 +162,15 @@
   "No string of its pattern has its length."
   (std:io:format-line std:io:err "~S" wrong))
 
+(defun awaits-nowhere ((ex kwspec:executor) (n u8))
+  "For 255 awaits a record of a channel the suite has not."
+  (kwspec:body
+    (when (= n 255)
+      (kwspec:await (none nowhere #t)))))
+
+(defspec names-no-channel ((n u8)) ()
+  "Is wrong for its second input only: no smaller one is looked for."
+  (std:io:format-line std:io:err "~S" n)
+  (awaits-nowhere ex n))
+
 (export numbers)

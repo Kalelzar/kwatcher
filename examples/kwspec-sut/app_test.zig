@@ -484,7 +484,8 @@ fn spawned(ending: Ending) !void {
         .inherit_files = &theirs,
     });
     for (theirs) |f| f.close(io);
-    var child = try spawn;
+    // In QEMU the app is started by the machine itself, which can't always.
+    var child = spawn catch |err| return if (sut_options.foreign and err == error.InvalidExe) error.SkipZigTest else err;
 
     const Exit = struct {
         term: ?std.process.Child.Term = null,
