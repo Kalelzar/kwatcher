@@ -21,9 +21,11 @@
 (require kwspec)
 
 (defunion shape
-  "A union."
+  "A union, one of whose variants has a function."
   (dot nil "Nothing of it.")
-  (square u32 "Its side."))
+  (square u32 "Its side.")
+  (drawn (fn (u32) u32) "What draws it."))
+(defstruct picture "Holds one." (shapes (list shape) "What is in it."))
 
 (defstruct holder "Has a slot of such a type." (n u8 "A number.") (items (list (pair u8 string)) "Pairs."))
 
@@ -35,7 +37,9 @@
   (kwspec:check (= (funcall f 1) 1)))
 
 (defspec takes-others ((qty u32)
-                       (shape shape) ;! no value is generated for the argument 'shape' — shape is a union
+                       (shape shape) ;! no value is generated for the argument 'shape' — in the variant `drawn` of shape, (fn (u32) u32) is a function's type
+                       (picture picture) ;! in the slot `shapes` of picture, in the variant `drawn` of shape, (fn (u32) u32) is a function's type
+                       (dot shape:dot) ;! no value is generated for the argument 'dot' — dot is one variant of a union
                        (names (alist string u8)) ;! no value is generated for the argument 'names'
                        (place (pair u8 u8)) ;! no value is generated for the argument 'place'
                        (either (or u8 string)) ;! an `or` of more than a type and nil

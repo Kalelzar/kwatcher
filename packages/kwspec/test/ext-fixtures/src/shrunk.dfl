@@ -279,4 +279,88 @@
   "Uses it with the same at two places."
   (if (>= n 100) (kwspec:use checks-nothing-of :n n) (kwspec:use checks-nothing-of :n n)))
 
+;; Unions: the variants before that of the case first, then its payload.
+;; Variants with the names of a shrinker's variables.
+(defunion paid "How an order is paid." (x small-qty "In cash.") (v string "By card.") (r string "By voucher.") (out nil "Not at all."))
+
+(defun paid-by ((p paid))
+  "The variant of P, and its payload."
+  (typecase p
+    (paid:x (format "x ~S" p))
+    (paid:v (format "v ~S" p))
+    (paid:r (format "r ~S" p))
+    ("out")))
+
+(defspec shrinks-in-a-variant ((how paid)) ()
+  "Fails for a variant alone, of 3 bytes or more."
+  (std:io:format-line std:io:err "~A" (paid-by how))
+  (kwspec:check (typecase how (paid:r (< (length how) 3)) (#t))))
+
+(defspec shrinks-to-a-variant-before ((how paid)) ()
+  "Fails for two variants, of 3 bytes or more, and not for the first."
+  (std:io:format-line std:io:err "~A" (paid-by how))
+  (kwspec:check (typecase how (paid:r (< (length how) 3)) (paid:v (< (length how) 3)) (#t))))
+
+(defspec shrinks-to-the-first-variant ((how paid)) ()
+  "Fails for the last variant, and for the first from 45 on."
+  (std:io:format-line std:io:err "~A" (paid-by how))
+  (kwspec:check (typecase how (paid:x (< how 45)) (paid:out #f) (#t))))
+
+;; Of another variant it fails too, but at another form, which does not count.
+(defspec shrinks-to-no-other-failure ((how paid)) ()
+  "Fails for two variants, of 3 bytes or more, each in a way of its own."
+  (std:io:format-line std:io:err "~A" (paid-by how))
+  (typecase how
+    (paid:r (kwspec:check (< (length how) 3)))
+    (paid:v (kwspec:check (< (length how) 3)))
+    (nil)))
+
+(deftrait written-p (p paid) "Not in cash." (typecase p (paid:x #f) (#t)))
+
+(defspec shrinks-a-refined-union ((how written-p)) ()
+  "Fails for a variant, and none that the trait refuses is tried."
+  (std:io:format-line std:io:err "~A" (paid-by how))
+  (kwspec:check (typecase how (paid:r #f) (#t))))
+
+(defstruct bill "Holds unions." (how paid "One.") (others (list paid) "Some.") (tip (or paid nil) "One, or none."))
+
+(defspec shrinks-unions-in-parts ((bill bill)) ()
+  "Says that no other is by the third variant."
+  (let ((vouchers u64 0) (others string ""))
+    (foreach (.others bill)
+      (setf others (format "~A, ~A" others (paid-by it)))
+      (let ((other paid it)) (typecase other (paid:r (setf vouchers (+| u64 vouchers 1))) (nil))))
+    (std:io:format-line std:io:err "~A~A ~S" (paid-by (.how bill)) others (= (.tip bill) nil))
+    (kwspec:check (= vouchers 0))))
+
+;; The first variant holds the union itself: from a number the search goes to
+;; one that holds none, and not to larger and larger ones.
+(defunion sum "Holds its own kind." (all (list sum) "Of these.") (some (min 1 (list sum)) "Of one at least.") (of u8 "A number."))
+
+(defun total ((s sum))
+  "What the numbers of S come to."
+  (typecase s
+    (sum:all (let ((out u64 0)) (foreach s (setf out (+| u64 out (total it)))) out))
+    (sum:some (let ((out u64 0)) (foreach s (setf out (+| u64 out (total it)))) out))
+    (sum:of (let ((out u64 s)) out))
+    (0)))
+
+(defun written ((s sum))
+  "S, with the variants named."
+  (typecase s
+    (sum:all (let ((out string "(all")) (foreach s (setf out (format "~A ~A" out (written it)))) (concat out ")")))
+    (sum:some (let ((out string "(some")) (foreach s (setf out (format "~A ~A" out (written it)))) (concat out ")")))
+    (sum:of (format "~D" s))
+    ("")))
+
+(defspec shrinks-a-union-in-itself ((sum sum)) ()
+  "Says that numbers come to less than 100."
+  (std:io:format-line std:io:err "~A" (written sum))
+  (kwspec:check (< (total sum) 100)))
+
+(defspec shrinks-to-no-elements ((sum sum)) ()
+  "Fails for any."
+  (std:io:format-line std:io:err "~A" (written sum))
+  (kwspec:check (> (total sum) 100000)))
+
 (export shrinks-a-list)

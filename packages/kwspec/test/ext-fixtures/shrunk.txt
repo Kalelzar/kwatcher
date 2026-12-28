@@ -1434,3 +1434,386 @@ at src/shrunk.dfl:276: (check (= n 0))
   (= n 0)
      |
      100
+v ""
+r "a"
+x 25
+r "=i0%"
+harness: the spec 'shrinks-in-a-variant' failed in its case 4 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+x 1
+x 50
+x 25
+v "=i0%"
+v ""
+v "a"
+v " "
+r ""
+r "a"
+r " "
+r "0%"
+r "=i"
+r "i0%"
+r "i%"
+r "i0"
+x 1
+x 50
+x 25
+v "i0%"
+v ""
+v "a"
+v " "
+r ""
+r "a"
+r " "
+r "0%"
+r "i%"
+r "i0"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+spec shrinks-in-a-variant: failed: check
+  Fails for a variant alone, of 3 bytes or more.
+  defspec at src/shrunk.dfl:294
+  seed 7
+  case 4 of 12
+    how = "i0%"
+  shrunk from
+    how = "=i0%"
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:297: (check (typecase how (paid:r (< (length how) 3)) (#t)))
+  (typecase how (paid:r (< (length how) 3)) (#t))
+v ""
+r "a"
+x 25
+r "=i0%"
+harness: the spec 'shrinks-to-a-variant-before' failed in its case 4 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+x 1
+x 50
+x 25
+v "=i0%"
+v ""
+v "a"
+v " "
+v "0%"
+v "=i"
+v "i0%"
+v "i%"
+v "i0"
+x 1
+x 50
+x 25
+v ""
+v "a"
+v " "
+v "0%"
+v "i%"
+v "i0"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+v "i0%"
+spec shrinks-to-a-variant-before: failed: check
+  Fails for two variants, of 3 bytes or more, and not for the first.
+  defspec at src/shrunk.dfl:299
+  seed 7
+  case 4 of 12
+    how = "i0%"
+  shrunk from
+    how = "=i0%"
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:302: (check (typecase how (paid:r (< (length how) 3)) (paid:v (< (length how) 3)) (#t)))
+  (typecase how (paid:r (< (length how) 3)) (paid:v (< (length how) 3)) (#t))
+v ""
+r "a"
+x 25
+r "=i0%"
+r "I*T"
+r ""
+out
+harness: the spec 'shrinks-to-the-first-variant' failed in its case 7 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+x 1
+x 50
+x 1
+x 26
+x 38
+x 44
+x 47
+x 24
+x 36
+x 42
+x 45
+x 23
+x 34
+x 40
+x 43
+x 1
+x 23
+x 34
+x 40
+x 43
+x 44
+x 45
+x 45
+x 45
+x 45
+x 45
+x 45
+x 45
+x 45
+x 45
+x 45
+spec shrinks-to-the-first-variant: failed: check
+  Fails for the last variant, and for the first from 45 on.
+  defspec at src/shrunk.dfl:304
+  seed 7
+  case 7 of 12
+    how = 45
+  shrunk from
+    how = nil
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:307: (check (typecase how (paid:x (< how 45)) (paid:out #f) (#t)))
+  (typecase how (paid:x (< how 45)) (paid:out #f) (#t))
+v ""
+r "a"
+x 25
+r "=i0%"
+harness: the spec 'shrinks-to-no-other-failure' failed in its case 4 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+x 1
+x 50
+x 25
+v "=i0%"
+v ""
+v "a"
+v " "
+r ""
+r "a"
+r " "
+r "0%"
+r "=i"
+r "i0%"
+r "i%"
+r "i0"
+x 1
+x 50
+x 25
+v "i0%"
+v ""
+v "a"
+v " "
+r ""
+r "a"
+r " "
+r "0%"
+r "i%"
+r "i0"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+r "i0%"
+spec shrinks-to-no-other-failure: failed: check
+  Fails for two variants, of 3 bytes or more, each in a way of its own.
+  defspec at src/shrunk.dfl:310
+  seed 7
+  case 4 of 12
+    how = "i0%"
+  shrunk from
+    how = "=i0%"
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:314: (check (< (length how) 3))
+  (< (length how) 3)
+     |       |
+     |       "i0%"
+     3
+v ""
+r "a"
+harness: the spec 'shrinks-a-refined-union' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+v "a"
+v ""
+v " "
+r ""
+v ""
+v "a"
+v " "
+r ""
+r ""
+r ""
+r ""
+r ""
+r ""
+r ""
+r ""
+r ""
+r ""
+spec shrinks-a-refined-union: failed: check
+  Fails for a variant, and none that the trait refuses is tried.
+  defspec at src/shrunk.dfl:320
+  seed 7
+  case 2 of 12
+    how = ""
+  shrunk from
+    how = "a"
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:323: (check (typecase how (paid:r #f) (#t)))
+  (typecase how (paid:r #f) (#t))
+v "" #f
+r "a", r "a" #t
+harness: the spec 'shrinks-unions-in-parts' failed in its case 2 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+x 1, r "a" #t
+x 1 #t
+x 1, x 1 #t
+x 1, x 50 #t
+x 1, x 25 #t
+x 1, v "a" #t
+x 1, v "" #t
+x 1, v " " #t
+x 1, r "" #t
+x 1 #t
+x 1, x 1 #t
+x 1, x 50 #t
+x 1, x 25 #t
+x 1, v "" #t
+x 1, v "a" #t
+x 1, v " " #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+x 1, r "" #t
+spec shrinks-unions-in-parts: failed: check
+  Says that no other is by the third variant.
+  defspec at src/shrunk.dfl:327
+  seed 7
+  case 2 of 12
+    bill = #S(kwspec-fixtures:shrunk:bill :how 1 :others ("") :tip nil)
+  shrunk from
+    bill = #S(kwspec-fixtures:shrunk:bill :how "a" :others ("a") :tip nil)
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:334: (check (= vouchers 0))
+  (= vouchers 0)
+     |
+     1
+0
+(some (some (all)))
+(all (all 0) 1 127)
+harness: the spec 'shrinks-a-union-in-itself' failed in its case 3 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+(all)
+(all 1 127)
+(all 127)
+(all (all))
+(all 0)
+(all 64)
+(all 96)
+(all 112)
+(all 56)
+(all 84)
+(all 98)
+(all 105)
+(all 53)
+(all 79)
+(all 92)
+(all 99)
+(all 102)
+(all 51)
+(all 77)
+(all 90)
+(all 101)
+(all 76)
+(all 89)
+(all 95)
+(all 100)
+(all 50)
+(all 75)
+(all 88)
+(all 94)
+(all 97)
+(all)
+(all (all))
+(all 0)
+(all 50)
+(all 75)
+(all 88)
+(all 94)
+(all 97)
+(all 99)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+(all 100)
+spec shrinks-a-union-in-itself: failed: check
+  Says that numbers come to less than 100.
+  defspec at src/shrunk.dfl:356
+  seed 7
+  case 3 of 12
+    sum = (100)
+  shrunk from
+    sum = ((0) 1 127)
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:359: (check (< (total sum) 100))
+  (< (total sum) 100)
+     |      |
+     |      (100)
+     100
+0
+harness: the spec 'shrinks-to-no-elements' failed in its case 1 of 12, seed 7: looking for smaller inputs, then running it again 10 times
+(all)
+(all)
+(all)
+(all)
+(all)
+(all)
+(all)
+(all)
+(all)
+(all)
+(all)
+spec shrinks-to-no-elements: failed: check
+  Fails for any.
+  defspec at src/shrunk.dfl:361
+  seed 7
+  case 1 of 12
+    sum = nil
+  shrunk from
+    sum = 0
+  fully minimal
+  failed 10 of 10 re-runs
+at src/shrunk.dfl:364: (check (> (total sum) 100000))
+  (> (total sum) 100000)
+     |      |
+     |      nil
+     0

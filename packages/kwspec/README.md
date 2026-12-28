@@ -52,12 +52,15 @@ It runs for 10 cases, 5 in an `:integration` suite, or as many as the
 defsuite's `:cases` or `--cases` says, each with a SUT of its own, until one
 fails. The first cases have the ends of what a type accepts (1 and 50), the
 later ones random values. An argument is an integer, a float, a bool, a
-string, an enum, a struct, a version of a Zettel schema, a list, a refinement
-of one of these, or an `(or T nil)`. The report gives the inputs of the case
-that failed, and the seed: `--seed` with it makes the same inputs again.
+string, an enum, a struct, a union, a version of a Zettel schema, a list, a
+refinement of one of these, or an `(or T nil)`. Which variant a union has is
+random in every case. The report gives the inputs of the case that failed, and
+the seed: `--seed` with it makes the same inputs again. It does not name the
+variant of a union.
 
 Before the report the harness looks for smaller inputs of their types that
-fail the same way, at most 256 of them, each with a SUT of its own. The
+fail the same way, at most 256 of them, each with a SUT of its own; for a
+union, first of the variants declared before that of the case. The
 report has the smallest, and those of the case:
 
 ```

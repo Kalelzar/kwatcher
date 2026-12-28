@@ -129,6 +129,69 @@
   (kwspec:check (>= (length some) 2))
   (std:io:format-line std:io:err "~S ~S ~S ~S ~S" bytes some rows amounts tree))
 
+;; Unions. `~S` does not name the variant of a value, so the specs do.
+(defunion paid "How an order is paid." (cash small-qty "How much.") (card short-name "Its number."))
+
+(defun paid-by ((p paid))
+  "The variant of P, and its payload."
+  (typecase p
+    (paid:cash (format "cash ~S" p))
+    (paid:card (format "card ~S" p))
+    ("")))
+
+(defspec either-way ((how paid)) ()
+  "A union of two variants."
+  (std:io:format-line std:io:err "~A" (paid-by how)))
+
+(defunion side "Has no payload at all." (left nil "One.") (right nil "The other."))
+
+(defspec no-payload ((side side)) ()
+  "A union whose variants have nothing."
+  (std:io:format-line std:io:err "~A" (typecase side (side:left "left") ("right"))))
+
+(defstruct owed "Not paid yet, which has no slot.")
+(defunion settled
+  "Variants of each kind of payload."
+  (never nil "Nothing.")
+  (later owed "A struct without slots.")
+  (one paid "Another union.")
+  (parts (list paid) "Some of it.")
+  (gift (or color nil) "Or none.")
+  (line line "A struct."))
+
+(defun settled-by ((s settled))
+  "The variant of S, and its payload."
+  (typecase s
+    (settled:never "never")
+    (settled:later (format "later ~S" s))
+    (settled:one (format "one ~A" (paid-by s)))
+    (settled:parts (let ((out string "parts")) (foreach s (setf out (format "~A, ~A" out (paid-by it)))) out))
+    (settled:gift (format "gift ~S" s))
+    (settled:line (format "line ~S" s))
+    ("")))
+
+(deftrait prompt (s settled) "Neither never nor later." (typecase s (settled:never #f) (settled:later #f) (#t)))
+
+(defstruct bill "Holds unions." (how settled "One.") (tip (or paid nil) "One, or none.") (others (list settled) "Some."))
+
+(defunion sum "Holds its own kind." (all (list sum) "Of these.") (some (min 1 (list sum)) "Of one at least.") (of u8 "A number."))
+
+(defun written ((s sum))
+  "S, with the variants named."
+  (typecase s
+    (sum:all (let ((out string "(all")) (foreach s (setf out (format "~A ~A" out (written it)))) (concat out ")")))
+    (sum:some (let ((out string "(some")) (foreach s (setf out (format "~A ~A" out (written it)))) (concat out ")")))
+    (sum:of (format "~D" s))
+    ("")))
+
+(defspec unions ((how settled) (now prompt) (bill bill) (sum sum)) ()
+  "Unions, in structs, in lists, in themselves and refined."
+  (kwspec:check (typecase now (settled:never #f) (settled:later #f) (#t)))
+  (let ((others string "") (tip (or paid nil) (.tip bill)))
+    (foreach (.others bill) (setf others (format "~A; ~A" others (settled-by it))))
+    (std:io:format-line std:io:err "~A | ~A | ~A, ~A~A | ~A" (settled-by how) (settled-by now)
+                        (settled-by (.how bill)) (typecase tip (nil "none") ((paid-by tip))) others (written sum))))
+
 ;; What DFL infers that a body or a CONFIG takes of its argument's type is all
 ;; that is generated: a call with another value would raise.
 (defun hundreds ((n (and (min 2 u16) (max 9 u16))))

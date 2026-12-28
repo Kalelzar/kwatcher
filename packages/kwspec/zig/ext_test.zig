@@ -377,7 +377,7 @@ fn lineOf(source: []const u8, at: usize) usize {
 /// The inputs of the specs of src/generated.dfl and src/shrunk.dfl: for a seed
 /// those of generated.txt and shrunk.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
     try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
         "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
@@ -385,7 +385,18 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-one-error",        "shrinks-at-one-raise",   "shrinks-at-one-call", "shrinks-in-one-call",   "shrinks-a-depth",
         "shrinks-in-deep-calls",    "shrinks-no-deeper-calls", "shrinks-beside-deeper-calls", "shrinks-beside-deep-calls",
         "shrinks-in-a-use",         "shrinks-at-one-use",     "shrinks-at-a-check-of-a-use",
+        "shrinks-in-a-variant",    "shrinks-to-a-variant-before", "shrinks-to-the-first-variant", "shrinks-to-no-other-failure",
+        "shrinks-a-refined-union", "shrinks-unions-in-parts", "shrinks-a-union-in-itself", "shrinks-to-no-elements",
     });
+
+    // Each variant of a union has its turn.
+    var variants = [_]struct { name: []const u8, seen: bool = false }{ .{ .name = "cash " }, .{ .name = "card " } };
+    for (1..21) |seed| {
+        const got = try r.run(&.{ harness, "--spec", "either-way", "--seed", try r.arena.print("{d}", .{seed}), "--cases", "1", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("either-way: {f}\n{s}", .{ got.term, got.stderr });
+        for (&variants) |*variant| variant.seen = variant.seen or std.mem.startsWith(u8, got.stderr, variant.name);
+    }
+    for (variants) |variant| if (!variant.seen) r.wrong("either-way: no seed from 1 to 20 gives a {s}", .{variant.name});
 
     // Without --seed each run has its own, and as many cases as the
     // suite's :cases says.
@@ -433,7 +444,7 @@ fn schemas(r: *Runner, sut: []const u8) !void {
         const dir = std.mem.cutScalar(u8, got.stderr[at + said.len ..], ')').?[0];
         harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
     }
-    try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders" }, &.{"below-50"});
+    try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders", "contents" }, &.{"below-50"});
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s

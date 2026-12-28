@@ -49,6 +49,15 @@
   (last ordered:v2 "The last one.")
   (others (list ordered:v1) "Those before it."))
 
+(defstruct direct "Without slots, as one of kw-protocol's.")
+(defunion scheme "How something is let in." (none direct "It is.") (key string "By a key.") (order ordered:v1 "By an order."))
+
+(defstruct content "Slots of a union." (scheme scheme "How it is let in."))
+
+(defschema contents-of content "kwspec.content"
+  "What has a union in a slot."
+  (1 "How it is let in." scheme))
+
 (defsuite kwspec-schemas ((public :real :driver http) (http-client :inverted :mount "upstream") (amqp :inverted) (cron :injected))
   "The mounts of examples/kwspec-sut."
   :config ((driver.upstream.base_uri "http://suite.test")
@@ -68,8 +77,13 @@
   "A version of a schema of any other, and versions in a struct, a list and an `or`."
   (std:io:format-line std:io:err "~S ~S ~S" sent batch maybe))
 
+(defspec contents ((content contents-of:v1)) ()
+  "A version with a slot of a union, one of whose variants has a version."
+  (let ((s scheme (.scheme content)))
+    (std:io:format-line std:io:err "~A ~S" (typecase s (scheme:none "none") (scheme:key "key") (scheme:order "order") ("")) content)))
+
 (defspec below-50 ((line ordered:v1)) ()
   "Fails for an input, which the report has."
   (kwspec:check (< (.qty line) 50)))
 
-(export ordered envelope)
+(export ordered envelope contents-of)

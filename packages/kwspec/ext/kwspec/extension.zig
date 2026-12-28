@@ -347,7 +347,7 @@ const Refusals = struct {
 
     pub fn argument(r: *Refusals, arg: form.Arg, why: []const u8) !void {
         r.count += 1;
-        const detail = try r.resolver.allocator.print("{s}; a spec's inputs are integers, floats, bools, strings, enums, structs, lists, and each of these or nil", .{why});
+        const detail = try r.resolver.allocator.print("{s}; a spec's inputs are integers, floats, bools, strings, enums, structs, unions, lists, and each of these or nil", .{why});
         try r.resolver.ctx.diagFullAt(kinds.ungeneratable_argument, .err, arg.loc, arg.name, "", detail);
     }
 };

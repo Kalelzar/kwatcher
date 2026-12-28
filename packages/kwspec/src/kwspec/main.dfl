@@ -248,7 +248,7 @@
     s))
 
 (defun shrunk [[t type]] ((s kwspec:host:search) (value t) (scalars bool)
-                          (smaller (fn (t bool) (list t) :effects (alloc)))
+                          (smaller (fn (t bool) (list t) :effects (alloc io)))
                           (run (fn (t) outcome :effects (alloc io fs-read fs-write fs-create net proc random time mutable))))
   "VALUE, an argument of the case of S, or the smallest value found from it with which RUN fails as the case did: of its candidates, SMALLER's (of its SCALARS or of its parts), the first that does takes its place, until none does."
   (let ((best t value)

@@ -258,6 +258,14 @@
     (foreach xs (when (= it x) (setf out #t)))
     out))
 
+(defun firsts [[t type]] ((make (fn (u64) t :effects (alloc io) :raises (:no-candidate))) (count u64))
+  "What MAKE, a generator that draws the same each time, gives for the first COUNT cases; nothing for one it has no value for."
+  (let ((out (list t) nil))
+    (foreach (range 0 count)
+      (catch (push-back out (funcall make (wrap u64 it)))
+        (:no-candidate nil)))
+    out))
+
 (defun smaller-strings ((s string) (pool (list string)))
   "Those of POOL, the candidates of S's type from the shortest on, that are shorter than S, then S without some of its bytes; then those of POOL that are as long as S, unless S is one."
   (let ((out (list string) nil))
@@ -338,4 +346,4 @@
         walk argument slot again present element walks-p pick
         between! offset! float! any! absent! length! repeated text! byte!
         place matching!
-        span cuts without replaced member-p smaller-strings distance closer steps closer-p nearer-floats)
+        span cuts without replaced member-p firsts smaller-strings distance closer steps closer-p nearer-floats)

@@ -38,8 +38,8 @@
 //! holds the last one to that, by the `:returns`. It never raises, as `pick`
 //! gives a value the first ones took, or raises itself. The
 //! CANDIDATEs are the ends of what T accepts, and DRAW is a random B within
-//! them. A struct, a list and an `(or T nil)` are made of their parts'
-//! generators; a refinement of one draws from the generator of what it
+//! them. A struct, a list, an `(or T nil)` and a union are made of their
+//! parts' generators; a refinement of one draws from the generator of what it
 //! refines.
 //!
 //! A shrinker gives the values one step smaller than one of T:
@@ -55,7 +55,8 @@
 //! has fewer parts. Each is smaller by an order without an endless descent:
 //! a list by its length, nil before all else, a number by its distance from
 //! 0, an enum's member and a bool by their place among the candidates, a
-//! string by its length and then whether it is a candidate.
+//! union by its variant's place and then its payload (`holds`), a string by
+//! its length and then whether it is a candidate.
 //!
 //! The code is written as DFL text, with the names the merged program has. No
 //! macro is expanded in it, so a lambda is a `$(...)`.
@@ -277,8 +278,8 @@ pub const Generators = struct {
                 for (e.values) |id| try members.print(g.a, "(push-back candidates {s}) ", .{g.module.symbol_table.get(id)});
                 return g.leaf(t, base, tests.items, null, members.items, "(kwspec:gen:any! r candidates)");
             },
-            .@"struct", .apply, .type_union => {},
-            .@"union", .union_variant => return g.refuse(base, "a union"),
+            .@"struct", .apply, .type_union, .@"union" => {},
+            .union_variant => return g.refuse(base, "one variant of a union"),
             .function => return g.refuse(base, "a function's type"),
             else => return g.refuse(base, "of no kind that has values to generate"),
         }
@@ -288,6 +289,7 @@ pub const Generators = struct {
         return switch (base.*) {
             .@"struct" => g.structure(base),
             .type_union => |u| g.optional(base, u.parts.items),
+            .@"union" => g.anyVariant(base),
             else => g.list(base),
         };
     }
@@ -1052,6 +1054,38 @@ pub const Generators = struct {
         return g.a.print("(if (kwspec:gen:absent! r w) nil (let ((x {s} ({s} r (kwspec:gen:present w)))) x))", .{ try g.typeText(part), try g.of(part, null) });
     }
 
+    /// A value of a variant of the union `t`, each equally likely. Lists in
+    /// lists end (`kwspec:gen:length!`), so one that holds a `t` in a list
+    /// that may have to have elements is not taken below two lists, where
+    /// another is: else hardly a value would be found.
+    fn anyVariant(g: *Generators, t: *EnvType) Error![]const u8 {
+        const variants = t.@"union".variants.items;
+        var draws: std.ArrayList([]const u8) = .empty;
+        var nested: std.ArrayList([]const u8) = .empty;
+        for (variants) |variant| {
+            const make = g.module.symbol_table.get(variant.name);
+            if (isNil(variant.payload)) {
+                try draws.append(g.a, try g.a.print("({s} nil)", .{make}));
+                continue;
+            }
+            const generator = g.of(variant.payload, null) catch |err| {
+                if (err == error.Refused) g.why = try g.a.print("in the variant `{s}` of {s}, {s}", .{ Resolver.lastComponent(g.module.symbol_table.get(variant.tag)), try g.env().typeText(t), g.why });
+                return err;
+            };
+            var seen: std.ArrayList(Seen) = .empty;
+            const to = if (try g.holds(variant.payload, t, .no, &seen) == .yes) &nested else &draws;
+            try to.append(g.a, try g.a.print("(let ((x {s} ({s} r w))) ({s} x))", .{ try g.typeText(variant.payload), generator, make }));
+        }
+        const last = variants.len - 1;
+        const most = if (draws.items.len == 0 or nested.items.len == 0) try g.a.print("{d}", .{last}) else try g.a.print("(if (>= (.depth w) 2) {d} {d})", .{ draws.items.len - 1, last });
+        try draws.appendSlice(g.a, nested.items);
+        var clauses: Text = .empty;
+        for (draws.items, 0..) |draw, i| try clauses.print(g.a, " ((= which {d}) {s})", .{ i, draw });
+        // Nothing reaches the last clause. It says that a generator may raise,
+        // which the `catch` around it is to handle, also where no payload's does.
+        return g.a.print("(let ((which u64 (kwspec:gen:between! r 0 {s}))) (cond{s} (#t (raise :no-candidate))))", .{ most, clauses.items });
+    }
+
     fn isNil(t: *const EnvType) bool {
         return t.* == .primitive and t.primitive.kind == .nil;
     }
@@ -1107,8 +1141,52 @@ pub const Generators = struct {
             },
             // A list, or an `(or T nil)`.
             .apply, .type_union => return true,
+            // The variants before one are tried with the parts.
+            .@"union" => |u| return u.variants.items.len > 1 or try g.hasParts(u.variants.items[0].payload),
             else => return false,
         }
+    }
+
+    /// Whether a value of a type may hold one of a union.
+    const Holds = enum {
+        no,
+        /// In lists that are empty in the first value of its generator.
+        in_lists,
+        yes,
+
+        fn either(x: Holds, y: Holds) Holds {
+            return if (y == .yes or x == .no) y else x;
+        }
+    };
+    const Seen = struct { type: *const EnvType, way: Holds };
+
+    /// Whether a value of `t` may hold one of `whole`, `t` being the payload
+    /// of a variant of it, or, with `way`, a part of one: `.in_lists` below a
+    /// list, `.yes` below a refinement, which the first value may not
+    /// satisfy, so that a later one, with elements, is taken.
+    fn holds(g: *Generators, t: *EnvType, whole: *const EnvType, way: Holds, seen: *std.ArrayList(Seen)) Error!Holds {
+        var tests: std.ArrayList([]const u8) = .empty;
+        // One is refused where it is made, if not yet.
+        const base = g.layers(t, &tests) catch |err| return if (err == error.Refused) .no else err;
+        const here: Holds = if (way == .no and tests.items.len > 0) .yes else way;
+        if (Env.sameType(base, whole)) return if (here == .in_lists) .in_lists else .yes;
+        for (seen.items) |one| if (one.way == here and Env.sameType(one.type, base)) return .no;
+        try seen.append(g.a, .{ .type = base, .way = here });
+        var out: Holds = .no;
+        switch (base.*) {
+            .@"struct" => |s| for (s.slots.items) |slot| {
+                out = out.either(try g.holds(slot.slot_type, whole, here, seen));
+            },
+            .@"union" => |u| for (u.variants.items) |variant| {
+                out = out.either(try g.holds(variant.payload, whole, here, seen));
+            },
+            .type_union => |u| for (u.parts.items) |part| {
+                out = out.either(try g.holds(part, whole, here, seen));
+            },
+            .apply => |a| return g.holds(a.args.items[0], whole, if (here == .no) .in_lists else here, seen),
+            else => {},
+        }
+        return out;
     }
 
     /// What puts the values smaller than `v`, of the type `base`, that are of
@@ -1146,6 +1224,7 @@ pub const Generators = struct {
         return switch (base.*) {
             .@"struct" => g.smallerStructs(base),
             .type_union => |u| g.smallerOptional(u.parts.items),
+            .@"union" => g.smallerVariants(base),
             else => g.smallerLists(base),
         };
     }
@@ -1249,6 +1328,8 @@ pub const Generators = struct {
             }
             try out.print(g.a, " (foreach ({s} s{d} scalars) (let ((y {s} it)) (push-back out ({s}{s}))))", .{ try g.shrinkerOf(slot.slot_type, null), i, of_slot, make, slots.items });
         }
+        // One without slots has nothing smaller.
+        if (out.items.len == 0) return "nil";
         return g.a.print("(let ({s}){s})", .{ bindings.items, out.items });
     }
 
@@ -1256,6 +1337,46 @@ pub const Generators = struct {
     fn smallerOptional(g: *Generators, parts: []const *EnvType) Error![]const u8 {
         const part = parts[@intFromBool(isNil(parts[0]))];
         return g.a.print("(typecase v (nil nil) ((let ((x {0s} v)) (unless scalars (push-back out nil)) (foreach ({1s} x scalars) (let ((y {0s} it)) (push-back out y))))))", .{ try g.typeText(part), try g.shrinkerOf(part, null) });
+    }
+
+    /// Values of the variants before that of `v`, in the order declared, then
+    /// `v` with a smaller payload. Of a variant whose payload is of the type
+    /// of `v`'s there is one with `v`'s, and of each the first three values of
+    /// its generator, whose draws are the same each time. One that may hold
+    /// a `t` itself has the first alone, and only when that holds none, or
+    /// the search could go on from it for ever.
+    fn smallerVariants(g: *Generators, t: *EnvType) Error![]const u8 {
+        const variants = t.@"union".variants.items;
+        const symbols = &g.module.symbol_table;
+        var out: Text = .empty;
+        try out.appendSlice(g.a, "(typecase v");
+        for (variants, 0..) |variant, i| {
+            try out.print(g.a, " ({s}", .{symbols.get(variant.name)});
+            for (variants[0..i]) |before| {
+                const make = symbols.get(before.name);
+                if (isNil(before.payload)) {
+                    try out.print(g.a, " (unless scalars (push-back out ({s} nil)))", .{make});
+                    continue;
+                }
+                const of_before = try g.typeText(before.payload);
+                if (Env.sameType(before.payload, variant.payload)) try out.print(g.a, " (unless scalars (let ((x {s} v)) (push-back out ({s} x))))", .{ of_before, make });
+                var seen: std.ArrayList(Seen) = .empty;
+                const count: usize = switch (try g.holds(before.payload, t, .no, &seen)) {
+                    .no => 3,
+                    .in_lists => 1,
+                    .yes => continue,
+                };
+                try out.print(g.a, " (unless scalars (foreach (kwspec:gen:firsts [{0s}] $(((i u64)) (let ((r std:random:rng (std:random:make 0)) (x {0s} ({1s} r (kwspec:gen:argument i 0)))) x)) {2d}) (let ((x {0s} it)) (push-back out ({3s} x)))))", .{ of_before, g.madeOf(before.payload, null).?.name, count, make });
+            }
+            if (!isNil(variant.payload)) {
+                const of_payload = try g.typeText(variant.payload);
+                try out.print(g.a, " (let ((x {0s} v)) (foreach ({1s} x scalars) (let ((y {0s} it)) (push-back out ({2s} y)))))", .{ of_payload, try g.shrinkerOf(variant.payload, null), symbols.get(variant.name) });
+            }
+            try out.appendSlice(g.a, " nil)");
+        }
+        // A `typecase` has a default, which no value reaches here.
+        try out.appendSlice(g.a, " (nil))");
+        return out.items;
     }
 
     /// `v` without some elements, or with one of them smaller.
