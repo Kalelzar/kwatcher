@@ -245,10 +245,7 @@ const Values = struct {
             .func_ref => |reference| return if (reference.target.* == .function) v.function(reference.target) else value,
             .lambda => return v.function(try v.lambda(value)),
             .keyword_arg => |keyword| return v.known(keyword.value),
-            .ref => |ref| {
-                if (ref.target.* == .constant) return v.known(ref.target.constant.body);
-                if (v.held.get(ref.target)) |held| return v.known(held);
-            },
+            .ref => |ref| if (v.held.get(ref.target)) |held| return v.known(held),
             .assign => |assign| return v.known(assign.value),
             // Those that give an operand as it is.
             .call => |c| if (c.target.* == .intrinsic) switch (c.target.intrinsic.kind) {
