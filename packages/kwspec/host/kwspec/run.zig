@@ -29,6 +29,8 @@
 //!   sees what came after that record, and the next `on` that record too.
 //! - An `await-all` completes at the last record its clauses needed, or, when
 //!   one of them settles, at the moment the window settled.
+//! - `Inbox.restarts` says what restarts the settle period, and `Run.settle`
+//!   goes by it, for `await`, `await-all` and the end of a spec alike.
 //! - `exactly-once` and `(count N)` settle, as `none` does: until nothing
 //!   more comes, one more may.
 //! - `await` and `closed` see the records of the spec's traces and those
@@ -233,8 +235,6 @@ pub const Run = struct {
     /// The first record the next `await` sees, and the next `on`.
     window: usize = 0,
     reach: usize = 0,
-    /// When the last record of the spec's traces arrived.
-    last_ms: i64 = 0,
     handlers: std.ArrayList(Handler) = .empty,
     /// The `use`s that the form that runs is in, the outermost first.
     uses: std.ArrayList(Use) = .empty,
@@ -382,11 +382,9 @@ pub const Run = struct {
         inbox.mutex.lockUncancelable(run.proc.io);
         defer inbox.mutex.unlock(run.proc.io);
         for (inbox.arrivals.items[run.seen.items.len..]) |a| {
-            if (Inbox.inScope(inbox.roots.items, a.record.correlation)) run.last_ms = @max(run.last_ms, a.at_ms);
             try run.seen.append(run.gpa, .{ .record = a.record, .at_ms = a.at_ms });
         }
         try run.logged.appendSlice(run.gpa, inbox.logged.items[run.logged.items.len..]);
-        run.last_ms = @max(run.last_ms, run.logged.getLastOrNull() orelse 0);
         return .{
             .version = inbox.version,
             .exited = inbox.exited,
@@ -424,12 +422,10 @@ pub const Run = struct {
         return std.mem.eql(u8, r.channel, channel) and run.inScope(r);
     }
 
-    /// Whether `r` is of the spec's traces, or has no correlation (§6.6). Of
-    /// AMQP's calls only the publishes are records of the channel: the rest is
-    /// the driver's own talk with its broker (§6.5).
+    /// Whether `r` is of the spec's traces, or has no correlation (§6.6), and
+    /// a record of its channel.
     fn inScope(run: *const Run, r: *const records.Record) bool {
-        if (r.driver == .amqp and !std.mem.eql(u8, r.op, "publish")) return false;
-        return r.correlation == null or Inbox.inScope(run.proc.inbox.roots.items, r.correlation);
+        return !r.housekeeping() and (r.correlation == null or Inbox.inScope(run.proc.inbox.roots.items, r.correlation));
     }
 
     // -- Handlers (§6.4) --------------------------------------------------
@@ -443,11 +439,12 @@ pub const Run = struct {
         return @intCast(run.handlers.items.len - 1);
     }
 
-    /// Answers each request that waits and that a handler of `ids` takes:
-    /// the first, in installation order. `dispatch.call(id, n, record)` is
-    /// the handler's response to its `n`th match, null when it is none.
-    fn handle(run: *Run, site: []const u8, ids: []const u32, dispatch: anytype) !void {
-        for (run.seen.items, 0..) |*entry, i| {
+    /// Answers each request that waits, of the records at `from` up to `to`,
+    /// and that a handler of `ids` takes: the first, in installation order.
+    /// `dispatch.call(id, n, record)` is the handler's response to its `n`th
+    /// match, null when it is none.
+    fn handle(run: *Run, site: []const u8, from: usize, to: usize, ids: []const u32, dispatch: anytype) !void {
+        for (run.seen.items[from..to], from..) |*entry, i| {
             if (entry.answered or !entry.record.synchronous()) continue;
             for (ids) |id| {
                 const handler = &run.handlers.items[id];
@@ -595,7 +592,7 @@ pub const Run = struct {
         var at = run.window;
         while (true) {
             const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
+            try run.handle(site, 0, run.seen.items.len, ids, dispatch);
             while (at < run.seen.items.len) : (at += 1) {
                 const entry = &run.seen.items[at];
                 if (entry.record.driver != .http) continue;
@@ -606,7 +603,7 @@ pub const Run = struct {
             if (nowMs(run.proc.io) >= start + run.timeout_ms) return if (s.refused)
                 run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port })
             else
-                run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(), try run.comesLater() });
+                run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -623,7 +620,7 @@ pub const Run = struct {
         };
         while (true) {
             const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
+            try run.handle(site, 0, run.seen.items.len, ids, dispatch);
             if (s.reply) |reply| {
                 const outcome = reply.field("outcome") orelse "";
                 if (std.mem.eql(u8, outcome, "ok")) return .{ .r = reply };
@@ -631,12 +628,85 @@ pub const Run = struct {
                 return run.fail(kind, site, "  the SUT did not take {s} of {s}: {f}\n", .{ event, spec.mount, reply });
             }
             if (s.control_ended) return run.cutOff(site, "  the SUT closed the control channel and did not answer {s} of {s}\n", .{ event, spec.mount });
-            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater() });
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) return run.fail(.@"blocked-send", site, "  the SUT did not answer the control channel in {d} ms\n{s}", .{ run.timeout_ms, try run.comesLater(run.seen.items.len) });
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
 
     // -- await ------------------------------------------------------------
+
+    /// How `settle` ended.
+    const Ended = union(enum) {
+        held,
+        /// The clause of this number has one match more than it may have.
+        exceeded: usize,
+        timed_out,
+    };
+
+    /// Waits, `limit` ms at most, until each of `clauses` holds in the window
+    /// and, unless all are `some`, it settled (§6.3): nothing restarted the
+    /// settle period for as long as that is. No clauses are the end of a spec,
+    /// which only settles. `predicate.call(i, record)` is the verdict of the
+    /// clause `i`, noted in `found`.
+    ///
+    /// It looks at the records and at the KWEV log's events one by one, each
+    /// at the time it came, so that where it ends does not depend on how many
+    /// had come when it looked. `at` is then the first record it did not take,
+    /// or the one that exceeded its clause. The handlers `ids` answer the
+    /// requests it took and those before them: a later one is the next form's,
+    /// where other handlers may be in force.
+    fn settle(run: *Run, site: []const u8, clauses: []const Clause, limit: i64, found: []Found, at: *usize, predicate: anytype, ids: []const u32, dispatch: anytype) !Ended {
+        const start = nowMs(run.proc.io);
+        const deadline = start + limit;
+        // With only `some`, no later record can change the outcome.
+        const settles = for (clauses) |c| {
+            if (c.quantifier != .some) break true;
+        } else clauses.len == 0;
+        // The next of `logged`. What came before `start` changes nothing.
+        var log: usize = 0;
+        // When the settle period last restarted.
+        var last = start;
+        while (true) {
+            // Before `take`, which then has every record that came by `now`.
+            const now = nowMs(run.proc.io);
+            const s = try run.take(site);
+            try run.handle(site, 0, at.*, ids, dispatch);
+            while (true) {
+                const next: ?Entry = if (at.* < run.seen.items.len) run.seen.items[at.*] else null;
+                const event: ?i64 = if (log < run.logged.items.len and (next == null or run.logged.items[log] <= next.?.at_ms)) run.logged.items[log] else null;
+                const time = event orelse if (next) |e| e.at_ms else now;
+                // A timeout shorter than the settle period shortens it.
+                const settled = last + @min(run.quiet_ms, limit);
+                const all = for (clauses, found) |c, f| {
+                    if (!c.holds(f.matches.items.len)) break false;
+                } else true;
+                if (all and (!settles or (time > settled and settled <= deadline))) return .held;
+                if (time > deadline) return .timed_out;
+                if (event != null) {
+                    last = @max(last, time);
+                    log += 1;
+                    continue;
+                }
+                const entry = next orelse {
+                    run.proc.waitChange(s.version, 1 + if (all) @min(settled, deadline) else deadline);
+                    break;
+                };
+                try run.handle(site, at.*, at.* + 1, ids, dispatch);
+                if (Inbox.restarts(run.proc.inbox.roots.items, .{ .record = entry.record })) last = @max(last, time);
+                for (clauses, found, 0..) |c, *f, i| {
+                    if (!run.visible(entry.record, c.channel)) continue;
+                    try run.note(f, at.*, try predicate.call(@intCast(i), .{ .r = entry.record }));
+                    if (c.quantifier != .some and f.matches.items.len > c.wanted()) return .{ .exceeded = i };
+                }
+                at.* += 1;
+            }
+        }
+    }
+
+    /// How long a form waits, in ms.
+    fn limitOf(run: *const Run, timeout: ?u64) i64 {
+        return if (timeout) |ms| std.math.cast(i64, ms) orelse std.math.maxInt(i32) else run.timeout_ms;
+    }
 
     /// Waits until as many records of `channel` in the window as `quantifier`
     /// wants are a `match` to `predicate.call(record)`. The first of them, or
@@ -644,46 +714,39 @@ pub const Run = struct {
     pub fn awaitRecords(run: *Run, site: []const u8, channel: []const u8, quantifier: Quantifier, n: u32, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype) !Record {
         try run.begin();
         _ = try run.known(site, channel);
-        const start = nowMs(run.proc.io);
-        const limit: i64 = if (timeout) |ms| std.math.cast(i64, ms) orelse std.math.maxInt(i32) else run.timeout_ms;
+        const limit = run.limitOf(timeout);
         const clause: Clause = .{ .text = site, .channel = channel, .quantifier = quantifier, .n = n };
-        const wanted = clause.wanted();
         const from = run.window;
         var at = from;
-        var found: Found = .{};
-        defer found.deinit(run.gpa);
-        const matches = &found.matches;
-        while (true) {
-            const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
-            while (at < run.seen.items.len) : (at += 1) {
-                const r = run.seen.items[at].record;
-                if (run.visible(r, channel)) try run.note(&found, at, try predicate.call(.{ .r = r }));
+        var found: [1]Found = .{.{}};
+        defer found[0].deinit(run.gpa);
+        const matches = &found[0].matches;
+        const Only = struct {
+            of: @TypeOf(predicate),
+            fn call(p: @This(), _: u32, r: Record) !Verdict {
+                return p.of.call(r);
             }
-            const now = nowMs(run.proc.io);
-            var until = start + limit;
-            if (quantifier == .some) {
-                if (matches.items.len > 0) break;
-            } else if (matches.items.len > wanted) {
+        };
+        switch (try run.settle(site, &.{clause}, limit, &found, &at, Only{ .of = predicate }, ids, dispatch)) {
+            .held => {},
+            .exceeded => {
+                // The report has all that are here.
+                for (run.seen.items[at + 1 ..], at + 1..) |entry, i| {
+                    if (run.visible(entry.record, channel)) try run.note(&found[0], i, try predicate.call(.{ .r = entry.record }));
+                }
                 return run.fail(.@"await-violation", site, "  {d} records match, and {d} may:\n{s}{s}", .{
-                    matches.items.len, wanted, try run.listed(matches.items), try run.waiting(),
+                    matches.items.len, clause.wanted(), try run.listed(matches.items), try run.waiting(at + 1),
                 });
-            } else if (matches.items.len == wanted) {
-                // A timeout shorter than the quiet period shortens it.
-                const quiet = @max(start, run.last_ms) + @min(run.quiet_ms, limit);
-                if (now >= quiet) break;
-                until = @min(until, quiet);
-            }
-            if (now >= start + limit) return run.timedOut(site, clause, from, limit, &found);
-            run.proc.waitChange(s.version, until);
+            },
+            .timed_out => return run.timedOut(site, clause, from, at, limit, &found[0]),
         }
         // `some` holds at its first match: what matched after it is the
         // next `await`'s.
         const held = matches.items[0..if (quantifier == .some) 1 else matches.items.len];
         for (held) |i| run.seen.items[i].matched = true;
         if (held.len == 0) {
-            run.window = run.seen.items.len;
-            run.reach = run.window;
+            run.window = at;
+            run.reach = at;
             return .{ .r = &nothing };
         }
         run.window = held[held.len - 1] + 1;
@@ -711,20 +774,10 @@ pub const Run = struct {
     /// of their records; one may match several. `predicate.call(i, record)`
     /// is the verdict of the clause `i`. `held[i]` is the first record that
     /// matched it, or an empty one.
-    ///
-    /// It looks at the records and at the KWEV log's events one by one, each
-    /// at the time it came, so that where it completes, and the next window
-    /// opens, does not depend on how many had come when it looked.
     pub fn awaitAll(run: *Run, site: []const u8, clauses: []const Clause, timeout: ?u64, predicate: anytype, ids: []const u32, dispatch: anytype, held: []Record) !void {
         try run.begin();
         for (clauses) |c| _ = try run.known(site, c.channel);
-        const start = nowMs(run.proc.io);
-        const limit: i64 = if (timeout) |ms| std.math.cast(i64, ms) orelse std.math.maxInt(i32) else run.timeout_ms;
-        const deadline = start + limit;
-        // With only `some`, no later record can change the outcome.
-        const settles = for (clauses) |c| {
-            if (c.quantifier != .some) break true;
-        } else false;
+        const limit = run.limitOf(timeout);
         const found = try run.gpa.alloc(Found, clauses.len);
         defer run.gpa.free(found);
         @memset(found, .{});
@@ -732,46 +785,15 @@ pub const Run = struct {
 
         const from = run.window;
         var at = from;
-        // The next of `logged`. What came before `start` changes nothing.
-        var log: usize = 0;
-        // When the last in-scope record or event so far came.
-        var last = start;
-        wait: while (true) {
-            // Before `take`, which then has every record that came by `now`.
-            const now = nowMs(run.proc.io);
-            const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
-            while (true) {
-                const next: ?Entry = if (at < run.seen.items.len) run.seen.items[at] else null;
-                const event: ?i64 = if (log < run.logged.items.len and (next == null or run.logged.items[log] <= next.?.at_ms)) run.logged.items[log] else null;
-                const time = event orelse if (next) |e| e.at_ms else now;
-                // A timeout shorter than the quiet period shortens it.
-                const settled = last + @min(run.quiet_ms, limit);
-                const all = for (clauses, found) |c, f| {
-                    if (!c.holds(f.matches.items.len)) break false;
-                } else true;
-                if (all and (!settles or (time > settled and settled <= deadline))) break :wait;
-                if (time > deadline) return run.allTimedOut(site, clauses, from, at, limit, found);
-                if (event != null) {
-                    last = @max(last, time);
-                    log += 1;
-                    continue;
-                }
-                const entry = next orelse {
-                    run.proc.waitChange(s.version, 1 + if (all) @min(settled, deadline) else deadline);
-                    break;
-                };
-                if (run.inScope(entry.record)) last = @max(last, time);
-                for (clauses, found, 0..) |c, *f, i| {
-                    if (!run.visible(entry.record, c.channel)) continue;
-                    try run.note(f, at, try predicate.call(@intCast(i), .{ .r = entry.record }));
-                    const matches = f.matches.items;
-                    if (c.quantifier != .some and matches.len > c.wanted()) return run.fail(.@"await-violation", site, "  {s}: {d} records match, and {d} may:\n{s}{s}", .{
-                        c.text, matches.len, c.wanted(), try run.listed(matches), try run.waiting(),
-                    });
-                }
-                at += 1;
-            }
+        switch (try run.settle(site, clauses, limit, found, &at, predicate, ids, dispatch)) {
+            .held => {},
+            .exceeded => |i| {
+                const matches = found[i].matches.items;
+                return run.fail(.@"await-violation", site, "  {s}: {d} records match, and {d} may:\n{s}{s}", .{
+                    clauses[i].text, matches.len, clauses[i].wanted(), try run.listed(matches), try run.waiting(at + 1),
+                });
+            },
+            .timed_out => return run.allTimedOut(site, clauses, from, at, limit, found),
         }
         run.window = at;
         run.reach = at;
@@ -785,9 +807,9 @@ pub const Run = struct {
 
     const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
 
-    fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, limit: i64, found: *const Found) Error {
-        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n{s}", .{ clause.wanted(), limit, try run.comesLater() });
-        return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, run.seen.items.len, found), try run.waiting(), try run.comesLater() });
+    fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, to: usize, limit: i64, found: *const Found) Error {
+        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n{s}", .{ clause.wanted(), limit, try run.comesLater(to) });
+        return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, to, found), try run.waiting(to), try run.comesLater(to) });
     }
 
     fn allTimedOut(run: *Run, site: []const u8, clauses: []const Clause, from: usize, to: usize, limit: i64, found: []const Found) Error {
@@ -799,7 +821,7 @@ pub const Run = struct {
             each.writer.print("  {s}: {s}: {s}", .{ if (holds) "met" else "unmet", c.text, try run.counted(c, from, to, f) }) catch return error.OutOfMemory;
         }
         return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}\n{s}{s}{s}", .{
-            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(), try run.comesLater(),
+            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(to), try run.comesLater(to),
         });
     }
 
@@ -851,11 +873,12 @@ pub const Run = struct {
         return out.written();
     }
 
-    /// The SUT's requests no handler has answered (§6.5), for a report.
-    fn waiting(run: *Run) error{OutOfMemory}![]const u8 {
+    /// The SUT's requests no handler has answered (§6.5), of the records up to
+    /// `to`, for a report.
+    fn waiting(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         const now = nowMs(run.proc.io);
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
-        for (run.seen.items) |entry| {
+        for (run.seen.items[0..to]) |entry| {
             if (entry.answered or !entry.record.synchronous()) continue;
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
         }
@@ -863,13 +886,14 @@ pub const Run = struct {
     }
 
     /// The `on`s of `later` whose channel has a request no handler has
-    /// answered, for the report of a form that timed out (§6.5).
-    fn comesLater(run: *Run) error{OutOfMemory}![]const u8 {
+    /// answered, of the records up to `to`, for the report of a form that
+    /// timed out (§6.5).
+    fn comesLater(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
         var lines = std.mem.tokenizeScalar(u8, run.later, '\n');
         while (lines.next()) |line| {
             const channel, const place = std.mem.cutScalar(u8, line, ' ') orelse continue;
-            for (run.seen.items) |entry| {
+            for (run.seen.items[0..to]) |entry| {
                 if (entry.answered or !entry.record.synchronous() or !std.mem.eql(u8, entry.record.channel, channel)) continue;
                 out.writer.print("  an `on` for {s} comes after this form, at {s}\n", .{ channel, place }) catch return error.OutOfMemory;
                 break;
@@ -892,7 +916,7 @@ pub const Run = struct {
         if (differences.len > 0) out.writer.writeAll("  the two differ:\n") catch return error.OutOfMemory;
         for (differences) |line| out.writer.print("    {s}\n", .{line}) catch return error.OutOfMemory;
         if (about) |r| out.writer.print("  of the record\n    {f}\n", .{r.r}) catch return error.OutOfMemory;
-        return run.fail(.check, site, "{s}{s}", .{ out.written(), if (run.invariant == null) try run.waiting() else "" });
+        return run.fail(.check, site, "{s}{s}", .{ out.written(), if (run.invariant == null) try run.waiting(run.seen.items.len) else "" });
     }
 
     /// `expression`, and under it each of `values` where it starts:
@@ -944,19 +968,20 @@ pub const Run = struct {
 
     /// The end of a spec that has not failed (§6.1): waits until nothing more
     /// comes (§6.3), handlers still answering. The invariants and
-    /// `checkClosed` follow, and see the records there are now.
+    /// `checkClosed` follow, and see what came until then.
     pub fn end(run: *Run, ids: []const u32, dispatch: anytype) !void {
         try run.begin();
         const site = "the end of the spec";
-        const start = nowMs(run.proc.io);
-        while (true) {
-            const s = try run.take(site);
-            try run.handle(site, ids, dispatch);
-            const now = nowMs(run.proc.io);
-            const quiet = @max(start, run.last_ms) + run.quiet_ms;
-            if (now >= quiet) break;
-            if (now >= start + run.timeout_ms) return run.fail(.@"await-timeout", site, "  records kept coming for {d} ms: the spec did not settle\n", .{run.timeout_ms});
-            run.proc.waitChange(s.version, @min(quiet, start + run.timeout_ms));
+        const Nothing = struct {
+            fn call(_: @This(), _: u32, _: Record) error{}!Verdict {
+                unreachable; // there is no clause
+            }
+        };
+        var at = run.window;
+        switch (try run.settle(site, &.{}, run.timeout_ms, &.{}, &at, Nothing{}, ids, dispatch)) {
+            .held => run.seen.shrinkRetainingCapacity(at),
+            .exceeded => unreachable,
+            .timed_out => return run.fail(.@"await-timeout", site, "  records kept coming for {d} ms: the spec did not settle\n", .{run.timeout_ms}),
         }
     }
 
@@ -1078,6 +1103,13 @@ const Fixture = struct {
         const inbox = &f.run.proc.inbox;
         inbox.arrivals.items[inbox.arrivals.items.len - 1].at_ms = since + after_ms;
         try inbox.logged.append(testing.allocator, since + logged_ms);
+    }
+
+    /// `put`, of a record that arrives at `at_ms`, after those before it.
+    fn putAt(f: *Fixture, at_ms: i64, driver: records.Driver, op: []const u8, body: []const u8, id: ?CorrelationID) !void {
+        try f.put(driver, op, body, id);
+        const arrivals = f.run.proc.inbox.arrivals.items;
+        arrivals[arrivals.len - 1].at_ms = at_ms;
     }
 
     /// An `await-all` of `clauses` on amqp. The predicate of each matches the
@@ -1281,16 +1313,92 @@ test "an event of the KWEV log keeps an await-all's window open, but does not op
     }
 }
 
-test "once the spec has a trace, its records and the uncorrelated keep an await-all's window open; others and AMQP's own calls do not" {
-    const Of = enum { own, uncorrelated, other };
+/// Whose a scripted record is.
+const Of = enum {
+    own,
+    uncorrelated,
+    other,
+
+    fn id(of: Of, root: ?CorrelationID) ?CorrelationID {
+        return switch (of) {
+            .own => root.?.hop(testing.io, 2),
+            .uncorrelated => null,
+            .other => .newRoot(testing.io, 0, 1),
+        };
+    }
+};
+
+test "await, await-all and the end of a spec settle at the same instant, by one rule" {
+    const Step = struct { ms: i64, driver: records.Driver = .amqp, op: []const u8 = "publish", of: Of = .own, logged: bool = false };
+    for ([_]struct { sent: bool = true, steps: []const Step, settled: i64 }{
+        .{ .steps = &.{}, .settled = 10_000 },
+        // The spec's traces: of AMQP's calls only a publish.
+        .{ .steps = &.{.{ .ms = 6_000 }}, .settled = 16_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .driver = .http_client, .op = "request" }}, .settled = 16_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .logged = true }}, .settled = 16_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "open_channel" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "close_channel" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "declare_ephemeral_queue" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "declare_durable_queue" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "bind" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "unbind" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "ack" }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .op = "nack" }}, .settled = 10_000 },
+        // Nothing else, once the spec has sent something.
+        .{ .steps = &.{.{ .ms = 6_000, .of = .uncorrelated }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .of = .other }}, .settled = 10_000 },
+        .{ .steps = &.{.{ .ms = 6_000, .driver = .http_client, .op = "request", .of = .uncorrelated }}, .settled = 10_000 },
+        // Before that everything but AMQP's housekeeping.
+        .{ .sent = false, .steps = &.{.{ .ms = 6_000, .of = .uncorrelated }}, .settled = 16_000 },
+        .{ .sent = false, .steps = &.{.{ .ms = 6_000, .of = .other }}, .settled = 16_000 },
+        .{ .sent = false, .steps = &.{.{ .ms = 6_000, .driver = .cron, .op = "scheduled", .of = .uncorrelated }}, .settled = 16_000 },
+        .{ .sent = false, .steps = &.{.{ .ms = 6_000, .logged = true }}, .settled = 16_000 },
+        .{ .sent = false, .steps = &.{.{ .ms = 6_000, .op = "bind", .of = .uncorrelated }}, .settled = 10_000 },
+        .{ .sent = false, .steps = &.{.{ .ms = 6_000, .op = "ack", .of = .other }}, .settled = 10_000 },
+        // Quiet from 14000 to 24000: what comes after that opens it no more.
+        .{ .steps = &.{ .{ .ms = 6_000 }, .{ .ms = 12_000, .of = .uncorrelated }, .{ .ms = 14_000, .logged = true }, .{ .ms = 22_000, .op = "ack" }, .{ .ms = 26_000 }, .{ .ms = 28_000, .logged = true } }, .settled = 24_000 },
+    }, 0..) |case, n| for ([_]enum { await_none, await_all_none, end }{ .await_none, .await_all_none, .end }) |form| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ n, form });
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        const root: ?CorrelationID = if (case.sent) try f.run.proc.newRoot("a-spec") else null;
+        f.run.quiet_ms = 10_000;
+        f.run.timeout_ms = 60_000;
+        const now = nowMs(testing.io);
+        // A record that restarts nothing every 2 s, to tell when it settled.
+        var steps = case.steps;
+        var ms: i64 = 1_000;
+        while (ms < 40_000) : (ms += 2_000) {
+            while (steps.len > 0 and steps[0].ms < ms) : (steps = steps[1..]) {
+                const step = steps[0];
+                if (step.logged)
+                    try f.run.proc.inbox.logged.append(testing.allocator, now + step.ms)
+                else
+                    try f.putAt(now + step.ms, step.driver, step.op, "", step.of.id(root));
+            }
+            try f.putAt(now + ms, .amqp, "open_channel", "", null);
+        }
+        switch (form) {
+            .await_none => _ = try f.wait(.none, 0, "x"),
+            .await_all_none => try f.waitAll(&.{onAmqp(.none, 0, "x")}, null),
+            .end => try f.run.end(&.{}, None{}),
+        }
+        const taken = if (form == .end) f.run.seen.items.len else f.run.window;
+        const arrivals = f.run.proc.inbox.arrivals.items;
+        try testing.expect(arrivals[taken - 1].at_ms <= now + case.settled);
+        try testing.expect(arrivals[taken].at_ms > now + case.settled);
+    };
+}
+
+test "a publish of the spec's traces keeps the window of an exactly-once open for one more match, which is a violation" {
     for ([_]struct { []const u8, Of, bool }{
         .{ "publish", .own, true },
-        .{ "publish", .uncorrelated, true },
+        .{ "publish", .uncorrelated, false },
         .{ "publish", .other, false },
-        .{ "open_channel", .own, false },
-        .{ "open_channel", .uncorrelated, false },
+        .{ "bind", .own, false },
         .{ "ack", .own, false },
-    }) |case| {
+    }) |case| for ([_]bool{ false, true }) |all| {
         const op, const of, const keeps_open = case;
         var f: Fixture = undefined;
         f.init();
@@ -1299,24 +1407,179 @@ test "once the spec has a trace, its records and the uncorrelated keep an await-
         f.run.quiet_ms = 10_000;
         f.run.timeout_ms = 40_000;
         const now = nowMs(testing.io);
-        try f.publish("a");
-        try f.put(.amqp, op, "b", switch (of) {
-            .own => root.hop(testing.io, 2),
-            .uncorrelated => null,
-            .other => .newRoot(testing.io, 0, 1),
-        });
-        f.run.proc.inbox.arrivals.items[1].at_ms = now + 5_000;
-        try f.publishAt("a", now, 12_000, 0);
-        const got = f.waitAll(&.{onAmqp(.exactly_once, 0, "a")}, null);
+        try f.put(.amqp, "publish", "a", root);
+        try f.putAt(now + 6_000, .amqp, op, "b", of.id(root));
+        try f.putAt(now + 12_000, .amqp, "publish", "a", root);
+        const got = if (all) f.waitAll(&.{onAmqp(.exactly_once, 0, "a")}, null) else if (f.wait(.exactly_once, 0, "a")) |_| {} else |err| err;
         if (keeps_open) {
             try testing.expectError(error.SpecFailed, got);
-            try f.expectFailure(.@"await-violation", "a: 2 records match, and 1 may");
+            try f.expectFailure(.@"await-violation", "2 records match, and 1 may");
         } else {
             try got;
-            try testing.expectEqual(2, f.run.window);
-            _ = try f.wait(.some, 0, "a");
+            _ = try f.wait(.some, 0, "a"); // the next one's
         }
+    };
+}
+
+test "an await that has more matches than it may lists all that are here" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "a", "a", "b", "a" }) |body| try f.publish(body);
+    try testing.expectError(error.SpecFailed, f.wait(.exactly_once, 0, "a"));
+    try testing.expectEqualStrings(
+        \\  3 records match, and 1 may:
+        \\    amqp publish a
+        \\    amqp publish a
+        \\    amqp publish a
+        \\
+    , f.run.failure.?.text);
+}
+
+test "what comes once the end has settled is in no invariant and no closed, though it is here already" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const root = try f.run.proc.newRoot("a-spec");
+    f.run.quiet_ms = 10_000;
+    f.run.timeout_ms = 60_000;
+    const now = nowMs(testing.io);
+    try f.put(.amqp, "publish", "a", root);
+    try f.putAt(now + 12_000, .amqp, "publish", "late", root);
+    _ = try f.wait(.some, 0, "a");
+    try f.run.closed("the closed", "amqp");
+    try f.run.end(&.{}, None{});
+    try testing.expectEqualStrings("a ", try matched(&f, .some, 0, Any{}));
+    try f.run.checkClosed();
+}
+
+/// Answers every request, and counts them.
+const Counted = struct {
+    calls: usize = 0,
+    fn call(c: *Counted, _: u32, _: u32, _: Record) error{}!?Response {
+        c.calls += 1;
+        return .{ .status = 200, .headers = &.{}, .body = "" };
     }
+};
+
+test "a form's handlers answer the requests that came until it completed, and leave a later one to the next form's" {
+    const Form = enum { await_none, await_exactly_once, await_some, await_all_none, await_all_some, end };
+    // One with no correlation cannot be answered (`records.respond`).
+    for (std.enums.values(Form)) |form| for ([_]bool{ true, false }) |sent| for ([_]Of{ .own, .other }) |of| for ([_]bool{ false, true }) |late| {
+        if (of == .own and !sent) continue;
+        errdefer std.debug.print("{t}, sent {}, {t}, late {}\n", .{ form, sent, of, late });
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .http_client);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        defer w.ch.sut_output.close(testing.io);
+        const root: ?CorrelationID = if (sent) try f.run.proc.newRoot("a-spec") else null;
+        f.run.quiet_ms = 10_000;
+        f.run.timeout_ms = 60_000;
+        const first = try f.run.install("s", "http-client");
+        const now = nowMs(testing.io);
+        // `some` completes at a, those that settle at 12000. All is here when
+        // they look.
+        if (!late) try f.putAt(now + 1_000, .http_client, "request", "r", of.id(root));
+        try f.putAt(now + 2_000, .amqp, "publish", "a", root);
+        if (late) try f.putAt(now + 13_000, .http_client, "request", "r", of.id(root));
+        try f.putAt(now + 40_000, .amqp, "ack", "", null);
+
+        var old: Counted = .{};
+        const ids = [_]u32{first};
+        var held: [1]Record = undefined;
+        const none = [_]Clause{onAmqp(.none, 0, "x")};
+        const some = [_]Clause{onAmqp(.some, 0, "a")};
+        switch (form) {
+            .await_none => _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &ids, &old),
+            .await_exactly_once => _ = try f.run.awaitRecords("s", "amqp", .exactly_once, 0, null, Is{ .body = "a" }, &ids, &old),
+            .await_some => _ = try f.run.awaitRecords("s", "amqp", .some, 0, null, Is{ .body = "a" }, &ids, &old),
+            .await_all_none => try f.run.awaitAll("s", &none, null, Each{ .clauses = &none }, &ids, &old, &held),
+            .await_all_some => try f.run.awaitAll("s", &some, null, Each{ .clauses = &some }, &ids, &old, &held),
+            .end => try f.run.end(&ids, &old),
+        }
+        try testing.expectEqual(@intFromBool(!late), old.calls);
+        if (form == .end) {
+            try testing.expectEqual(@as(usize, if (late) 1 else 2), f.run.seen.items.len);
+            continue;
+        }
+
+        // The first handler has ended: the request is one for the next `on`.
+        // This form starts at 0 too, and is to see 13000.
+        f.run.quiet_ms = 20_000;
+        const next = try f.run.install("s", "http-client");
+        var new: Counted = .{};
+        _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{next}, &new);
+        try testing.expectEqual(@intFromBool(late), new.calls);
+    };
+}
+
+test "each form that settles answers a request from before its window that an `on` still reaches" {
+    for ([_]enum { await_none, await_all_none, end }{ .await_none, .await_all_none, .end }) |form| {
+        errdefer std.debug.print("{t}\n", .{form});
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .http_client);
+        defer w.deinit();
+        defer w.ch.sut_input.close(testing.io);
+        defer w.ch.sut_output.close(testing.io);
+        try f.put(.http_client, "request", "r", try f.run.proc.newRoot("a-spec"));
+        _ = try f.run.awaitRecords("s", "http-client", .some, 0, null, Is{ .body = "r" }, &.{}, None{});
+        try testing.expectEqual(1, f.run.window);
+        const ids = [_]u32{try f.run.install("s", "http-client")};
+        var counted: Counted = .{};
+        const none = [_]Clause{onAmqp(.none, 0, "x")};
+        var held: [1]Record = undefined;
+        switch (form) {
+            .await_none => _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &ids, &counted),
+            .await_all_none => try f.run.awaitAll("s", &none, null, Each{ .clauses = &none }, &ids, &counted, &held),
+            .end => try f.run.end(&ids, &counted),
+        }
+        try testing.expectEqual(1, counted.calls);
+    }
+}
+
+test "a form that fails neither answers nor names a request that came after its failure" {
+    for ([_]Quantifier{ .some, .none }) |quantifier| for ([_]bool{ false, true }) |all| for ([_]bool{ false, true }) |late| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.run.later = "http-client x.dfl:4\n";
+        f.run.timeout_ms = 50;
+        const now = nowMs(testing.io);
+        // `none` is violated by b, `some` times out.
+        if (!late) try f.put(.http_client, "request", "r", null);
+        try f.publish("b");
+        if (late) try f.putAt(now + 20_000, .http_client, "request", "r", null);
+        const id = try f.run.install("s", "http-client");
+        // Takes only what is late, which it must not be asked for.
+        const Late = struct {
+            late: bool,
+            calls: usize = 0,
+            fn call(l: *@This(), _: u32, _: u32, _: Record) error{}!?Response {
+                l.calls += @intFromBool(l.late);
+                return null;
+            }
+        };
+        var asked: Late = .{ .late = late };
+        const body = if (quantifier == .none) "b" else "a";
+        const clauses = [_]Clause{onAmqp(quantifier, 0, body)};
+        var held: [1]Record = undefined;
+        const got = if (all)
+            f.run.awaitAll("s", &clauses, null, Each{ .clauses = &clauses }, &.{id}, &asked, &held)
+        else if (f.run.awaitRecords("s", "amqp", quantifier, 0, null, Is{ .body = body }, &.{id}, &asked)) |_| {} else |err| err;
+        try testing.expectError(error.SpecFailed, got);
+        try f.expectFailure(if (quantifier == .none) .@"await-violation" else .@"await-timeout", "");
+        const text = f.run.failure.?.text;
+        try testing.expectEqual(!late, std.mem.find(u8, text, "with no handler") != null);
+        try testing.expectEqual(!late and quantifier == .some, std.mem.find(u8, text, "comes after this form") != null);
+        try testing.expectEqual(0, asked.calls);
+    };
 }
 
 test "an await-all that settles waits for it, and a shorter timeout shortens it" {
@@ -1401,6 +1664,22 @@ test "a timed out await-all does not count what came after its timeout" {
     try testing.expectEqualStrings(
         \\  after 120 ms 0 of 1 clauses are met
         \\  unmet: a: 0 of 1 records match on amqp
+        \\  1 other records on amqp in the window:
+        \\    amqp publish b
+        \\
+    , f.run.failure.?.text);
+}
+
+test "a timed out await does not count what came after its timeout" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const now = nowMs(testing.io);
+    try f.publish("b");
+    try f.putAt(now + 20_000, .amqp, "publish", "a", null);
+    try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+    try testing.expectEqualStrings(
+        \\  after 120 ms 0 of 1 records match on amqp
         \\  1 other records on amqp in the window:
         \\    amqp publish b
         \\
