@@ -14,7 +14,8 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; A spec's body may have the effects io, time and alloc (design §3.2).
+;;; A spec's body may have the effects io, time and alloc, and net where it
+;;; waits (net.dfl; design §3.2).
 
 (module kwspec-fixtures:effects)
 (require kwspec)

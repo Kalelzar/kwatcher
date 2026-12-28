@@ -2,6 +2,7 @@
 ;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
 (lockfile 4 :package kwspec-fixtures)
 (package std:io :registry builtin :version "0.1.0" :hash "dbbf237dc47ef94f388d3c5a1375c098")
+(package std:net :registry builtin :version "0.1.0" :hash "987529f7c4faffb9772bd8cffb25be3c")
 (lazy kw-core :registry zig :path "../../../core")
 (lazy kw-kwev :registry zig :path "../../../kwev")
 (lazy kwspec :registry local :path "../..")

@@ -114,6 +114,14 @@ spec with arguments is a run.
     (check (or (= (http:status raw) 201) (= (http:status raw) 502)))))
 ```
 
+The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
+by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that
+reaches `net` otherwise, itself or in a function it calls, does not compile, and
+the error says by what way. So does the call of a function value whose type is
+written with `net`, even if the value only waits, unless it is a `let`'s and the
+program shows which function it is
+([docs/delta/2D-N1.md](docs/delta/2D-N1.md)).
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
@@ -160,9 +168,20 @@ dfl test                                          # the executor's unit tests
 ```
 
 On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S]
-[--cases N] --sut PATH` exits with 0 when the spec passed, 1 when it failed,
-with a report on the standard error, or when no value was found for one of its
-arguments, and 2 when no spec is named, there is none of that name, or S or N
-is no such number.
+[--cases N] --sut PATH` says on the standard error what became of the spec, and
+exits with
+
+| Status | When | Who can fix it |
+|---|---|---|
+| 0 | the spec passed | |
+| 1 | it failed: `spec NAME: failed: KIND` and a report | who writes the SUT |
+| 2 | the arguments are wrong: no spec or no SUT is named, there is no such spec or option, or S or N is no such number | who runs the harness |
+| 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
+| 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
+
+With 3 there is no verdict: nothing is said of the SUT. What the SUT does wrong
+once it has started is a failure: it exits (`crash`), or refuses or resets a
+connection, tears a record, takes no answer or closes the channel it was to
+answer on (`transport`).
 
 A spec added to `test/sut-specs/specs/` is in the harness with no further line.

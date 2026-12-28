@@ -31,7 +31,7 @@ pub const Record = run_.Record;
 pub const Sut = struct { run: *Run };
 /// Null: it passed. What it holds is that of the call it is given to.
 pub const Outcome = struct { failed: ?*search.Failed };
-/// Null: the case passed, or did not run.
+/// Null: the case passed, or its CONFIG raised.
 pub const Search = struct { of: ?*search.Search };
 
 /// Thread-safe, as the reading tasks need.
@@ -59,7 +59,11 @@ pub fn start(path: []const u8, name: []const u8, doc: []const u8, site: []const 
         .inputs = inputs,
     };
     startRun(run, path, channels, config) catch |err| {
-        run.fail(.environment, "starting the SUT", "  {s}: {t}\n", .{ path, err }) catch {};
+        const at = "the start of the SUT";
+        if (run.proc.not_started != null)
+            run.fail(.environment, at, "  the SUT {s} cannot be started: {t}\n", .{ path, err }) catch {}
+        else
+            run.fail(run_.harness_error, at, "  the harness cannot run the SUT {s}: {t}\n", .{ path, err }) catch {};
     };
     return .{ .run = run };
 }
@@ -272,8 +276,12 @@ fn failureOf(outcome: anytype) ?*search.Failed {
     return if (@as(?Outcome, outcome)) |o| o.failed else null;
 }
 
+pub fn passedP(s: Search) bool {
+    return s.of == null;
+}
+
 pub fn failedP(s: Search) bool {
-    return s.of != null;
+    return if (s.of) |of| of.first.isVerdict() else false;
 }
 
 pub fn roundP(s: Search) bool {
@@ -298,9 +306,10 @@ pub fn report(s: Search, case: []const u8) u8 {
     var stderr = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buf);
     of.report(case, &stderr.interface) catch {};
     stderr.interface.flush() catch {};
+    const exit_status = of.first.exitStatus();
     of.deinit();
     gpa.destroy(of);
-    return 1;
+    return exit_status;
 }
 
 pub fn field(r: Record, name: []const u8) ?[]const u8 {
@@ -317,4 +326,35 @@ pub fn status(r: Record) u16 {
 
 pub fn body(r: Record) []const u8 {
     return r.r.body;
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "a SUT that does not start is environment, and what else keeps it from running a harness error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "no executable\n" });
+    const Channel = struct { name: []const u8, driver: []const u8, mount: []const u8 };
+    const Setting = struct { path: []const u8, json: []const u8 };
+    const amqp: Channel = .{ .name = "amqp", .driver = "amqp", .mount = "amqp" };
+    const text = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/notes.txt", .{&tmp.sub_path});
+    defer testing.allocator.free(text);
+    for ([_]struct { sut: []const u8, channels: []const Channel = &.{amqp}, config: []const Setting = &.{}, kind: ?run_.Kind, says: []const u8 }{
+        .{ .sut = "no-such-file", .kind = .environment, .says = "  the SUT no-such-file cannot be started: FileNotFound\n" },
+        .{ .sut = text, .kind = .environment, .says = " cannot be started: " },
+        .{ .sut = ".", .kind = .environment, .says = "  the SUT . cannot be started: " },
+        .{ .sut = text, .channels = &.{.{ .name = "x", .driver = "x", .mount = "x" }}, .kind = run_.harness_error, .says = " cannot run the SUT " },
+        .{ .sut = text, .config = &.{.{ .path = "server.kwev", .json = "1" }}, .kind = run_.harness_error, .says = ": InvalidSetting\n" },
+    }) |case| {
+        const sut = start(case.sut, "a-spec", "A spec.", "x.dfl:1", 7, "", case.channels, case.config);
+        const failed = finish(sut, true).failed.?;
+        defer failed.destroy(gpa);
+        try testing.expectEqual(case.kind, failed.kind);
+        if (std.mem.find(u8, failed.text, case.says) == null) {
+            std.debug.print("no \"{s}\" in {s}", .{ case.says, failed.text });
+            return error.TestUnexpectedResult;
+        }
+    }
 }

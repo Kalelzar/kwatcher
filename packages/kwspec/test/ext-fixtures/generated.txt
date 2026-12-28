@@ -209,12 +209,19 @@ spec pairs-in-a-list: passed
 spec what-it-takes: passed
   cases 12, seed 7
 0
-harness: the CONFIG of the spec 'config-raises' raised an error
+harness error: the CONFIG of the spec 'config-raises' raised an error
   case 2 of 12
     n = 255
   seed 7
 0 nil
 harness: the generator of impossible has no value: none of its candidates satisfies the type, nor one of 1024 random ones
-harness: the spec 'no-inputs' has no inputs for its case 2 of 12, seed 7
+harness error: the spec 'no-inputs' has no inputs for its case 2 of 12, seed 7
 harness: the generator of odd-pairs has no value: none of its candidates satisfies the type, nor one of 1024 random ones
-harness: the spec 'no-such-length' has no inputs for its case 1 of 12, seed 7
+harness error: the spec 'no-such-length' has no inputs for its case 1 of 12, seed 7
+0
+255
+harness error: the spec 'names-no-channel': the suite has no channel nowhere
+  case 2 of 12
+    n = 255
+  seed 7
+at src/generated.dfl:169: (await (none nowhere #t))

@@ -220,7 +220,7 @@ fn checksOf(a: std.mem.Allocator, checker: *Checker) ![]Check {
 /// What the forms of a checked program give, by the types DFL's Zig has for
 /// them: null where that is not known here. An integer or a float of no type
 /// is `.anyint` or `.anyfloat`.
-const Types = struct {
+pub const Types = struct {
     a: std.mem.Allocator,
     checker: *Checker,
     /// The functions whose body is being read.
@@ -273,7 +273,7 @@ const Types = struct {
         return try t.mayBeNil(try t.withoutNil(x) orelse return false);
     }
 
-    fn mayBeNil(t: *const Types, x: *EnvType) !bool {
+    pub fn mayBeNil(t: *const Types, x: *EnvType) !bool {
         return isNil(x) or try t.withoutNil(x) != null;
     }
 
@@ -281,7 +281,7 @@ const Types = struct {
         return if (nodes.len == 0) null else t.of(nodes[nodes.len - 1]);
     }
 
-    fn of(t: *Types, node: *IrNode) anyerror!?*EnvType {
+    pub fn of(t: *Types, node: *IrNode) anyerror!?*EnvType {
         if (t.checker.refined_calls.get(node)) |refined| return refined.call_type;
         switch (node.*) {
             .anyint => return try t.root().makeType(.anyint),

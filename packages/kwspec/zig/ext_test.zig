@@ -138,16 +138,26 @@ fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []c
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
     }
-    {
-        const spec = "a-config-that-raises";
-        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
-        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
-        r.expect(spec, got.stderr, "harness: the CONFIG of the spec 'a-config-that-raises' raised an error\n");
+    // The spec is wrong, not the SUT: that is all the harness says, once.
+    const orders = try r.read(fixtures ++ "/src/orders.dfl");
+    for ([_]struct { spec: []const u8, says: []const u8, form: ?[]const u8 = null }{
+        .{ .spec = "a-config-that-raises", .says = "harness error: the CONFIG of the spec 'a-config-that-raises' raised an error\n" },
+        .{ .spec = "sends-nowhere", .says = "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n", .form = "(kwspec:send nowhere " },
+        .{ .spec = "uses-what-sends-nowhere", .says = "harness error: the spec 'uses-what-sends-nowhere': the suite has no channel nowhere\n", .form = "(kwspec:send nowhere " },
+        .{ .spec = "answers-amqp", .says = "harness error: the spec 'answers-amqp': channel amqp is amqp, which takes no answer\n", .form = "(kwspec:on amqp " },
+        .{ .spec = "requests-on-amqp", .says = "harness error: the spec 'requests-on-amqp': channel amqp is amqp, which takes no such message\n", .form = "(kwspec:send amqp " },
+    }) |case| {
+        const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 3 })) r.wrong("{s}: {f}\n{s}", .{ case.spec, got.term, got.stderr });
+        const at = if (case.form) |form| try r.arena.print("at src/orders.dfl:{d}: ({s}", .{ lineOf(orders, std.mem.find(u8, orders, form).?), form["(kwspec:".len..] }) else "";
+        if (!std.mem.startsWith(u8, got.stderr, try r.arena.print("{s}{s}", .{ case.says, at })) or
+            std.mem.countScalar(u8, got.stderr, '\n') != @as(usize, if (case.form == null) 1 else 2))
+            r.wrong("{s}: the harness does not say\n{s}{s}but\n{s}", .{ case.spec, case.says, at, got.stderr });
     }
     {
         const spec = "closed-at-the-end";
@@ -377,7 +387,7 @@ fn lineOf(source: []const u8, at: usize) usize {
 /// The inputs of the specs of src/generated.dfl and src/shrunk.dfl: for a seed
 /// those of generated.txt and shrunk.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "variants-in-lists", "variants-without-room", "pairs-in-a-list", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "variants-in-lists", "variants-without-room", "pairs-in-a-list", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length", "names-no-channel" }, 3);
     try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
         "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
@@ -388,7 +398,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-in-a-variant",    "shrinks-to-a-variant-before", "shrinks-to-the-first-variant", "shrinks-to-no-other-failure",
         "shrinks-a-refined-union", "shrinks-unions-in-parts", "shrinks-a-union-in-itself", "shrinks-to-no-elements",
         "shrinks-to-a-variant-of-its-kind", "shrinks-unions-in-each-other",
-    });
+    }, 1);
 
     // Each variant of a union has its turn.
     var variants = [_]struct { name: []const u8, seen: bool = false }{ .{ .name = "cash " }, .{ .name = "card " } };
@@ -426,13 +436,13 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
     }
 }
 
-/// Hold what the specs `pass` and then `fail` of `harness` say for the seed 7
-/// to the file `expected`.
-fn inputs(r: *Runner, harness: []const u8, sut: []const u8, expected: []const u8, pass: []const []const u8, fail: []const []const u8) !void {
+/// Hold what the specs `pass` and then `others` of `harness`, which exit with
+/// `status`, say for the seed 7 to the file `expected`.
+fn inputs(r: *Runner, harness: []const u8, sut: []const u8, expected: []const u8, pass: []const []const u8, others: []const []const u8, status: u8) !void {
     var all: std.ArrayList(u8) = .empty;
-    for ([_][]const []const u8{ pass, fail }, 0..) |list, status| for (list) |spec| {
+    for ([_][]const []const u8{ pass, others }, [_]u8{ 0, status }) |list, wanted| for (list) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
-        if (!std.meta.eql(got.term, .{ .exited = @intCast(status) })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        if (!std.meta.eql(got.term, .{ .exited = wanted })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         try all.appendSlice(r.arena, got.stderr);
     };
     const out = try r.arena.print("{s}/{s}-{s}", .{ work, std.fs.path.basename(std.fs.path.dirname(expected).?), std.fs.path.basename(expected) });
@@ -454,7 +464,7 @@ fn schemas(r: *Runner, sut: []const u8) !void {
         const dir = std.mem.cutScalar(u8, got.stderr[at + said.len ..], ')').?[0];
         harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
     }
-    try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders", "contents" }, &.{"below-50"});
+    try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders", "contents" }, &.{"below-50"}, 1);
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s

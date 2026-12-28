@@ -175,4 +175,39 @@
   "Has a CONFIG that raises: the SUT is not started."
   (kwspec:send public (order "mug" 1)))
 
-(export order-is-priced a-spec-in-a-spec closed-at-the-end payloads-differ)
+;;; The body of a defun is not checked against the suite's channels: what is
+;;; wrong with one is a harness error when it runs (design §4.3, §12.1).
+
+(defun send-nowhere ((ex kwspec:executor))
+  "Sends on a channel the suite has not."
+  (kwspec:body
+    (kwspec:send nowhere (order "mug" 1))))
+
+(defun answer-amqp ((ex kwspec:executor))
+  "Answers on a channel that takes no answer."
+  (kwspec:body
+    (kwspec:on amqp (priced-p raw)
+      (respond 200 "{}"))))
+
+(defun request-on-amqp ((ex kwspec:executor))
+  "Sends a request on a channel that takes none."
+  (kwspec:body
+    (kwspec:send amqp (order "mug" 1))))
+
+(defspec sends-nowhere () ()
+  "Calls a body that sends on a channel the suite has not."
+  (send-nowhere ex))
+
+(defspec uses-what-sends-nowhere () ()
+  "Uses a spec that is wrong: that is no precondition that failed."
+  (kwspec:use sends-nowhere))
+
+(defspec answers-amqp () ()
+  "Calls a body that answers on a channel that takes no answer."
+  (answer-amqp ex))
+
+(defspec requests-on-amqp () ()
+  "Calls a body that sends a request on a channel that takes none."
+  (request-on-amqp ex))
+
+(export price-p priced-p order-is-priced a-spec-in-a-spec closed-at-the-end payloads-differ)

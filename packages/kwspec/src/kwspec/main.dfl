@@ -26,8 +26,11 @@
 ;;; fail as it did (design §7.3), and it runs again with them, to tell how
 ;;; often it fails (§7.4), each time with a SUT of its own too.
 ;;;
-;;; Exit status: 0 when the spec passed, 1 when it failed or had no inputs, 2
-;;; when no spec is named or there is none of that name.
+;;; Exit status (design §5.1): 0 when the spec passed; 1 when it failed; 2 when
+;;; the arguments are wrong: no spec or no SUT is named, or there is no such
+;;; spec or option; 3 when there is no verdict, as the SUT does not start
+;;; (`environment: ...`) or the spec or the harness is wrong (`harness error:
+;;; ...`).
 
 (module kwspec:main)
 (require kwspec)
@@ -58,6 +61,12 @@
   (fn (kwspec:executor) bool
       :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
   "A spec: whether its body raised nothing.")
+
+(defconstant usage string "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH"
+  "How the harness is called.")
+
+(defconstant no-verdict u8 3
+  "The exit status of a harness error.")
 
 (defstruct case
   "One run of a spec: against which SUT, and with which inputs."
@@ -213,9 +222,9 @@
 
 (defun ungenerated ((c case)) :returns u8
   "The exit status of C, for which a generator found no value: that is no failure of the SUT, which is not started."
-  (say (format "harness: the spec '~A' has no inputs for its case ~D of ~D, seed ~D" (.spec c) (+| u64 (.index c) 1) (.count c) (.seed c)))
+  (say (format "harness error: the spec '~A' has no inputs for its case ~D of ~D, seed ~D" (.spec c) (+| u64 (.index c) 1) (.count c) (.seed c)))
   ;; A u8, not a literal: what a `no-case` returns is what its final form does.
-  (clamp u8 1))
+  (clamp u8 no-verdict))
 
 (defun no-case ((c case)) :returns u8
   "What runs a case until the extension knows its spec's types."
@@ -238,7 +247,7 @@
   "The search for smaller inputs than C's, whose run became GOT. Says at once that C failed, as the report comes only after many more runs."
   (let ((s kwspec:host:search (kwspec:host:follow got)))
     (typecase got
-      (nil (say (format "harness: the CONFIG of the spec '~A' raised an error" (.spec c)))
+      (nil (say (format "harness error: the CONFIG of the spec '~A' raised an error" (.spec c)))
         (unless (= (.inputs c) "") (say (format "~A~A  seed ~D" (numbered c) (.inputs c) (.seed c)))))
       ((when (kwspec:host:failed-p s)
          (if (= (.inputs c) "")
@@ -266,16 +275,17 @@
 
 (defun end ((c case) (s kwspec:host:search) (got outcome)
             (run (fn nil outcome :effects (alloc io fs-read fs-write fs-create net proc random time mutable)))) :returns u8
-  "The exit status of C, whose run became GOT. When it failed, RUN runs it again with the inputs S found, and the report is printed."
+  "The exit status of C, whose run became GOT. When it failed, RUN runs it again with the inputs S found; unless it passed, the report is printed."
   (typecase got
-    (nil 1)
-    ((if (kwspec:host:failed-p s)
-         (progn
-           (foreach (range 0 re-runs)
-             (declare (ignore it))
-             (kwspec:host:again s (funcall run)))
-           (kwspec:host:report s (numbered c)))
-         0))))
+    (nil no-verdict)
+    ((progn
+       (when (kwspec:host:failed-p s)
+         (foreach (range 0 re-runs)
+           (declare (ignore it))
+           (kwspec:host:again s (funcall run))))
+       (if (kwspec:host:passed-p s)
+           0
+           (kwspec:host:report s (numbered c)))))))
 
 (defun run-once ((c case) (config configure) (body spec-run)) :returns u8
   "Runs a spec without arguments: the exit status."
@@ -299,22 +309,26 @@
 (defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64)
             (invariants (list invariant)))
   "Runs the spec of ENTRIES that ARGS name, against the SUT they name: with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. One with arguments has CASES cases, unless ARGS say how many. Each run is held to INVARIANTS."
-  (let ((parsed cli (cli:parse args))
+  (let ((parsed cli (catch (cli:parse args)
+                      (#t (say usage) (return 2))))
         (name string (.spec parsed))
         (seed (or u64 nil) (number-of (.seed parsed)))
         (wanted (or u64 nil) (number-of (.cases parsed)))
         (found (or entry nil) (entry-named entries name)))
     (unless (and (number-p "--seed" (.seed parsed) 0) (number-p "--cases" (.cases parsed) 1))
       (return 2))
+    (when (and (= (.sut parsed) "") (typecase found (nil #f) (#t)))
+      (say usage)
+      (return 2))
     (typecase found
       (nil (if (= name "")
-               (say "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH")
+               (say usage)
                (say (format "harness: no spec is named '~A'" name)))
         2)
       ((let ((shared (or (list kwspec:host:setting) nil) (funcall suite-config)))
          (typecase shared
-           (nil (say "harness: the suite's :config raised an error")
-             1)
+           (nil (say "harness error: the suite's :config raised an error")
+             no-verdict)
            ((let ((count u64 (if (.generated found) (or wanted cases) 1))
                   (chosen u64 (or seed (std:random:seed-from-os)))
                   (status u8 0)
