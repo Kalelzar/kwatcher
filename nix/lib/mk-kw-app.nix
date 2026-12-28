@@ -63,7 +63,7 @@ let
       # `zig build check test` for a platform, on any machine. Windows is left to
       # cross-windows.
       tests = lib.genAttrs [ "x86_64" "aarch64" ] (platform:
-        zb.mkZigCheck { pname = name; inherit platform; inherit (common) version workspace relPath zigDeps; });
+        zb.mkZigCheck { pname = name; large = true; inherit platform; inherit (common) version workspace relPath zigDeps; });
 
       legacyPackages.ci = lib.mapAttrs (platform: check: {
         test = zb.passedAnywhere { inherit check; reference = outputs.x86_64-linux.tests.${platform}; };
