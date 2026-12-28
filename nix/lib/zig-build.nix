@@ -266,25 +266,55 @@ rec {
     };
 
   # `check` (which includes the formatting) and `test`, those that it has.
-  mkZigCheck = { pname, version, workspace, relPath, zigDeps }:
+  # platform: null for this machine as it is, or one of x86_64, aarch64 (both
+  # Linux) and windows. Any machine can check each of them: the tests of the
+  # other architecture run in QEMU, those for Windows are only compiled.
+  # large: compiling one of its programs takes over 2 GB. Several at once get a
+  # Pi's nix-daemon to its memory limit, where they crawl for hours instead of
+  # failing. One for every 6 GB of the machine then.
+  mkZigCheck = { pname, version, workspace, relPath, zigDeps, platform ? null, large ? false, tools ? [ ] }:
+    let
+      windows = platform == "windows";
+      foreign = platform != null && !windows && platform != pkgs.stdenv.hostPlatform.parsed.cpu.name;
+      flags = lib.optionalString (platform != null)
+        (if windows then " -Dtarget=x86_64-windows" else " -Dtarget=${platform}-linux-musl")
+      + lib.optionalString foreign " -fqemu";
+    in
     pkgs.stdenvNoCC.mkDerivation {
-      pname = "${pname}-test";
+      pname = "${pname}-test" + lib.optionalString (platform != null) "-${platform}";
       inherit version;
-      nativeBuildInputs = [ zig dfl ];
+      nativeBuildInputs = [ zig dfl ] ++ lib.optional foreign pkgs.qemu-user ++ tools;
       buildCommand = ''
         ${unpackWorkspace workspace relPath}
         ${dflEnv}
         ${stageZigDeps zigDeps}
-        steps=()
+        ${lib.optionalString large ''
+          jobs="$(awk -v max="$NIX_BUILD_CORES" '/^MemTotal/ { n = int($2 / 6000000); if (n > max) n = max; if (n < 1) n = 1; print n }' /proc/meminfo)"
+        ''}steps=()
         declared="$(zig build --system zig-pkg -l)"
         for step in check test; do
           if grep -qE "^  $step( |$)" <<<"$declared"; then steps+=("$step"); fi
         done
         [ ''${#steps[@]} -gt 0 ] || { echo "no check and no test step"; exit 1; }
-        zig build "''${steps[@]}" --system zig-pkg --summary all -j"$NIX_BUILD_CORES"
+        zig build "''${steps[@]}"${flags} --system zig-pkg --summary all -j${if large then "\"$jobs\"" else "\"$NIX_BUILD_CORES\""}
         touch $out
       '';
     };
+
+  # One store path for a check that passed, whichever system ran it. Nix names
+  # an output after its derivation, and that differs per system. A fixed output
+  # is named after its name and content instead. The content is empty here, so
+  # everything that the check depends on has to be in the name: `reference` is
+  # the same check as one particular system would run it, and Nix has put it all
+  # into that one's path.
+  passedAnywhere = { reference, check }:
+    pkgs.runCommand
+      "${check.pname}-passed-${lib.substring 0 32 (builtins.hashString "sha256" (builtins.unsafeDiscardStringContext reference.outPath))}"
+      {
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+      } "test -e ${check}; touch $out";
 
   mkDevShell = pkgs.mkShellNoCC {
     packages = [ zig dflPin.stock ];

@@ -91,7 +91,11 @@ pub fn build(b: *std.Build) !void {
             .use_llvm = true,
         });
         const run_unit = b.addRunArtifact(unit_tests);
+        // Tests for Windows are compiled anywhere and only run there.
+        run_unit.skip_foreign_checks = target.result.os.tag == .windows;
         const run_app = b.addRunArtifact(app_tests);
+        // Tests for Windows are compiled anywhere and only run there.
+        run_app.skip_foreign_checks = target.result.os.tag == .windows;
         test_step.dependOn(&run_unit.step);
         test_step.dependOn(&run_app.step);
         if (mode == test_client) lib.step.dependOn(&run_unit.step);
@@ -104,6 +108,8 @@ pub fn build(b: *std.Build) !void {
         .use_llvm = true,
     });
     const run_jsonrpc = b.addRunArtifact(jsonrpc_tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_jsonrpc.skip_foreign_checks = target.result.os.tag == .windows;
     test_step.dependOn(&run_jsonrpc.step);
     lib.step.dependOn(&run_jsonrpc.step);
 

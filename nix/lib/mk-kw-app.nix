@@ -13,6 +13,9 @@
 , withUiFlags ? [ "-Dall" "-Dui=true" ]
 , optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped if build.zig doesn't declare them
 , windows ? false          # adds cross-windows, for kalpack
+, linuxAbi ? "musl"        # of cross-<arch>; "gnu" for a program that has to use the
+                           # system's C library. Those need a loader in /lib64 or /lib.
+, testTools ? pkgs: [ ]    # programs that the tests start, e.g. pkgs: [ pkgs.python3 ]
 , mainProgram ? name
 , description ? "kwatcher application ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -25,7 +28,7 @@ let
 
   outputs = lib.genAttrs systems (system:
     let
-      inherit (perSys.${system}) zb framework;
+      inherit (perSys.${system}) pkgs zb framework;
 
       root = zb.mkSrcFlat { inherit name vendorGrafts; src = self; };
       workspace = zb.mkWorkspace { inherit name root packagesDir; closure = framework.closure used; };
@@ -46,7 +49,7 @@ let
       });
       cross = arch: target: lib.nameValuePair "cross-${arch}" (build "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
     in
-    {
+    rec {
       packages = {
         default = build "" buildFlags;
         with-ui = build "-with-ui" withUiFlags;
@@ -54,16 +57,25 @@ let
         inherit workspace;
       }
       # What gets deployed: the target's baseline CPU instead of the builder's
-      # own, and musl, so that the program refers to nothing else in the store.
-      // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-musl") (cross "aarch64" "aarch64-linux-musl") ]
+      # own, and musl (`linuxAbi`), so that the program needs nothing else.
+      // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-${linuxAbi}") (cross "aarch64" "aarch64-linux-${linuxAbi}") ]
         ++ lib.optional windows (cross "windows" "x86_64-windows"));
+
+      # `zig build check test` for a platform, on any machine. Windows is left to
+      # cross-windows.
+      tests = lib.genAttrs [ "x86_64" "aarch64" ] (platform:
+        zb.mkZigCheck { pname = name; large = true; tools = testTools pkgs; inherit platform; inherit (common) version workspace relPath zigDeps; });
+
+      legacyPackages.ci = lib.mapAttrs (platform: check: {
+        test = zb.passedAnywhere { inherit check; reference = outputs.x86_64-linux.tests.${platform}; };
+      }) tests;
 
       checks = {
         build = build "" buildFlags;
-        test = zb.mkZigCheck { pname = name; inherit (common) version workspace relPath zigDeps; };
+        inherit (legacyPackages.ci.${lib.removeSuffix "-linux" system}) test;
       };
 
       devShells.default = zb.mkDevShell;
     });
 in
-lib.genAttrs [ "packages" "checks" "devShells" ] (kind: lib.mapAttrs (_: o: o.${kind}) outputs)
+lib.genAttrs [ "packages" "checks" "legacyPackages" "devShells" ] (kind: lib.mapAttrs (_: o: o.${kind}) outputs)

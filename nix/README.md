@@ -12,9 +12,15 @@ has `lib.mkKwApp` for applications in repos of their own.
 | `packages.<system>.kwev-cross-<arch>` | the tool to deploy: static, for the baseline CPU |
 | `packages.<system>.zigDeps` | what Zig downloads, for the whole repo |
 | `packages.<system>.dflCache` | the compiler for the packages' schemas, ready built |
-| `checks.<system>.<package>` | `zig build check test` of one package |
-| `checks.<system>.example` | the same at the top |
+| `legacyPackages.<system>.ci.<platform>.<package>` | `zig build check test` of one package for `x86_64`, `aarch64` or `windows` |
+| `checks.<system>.<package>` | the same, for the system's own platform |
 | `lib.mkKwApp` | an application's outputs |
+
+
+Any machine can check any platform: the tests of the other architecture run in
+QEMU, those for Windows are only compiled. A check that passed has the same
+store path on every machine, so the others skip it (`passedAnywhere` in
+`nix/lib/zig-build.nix`).
 
 ## How a package is built
 
@@ -71,7 +77,8 @@ The application has this repo as the submodule `vendor/kwatcher`, for plain
 `vendor/` has files of the application's own).
 
 The outputs are `packages.<system>.{default,with-ui,cross-x86_64,cross-aarch64}`,
-with `windows = true` also `cross-windows`, `checks.<system>.{build,test}` and a
+with `windows = true` also `cross-windows`, `checks.<system>.{build,test}`,
+`legacyPackages.<system>.ci.{x86_64,aarch64}.test`, which any machine can run, and a
 `devShells.<system>.default`. Deploy `cross-<arch>`, not `default`, which is built
 for the CPU of the machine that builds it. The other arguments are at the top of
 `lib/mk-kw-app.nix`.

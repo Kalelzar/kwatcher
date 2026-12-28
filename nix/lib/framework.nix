@@ -75,8 +75,9 @@ in
     buildFlags = [ "-Dtarget=${arch}-linux-musl" ];
   });
 
-  checks = lib.genAttrs zigPackages (name: zb.mkZigCheck (package name))
-    // {
-    example = zb.mkZigCheck { pname = "kwatcher-example"; inherit version workspace zigDeps; relPath = "."; };
-  };
+  # platform -> package -> its check.
+  checks = lib.genAttrs [ "x86_64" "aarch64" "windows" ] (platform:
+    lib.mapAttrs (_: subject: zb.mkZigCheck (subject // { inherit platform; }))
+      (lib.genAttrs zigPackages package
+        // { example = { pname = "kwatcher-example"; inherit version workspace zigDeps; relPath = "."; large = true; }; }));
 }
