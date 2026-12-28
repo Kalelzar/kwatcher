@@ -38,6 +38,13 @@ config takes the suite's `:config`, then the spec's, each VALUE as
 `std:json:encode` writes it. The body forms are bare with
 `(require kwspec :use)`. `test/sut-specs/` is such a package.
 
+`none`, `exactly-once` and `(count N)`, in an `await` or an `await-all`, and the
+end of a spec wait until nothing more came for 500 ms. One rule says what
+restarts these: a record or a KWEV event of the spec's traces, and nothing
+uncorrelated. Before its first `send` a spec has no trace yet, and every record
+and event does. Of AMQP's calls only a publish ever does
+([docs/delta/2C-Q1.md](docs/delta/2C-Q1.md)).
+
 A spec may take arguments, whose values are generated from their types:
 
 ```lisp

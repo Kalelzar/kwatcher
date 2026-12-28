@@ -94,6 +94,12 @@ pub const Record = struct {
         return r.driver == .http_client and std.mem.eql(u8, r.op, "request");
     }
 
+    /// Whether it is a call of AMQP's other than a publish: the driver's own
+    /// talk with its broker, and no record of the channel (§6.5).
+    pub fn housekeeping(r: *const Record) bool {
+        return r.driver == .amqp and !std.mem.eql(u8, r.op, "publish");
+    }
+
     /// What a report says of it, on one line.
     pub fn format(r: *const Record, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{s} {s}", .{ r.channel, r.op });
