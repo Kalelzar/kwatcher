@@ -224,4 +224,4 @@ harness error: the spec 'names-no-channel': the suite has no channel nowhere
   case 2 of 12
     n = 255
   seed 7
-at src/generated.dfl:169: (await (none nowhere #t))
+at src/generated.dfl:322: (await (none nowhere #t))
