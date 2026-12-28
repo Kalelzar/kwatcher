@@ -22,6 +22,14 @@
 }:
 let
   zon = self + "/build.zig.zon";
+  # Without what no build reads: a new lock or workflow would otherwise change
+  # every store path, and all of it would be compiled and tested again.
+  src = builtins.path {
+    path = self.outPath;
+    name = "${name}-source";
+    filter = path: _: !lib.elem (lib.removePrefix "${self.outPath}/" path)
+      [ "flake.nix" "flake.lock" ".forgejo" ".gitattributes" ".gitignore" ".gitmodules" ];
+  };
   version = sources.versionOf zon;
   packagesDir = "${kwatcherDir}/packages";
   used = sources.usedBy zon packagesDir;
@@ -30,7 +38,7 @@ let
     let
       inherit (perSys.${system}) pkgs zb framework;
 
-      root = zb.mkSrcFlat { inherit name vendorGrafts; src = self; };
+      root = zb.mkSrcFlat { inherit name vendorGrafts src; };
       workspace = zb.mkWorkspace { inherit name root packagesDir; closure = framework.closure used; };
 
       # Fetched with the framework's folders empty, so a new framework doesn't
