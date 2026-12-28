@@ -1608,6 +1608,10 @@ const Clog = struct {
     fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
         const connected = try inner.netConnectIp(userdata, address, options);
         socket = connected.handle;
+        // Of a fixed size, or the kernel makes room in a full buffer later on
+        // (seen where memory pages are 16 KiB).
+        if (builtin.os.tag != .windows)
+            std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 32 << 10))) catch return error.Unexpected;
         if (at_connect) fill() catch return error.Unexpected;
         return connected;
     }
