@@ -120,8 +120,14 @@ pub fn build(b: *std.Build) !void {
     }
 
     const run_tests = b.addRunArtifact(tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_tests.skip_foreign_checks = target.result.os.tag == .windows;
     const run_docschema_tests = b.addRunArtifact(docschema_tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_docschema_tests.skip_foreign_checks = target.result.os.tag == .windows;
     const run_docexample_tests = b.addRunArtifact(docexample_tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_docexample_tests.skip_foreign_checks = target.result.os.tag == .windows;
 
     const install_docs = b.addInstallDirectory(
         .{

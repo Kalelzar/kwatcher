@@ -65,6 +65,8 @@ pub fn build(b: *std.Build) !void {
             .use_llvm = true,
         });
         const run_unit = b.addRunArtifact(unit_tests);
+        // Tests for Windows are compiled anywhere and only run there.
+        run_unit.skip_foreign_checks = target.result.os.tag == .windows;
         test_step.dependOn(&run_unit.step);
         lib.step.dependOn(&run_unit.step);
         // The app tests are this package's own: a package depending on cron
@@ -86,7 +88,10 @@ pub fn build(b: *std.Build) !void {
             }),
             .use_llvm = true,
         });
-        test_step.dependOn(&b.addRunArtifact(app_tests).step);
+        const run_app = b.addRunArtifact(app_tests);
+        // Tests for Windows are compiled anywhere and only run there.
+        run_app.skip_foreign_checks = target.result.os.tag == .windows;
+        test_step.dependOn(&run_app.step);
     }
 
     const install_docs = b.addInstallDirectory(

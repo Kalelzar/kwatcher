@@ -633,7 +633,8 @@ test "listener leaves unrelated standard and real-time signals pending" {
         fn check(self: *@This()) !void {
             // Keep the signals thread-local so neither the test runner nor
             // other tests can receive them. Pending signals die with this thread.
-            const unrelated = [_]SIG{ .USR2, @fromBackingInt(34) };
+            // 32 to 34 belong to the C library's threads: glibc has two, musl three.
+            const unrelated = [_]SIG{ .USR2, @fromBackingInt(40) };
             var mask = std.posix.sigemptyset();
             std.posix.sigaddset(&mask, SIG.USR1);
             for (unrelated) |sig| std.posix.sigaddset(&mask, sig);

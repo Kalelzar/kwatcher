@@ -45,6 +45,8 @@ pub fn build(b: *std.Build) !void {
     }
 
     const run_tests = b.addRunArtifact(tests);
+    // Tests for Windows are compiled anywhere and only run there.
+    run_tests.skip_foreign_checks = target.result.os.tag == .windows;
 
     const install_docs = b.addInstallDirectory(.{
         .source_dir = lib.getEmittedDocs(),

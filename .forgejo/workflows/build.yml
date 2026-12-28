@@ -5,22 +5,44 @@ on:
       - 'v2'
   pull_request:
     types: [opened, synchronize, reopened]
+# These jobs run on the host, with its nix-daemon (infra common/forgejo-runner.nix).
+# No actions/checkout or other JavaScript actions: Node can't start in the
+# runner's sandbox, and Nix fetches the sources itself.
+env:
+  # The same source as an application's flake input, so that the store paths
+  # are the ones that its build asks for. A build of a checkout (.#) has others.
+  FLAKE: git+ssh://git@git.kalelzar.xyz/${{forge.repository}}.git?exportIgnore=1&ref=${{forge.ref}}&rev=${{forge.sha}}
+  # The flake inputs are ssh:// URLs, the submodules https:// ones.
+  GIT_CONFIG_COUNT: 2
+  GIT_CONFIG_KEY_0: url.https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/.insteadOf
+  GIT_CONFIG_VALUE_0: ssh://git@git.kalelzar.xyz/
+  GIT_CONFIG_KEY_1: url.https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/.insteadOf
+  GIT_CONFIG_VALUE_1: https://git.kalelzar.xyz/
 jobs:
-  # Runs on the host, with its nix-daemon (infra common/forgejo-runner.nix).
-  # No actions/checkout or other JavaScript actions: Node can't start in the
-  # runner's sandbox, and Nix fetches the sources itself.
-  build:
+  # A check per package, each with only the packages that it depends on: what a
+  # commit doesn't affect is in the cache and is skipped. Any machine can take
+  # any platform, and a check that passed on one is skipped on the others
+  # (nix/lib/zig-build.nix, passedAnywhere).
+  test:
+    # The push to v2 has already tested a pull request that comes from it.
+    if: forge.event_name != 'pull_request' || forge.head_ref != 'v2'
     runs-on: nix
-    env:
-      # The same source as an application's flake input, so that the store paths
-      # are the ones that its build asks for. A build of a checkout (.#) has others.
-      FLAKE: git+ssh://git@git.kalelzar.xyz/${{forge.repository}}.git?exportIgnore=1&ref=${{forge.ref}}&rev=${{forge.sha}}
-      # The flake inputs are ssh:// URLs, the submodules https:// ones.
-      GIT_CONFIG_COUNT: 2
-      GIT_CONFIG_KEY_0: url.https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/.insteadOf
-      GIT_CONFIG_VALUE_0: ssh://git@git.kalelzar.xyz/
-      GIT_CONFIG_KEY_1: url.https://oauth2:${{secrets.FETCH_TOKEN}}@git.kalelzar.xyz/.insteadOf
-      GIT_CONFIG_VALUE_1: https://git.kalelzar.xyz/
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - aarch64
+          - x86_64
+          - windows
+    steps:
+      - name: Test
+        run: |
+          system="$(nix eval --raw --impure --expr builtins.currentSystem)"
+          nix-fast-build --no-nom --skip-cached --eval-workers 1 --flake "$FLAKE#legacyPackages.$system.ci.${{matrix.platform}}"
+
+  build:
+    if: forge.event_name != 'pull_request' || forge.head_ref != 'v2'
+    runs-on: nix
     steps:
       - name: Pins
         # The submodules and the flake's inputs name the same commits.
@@ -29,12 +51,6 @@ jobs:
           git fetch -q --depth 1 "https://git.kalelzar.xyz/${{forge.repository}}.git" "${{forge.sha}}"
           git checkout -q FETCH_HEAD
           nix/scripts/check-pins.sh
-      - name: Test
-        # A check per package, each with only the packages that it depends on: what
-        # a commit doesn't affect is in the cache and is skipped.
-        run: |
-          system="$(nix eval --raw --impure --expr builtins.currentSystem)"
-          nix-fast-build --no-nom --skip-cached --eval-workers 1 --flake "$FLAKE#checks.$system"
       - name: Build
         # What gets deployed from here.
         run: |

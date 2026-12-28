@@ -12,9 +12,15 @@ has `lib.mkKwApp` for applications in repos of their own.
 | `packages.<system>.kwev-cross-<arch>` | the tool to deploy: static, for the baseline CPU |
 | `packages.<system>.zigDeps` | what Zig downloads, for the whole repo |
 | `packages.<system>.dflCache` | the compiler for the packages' schemas, ready built |
-| `checks.<system>.<package>` | `zig build check test` of one package |
-| `checks.<system>.example` | the same at the top |
+| `legacyPackages.<system>.ci.<platform>.<package>` | `zig build check test` of one package for `x86_64`, `aarch64` or `windows` |
+| `checks.<system>.<package>` | the same, for the system's own platform |
 | `lib.mkKwApp` | an application's outputs |
+
+
+Any machine can check any platform: the tests of the other architecture run in
+QEMU, those for Windows are only compiled. A check that passed has the same
+store path on every machine, so the others skip it (`passedAnywhere` in
+`nix/lib/zig-build.nix`).
 
 ## How a package is built
 

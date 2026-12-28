@@ -13,6 +13,8 @@
 , withUiFlags ? [ "-Dall" "-Dui=true" ]
 , optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped if build.zig doesn't declare them
 , windows ? false          # adds cross-windows, for kalpack
+, linuxAbi ? "musl"        # of cross-<arch>; "gnu" for a program that has to use the
+                           # system's C library. Those need a loader in /lib64 or /lib.
 , mainProgram ? name
 , description ? "kwatcher application ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -54,8 +56,8 @@ let
         inherit workspace;
       }
       # What gets deployed: the target's baseline CPU instead of the builder's
-      # own, and musl, so that the program refers to nothing else in the store.
-      // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-musl") (cross "aarch64" "aarch64-linux-musl") ]
+      # own, and musl (`linuxAbi`), so that the program needs nothing else.
+      // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-${linuxAbi}") (cross "aarch64" "aarch64-linux-${linuxAbi}") ]
         ++ lib.optional windows (cross "windows" "x86_64-windows"));
 
       checks = {

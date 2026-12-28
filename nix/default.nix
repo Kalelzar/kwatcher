@@ -17,6 +17,15 @@ let
     { inherit pkgs zb framework; });
 
   each = f: lib.genAttrs systems (system: f perSys.${system});
+
+  # platform -> package -> check. Which system stands for them all in
+  # passedAnywhere doesn't matter, as long as it is the same one everywhere.
+  platforms = each ({ zb, framework, ... }: lib.mapAttrs
+    (platform: lib.mapAttrs (name: check: zb.passedAnywhere {
+      inherit check;
+      reference = perSys.x86_64-linux.framework.checks.${platform}.${name};
+    }))
+    framework.checks);
 in
 {
   packages = each ({ zb, framework, ... }:
@@ -30,7 +39,9 @@ in
     # and musl, so that the program refers to nothing else in the store.
     // lib.mapAttrs' (arch: lib.nameValuePair "kwev-cross-${arch}") framework.kwevCross);
 
-  checks = each ({ framework, ... }: framework.checks);
+  # This machine's platform. CI has a job for each: legacyPackages.<system>.ci.<platform>.
+  checks = lib.mapAttrs (system: all: all.${lib.removeSuffix "-linux" system}) platforms;
+  legacyPackages = lib.mapAttrs (_: ci: { inherit ci; }) platforms;
 
   devShells = each ({ zb, ... }: { default = zb.mkDevShell; });
 
