@@ -12,30 +12,17 @@ artifacts. The schemas are compiled by `dfl`, so the build needs it (below).
 ### Getting `dfl`
 
 Zettel is a DFL package used through `dfl` only (its `docs/package.md` and
-`docs/migration-notes.md`): `package.dfl` makes this checkout a DFL package
+`docs/migration-notes.md`): `package.dfl` makes this package a DFL package
 that depends on it, and `build.zig` runs that package's *project compiler*
 (`dfl` with Zettel's extension, which `dfl compiler` builds and names) to
-write `kw-core-schema` and to verify `zettel.lock`.
+write `kw-core-schema` and to verify `zettel.lock`. kw-protocol, kw-kwev and
+kwspec do the same with their own.
 
-The Zettel used is the sibling checkout `../zettel` when it has a
-`package.dfl` (in the kwatcher workspace, `packages/zettel`), else the
-submodule `vendor/zettel`, which a workspace need not initialise.
-
-The `dfl` to use is the one Zettel pins: Zettel's submodule
-`vendor/dataflow-lisp`, at the commit the Zettel in use points at. Build and
-install it from there, in a standalone checkout:
+Zettel is the submodule `packages/zettel`, and the `dfl` to use is the one that
+it pins, its own submodule `vendor/dataflow-lisp`. From the top of the repo:
 
 ```sh
-git submodule update --init vendor/zettel
-git -C vendor/zettel submodule update --init vendor/dataflow-lisp
-(cd vendor/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl")
-```
-
-In the kwatcher workspace the Zettel in use is `packages/zettel`; from the
-umbrella's top:
-
-```sh
-git -C packages/zettel submodule update --init vendor/dataflow-lisp
+git submodule update --init --recursive
 (cd packages/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl")
 ```
 
@@ -44,25 +31,21 @@ package, which project compilers are built from): keep that layout, do not
 copy `dfl` out of it. Then either put `$HOME/.local/dfl/bin` on `PATH` or
 pass the prefix to every build, `zig build test --search-prefix "$HOME/.local/dfl"`.
 The build finds `dfl` when it runs; without it the step
-`find program dfl` fails and lists where it looked. When the Zettel moves to
-one whose `vendor/dataflow-lisp` points at another commit, update the
-submodule (`git -C vendor/zettel submodule update vendor/dataflow-lisp`) and
-rebuild `dfl`.
+`find program dfl` fails and lists where it looked. When Zettel moves to a
+commit whose `vendor/dataflow-lisp` is another one, rebuild `dfl`.
 
-The first build (or `dfl lock`) builds the project compiler, about half a
-minute, and keeps it in dfl's global cache; later builds reuse it.
+The first build (or `dfl lock`) builds the project compiler, which takes
+minutes, and keeps it in dfl's global cache; later builds reuse it.
 
-The nix builds (`flake.nix`) build this same `dfl` from their `dataflow-lisp`
-input (`nix/dfl.nix`) and put it on the build's `PATH`; `nix develop` has it
-too. Zettel's flake source leaves out `vendor/`, so that input's `rev` names
-the commit again: move it with the `kw-zettel` input.
+The Nix builds have this same `dfl` from the flake input `dataflow-lisp`, and
+the project compiler with it (`nix/lib/dfl.nix`); `nix develop` has `dfl` too.
 
 ### Locks
 
 `zettel.lock` holds each schema version's wire layout hash, its semantic
-closure and acceptance vectors; `pkgdfl.lock` pins the std packages and lists
-the sibling and the vendored Zettel as lazy dependencies, the same in either
-layout. Commit both.
+closure and acceptance vectors; `pkgdfl.lock` pins the std packages and names
+Zettel, a lazy dependency, without its contents: it stays as it is when Zettel
+moves. Commit both.
 
 | Task | Command |
 | --- | --- |
@@ -81,6 +64,5 @@ cache.
 
 `dfl lock` resolves no lazy dependency, so it has no Zettel and leaves
 `zettel.lock` alone (hence `ztl-lock`). `dfl check` and `dfl compiler`, which
-an editor asks for its language server, take the Zettel that `package.dfl`
-selects in this checkout. They need the `dfl` above: an older one uses the
+an editor asks for its language server, take `packages/zettel`. They need the `dfl` above: an older one uses the
 stock compiler, which has no schema forms.

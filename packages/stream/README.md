@@ -286,22 +286,9 @@ fixed order (see [the scheduler](#the-scheduler)).
 
 ## Building and testing
 
-The build needs `dfl` besides Zig: `vendor/core` compiles its schemas with
-it. Use the `dfl` that core's Zettel pins (`vendor/core/README.md`,
-"Getting `dfl`"), built from Zettel's `vendor/dataflow-lisp` submodule, once
-per pinned commit:
-
-```sh
-git submodule update --init --recursive
-git -C vendor/core/vendor/zettel submodule update --init vendor/dataflow-lisp
-(cd vendor/core/vendor/zettel/vendor/dataflow-lisp && zig build install -p "$HOME/.local/dfl")
-```
-
-Then put `$HOME/.local/dfl/bin` on `PATH`, or pass the prefix to every
-build (`--search-prefix "$HOME/.local/dfl"`). Without it the build fails at
-`find program dfl`. In the kwatcher umbrella the same `dfl` is built from
-`packages/zettel/vendor/dataflow-lisp` (`git -C packages/zettel submodule
-update --init vendor/dataflow-lisp`, then `zig build install` in it).
+The build needs `dfl` for kw-core's schemas: "Getting `dfl`" in
+[kw-core's README](../core/README.md). Without it the step `find program dfl`
+fails.
 
 ```sh
 zig build test            # unit and app tests, in both transports

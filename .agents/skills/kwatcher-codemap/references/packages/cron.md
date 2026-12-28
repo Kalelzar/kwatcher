@@ -4,7 +4,7 @@
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`), `.test-client` (`bool`, default `false`: the KWSPEC test client, `src/harness.zig`; exposed as `build_config.test_client`, read only there), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `test` runs the unit tests in **both** builds whatever `-Dtest-client` says, plus `src/app_test.zig` (a whole test-client server and a harness) in the test-client build; `check` = static lib + fmt
-- **Internal Dependencies**: `kw-core` (plus `klib`). Test-only: `kwatcher` (runtime, with `-Dtest-client`) for `src/app_test.zig` (sibling or `vendor/runtime`)
+- **Internal Dependencies**: `kw-core` (plus `klib`). Test-only: `kwatcher` (runtime, with `-Dtest-client`) for `src/app_test.zig`
 - **Driver Kind**: `.cron` (`shared.DriverBuilder(DriverBuilder, false)` — no config path)
 
 6-field second-precision cron job and dynamic one-shot timer (`once` / `after`) driver. Next-fire timestamps (`run_at`) are computed against UTC wall time (`std.Io.Clock.real`), while the watcher sleeps on relative monotonic timeouts (`std.Io.Clock.awake`).
@@ -84,7 +84,7 @@ Comptime `Lexer` -> `Parser` -> `VM` compiles expressions into `VMSchedule` (`te
 
 ## File Map (`packages/cron/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-cron` module (`use_llvm = true` on lib/tests), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core` + `klib` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-cron` module (`use_llvm = true` on lib/tests), `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_core` + `klib`
 - `src/cron.zig` — `kind`, `Driver`, `DriverBuilder`, `VMSchedule`, `Meta`, `TimingSource`, `JobInfo`, `ShimId`, `SchedulerShim`, `SchedulerBridge`, `BridgeShimCtx`, `defaultFor`, `CapabilityType`/`Capability`, `From`, `RouteBase`, `RouteParser`, `calcNext`, unit tests
 - `src/template.zig` — Internal comptime 6-field cron `Lexer`, `Parser`, and bitfield `VM` (`VM.Schedule`), unit tests
 - `src/harness.zig` — `Timers` swap (`Clock`/`Harness`), `Ops`, `Job`, `Target` (inject's `tick:`/`fire:`), `Announcement`/`readAnnouncement`, tests

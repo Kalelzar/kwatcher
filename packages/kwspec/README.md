@@ -137,15 +137,15 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
-| `test/sut-specs/` | the suite of the umbrella's `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
+| `test/sut-specs/` | the suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 
 ## Building and running
 
-`dfl` is the one kw-core uses ("Getting `dfl`" in kw-core's README). In the
-kwatcher workspace, from the umbrella's top, with `dfl` on `PATH`:
+`dfl` is the one kw-core uses ("Getting `dfl`" in kw-core's README). From
+the top of the repo, with `dfl` on `PATH`:
 
 ```sh
 zig build install -Dkwspec-sut -Dtest-client      # the SUT: zig-out/bin/kwspec-sut
@@ -161,13 +161,5 @@ On Windows the SUT is `kwspec-sut.exe`. `harness --spec NAME [--seed S]
 with a report on the standard error, or when no value was found for one of its
 arguments, and 2 when no spec is named, there is none of that name, or S or N
 is no such number.
-
-A standalone checkout takes kw-core, kw-kwev and Zettel from `vendor/`:
-
-```sh
-git submodule update --init
-git -C vendor/kwev submodule update --init vendor/zstd
-dfl build
-```
 
 A spec added to `test/sut-specs/specs/` is in the harness with no further line.

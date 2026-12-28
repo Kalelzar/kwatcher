@@ -4,7 +4,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.all` (`bool`, default `false`), `.lib` (`bool`, default = `all`) (**no `.metrics` option** and **no `.openapi_version` option** — do not pass `.metrics` in `b.dependency`)
 - **Build Steps**: `check` (builds static lib `kw-docgen--http_client` with `use_llvm = true`, runs `test`, checks `fmt`), `test` (runs tests on `kw-docgen--http_client` with `use_llvm = true`), `fmt` (checks `src/`, `build.zig`, `build.zig.zon`; attached to `check` and default install step), `docs` (`zig-out/docs`)
-- **Internal Dependencies** (sibling-or-vendored via `kwDependency`): `kw-docindex` only. Deliberately does **not** depend on `kw-http-client`, `kw-core`, or `kw-docgen` (`kw-docschema` / `kw-docexample`).
+- **Internal Dependencies**: `kw-docindex` only. Deliberately does **not** depend on `kw-http-client`, `kw-core`, or `kw-docgen` (`kw-docschema` / `kw-docexample`).
 
 Build-time egress HTTP docgen backend emitting a compact OpenAPI 3.2.0-shaped client document per upstream `http-client` driver.
 
@@ -87,7 +87,7 @@ Intentionally minimal inline reflection (does not use `kw-docschema`):
 
 ## File Map (`packages/docgen-http-client/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--http_client` module (v0.2.0), `lib`/`all` options (no `metrics`), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_docindex` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--http_client` module (v0.2.0), `lib`/`all` options (no `metrics`), `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_docindex`
 - `src/root.zig` — `docgen(...)`, structural route/codec/`OneOf` probing, `matchKey`, minimal inline `writeSchema` & OpenAPI 3.2.0 JSON writer
 - `src/meta_compat.zig` — Self-contained Zig 0.17 `@typeInfo` struct-of-arrays helper copy (`fields`, `fieldsOf`, `enumFieldsOf`, etc.; no `kw-core` dependency)
 

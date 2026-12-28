@@ -104,7 +104,7 @@ Discovery and JWKS fetches ride an app-owned `http-client` driver so outbound Id
 
 ## File Map (`packages/auth-oidc/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-auth-oidc` module, `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_*` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-auth-oidc` module, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_*`
 - `src/root.zig` — Public module re-exports and comptime instantiation self-checks
 - `src/middleware.zig` — `WithAuth`, `Opts`, `stripBearer`, debounced JWKS refresh kick, role enforcement
 - `src/identity.zig` — `Identity`, `hasRole`, `resourceRoles`

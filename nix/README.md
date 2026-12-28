@@ -1,87 +1,90 @@
-# kw-nix
+# Nix
 
-Shared Nix build logic for the kw-* Zig package fleet. Every package repo
-(and the kwatcher umbrella) carries only a ~20-line generated `flake.nix`
-stub; everything real lives here.
+The flake builds the example application and `kwev`, checks every package, and
+has `lib.mkKwApp` for applications in repos of their own.
 
-## How a package builds
+## Outputs
 
-1. **srcFlat** — the repo source with its physically-required vendor pieces
-   grafted in (C vendors: sqlite3/zamqp/zstd wrapper; the `httpz` fork for
-   http; `vendor/zettel` for core/protocol whose `build.zig` imports it), and every other zon
-   `.path` target ensured to exist as an (empty, never-resolved) directory.
-2. **workspace** — a synthetic umbrella: `.kw-workspace` marker +
-   `packages/<dir>` deep-copied for the whole transitive closure (assembled
-   from the dep flakes' `kw.closure` outputs). Every build therefore takes
-   the same sibling-resolution path through `kwDependency` as the real
-   umbrella — the recursive vendor fallback is never used.
-3. **zigDeps** — a fixed-output derivation running `zig build --fetch=all`
-   for the workspace; only zig's content-addressed package store (0.17:
-   `<build root>/zig-pkg`) is kept, as `p/`.
-   One `depsHash` per repo, maintained by TOFU
-   (`scripts/update-deps-hash.sh`).
-4. **build** — `zig build --system <zigDeps>/p -Doptimize=fast
-   [-Dlib|-Dall|...] --prefix $out` from a writable copy of the workspace.
-   Libraries install a static lib as a build proof — Zig consumers consume
-   *source* via the flake `kw` output, not the .a.
+| Output | What it is |
+| --- | --- |
+| `packages.<system>.default`, `with-ui` | the example application, without and with the introspection UI |
+| `packages.<system>.kwev` | the tool, for the machine that builds it |
+| `packages.<system>.kwev-cross-<arch>` | the tool to deploy: static, for the baseline CPU |
+| `packages.<system>.zigDeps` | what Zig downloads, for the whole repo |
+| `packages.<system>.dflCache` | the compiler for the packages' schemas, ready built |
+| `checks.<system>.<package>` | `zig build check test` of one package |
+| `checks.<system>.example` | the same at the top |
+| `lib.mkKwApp` | an application's outputs |
 
-Flake outputs per repo: `packages.{default,zigDeps,workspace}`,
-`devShells.default` (zig 0.17.0), `checks.{build,test}`, and the non-standard
-`kw = { name, dirName, srcFlat.<sys>, closure.<sys> }` consumed by dependents.
+## How a package is built
 
-## Files
+1. **Dependencies** are read from the package's own files: every `"../<name>"` in
+   `build.zig.zon` and `package.dfl` (`lib/sources.nix`). There is no list to
+   maintain.
+2. **Workspace:** a copy of `packages/` with the package and what it depends on, and
+   nothing else. A change in another package leaves the build as it was, and the
+   cache has its result.
+3. **zigDeps:** Zig's downloads for all packages together, a fixed-output derivation
+   whose hash is `depsHash` in `flake.nix`.
+4. **dfl:** the one that Zettel pins, with the project compiler for Zettel's extension
+   built once and given to every build (`lib/dfl.nix`).
 
-- `lib/graph.nix` — THE source of truth: dep graph, repo names, bootstrap
-  layers, per-package deviations (buildFlags, grafts, mainProgram).
-- `lib/zig-build.nix` — the derivation builders described above.
-- `lib/mk-kw-flake.nix`, `lib/mk-kw-umbrella.nix` — flake-output assembly.
-- `scripts/gen-flakes.sh <umbrella-root>` — (re)generate all stubs from
-  graph.nix (preserves TOFU'd depsHash values). `--local <fleet>` variant
-  emits `path:` URLs for offline pre-push testing.
-- `scripts/update-deps-hash.sh [--force] [flake-ref]` — TOFU the zigDeps hash.
-  Pass `--force` after bumping external zon deps: an unchanged hash would
-  otherwise silently reuse the previously fetched (stale) store output.
+## When something moves
 
-In the umbrella repo: `nix/dev-build.sh <dir|umbrella>` (build from the local
-working tree, no pushes needed), `nix/bootstrap.sh`
-(one-shot idempotent lock+build+commit+push in dependency order),
-`nix/update-all.sh` (fleet-wide lock refresh in dependency order).
+- **A package:** nothing to do. There is one commit, and no other lock.
+- **A dependency in a `build.zig.zon`:** `nix/scripts/update-deps-hash.sh --force .`.
+  Without `--force` an old hash gives the old downloads, and the build fails later.
+- **A submodule:** `nix flake update <input>`; for Zettel also the `rev` of
+  `dataflow-lisp` in `flake.nix`, if its `vendor/dataflow-lisp` moved.
+  `nix/scripts/check-pins.sh` compares all of them, and CI runs it.
+- **A new submodule:** an input in `flake.nix`, its place in `grafts`
+  (`lib/sources.nix`), and a line in `.gitattributes`.
 
-## Conventions
+## An application
 
-- All inter-repo references are `git+ssh://git@git.kalelzar.xyz/kalelzar/...`
-  (repos are private; ssh matches the submodule remotes).
-- Every generated input URL carries `?exportIgnore=1`, and every repo
-  carries a `.gitattributes` export-ignoring its submodule dir (`vendor`
-  for packages/apps, `packages` for the umbrella). Submodule gitlinks are
-  what made Nix's git fetcher produce two different narHashes for one rev
-  (empty dir vs absent, depending on fetch path / cache state), breaking
-  evals on any machine whose cache state differed from the locking one.
-  Filtering them out of Nix's view fixes that for good; the synthetic
-  workspace never needed the vendored copies. Hand-written apps ignore
-  each submodule path (`vendor/core export-ignore`, ...) rather than all
-  of `vendor/`, since some keep tracked prebuilt static libs there
-  (kwatcher-afk-v2, kwatcher-window). Generated repos get both
-  from `gen-flakes.sh`; hand-written app repos are converted once with
-  `scripts/migrate-export-ignore.sh` (see its header for the rollout
-  order).
-- Package flakes pin no nixpkgs — this repo's flake.lock owns the only pin;
-  stubs declare `inputs.<dep>.inputs.kw-nix.follows = "kw-nix"` per direct
-  dep so any single evaluation uses one kw-nix/nixpkgs.
-- `nixpkgs#zig_0_17` (0.17.0) everywhere; the default `zig` attr is 0.16.
-- Lock skew between independently-updated repos is expected; run the
-  umbrella's `nix/update-all.sh` to converge.
+The application has this repo as the submodule `vendor/kwatcher`, for plain
+`zig build`, and as one flake input. Both should be at the same commit.
 
-## Consuming (see infra repo `common/kw-registry.nix`)
+`build.zig.zon` names the packages in the submodule:
 
-The system registry maps short names to the forge, so `nix run kw-example`,
-`nix shell kw-example`, `nix build kw-core#default` work anywhere the module
-is enabled. In the infra flake:
+```zig
+.kw_core = .{ .path = "vendor/kwatcher/packages/core" },
+.kwatcher = .{ .path = "vendor/kwatcher/packages/runtime" },
+```
+
+`flake.nix`:
 
 ```nix
-inputs.kwatcher.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kwatcher.git";
-# machines/<host>/apps.nix
-{ inputs, pkgs, ... }: {
-  environment.systemPackages = [ inputs.kwatcher.packages.${pkgs.system}.default ];
+{
+  inputs.kwatcher.url = "git+ssh://git@git.kalelzar.xyz/kalelzar/kwatcher.git?exportIgnore=1&ref=v2";
+
+  outputs = { self, kwatcher }: kwatcher.lib.mkKwApp {
+    inherit self;
+    name = "kw-example";
+    # What the application itself downloads; leave it out if that is nothing.
+    depsHash = "sha256-...";
+  };
 }
 ```
+
+`.gitattributes` has `/vendor export-ignore` (one line for each submodule, if
+`vendor/` has files of the application's own).
+
+The outputs are `packages.<system>.{default,with-ui,cross-x86_64,cross-aarch64}`,
+with `windows = true` also `cross-windows`, `checks.<system>.{build,test}` and a
+`devShells.<system>.default`. Deploy `cross-<arch>`, not `default`, which is built
+for the CPU of the machine that builds it. The other arguments are at the top of
+`lib/mk-kw-app.nix`.
+
+To move to a new framework:
+
+```sh
+git submodule update --remote vendor/kwatcher
+nix flake update kwatcher
+```
+
+`depsHash` stays as it is: it has only the application's own downloads.
+
+A driver or an extension can live in a repo of its own. The application has it as a
+submodule and passes its source in `vendorGrafts`; it has to take the framework from
+the application, or the program gets two of them.

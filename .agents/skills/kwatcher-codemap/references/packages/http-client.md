@@ -120,7 +120,7 @@ Outbound HTTP egress driver. One driver instance corresponds to one upstream `ba
 
 ## File Map (`packages/http-client/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-http-client` module, `build_config` options, `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core`/`kw_cache`/`kw_http_core` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-http-client` module, `build_config` options, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_core`/`kw_cache`/`kw_http_core`
 - `src/driver.zig` — Public module entrypoint, `From`, `Driver`/`DriverBuilder`, `Scheduler`, `CallPayload`, `ClientSchedulerShim`/`SchedulerBridge`/`BridgeShimCtx`
 - `src/Route.zig` — Egress route-string parser/flattener built on `kw-http-core.grammar`
 - `src/routes.zig` — Comptime route model (`SimpleRoute`, `OperationRoute`, `RouteBase`, `Bound`, `Meta`, handler routing table, `ResultUnion`)

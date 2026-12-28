@@ -4,7 +4,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`; `metrics_package = "stream"`), `.test-client` (`bool`, default `false`; selects the KWRC v4 test-client transport, exposed as `build_config.test_client`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `check` (static lib, its unit tests + the `jsonrpc` tests, `fmt`), `test` (unit tests + app tests, each in **both** transports whatever `-Dtest-client` says, + `jsonrpc`), `fmt`, `docs`
-- **Internal Dependencies**: `kw-core`, `klib`, `kw-jsonrpc` (own module). Test-only: `kwatcher` (runtime) and `kw-kwev`, imported by `src/app_test.zig` (and `src/jsonrpc_app_test.zig`, which it imports) alone (sibling-or-vendored via `kwDependency`)
+- **Internal Dependencies**: `kw-core`, `klib`, `kw-jsonrpc` (own module). Test-only: `kwatcher` (runtime) and `kw-kwev`, imported by `src/app_test.zig` (and `src/jsonrpc_app_test.zig`, which it imports) alone
 - **Driver Kind**: `.stream` (`shared.DriverBuilder(..., false)` — no config path)
 
 Generic driver over an fd pair (stdin/stdout by default): a transport moves bytes, a per-mount framing turns them into messages, and inbound/outbound messages are route events recorded in KWEV with correlation ids (KWSPEC design §9.5). JSON-RPC 2.0 is middleware over its messages (`stream.jsonrpc`, below), not part of it. User-facing docs: `packages/stream/README.md`.
@@ -72,7 +72,7 @@ Remaining params are DI. No `fault` route → faults are logged at warn; no `rec
 
 ## File Map (`packages/stream/`)
 
-- `build.zig`, `build.zig.zon` — `kw-stream` and `kw-jsonrpc` modules + static lib, `-Dtest-client`, unit/app test artifacts per transport, `jsonrpc` test artifact, sibling-or-vendored `kw_core`/`kwatcher`/`kw_kwev`
+- `build.zig`, `build.zig.zon` — `kw-stream` and `kw-jsonrpc` modules + static lib, `-Dtest-client`, unit/app test artifacts per transport, `jsonrpc` test artifact, path dependencies on `kw_core`/`kwatcher`/`kw_kwev`
 - `src/stream.zig` — `Driver`, `DriverBuilder`, `Options`, `Message`, `Endpoints(Ctx)`, `RpcSink`/`rpcSink`, `RouteKind`, `OfKind`, `From`, `RouteBase`, `RouteParser`, handler/scheduler, unit tests
 - `src/framing.zig` — `Framing`, `Fault(Kind)`, `Decoder`, `encode`, tests
 - `src/transport.zig` — `Ops`, `Input`/`Output` swap point, `FdInput`/`FdOutput`, `RecordInput`/`RecordOutput`, test pipe helpers, tests

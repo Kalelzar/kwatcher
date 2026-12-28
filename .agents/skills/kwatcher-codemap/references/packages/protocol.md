@@ -4,7 +4,7 @@
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`), `.test-client` (`bool`, default `false`; passed on to `kw-amqp` and `kw-cron` only when set; fails the build when a resolved kw-amqp or kw-cron doesn't declare it; the vendored pins do), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `check` (builds static lib, runs `fmt` and Zettel schema checks), `test`, `fmt`, `docs`, plus Zettel lock steps `ztl-lock` and `ztl-verify` (over `schema/all.dfl` and kw-core's schemas). Needs `dfl`
-- **Internal Dependencies**: `kw-core`, `kw-amqp`, `kw-cron` (sibling-or-vendored via `kwDependency` gated on `../../.kw-workspace`), plus `klib`. `package.dfl` has `kw-core` and `zettel` as `:lazy` dependencies: `../core`, `../zettel` when they have a `package.dfl`, else `vendor/core`, `vendor/core/vendor/zettel`
+- **Internal Dependencies**: `kw-core`, `kw-amqp`, `kw-cron`, plus `klib`. `package.dfl` has `kw-core` and `zettel` as `:lazy` dependencies (`../core`, `../zettel`)
 - **Generated Zettel Schema Modules** (imported internally and re-exported as `<proto>.schema`):
   - `kwatcher:protocol:client-registration` -> `kw-cr-schema` (`protocol.client_registration.schema`)
   - `kwatcher:protocol:secret` -> `kw-secret-schema` (`protocol.secret.schema`)

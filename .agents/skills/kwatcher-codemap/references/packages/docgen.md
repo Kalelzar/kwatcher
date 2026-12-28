@@ -6,7 +6,7 @@
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`), `.exe` (`bool`, default = `all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `check`, `test`, `test-schema`, `test-example`, `fmt`, `docs` (standalone `check`/`test` run `kw-docschema` + `kw-docexample`; `kw-docgen` exe & tests require `-Dall=true` because they import build-time-injected `entrypoint` and `kw-gen--modules`; `kw-introspect` compiles only inside a consumer graph)
-- **Internal Dependencies** (sibling-or-vendored via `kwDependency`):
+- **Internal Dependencies**:
   - `kw-docgen` -> `kw-core`, `kwatcher` (`../runtime`), `kw-docindex`
   - `kw-docschema` -> `kw-docindex`
   - `kw-docexample` -> `kw-docschema`
@@ -143,7 +143,7 @@ Build-time documentation orchestrator, protocol-agnostic JSON Schema & example s
 
 ## File Map (`packages/docgen/`)
 
-- `build.zig`, `build.zig.zon` — Exposes 5 modules, `kw-docgen` exe, `build_docgen` re-export, standalone schema/example test steps, sibling-or-vendored deps
+- `build.zig`, `build.zig.zon` — Exposes 5 modules, `kw-docgen` exe, `build_docgen` re-export, standalone schema/example test steps, path dependencies on the packages beside it
 - `build_docgen.zig` — `Backend`, `Options`, `Result`, `wire(b, opts)`, `deriveEntrypoint`
 - `src/{root,docgen,dummy}.zig` — `kw-docgen` CLI entry point (`root.zig`), manifest/backend orchestrator (`docgen.zig`), cycle-breaking `dummy` (`dummy.zig`)
 - `src/schema/{root,schema,reflect,meta_compat}.zig` — `kw-docschema`

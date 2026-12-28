@@ -3,7 +3,7 @@
 - **Module**: `@import("kw-config")` (`.zon`: `.kw_config`, v0.2.0)
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`), `.test-client` (`bool`, default `false`; passed on to `kw-protocol` (and through it `kw-amqp` and `kw-cron`) only when set; fails the build when the resolved kw-protocol doesn't declare it; the vendored pin does), `.lib` (`bool`, default `.all`), `.all` (`bool`, default `false`)
-- **Internal Dependencies**: `kw-core`, `kw-protocol` (sibling-or-vendored via `kwDependency`)
+- **Internal Dependencies**: `kw-core`, `kw-protocol`
 
 Provides secret-backed configuration fields (`Secret(T)`) resolved asynchronously via the `.secret` protocol, driver config secretization/materialization (`Secretize` + `Resolver.Provide`), and `${ENV}` environment-variable expansion over loaded config structs.
 
@@ -95,7 +95,7 @@ const SecretConfig = kw_config.Resolver(Config, .{
 
 ## File Map (`packages/config/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-config` module (`v0.2.0`), static lib (`use_llvm = true`), `check`/`test`/`fmt` steps, sibling-or-vendored `kw_core`/`kw_protocol` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-config` module (`v0.2.0`), static lib (`use_llvm = true`), `check`/`test`/`fmt` steps, path dependencies on `kw_core`/`kw_protocol`
 - `src/root.zig` — Public module re-exports
 - `src/secret_field.zig` — `Secret(T)`, `isSecret`, `containsSecret`, `Binding`, `bindings`, `FieldAt`/`fieldAt`/`fieldAtConst`, `Resolved`, `snapshot`, `Secretize`, unit tests
 - `src/resolver.zig` — `Options`, `Resolver` (`bindings`, `Timers`, `Lifecycle`, `Actions`, `tick`, `Deps`, `Provide`), `parseValue`, unit tests

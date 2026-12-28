@@ -103,7 +103,7 @@ Re-exports `kind` (`.http`), `Driver`, `DriverBuilder`, `Config`, `From`, `Route
 
 ## File Map (`packages/http/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-http` module, `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_*` resolution, vendored `httpz`
+- `build.zig`, `build.zig.zon` — Exposes `kw-http` module, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_*`, vendored `httpz`
 - `src/http.zig` — Public module entrypoint, `Driver`, `DriverBuilder`, `Config`, `From`, `RouteParser`, `RouteBase`, `FilterRoutes`, `Capability`
 - `src/template.zig` — `RouteGen` comptime route generation over `kw-http-core` AST
 - `src/security.zig` — `SchemeKind` & `SecurityRequirement` comptime metadata types

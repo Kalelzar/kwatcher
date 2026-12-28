@@ -7,7 +7,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`, forwarded to `kw_core`/`kw_http`/`kw_http_template`), `.all` (`bool`, default `false`), `.lib` (`bool`, default `.all` — installs static lib `kw-docgen--signal`)
 - **Build Steps**: `check` (depends on static `lib` + `fmt`; `lib` depends on `run_tests`), `test` (tests `kw-docgen--signal` only, `use_llvm = true`), `fmt` (checks `src/`, `build.zig`, `build.zig.zon`; attached to `check` and install), `docs` (installs `lib` docs to `docs/`)
-- **Per-Module Internal Dependencies** (sibling-or-vendored via `kwDependency`, gated on `../../.kw-workspace`):
+- **Per-Module Internal Dependencies**:
   - `kw-docgen--signal`: **`kw-docindex` only** (keeps build-time docgen host free of `kw-core`/`kw-http`/`kw-http-template`)
   - `kw-introspect--signal`: `kw-core`, `kw-http`, `kw-http-template` (no `kw-signal` dependency; not compiled/tested standalone — consumers inject wired `kw-http-template` templates and comptime `Docs`)
 
@@ -74,7 +74,7 @@ All 3 routes return HTML only (`http.data.Html(..., &.{200})`; `routes` and `sen
 
 ## File Map (`packages/docgen-signal/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--signal` and `kw-introspect--signal`, optional static lib (`-Dlib`), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kwDependency` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--signal` and `kw-introspect--signal`, optional static lib (`-Dlib`), `check`/`test`/`fmt`/`docs` steps, path dependencies on the packages beside it
 - `src/root.zig` — `kw-docgen--signal` entrypoint: no-op `docgen(...)` + `emitRuntime` re-export
 - `src/runtime.zig` — `emitRuntime` manifest projection (`SignalHandler`/`SignalGroup`/`SignalDocument`/`signal_documents`), `uniqueSignals`, `firstSentence` + 2 unit tests
 - `src/meta_compat.zig` — Self-contained Zig 0.17 `@typeInfo` struct-of-arrays helper copy (used here only for `refAllDeclsRecursive` in `runtime.zig`, plus 1 unit test)
