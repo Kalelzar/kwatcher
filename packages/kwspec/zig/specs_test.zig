@@ -30,6 +30,8 @@
 //!   with 2;
 //! - one given a SUT that is not there or does not start exits with 3, and
 //!   says of no spec that it failed;
+//! - one whose SUT closes the control channel and goes on running exits with
+//!   1, and its report says so; that SUT is this program (`closesControl`);
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are.
 
@@ -343,7 +345,22 @@ const Runner = struct {
     }
 };
 
+/// As the SUT of a harness, whose control channel `fds` names: closes the end
+/// it would answer on, and nothing else, and outlives the 10 seconds a `send`
+/// waits.
+fn closesControl(io: std.Io, fds: []const u8) !u8 {
+    const fd = try std.fmt.parseInt(usize, fds[std.mem.findScalar(u8, fds, ',').? + 1 ..], 10);
+    const replies: std.Io.File = .{
+        .handle = if (@import("builtin").target.os.tag == .windows) @ptrFromInt(fd) else @intCast(fd),
+        .flags = .{ .nonblocking = false },
+    };
+    replies.close(io);
+    try io.sleep(.fromSeconds(30), .awake);
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !u8 {
+    if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds);
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 3) {
@@ -440,6 +457,21 @@ pub fn main(init: std.process.Init) !u8 {
             if (!std.mem.startsWith(u8, got.stderr, start) or why <= start.len or !std.mem.eql(u8, got.stderr[why..], try arena.print("\n{s}at the start of the SUT\n", .{inputs})))
                 r.wrong("{s}: not \"{s}...\\n{s}at the start of the SUT\\n\" but\n{s}", .{ spec, start, inputs, got.stderr });
         }
+    }
+
+    // D-env: the SUT runs on, so it is no `crash`, and can answer no more, so
+    // it is no `blocked-send`.
+    {
+        const name = "a closed control channel";
+        const spec = "tick-publishes-one-heartbeat";
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, package ++ "/specs/heartbeat.dfl", arena, .unlimited);
+        const send = std.mem.findPos(u8, text, std.mem.find(u8, text, "(defspec " ++ spec ++ " ").?, "(send ").?;
+        const self = try std.process.executablePathAlloc(init.io, arena);
+        const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--sut", self });
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ name, got.term, got.stderr });
+        r.expect(name, got.stderr, "spec " ++ spec ++ ": failed: transport\n");
+        r.expect(name, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/heartbeat.dfl:{d}: (send cron (kwspec:cron:tick \"heartbeat\"))\n" ++
+            "  the SUT closed the control channel and did not answer tick:heartbeat of cron\n", .{Runner.lineOf(text, send)}));
     }
 
     for (fixtures) |f| {
