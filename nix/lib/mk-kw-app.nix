@@ -15,6 +15,7 @@
 , windows ? false          # adds cross-windows, for kalpack
 , linuxAbi ? "musl"        # of cross-<arch>; "gnu" for a program that has to use the
                            # system's C library. Those need a loader in /lib64 or /lib.
+, testTools ? pkgs: [ ]    # programs that the tests start, e.g. pkgs: [ pkgs.python3 ]
 , mainProgram ? name
 , description ? "kwatcher application ${name}"
 , systems ? [ "x86_64-linux" "aarch64-linux" ]
@@ -27,7 +28,7 @@ let
 
   outputs = lib.genAttrs systems (system:
     let
-      inherit (perSys.${system}) zb framework;
+      inherit (perSys.${system}) pkgs zb framework;
 
       root = zb.mkSrcFlat { inherit name vendorGrafts; src = self; };
       workspace = zb.mkWorkspace { inherit name root packagesDir; closure = framework.closure used; };
@@ -63,7 +64,7 @@ let
       # `zig build check test` for a platform, on any machine. Windows is left to
       # cross-windows.
       tests = lib.genAttrs [ "x86_64" "aarch64" ] (platform:
-        zb.mkZigCheck { pname = name; large = true; inherit platform; inherit (common) version workspace relPath zigDeps; });
+        zb.mkZigCheck { pname = name; large = true; tools = testTools pkgs; inherit platform; inherit (common) version workspace relPath zigDeps; });
 
       legacyPackages.ci = lib.mapAttrs (platform: check: {
         test = zb.passedAnywhere { inherit check; reference = outputs.x86_64-linux.tests.${platform}; };
