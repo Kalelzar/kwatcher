@@ -1,0 +1,111 @@
+a nested struct
+  #S(shop:order :client #S(shop:client :name "a" :age 30) :items (#S(shop:item :name "item 0" :qty 2 :size small :packed nil)) :paid "1234" :gift nil :tags nil :labels (("a" . 1)) :place (1.5 . 2.5) :wrapped #S(shop:box :it (#S(shop:client :name "c" :age 30)) :note "fragile") :after nil :rush #f)
+a list of structs
+  (#S(shop:item :name "item 0" :qty 1 :size small :packed nil) #S(shop:item :name "item 1" :qty 1 :size small :packed nil))
+nil
+  nil
+a value that may be nil
+  7
+an enum
+  large
+a string with quotes and a newline
+  "say \"hi\"\nor \\ not\x07"
+a string of 500 bytes
+  "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"... (500 bytes)
+one in a struct, and what follows it
+  #S(shop:client :name "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"... (500 bytes) :age nil)
+120 bytes
+  "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+121 bytes, escaped
+  "\n\x07\"\\01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789123456"... (121 bytes)
+121 bytes, whose last character is of 2
+  "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789123456789"... (121 bytes)
+equal orders
+one nested slot
+  .client.name: "a" ≠ "b"
+lists of two lengths
+  .items: length 1 ≠ 3
+  .items[1]: nothing ≠ #S(shop:item :name "item 1" :qty 2 :size small :packed nil)
+  .items[2]: nothing ≠ #S(shop:item :name "item 2" :qty 2 :size small :packed nil)
+every slot
+  .client.name: "a" ≠ "b"
+  .client.age: 30 ≠ nil
+  .items[0].qty: 2 ≠ 3
+  .paid: (shop:card "1234") ≠ (shop:voucher "1234")
+  .gift: nil ≠ #S(shop:client :name "g" :age 1)
+  .tags: nil ≠ ("t")
+  .labels["a"]: 1 ≠ nil
+  .place.cdr: 2.5 ≠ 3.5
+  .wrapped.it[0].name: "c" ≠ "d"
+  .wrapped.note: "fragile" ≠ "heavy"
+  .after: length 0 ≠ 1
+  .after[0]: nothing ≠ #S(shop:order :client #S(shop:client :name "a" :age 30) :items (#S(shop:item :name "item 0" :qty 2 :size small :packed nil)) :paid "1234" :gift nil :tags nil :labels (("a" . 1)) :place (1.5 . 2.5) :wrapped #S(shop:box :it (#S(shop:client :name "c" :age 30)) :note "fragile") :after nil :rush #f)
+  .rush: #f ≠ #t
+enums
+  .size: large ≠ small
+  .packed: nil ≠ small
+one variant, one payload
+one variant, two payloads
+  .cents: 5 ≠ 6
+two variants whose payloads print the same
+  (shop:card "1") ≠ (shop:voucher "1")
+no slot
+nil
+no slot and nil
+  (shop:later #S(shop:owed)) ≠ (shop:free nil)
+nil and a variant that holds it
+  nil ≠ nil (an empty list, or a union's nil)
+nil and an empty list
+  nil ≠ nil (an empty list, or a union's nil)
+a refinement of a struct
+  .age: 1 ≠ nil
+a client that may be nil
+  .age: 1 ≠ nil
+nil in lists
+  length 1 ≠ 2
+  [1]: nothing ≠ nil
+nil in a slot of what may be nil
+  .it: nil ≠ 3
+alists
+  ["a"]: 1 ≠ nothing
+  ["b"]: 2 ≠ 3
+  ["c"]: nothing ≠ 4
+a struct named as another module's
+  [0].id: 1 ≠ 2
+a struct named as a type of DFL's
+  .right: 2 ≠ 3
+numbers
+  1 ≠ 2
+a long string
+  "a01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"... (501 bytes) ≠ "b01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"... (501 bytes)
+refined lists, equal
+refined lists
+  .items: length 1 ≠ 2
+  .items[0]: 1 ≠ 2
+  .items[1]: nothing ≠ 3
+  .few: length 1 ≠ 2
+  .few[0]: 1 ≠ 2
+  .few[1]: nothing ≠ 3
+  .both: length 1 ≠ 2
+  .both[0]: 1 ≠ 2
+  .both[1]: nothing ≠ 3
+  .gift: length 1 ≠ 2
+  .gift[0]: 1 ≠ 2
+  .gift[1]: nothing ≠ 3
+  .rows[0]: length 1 ≠ 2
+  .rows[0][0]: 1 ≠ 2
+  .rows[0][1]: nothing ≠ 3
+  .buyers[0].name: "a" ≠ "b"
+  .held.value: length 1 ≠ 2
+  .held.value[0]: 1 ≠ 2
+  .held.value[1]: nothing ≠ 3
+a refined list by itself
+  length 1 ≠ 2
+  [0]: 1 ≠ 2
+  [1]: nothing ≠ 3
+a struct named as a variable
+  .value: 1 ≠ 2
+another
+  .value: 1 ≠ 2
+a struct with a variable named as a type
+  .name: "a" ≠ "b"

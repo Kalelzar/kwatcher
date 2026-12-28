@@ -1,0 +1,71 @@
+# The flake outputs of an application in a repo of its own, which has this repo
+# as its submodule vendor/kwatcher (for plain `zig build`) and as its flake
+# input. In the sandbox the input takes the submodule's place, with only the
+# packages that the application's build.zig.zon leads to.
+{ lib, perSys, sources }:
+{ self
+, name                     # pname, e.g. "kw-probe"
+, depsHash ? null          # what Zig downloads for the application itself; null if nothing.
+                           # The framework's downloads aren't in it.
+, kwatcherDir ? "vendor/kwatcher"
+, vendorGrafts ? { }       # "vendor/<x>" -> a source, for submodules of the application's own
+, buildFlags ? [ "-Dall" ]
+, withUiFlags ? [ "-Dall" "-Dui=true" ]
+, optionalBuildFlags ? [ "-Dmetrics=true" ]   # dropped if build.zig doesn't declare them
+, windows ? false          # adds cross-windows, for kalpack
+, linuxAbi ? "musl"        # of cross-<arch>; "gnu" for a program that has to use the
+                           # system's C library. Those need a loader in /lib64 or /lib.
+, mainProgram ? name
+, description ? "kwatcher application ${name}"
+, systems ? [ "x86_64-linux" "aarch64-linux" ]
+}:
+let
+  zon = self + "/build.zig.zon";
+  version = sources.versionOf zon;
+  packagesDir = "${kwatcherDir}/packages";
+  used = sources.usedBy zon packagesDir;
+
+  outputs = lib.genAttrs systems (system:
+    let
+      inherit (perSys.${system}) zb framework;
+
+      root = zb.mkSrcFlat { inherit name vendorGrafts; src = self; };
+      workspace = zb.mkWorkspace { inherit name root packagesDir; closure = framework.closure used; };
+
+      # Fetched with the framework's folders empty, so a new framework doesn't
+      # change the application's hash.
+      ownDeps = zb.mkZigDeps { inherit name depsHash; workspace = root; relPaths = [ "." ]; };
+
+      common = {
+        inherit version workspace mainProgram description;
+        relPath = ".";
+        zigDeps = zb.joinZigDeps name [ framework.zigDeps ownDeps ];
+      };
+      build = suffix: flags: zb.mkZigBuild (common // {
+        pname = name + suffix;
+        buildFlags = flags;
+        inherit optionalBuildFlags;
+      });
+      cross = arch: target: lib.nameValuePair "cross-${arch}" (build "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
+    in
+    {
+      packages = {
+        default = build "" buildFlags;
+        with-ui = build "-with-ui" withUiFlags;
+        zigDeps = ownDeps;
+        inherit workspace;
+      }
+      # What gets deployed: the target's baseline CPU instead of the builder's
+      # own, and musl (`linuxAbi`), so that the program needs nothing else.
+      // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-${linuxAbi}") (cross "aarch64" "aarch64-linux-${linuxAbi}") ]
+        ++ lib.optional windows (cross "windows" "x86_64-windows"));
+
+      checks = {
+        build = build "" buildFlags;
+        test = zb.mkZigCheck { pname = name; inherit (common) version workspace relPath zigDeps; };
+      };
+
+      devShells.default = zb.mkDevShell;
+    });
+in
+lib.genAttrs [ "packages" "checks" "devShells" ] (kind: lib.mapAttrs (_: o: o.${kind}) outputs)

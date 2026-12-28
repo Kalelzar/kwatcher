@@ -1,0 +1,39 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a defsuite's BINDINGs may not be (design §4.3).
+
+(module kwspec-fixtures:bindings)
+(require kwspec)
+
+(defsuite bindings
+    ((public :real :driver http)
+     (amqp :real)                          ;! in defsuite bindings: the driver amqp takes :inverted, not :real
+     (public :real :driver http)           ;! in defsuite bindings: the channel `public` is bound twice, first at line 23
+     (web :real)                           ;! in defsuite bindings: the channel `web` is named after no driver: give it one, :driver http, http-client, amqp or cron
+     (cron :mocked)                        ;! in defsuite bindings: expected how the channel is bound, :real, :inverted or :injected, found the keyword `:mocked`
+     (mail :inverted :driver smtp)         ;! in defsuite bindings: expected a driver, http, http-client, amqp or cron, found the symbol `smtp`
+     (queue :inverted :driver)             ;! in defsuite bindings: expected a driver, http, http-client, amqp or cron, found the end of the form
+     (http :real :mount upstream)          ;! in defsuite bindings: expected the mount's name, a string, found the symbol `upstream`
+     (jobs :injected :driver cron :to "x") ;! in defsuite bindings: expected :driver, :mount or the end of the binding, found the keyword `:to`
+     (calls :inverted :driver http-client :driver amqp) ;! in defsuite bindings: `:driver` is given twice
+     ("amqp" :inverted)                    ;! in defsuite bindings: expected the channel's name, found the string "amqp"
+     http-client)                          ;! in defsuite bindings: expected a binding,
+  "Binds wrongly.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

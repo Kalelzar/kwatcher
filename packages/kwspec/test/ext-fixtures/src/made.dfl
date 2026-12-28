@@ -1,0 +1,63 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The macros of names.dfl and of shrunk.dfl.
+
+(module kwspec-fixtures:made)
+(require dfull)
+(require kwspec)
+
+(deferrors refusal
+  "What `refused` fails with."
+  :expanded)
+
+(defmacro refused (&rest forms)
+  "Fails wherever it is expanded."
+  (declare (ignore forms))
+  (raise :expanded))
+
+(defmacro five ()
+  "Gives 5."
+  '5)
+
+(defmacro same (form)
+  "Gives FORM."
+  form)
+
+(defmacro forms (&rest forms)
+  "FORMS, in a `progn`."
+  `(progn ,@forms))
+
+(defmacro a-spec (&whole form name)
+  "The defspec NAME, with the line of the call in its docstring, and a name in its body that differs each time."
+  (let ((at (or dfull:location nil) (dfull:location form))
+        (line u32 (typecase at (nil 0) ((.line at)))))
+    (dfull:with-gensyms (n)
+      `(defspec ,name () ((kwspec-fixtures:made:refused 5))
+         ,(dfull:form:literal (dfull:literal:string (format "Is a macro's, of line ~D." line)))
+         (let ((,n u8 1)) (kwspec:check (= ,n 1)))))))
+
+(defmacro one-of-two (n)
+  "Fails for any N, from 100 on at a check of its own."
+  `(if (>= ,n 100) (kwspec:check #f) (kwspec:check #f)))
+
+(defmacro two-that-fail (high low)
+  "The functions HIGH and LOW, which fail."
+  `(progn
+     (defun ,high ((ex kwspec:executor)) "Fails." (kwspec:check #f))
+     (defun ,low ((ex kwspec:executor)) "Fails." (kwspec:check #f))))
+
+(export refusal refused five same forms a-spec one-of-two two-that-fail)

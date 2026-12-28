@@ -1,0 +1,52 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Arglists that are none. What an argument's type may be is in
+;;; argument-types.dfl.
+
+(module kwspec-fixtures:arguments)
+(require kwspec)
+
+(defspec no-type ((qty)) () ;! in defspec no-type: expected an argument, (NAME TYPE)
+  "Takes a quantity of no type."
+  (kwspec:closed amqp))
+
+(defspec no-list (qty) () ;! in defspec no-list: expected an argument, (NAME TYPE)
+  "Takes a name."
+  (kwspec:closed amqp))
+
+(defspec not-a-list qty () ;! expected the arglist, a list of (NAME TYPE)
+  "Has no arglist."
+  (kwspec:closed amqp))
+
+(defspec has-a-module ((a:qty u32)) () ;! in defspec has-a-module: expected an argument, (NAME TYPE)
+  "Takes a name of another module."
+  (kwspec:closed amqp))
+
+(defspec twice ((qty u32) (qty u8)) () ;! in defspec twice: the argument `qty` is given twice, first at line
+  "Takes two of one name."
+  (kwspec:closed amqp))
+
+(defspec the-executor ((ex u32)) () ;! in defspec the-executor: the argument `ex` has the name of the executor the body forms use
+  "Takes the executor's name."
+  (kwspec:closed amqp))
+
+(defsuite suite ((public :real :driver http) (amqp :inverted))
+  "What the program has besides.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

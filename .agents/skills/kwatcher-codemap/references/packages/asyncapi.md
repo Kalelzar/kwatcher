@@ -3,7 +3,7 @@
 - **Module**: `@import("kw-asyncapi")` (`.zon`: `.kw_asyncapi`, v0.2.0, `minimum_zig_version = "0.17.0"`)
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`; forwarded to `kw_docgen`), `.lib` (`bool`, default `.all`), `.all` (`bool`, default `false`)
-- **Internal Dependencies**: `kw-docgen` (sibling `../docgen` or vendored `vendor/docgen`; imports only `kw-docschema`, no `kw-core` dependency)
+- **Internal Dependencies**: `kw-docgen` (imports only `kw-docschema`, no `kw-core` dependency)
 
 Version-neutral AsyncAPI document model, typed protocol bindings, version parser, and AsyncAPI 3.0.0 JSON serializer used by event-driven docgen backends (currently `kw-docgen--amqp`).
 
@@ -71,7 +71,7 @@ All slices, strings, and maps are owned by the caller's allocator (typically an 
 
 ## File Map (`packages/asyncapi/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-asyncapi` module and optional static lib (`-Dlib=true`), `check`/`test`/`fmt` steps (no `docs` step), sibling-or-vendored `kw_docgen` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-asyncapi` module and optional static lib (`-Dlib=true`), `check`/`test`/`fmt` steps (no `docs` step), path dependencies on `kw_docgen`
 - `src/root.zig` — Public module entrypoint and top-level re-exports
 - `src/asyncapi.zig` — Private version-switching `serialize(doc, writer)` dispatcher
 - `src/model.zig` — Version-neutral AsyncAPI AST (`Document`, `Info`, `Channel`, `Operation`, `Message`, `Components`, `Action`, `Schema`)

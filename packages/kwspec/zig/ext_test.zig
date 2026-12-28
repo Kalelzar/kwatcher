@@ -1,0 +1,637 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! Runs the fixtures of kwspec's compiler extension (test/ext-fixtures/):
+//!
+//!   ext_test DFL SUT     (in the package's directory)
+//!
+//! - its package, which depends on kwspec by path, builds, and a second
+//!   build makes no project compiler; its specs pass and fail against the
+//!   SUT as the defuns they stand for would;
+//! - `checks/`: a `kwspec:check` calls each function in it once, and tells
+//!   the host where each subexpression is written;
+//! - `invariants/`, a package too: its specs hold its suite's invariants, or
+//!   break the ones they must;
+//! - both packages again, optimized: what such a harness does not know of an
+//!   error a body raised, its report does not say;
+//! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
+//!   take the versions of schemas;
+//! - `lowering/`: a defspec and the defun it stands for are the same Zig;
+//! - `later/`: each form that waits is given the `on`s that come after it;
+//! - `diff/`: a program that prints values as a report does and compares them
+//!   with `kwspec:diff` writes what its expected.txt has; `names/`, whose
+//!   types it compares too, compiles without it;
+//! - `refused/`: each program, a file or a directory of them, has the errors
+//!   its `;! TEXT` comments say, each on its line, and no other; and the
+//!   same diagnostics with the analysis cache off, empty and filled.
+
+const std = @import("std");
+
+const fixtures = "test/ext-fixtures";
+/// Where the test writes: beside its own build's cache, which git ignores.
+const work = "zig/.zig-cache/ext_test";
+
+const Runner = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dfl: []const u8,
+    /// The project compiler with kwspec's extension, and its options.
+    compiler: []const []const u8 = &.{},
+    failures: usize = 0,
+
+    fn run(r: *Runner, argv: []const []const u8, cwd: []const u8) !std.process.RunResult {
+        return std.process.run(r.arena, r.io, .{ .argv = argv, .cwd = .{ .path = cwd } });
+    }
+
+    fn wrong(r: *Runner, comptime fmt: []const u8, args: anytype) void {
+        r.failures += 1;
+        std.debug.print("ext_test: " ++ fmt ++ "\n", args);
+    }
+
+    fn expect(r: *Runner, name: []const u8, text: []const u8, wanted: []const u8) void {
+        if (std.mem.find(u8, text, wanted) == null) r.wrong("{s}: no \"{s}\" in\n{s}", .{ name, wanted, text });
+    }
+
+    fn read(r: *Runner, path: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .unlimited);
+    }
+
+    /// Compile kwspec's sources with `file`, in the package's directory.
+    fn compile(r: *Runner, options: []const []const u8, file: []const u8) !std.process.RunResult {
+        return r.run(try std.mem.concat(r.arena, []const u8, &.{ r.compiler, options, &.{ "--library", "src", file } }), ".");
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len != 3) {
+        std.debug.print("usage: ext_test DFL SUT\n", .{});
+        return 2;
+    }
+    var r: Runner = .{ .arena = arena, .io = init.io, .dfl = args[1] };
+    const cwd = std.Io.Dir.cwd();
+    try cwd.deleteTree(init.io, work);
+    try cwd.createDirPath(init.io, work);
+
+    try specs(&r, try build(&r, fixtures, "fixtures", &.{}) orelse return 1, args[2]);
+    try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
+    try optimized(&r, args[2]);
+    try schemas(&r, args[2]);
+
+    const found = try r.run(&.{ r.dfl, "compiler" }, ".");
+    if (!found.term.success()) {
+        std.debug.print("ext_test: dfl compiler fails:\n{s}\n", .{found.stderr});
+        return 1;
+    }
+    var command: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeAny(u8, found.stdout, "\r\n");
+    while (lines.next()) |line| try command.append(arena, line);
+    r.compiler = command.items;
+
+    try lowering(&r);
+    try once(&r);
+    try laterOns(&r);
+    try differences(&r);
+    const refusals = try refused(&r);
+
+    if (r.failures > 0) {
+        std.debug.print("ext_test: {d} failures\n", .{r.failures});
+        return 1;
+    }
+    std.debug.print("ext_test: the fixtures' specs ran as they must, a defspec is its defun, kwspec:diff says where values differ, and {d} programs were refused\n", .{refusals});
+    return 0;
+}
+
+/// Build the package in `package` with `options`, twice; its harness, the
+/// executable `name`, or null when it does not build.
+fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []const u8) !?[]const u8 {
+    var harness: []const u8 = "";
+    for (0..2) |i| {
+        const built = try r.run(try std.mem.concat(r.arena, []const u8, &.{ &.{ r.dfl, "build" }, options }), package);
+        const said = try r.arena.print("executable '{s}' (", .{name});
+        const at = std.mem.find(u8, built.stderr, said);
+        if (!built.term.success() or at == null) {
+            std.debug.print("ext_test: dfl build of {s} fails:\n{s}\n", .{ package, built.stderr });
+            return null;
+        }
+        const dir = std.mem.cutScalar(u8, built.stderr[at.? + said.len ..], ')').?[0];
+        harness = try r.arena.print("{s}/{s}/zig-out/bin/{s}{s}", .{ package, dir, name, @import("builtin").target.exeFileExt() });
+        if (i > 0 and std.mem.find(u8, built.stderr, "building the project compiler") != null)
+            r.wrong("a second dfl build makes a project compiler again:\n{s}", .{built.stderr});
+    }
+    return harness;
+}
+
+/// Run the specs of src/.
+fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
+    }
+    {
+        const spec = "a-config-that-raises";
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, "harness: the CONFIG of the spec 'a-config-that-raises' raised an error\n");
+    }
+    {
+        const spec = "closed-at-the-end";
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, "spec closed-at-the-end: failed: closed-violation\n");
+        r.expect(spec, got.stderr, "1 records on amqp were matched by no on and no await");
+        // The place of the defspec, and that of the form as written.
+        const source = try r.read(fixtures ++ "/src/orders.dfl");
+        const defspec = std.mem.find(u8, source, "(defspec " ++ spec).?;
+        r.expect(spec, got.stderr, try r.arena.print("\n  defspec at src/orders.dfl:{d}\n", .{std.mem.countScalar(u8, source[0..defspec], '\n') + 1}));
+        const form = std.mem.findPos(u8, source, defspec, "(kwspec:closed ").?;
+        const line = std.mem.countScalar(u8, source[0..form], '\n') + 1;
+        r.expect(spec, got.stderr, try r.arena.print("\nat src/orders.dfl:{d}: (closed amqp)\n", .{line}));
+    }
+    // The end of each report of src/checks.dfl, after the form's line.
+    for ([_]struct { spec: []const u8, says: []const u8 }{
+        .{ .spec = "check-shows-arguments", .says = "  (= (concat (.name (.client order)) \"é\" (format \"~D\" (+% u8 1 (length (.tags order))))) (.item order))\n" ++
+            "     |       |      |        |           |            |        |       |      |          |      |\n" ++
+            "     |       |      |        |           |            |        |       |      |          |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      |        |           |            |        |       |      |          \"mug\"\n" ++
+            "     |       |      |        |           |            |        |       |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      |        |           |            |        |       (\"é\")\n" ++
+            "     |       |      |        |           |            |        1\n" ++
+            "     |       |      |        |           |            2\n" ++
+            "     |       |      |        |           \"2\"\n" ++
+            "     |       |      |        #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"é\"))\n" ++
+            "     |       |      #S(kwspec-fixtures:checks:client :name \"ann\" :age nil)\n" ++
+            "     |       \"ann\"\n" ++
+            "     \"anné2\"\n" },
+        .{ .spec = "check-shows-values-as-they-were", .says = "  (= (digits n (progn (setf n 1) 0) n (logand n 3)) 0)\n" ++
+            "     |       | |                    | |       |\n" ++
+            "     |       | |                    | |       1\n" ++
+            "     |       | |                    | 1\n" ++
+            "     |       | |                    1\n" ++
+            "     |       | 0\n" ++
+            "     |       6\n" ++
+            "     6011\n" },
+        .{ .spec = "check-shows-operands-as-they-were", .says = "  (= n (progn (setf n 1) n))\n" ++
+            "     | |\n" ++
+            "     | 1\n" ++
+            "     6\n" },
+        .{ .spec = "check-shows-lines-as-one", .says = "  (= (concat (guarded (parts-of \"a,b\")) \"!\") (guarded (no-parts)))\n" ++
+            "     |       |        |                      |        |\n" ++
+            "     |       |        |                      |        nil\n" ++
+            "     |       |        |                      \"\"\n" ++
+            "     |       |        (\"a\" \"b\")\n" ++
+            "     |       \"a\"\n" ++
+            "     \"a!\"\n" },
+        .{ .spec = "check-shows-a-form-whole", .says = "  (= (if (= (length none) 0) 1 2) (length none))\n" ++
+            "     |                            |       |\n" ++
+            "     |                            |       nil\n" ++
+            "     |                            0\n" ++
+            "     1\n" },
+        .{ .spec = "check-shows-what-is-printed", .says = "  (= (funcall (.f h) (.n h)) (* 2 3))\n" ++
+            "     |               |       |\n" ++
+            "     |               |       6\n" ++
+            "     |               3\n" ++
+            "     4\n" },
+        .{ .spec = "check-shows-arithmetic-of-literals", .says = "  (= half (* 0.25 (+ 1 2)))\n" ++
+            "     |    |       |\n" ++
+            "     |    |       3\n" ++
+            "     |    0.75\n" ++
+            "     0.5\n" },
+        .{ .spec = "check-shows-a-difference", .says = "  (= order (purchase-of \"bob\" (.tags order)))\n" ++
+            "     |     |                  |      |\n" ++
+            "     |     |                  |      #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-a-difference-from-one-that-may-be-nil", .says = "  (= (purchase-unless-9 1) (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |                     |                  |\n" ++
+            "     |                     |                  (\"x\")\n" ++
+            "     |                     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-what-an-equal-computed", .says = "  (= (progn (setf n 1) n) (nil-for-9 (more-of n)))\n" ++
+            "                          |          |        |\n" ++
+            "                          |          |        6\n" ++
+            "                          |          9\n" ++
+            "                          nil\n" },
+        .{ .spec = "check-shows-a-struct-that-is-nil", .says = "  (= (purchase-of \"bob\" (no-parts)) (purchase-unless-9 9))\n" ++
+            "                                    |\n" ++
+            "                                    nil\n" },
+        .{ .spec = "check-shows-what-is-not-nil", .says = "  (= (purchase-of \"ann\" (no-parts)) nil)\n" },
+        .{ .spec = "check-shows-an-optional", .says = "  (= x nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-a-keyword", .says = "  (= x nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-a-difference-from-an-optional", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |     |                  |\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"ann\" ≠ \"bob\"\n" },
+        .{ .spec = "check-shows-a-difference-from-a-keyword", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
+            "     |                  |               |\n" ++
+            "     |                  |               #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"ann\" :age nil) :tags (\"x\"))\n" ++
+            "     |                  (\"x\")\n" ++
+            "     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "  the two differ:\n" ++
+            "    .client.name: \"bob\" ≠ \"ann\"\n" },
+        .{ .spec = "check-shows-an-optional-left-out", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |\n" ++
+            "     nil\n" },
+        .{ .spec = "check-shows-a-keyword-left-out", .says = "  (= (purchase-of \"bob\" (parts-of \"x\")) order)\n" ++
+            "                                        |\n" ++
+            "                                        nil\n" },
+        .{ .spec = "check-shows-a-nil-that-is-there", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |     |                  |\n" ++
+            "     |     |                  (\"x\")\n" ++
+            "     |     #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     nil\n" ++
+            "  the two differ:\n" ++
+            "    nil ≠ #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" },
+        .{ .spec = "check-shows-a-nil-that-is-left-out", .says = "  (= order (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |\n" ++
+            "     nil\n" },
+        .{ .spec = "check-shows-a-first-that-is-nil", .says = "  (= (first-is-nil) (purchase-of \"bob\" (parts-of \"x\")))\n" ++
+            "     |              |                  |\n" ++
+            "     |              |                  (\"x\")\n" ++
+            "     |              #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" ++
+            "     nil\n" ++
+            "  the two differ:\n" ++
+            "    nil ≠ #S(kwspec-fixtures:checks:purchase :item \"mug\" :client #S(kwspec-fixtures:checks:client :name \"bob\" :age nil) :tags (\"x\"))\n" },
+        .{ .spec = "check-shows-a-refined-optional", .says = "  (= n nil)\n" ++
+            "     |\n" ++
+            "     17\n" },
+        .{ .spec = "check-shows-an-expression", .says = "  (or (= n 1) (small-p n))\n" },
+    }) |case| {
+        const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ case.spec, got.term, got.stderr });
+        r.expect(case.spec, got.stderr, try r.arena.print("spec {s}: failed: check\n", .{case.spec}));
+        if (!std.mem.endsWith(u8, got.stderr, try r.arena.print(")\n{s}", .{case.says})))
+            r.wrong("{s}: the report does not end in\n{s}but is\n{s}", .{ case.spec, case.says, got.stderr });
+    }
+    try generated(r, harness, sut);
+}
+
+/// Run the specs of invariants/, whose suite has invariants: each passes, or
+/// breaks the one named.
+fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    const Broken = struct { spec: []const u8, invariant: []const u8, form: []const u8, says: []const u8, inputs: []const u8 = "" };
+    const file = "src/invariants.dfl";
+    const source = try r.read(fixtures ++ "/invariants/" ++ file);
+    for ([_][]const u8{ "order-is-refused", "any-order-is-refused", "no-order", "names-in-a-spec" }) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
+    }
+    for ([_]Broken{
+        .{ .spec = "order-is-priced", .invariant = "orders-are-refused", .form = "(kwspec:check ", .says = "  (= (kwspec:http:status raw) 502)\n" ++
+            "     |\n" ++
+            "     201\n" ++
+            "  of the record\n    public response 201 {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" },
+        .{ .spec = "order-then-error", .invariant = "orders-are-refused", .form = "(kwspec:check ", .says = "  (= (kwspec:http:status raw) 502)\n" ++
+            "     |\n" ++
+            "     201\n" ++
+            "  of the record\n    public response 201 {\"item\":\"mug\",\"qty\":1,\"total\":1250}\n" },
+        // The count is of the run, not of a window.
+        .{ .spec = "four-ticks", .invariant = "no-fourth-heartbeat", .form = "(kwspec:await ", .says = "  1 records of the run match, and 0 may:\n    amqp publish amq.direct/sut.heartbeat {\"n\":4}\n" },
+        // The BODY runs for every record: the first two hold.
+        .{ .spec = "three-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  (< (.n it) 3)\n" ++
+            "     |   |\n" ++
+            "     |   #S(kwspec-invariants:beat :n 3)\n" ++
+            "     3\n" ++
+            "  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n" },
+        // Each case is held to them: the first holds.
+        .{ .spec = "some-ticks", .invariant = "heartbeats-stay-below-three", .form = "(kwspec:check ", .says = "  (< (.n it) 3)\n" ++
+            "     |   |\n" ++
+            "     |   #S(kwspec-invariants:beat :n 3)\n" ++
+            "     3\n" ++
+            "  of the record\n    amqp publish amq.direct/sut.heartbeat {\"n\":3}\n", .inputs = "  case 2 of 10\n    n = 3\n  fully minimal\n" },
+        // Of two it raises the same error, but at another place.
+        .{ .spec = "orders-of-glasses", .invariant = "no-glass-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n", .inputs = "  case 2 of 10\n    qty = 3\n  fully minimal\n" },
+        .{ .spec = "order-of-a-cup", .invariant = "no-cup-is-asked-for", .form = "(definvariant ", .says = "  it raised an error that is not the harness's\n" },
+    }) |b| {
+        const got = try r.run(&.{ harness, "--spec", b.spec, "--seed", "7", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ b.spec, got.term, got.stderr });
+        r.expect(b.spec, got.stderr, try r.arena.print("spec {s}: failed: invariant\n", .{b.spec}));
+        const defined = std.mem.find(u8, source, try r.arena.print("(definvariant {s}\n", .{b.invariant})).?;
+        const doc = std.mem.cutScalar(u8, source[std.mem.findScalarPos(u8, source, defined, '"').? + 1 ..], '"').?[0];
+        r.expect(b.spec, got.stderr, try r.arena.print("  the invariant {s} does not hold, the definvariant at {s}:{d}:\n    {s}\n{s}", .{ b.invariant, file, lineOf(source, defined), doc, b.says }));
+        const form = std.mem.findPos(u8, source, defined, b.form).?;
+        r.expect(b.spec, got.stderr, try r.arena.print("\n  seed 7\n{s}  failed 10 of 10 re-runs\nat {s}:{d}", .{ b.inputs, file, lineOf(source, form) }));
+    }
+    // What only an invariant matched is matched by no form of the spec.
+    const spec = "heartbeat-left";
+    const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
+    if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+    r.expect(spec, got.stderr, "spec heartbeat-left: failed: closed-violation\n");
+}
+
+/// An optimized harness does not know where an error was raised, in a body or
+/// in an invariant's: it tries no smaller input, and says of no run again that
+/// it failed the same way. Of a form that failed it knows, as any other does.
+fn optimized(r: *Runner, sut: []const u8) !void {
+    const options = &.{ "--optimize", "release-safe" };
+    const main_harness = try build(r, fixtures, "fixtures", options) orelse return r.wrong("no optimized harness", .{});
+    const invariants_harness = try build(r, fixtures ++ "/invariants", "invariants", options) orelse return r.wrong("no optimized harness", .{});
+    const unknown = "  not fully minimal: no smaller input was tried, as it is not known where the error was raised\n" ++
+        "  raised an error in 10 of 10 re-runs, not known to be the same one\n";
+    for ([_]struct { harness: []const u8, spec: []const u8, says: []const u8 }{
+        .{ .harness = main_harness, .spec = "shrinks-at-one-raise", .says = "  case 2 of 12\n    n = 255\n" ++ unknown },
+        .{ .harness = main_harness, .spec = "shrinks-at-one-call", .says = "  case 2 of 12\n    n = 255\n" ++ unknown },
+        .{ .harness = main_harness, .spec = "shrinks-in-a-use", .says = "  case 2 of 12\n    uses-raise.n = 255\n" ++ unknown },
+        .{ .harness = invariants_harness, .spec = "orders-of-glasses", .says = "  case 2 of 12\n    qty = 3\n" ++ unknown },
+        .{ .harness = main_harness, .spec = "shrinks-in-functions", .says = "  case 2 of 12\n    n = 100\n  shrunk from\n    n = 255\n  fully minimal\n  failed 10 of 10 re-runs\n" },
+    }) |case| {
+        const got = try r.run(&.{ case.harness, "--spec", case.spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("optimized {s}: {f}\n{s}", .{ case.spec, got.term, got.stderr });
+        r.expect(case.spec, got.stderr, case.says);
+    }
+}
+
+/// The line of the byte `at` of `source`.
+fn lineOf(source: []const u8, at: usize) usize {
+    return std.mem.countScalar(u8, source[0..at], '\n') + 1;
+}
+
+/// The inputs of the specs of src/generated.dfl and src/shrunk.dfl: for a seed
+/// those of generated.txt and shrunk.txt, on every platform.
+fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
+        "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
+        "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
+        "shrinks-without-end",      "shrinks-words",          "shrinks-in-a-macro", "shrinks-in-functions",
+        "shrinks-one-error",        "shrinks-at-one-raise",   "shrinks-at-one-call", "shrinks-in-one-call",   "shrinks-a-depth",
+        "shrinks-in-deep-calls",    "shrinks-no-deeper-calls", "shrinks-beside-deeper-calls", "shrinks-beside-deep-calls",
+        "shrinks-in-a-use",         "shrinks-at-one-use",     "shrinks-at-a-check-of-a-use",
+    });
+
+    // Without --seed each run has its own, and as many cases as the
+    // suite's :cases says.
+    var seeds: [2][]const u8 = undefined;
+    for (&seeds) |*seed| {
+        const got = try r.run(&.{ harness, "--spec", "numbers", "--sut", sut }, ".");
+        const said = "spec numbers: passed\n  cases 4, seed ";
+        const at = std.mem.find(u8, got.stderr, said) orelse return r.wrong("numbers: no \"{s}\" in\n{s}", .{ said, got.stderr });
+        seed.* = got.stderr[at + said.len ..];
+    }
+    if (std.mem.eql(u8, seeds[0], seeds[1])) r.wrong("two runs without --seed have the seed {s}", .{seeds[0]});
+
+    for ([_][2][]const u8{ .{ "--seed", "x" }, .{ "--seed", "18446744073709551616" }, .{ "--cases", "0" }, .{ "--cases", "-1" } }) |option| {
+        const got = try r.run(&.{ harness, "--spec", "numbers", option[0], option[1], "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("{s} {s}: {f}\n{s}", .{ option[0], option[1], got.term, got.stderr });
+        r.expect(option[0], got.stderr, try r.arena.print("harness: {s} wants ", .{option[0]}));
+    }
+}
+
+/// Hold what the specs `pass` and then `fail` of `harness` say for the seed 7
+/// to the file `expected`.
+fn inputs(r: *Runner, harness: []const u8, sut: []const u8, expected: []const u8, pass: []const []const u8, fail: []const []const u8) !void {
+    var all: std.ArrayList(u8) = .empty;
+    for ([_][]const []const u8{ pass, fail }, 0..) |list, status| for (list) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--cases", "12", "--sut", sut }, ".");
+        if (!std.meta.eql(got.term, .{ .exited = @intCast(status) })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        try all.appendSlice(r.arena, got.stderr);
+    };
+    const out = try r.arena.print("{s}/{s}-{s}", .{ work, std.fs.path.basename(std.fs.path.dirname(expected).?), std.fs.path.basename(expected) });
+    try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = out, .data = all.items });
+    if (!std.mem.eql(u8, all.items, try r.read(expected)))
+        r.wrong("the generated inputs in {s} are not those of {s}", .{ out, expected });
+}
+
+/// The package whose specs take the versions of schemas. Its harness links the
+/// Zettel that kw-core builds with.
+fn schemas(r: *Runner, sut: []const u8) !void {
+    const package = "test/schema-fixtures";
+    var harness: []const u8 = "";
+    for ([_][]const u8{ "lock", "build" }) |command| {
+        const got = try r.run(&.{ r.dfl, command }, package);
+        if (!got.term.success()) return r.wrong("dfl {s} of {s} fails:\n{s}", .{ command, package, got.stderr });
+        const said = "executable 'schemas' (";
+        const at = std.mem.find(u8, got.stderr, said) orelse continue;
+        const dir = std.mem.cutScalar(u8, got.stderr[at + said.len ..], ')').?[0];
+        harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
+    }
+    try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders" }, &.{"below-50"});
+}
+
+/// The calls of the program's functions in the Zig of `checks/once.dfl`'s
+/// spec are those it writes: a `check` repeats none for its report. The host
+/// is told where the file has each subexpression, on its own line.
+fn once(r: *Runner) !void {
+    const out = work ++ "/once.zig";
+    const file = fixtures ++ "/checks/once.dfl";
+    const got = try r.compile(&.{ "-o", out }, file);
+    if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+    const all = try r.read(out);
+    const start = std.mem.find(u8, all, "fn calledOnce(") orelse return r.wrong("{s} has no calledOnce", .{out});
+    const body = all[start .. std.mem.findPos(u8, all, start, "\n        }\n") orelse all.len];
+    for ([_]struct { call: []const u8, times: usize }{ .{ .call = ".fOf(", .times = 1 }, .{ .call = ".gOf(", .times = 2 } }) |want| {
+        const times = std.mem.count(u8, body, want.call);
+        if (times != want.times) r.wrong("{s}: {d} calls {s}...), not {d}, in\n{s}", .{ file, times, want.call, want.times, body });
+    }
+    const source = try r.read(file);
+    const spec = std.mem.find(u8, source, "(defspec places ").?;
+    // As the file has it, where in the expression's one line, and the text.
+    for ([_]struct { written: []const u8, at: usize, text: []const u8 }{
+        .{ .written = "(f-of\n", .at = 3, .text = "(f-of (logand x 3))" },
+        .{ .written = "(logand x 3)", .at = 9, .text = "(logand x 3)" },
+        .{ .written = "x 3)", .at = 17, .text = "x" },
+        .{ .written = "(g-of x)", .at = 23, .text = "(g-of x)" },
+    }) |want| {
+        const written = std.mem.findPos(u8, source, spec, want.written).?;
+        const line = std.mem.countScalar(u8, source[0..written], '\n') + 1;
+        const column = written - std.mem.findScalarLast(u8, source[0..written], '\n').?;
+        r.expect("the places of a check", all, try r.arena.print("{d}, \"{s}:{d}:{d}\", \"{s}\", ", .{ want.at, file, line, column, want.text }));
+    }
+}
+
+/// A defspec adds nothing to the defun a spec was before there was one: the
+/// Zig of the program's own module is the same. (Outside it, a CONFIG brings
+/// the encoders of its values.)
+fn lowering(r: *Runner) !void {
+    var emitted: [2][]const u8 = undefined;
+    for ([_][]const u8{ "defspec", "defun" }, &emitted) |name, *zig| {
+        const out = try r.arena.print("{s}/{s}.zig", .{ work, name });
+        const file = try r.arena.print("{s}/lowering/{s}.dfl", .{ fixtures, name });
+        const got = try r.compile(&.{ "-o", out }, file);
+        if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+        const all = try r.read(out);
+        const start = std.mem.find(u8, all, "\npub const kwspec_fixtures = struct {") orelse
+            return r.wrong("lowering: {s} has no module of the fixtures", .{out});
+        const end = std.mem.findPos(u8, all, start + 1, "\n};") orelse all.len;
+        // The sites of the forms name the file, and have what tells two of
+        // one place and text apart: a body in a `kwspec:body` has other
+        // columns, those in a `check` too, and one with a threaded form
+        // written out other numbers.
+        var parts = std.mem.splitSequence(u8, try withoutNumbers(r, all[start..end]), try r.arena.print("{s}.dfl:", .{name}));
+        var same: std.ArrayList(u8) = .empty;
+        try same.appendSlice(r.arena, parts.first());
+        while (parts.next()) |part| {
+            const line = std.mem.findNone(u8, part, "0123456789") orelse part.len;
+            const column = if (std.mem.startsWith(u8, part[line..], ":")) std.mem.findNonePos(u8, part, line + 1, "0123456789") orelse part.len else line;
+            try same.print(r.arena, "FILE:{s}{s}", .{ part[0..line], part[if (column > line + 1) column else line..] });
+        }
+        zig.* = same.items;
+    }
+    if (std.mem.find(u8, emitted[0], "FILE:") == null) r.wrong("lowering: the emitted Zig has no form of the specs", .{});
+    if (!std.mem.eql(u8, emitted[0], emitted[1])) r.wrong("lowering: the Zig of defspec.dfl is not that of defun.dfl (both are in {s})", .{work});
+}
+
+/// `zig` without the columns and the numbers in the sites of its forms:
+/// `\n9 form%1` is `\n form%`.
+fn withoutNumbers(r: *Runner, zig: []const u8) ![]const u8 {
+    const digits = "0123456789";
+    var out: std.ArrayList(u8) = .empty;
+    var parts = std.mem.splitSequence(u8, zig, " form%");
+    var part = parts.first();
+    while (parts.next()) |next| {
+        try out.print(r.arena, "{s} form%", .{std.mem.trimEnd(u8, part, digits)});
+        part = std.mem.trimStart(u8, next, digits);
+    }
+    try out.appendSlice(r.arena, part);
+    return out.items;
+}
+
+/// Each form that waits is given the `on`s that come after it in its body or
+/// in one around it (channels.zig), as later/later.dfl marks them.
+fn laterOns(r: *Runner) !void {
+    const file = fixtures ++ "/later/later.dfl";
+    const out = work ++ "/later.zig";
+    const got = try r.compile(&.{ "-o", out }, file);
+    if (!got.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ file, got.stdout, got.stderr });
+    const zig = try r.read(out);
+    var source: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, try r.read(file), '\n');
+    while (split.next()) |line| try source.append(r.arena, std.mem.trimEnd(u8, line, "\r"));
+    var forms: usize = 0;
+    for (source.items, 1..) |line, number| {
+        _, const names = std.mem.cut(u8, line, ";later:") orelse continue;
+        forms += 1;
+        // The argument after the form's site, as Zig writes a string.
+        var wanted: std.ArrayList(u8) = .empty;
+        var marks_of = std.mem.tokenizeScalar(u8, names, ' ');
+        while (marks_of.next()) |mark| {
+            const on_line, const on = for (source.items, 1..) |on, at| {
+                const named = std.mem.cut(u8, on, ";on: ") orelse continue;
+                if (std.mem.eql(u8, named[1], mark)) break .{ at, on };
+            } else return r.wrong("{s}: no `;on: {s}`", .{ file, mark });
+            const after = std.mem.cut(u8, on, "(kwspec:on ").?[1];
+            try wanted.print(r.arena, "{s} {s}:{d}\\n", .{ std.mem.cutScalar(u8, after, ' ').?[0], file, on_line });
+        }
+        const site = try r.arena.print("\"{s}:{d}: (", .{ file, number });
+        var at = (std.mem.find(u8, zig, site) orelse {
+            r.wrong("{s}:{d}: the Zig has no such form", .{ file, number });
+            continue;
+        }) + 1;
+        while (zig[at] != '"') at += if (zig[at] == '\\') 2 else 1;
+        const given = try r.arena.print("\", \"{s}\",", .{wanted.items});
+        if (!std.mem.startsWith(u8, zig[at..], given)) r.wrong("{s}:{d}: the form is not given \"{s}\" but {s}", .{ file, number, wanted.items, zig[at..@min(zig.len, at + 300)] });
+    }
+    if (forms == 0) r.wrong("{s}: marks no form", .{file});
+}
+
+/// What `~S`, `kwspec:cut` and `kwspec:diff` make of values.
+fn differences(r: *Runner) !void {
+    const dir = fixtures ++ "/diff";
+    const names = fixtures ++ "/names";
+    const alone = try r.compile(&.{"--check"}, names);
+    if (!alone.term.success()) r.wrong("{s} does not compile:\n{s}{s}", .{ names, alone.stdout, alone.stderr });
+    const exe = try r.arena.print("{s}/diff{s}", .{ work, @import("builtin").target.exeFileExt() });
+    const made = try r.run(try std.mem.concat(r.arena, []const u8, &.{ r.compiler, &.{ "--exe", exe, "src", names, dir } }), ".");
+    if (!made.term.success()) return r.wrong("{s} does not compile:\n{s}{s}", .{ dir, made.stdout, made.stderr });
+    const got = try r.run(&.{exe}, ".");
+    if (!got.term.success()) r.wrong("{s}: {f}\n{s}", .{ dir, got.term, got.stderr });
+    var lines = std.mem.splitScalar(u8, got.stdout, '\n');
+    var wanted = std.mem.splitScalar(u8, try r.read(dir ++ "/expected.txt"), '\n');
+    var number: usize = 1;
+    while (true) : (number += 1) {
+        const line = lines.next();
+        const want = wanted.next();
+        if (line == null and want == null) return;
+        if (line == null or want == null or !std.mem.eql(u8, line.?, want.?))
+            return r.wrong("{s}: line {d} is\n{s}\nnot, as expected.txt has it,\n{s}", .{ dir, number, line orelse "missing", want orelse "missing" });
+    }
+}
+
+/// An error a comment `;! TEXT` says its line has.
+const Marked = struct { file: []const u8, line: usize, text: []const u8, found: bool = false };
+
+/// Check each program of refused/; how many there are.
+fn refused(r: *Runner) !usize {
+    const top = fixtures ++ "/refused";
+    var dir = try std.Io.Dir.cwd().openDir(r.io, top, .{ .iterate = true });
+    defer dir.close(r.io);
+    var count: usize = 0;
+    var programs = dir.iterate();
+    while (try programs.next(r.io)) |entry| : (count += 1) {
+        const path = try r.arena.print("{s}/{s}", .{ top, entry.name });
+        var marked: std.ArrayList(Marked) = .empty;
+        if (entry.kind == .directory) {
+            var files = try dir.openDir(r.io, entry.name, .{ .iterate = true });
+            defer files.close(r.io);
+            var it = files.iterate();
+            while (try it.next(r.io)) |file| try marks(r, try r.arena.print("{s}/{s}", .{ path, file.name }), &marked);
+        } else try marks(r, path, &marked);
+        if (marked.items.len == 0) r.wrong("{s}: says no error it has", .{path});
+
+        const off = try r.compile(&.{ "--check", "--cache=off" }, path);
+        if (!std.meta.eql(off.term, .{ .exited = 1 })) r.wrong("{s}: {f}", .{ path, off.term });
+        const text = try std.mem.concat(r.arena, u8, &.{ off.stdout, off.stderr });
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| if (std.mem.find(u8, line, ": error: ") != null) {
+            for (marked.items) |*m| {
+                const at = try r.arena.print("{s}:{d}: error: ", .{ m.file, m.line });
+                if (m.found or std.mem.cutPrefix(u8, line, at) == null or std.mem.find(u8, line, m.text) == null) continue;
+                m.found = true;
+                break;
+            } else r.wrong("{s}: an error no comment says: {s}", .{ path, line });
+        };
+        for (marked.items) |m| if (!m.found) r.wrong("{s}: no error \"{s}\" at {s}:{d} in\n{s}", .{ path, m.text, m.file, m.line, text });
+
+        const caches = [_][]const u8{ "--cache=on", "--cache-dir", work ++ "/cache", "--global-cache-dir", work ++ "/global" };
+        for ([_][]const u8{ "empty", "filled" }) |state| {
+            const on = try r.compile(&(.{"--check"} ++ caches), path);
+            if (!std.meta.eql(on.term, off.term) or !std.mem.eql(u8, on.stdout, off.stdout) or !std.mem.eql(u8, on.stderr, off.stderr))
+                r.wrong("{s}: with the analysis cache, {s}:\n{s}{s}\nwithout it:\n{s}", .{ path, state, on.stdout, on.stderr, text });
+        }
+    }
+    return count;
+}
+
+/// Add what the comments `;! TEXT` of the file at `path` say to `out`; a
+/// line may have several.
+fn marks(r: *Runner, path: []const u8, out: *std.ArrayList(Marked)) !void {
+    var lines = std.mem.splitScalar(u8, try r.read(path), '\n');
+    var number: usize = 1;
+    while (lines.next()) |line| : (number += 1) {
+        var texts = std.mem.splitSequence(u8, line, ";! ");
+        _ = texts.next();
+        while (texts.next()) |text| try out.append(r.arena, .{
+            .file = std.fs.path.basename(path),
+            .line = number,
+            .text = std.mem.trimEnd(u8, text, " \r"),
+        });
+    }
+}

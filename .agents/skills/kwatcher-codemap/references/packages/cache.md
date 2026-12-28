@@ -3,7 +3,7 @@
 - **Module**: `@import("kw-cache")` (`.zon`: `.kw_cache`, v0.2.0, `minimum_zig_version = "0.17.0"`)
 - **Layer**: 3 (Core Consumers & Transport)
 - **Build Options**: `.metrics` (`bool`, default `false` — sets `build_config.enable_metrics` & `metrics_package = "cache"`, propagated to `kw-core`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
-- **Dependencies**: `kw-core` (sibling `../core` when `../../.kw-workspace` exists, else `vendor/core`), `klib`
+- **Dependencies**: `kw-core`, `klib`
 
 Comptime-configured memory, file, LRU, TTL, and tiered caching integrated with kwatcher's DI container. Both TTLs (whole seconds) and lookup timings (nanoseconds) use `std.Io.Clock.awake`.
 
@@ -91,7 +91,7 @@ const Static = cache.context.memory.Container(Built, "pkg:my_cache");
 
 ## File Map (`packages/cache/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-cache` module (`v0.2.0`), `check`/`test`/`fmt`/`docs` steps, `metrics`/`lib`/`all` options, sibling-or-vendored `kw-core` + `klib`
+- `build.zig`, `build.zig.zon` — Exposes `kw-cache` module (`v0.2.0`), `check`/`test`/`fmt`/`docs` steps, `metrics`/`lib`/`all` options, path dependencies on `kw-core` + `klib`
 - `src/cache.zig` — Public module root, `Cache(Data)`, `autoCacheWithContexts`, `autoPushWithContexts`, `hashingStrategy`
 - `src/metrics.zig` — Cache instrument definitions, state, and static source adapter
 - `src/hotcold.zig` — `HotCold(Data)` descriptor struct

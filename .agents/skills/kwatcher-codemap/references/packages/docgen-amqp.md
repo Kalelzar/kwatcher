@@ -4,7 +4,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.asyncapi_version` (`[]const u8`, default `"3.0.0"`, exposed via `build_config`), `.metrics` (`bool`, default `false`, forwarded to `kw_docgen`/`kw_asyncapi`), `.lib` (`bool`, default `.all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `check` (depends on static `lib` + `fmt`; `lib` depends on `run_tests`), `test` (`use_llvm = true`), `fmt` (attached to `check` and install); no `docs` step
-- **Internal Dependencies** (sibling-or-vendored via `kwDependency`): `kw-docindex`, `kw-docschema` (from `kw_docgen`), `kw-asyncapi` (no `kw-core` or `kw-amqp` dependency)
+- **Internal Dependencies**: `kw-docindex`, `kw-docschema` (from `kw_docgen`), `kw-asyncapi` (no `kw-core` or `kw-amqp` dependency)
 
 Build-time AsyncAPI docgen backend for AMQP drivers. Mines comptime route metadata into a `kw-asyncapi` document enriched with `kw-docschema` JSON Schemas and `kw-docindex` doc comments.
 
@@ -78,7 +78,7 @@ Build-time AsyncAPI docgen backend for AMQP drivers. Mines comptime route metada
 
 ## File Map (`packages/docgen-amqp/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--amqp` module, `build_config` (`asyncapi_version`), optional static lib (`-Dlib`), `check`/`test`/`fmt` steps, sibling-or-vendored `kw_docindex`/`kw_docgen`/`kw_asyncapi` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--amqp` module, `build_config` (`asyncapi_version`), optional static lib (`-Dlib`), `check`/`test`/`fmt` steps, path dependencies on `kw_docindex`/`kw_docgen`/`kw_asyncapi`
 - `src/root.zig` — Public `docgen(...)` backend entrypoint, version validation, arena lifecycle, and file writer
 - `src/extract.zig` — Comptime AMQP `Driver.Routes`/`R.meta` -> `kw-asyncapi` model extractor + 5 synthetic-driver unit tests
 - `src/meta_compat.zig` — Self-contained Zig 0.17 `@typeInfo` struct-of-arrays helper copy (used here only for `refAllDeclsRecursive`)

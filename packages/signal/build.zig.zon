@@ -1,0 +1,23 @@
+.{
+    .name = .kw_signal,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    // the fingerprint encodes the package name; after renaming, `zig build` will
+    // reject this value and print the correct one to paste in here.
+    .fingerprint = 0x8ef93e56d594ec00,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .klib = .{
+            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
+            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

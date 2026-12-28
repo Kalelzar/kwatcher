@@ -1,0 +1,165 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs with arguments (design §7.1, §7.2). Each writes what it is given, a
+;;; line for a case, and checks that it is of its type: zig/ext_test.zig holds
+;;; the lines to generated.txt, for one seed.
+
+(module kwspec-fixtures:generated)
+(require kwspec)
+(require std:io)
+
+(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+(deftrait odd-qty (it small-qty) "An odd one, which only its test says." (= (logand it 1) 1))
+(deftrait inner (it i16) "Between two numbers that are not of it." (and (> it -300) (< it 7)))
+(deftrait ratio (it f64) "Above 0, up to 1." (and (> it 0.0) (<= it 1.0)))
+(deftrait narrow (it f32) "Below 0.1, which no f32 is." (and (>= it -0.1) (< it 0.1)))
+(deftrait short-name (it string) "3 to 12 bytes." (and (>= (length it) 3) (<= (length it) 12)))
+(deftrait slug (it string) "Words with a - between them." (string:match "[a-z]+(-[a-z0-9]+)*" it))
+(deftrait size-name (it string) "One of three." (or (= it "small") (= it "large") (= it "extra large")))
+(deftrait escaped (it string) "Of bytes that a literal escapes." (string:match "[\x01\\\\\"]\t?" it))
+;; No string of lowercase letters is of these, whatever its length.
+(deftrait shouted (it string) "9 to 12 capitals." (and (string:match "[A-Z]+" it) (>= (length it) 9) (<= (length it) 12)))
+(deftrait id (it string) "Hex digits." (string:match "[0-9A-F]+" it))
+(deftrait pairs (it string) "Pairs, so of an even length." (string:match "([0-9][A-F])+" it))
+(deftrait either (it string) "One of two patterns, 6 to 8 long." (and (or (string:match "[A-Z]+" it) (string:match "[0-9]+(,[0-9]+)*" it)) (> (length it) 5) (< (length it) 9)))
+(deftrait endless (it string) "Words, 300 bytes at least." (and (string:match "([A-Z]+ )+" it) (>= (length it) 300)))
+(deftrait odd-pairs (it string) "None, as three bytes are no pairs." (and (string:match "([0-9][A-F])+" it) (= (length it) 3)))
+;; Longer than any random string of the pattern alone.
+(deftrait alternating (it string) "300 to 310 letters and digits by turns." (and (string:match "([A-Z][0-9])+" it) (>= (length it) 300) (<= (length it) 310)))
+(deftrait starts-with-z (it alternating) "Starts with Z, which only its test says." (= (or (nth 0 it) 0) 90))
+(deftrait second-way (it string) "100 long, and starts as the second of two may, which only its test says."
+  (and (string:match "([A-Z][0-9]|-[a-z][a-z])+" it) (= (length it) 100) (= (or (nth 0 it) 0) 45)))
+(deftrait two-bands (it string) "Of a pattern, 3 to 5 or 200 to 203 long."
+  (and (string:match "[a-z]+(,[a-z]+)*" it) (or (and (>= (length it) 3) (<= (length it) 5)) (and (>= (length it) 200) (<= (length it) 203)))))
+(deftrait long-either (it string) "300 to 310 long: any that starts with a digit, which only its test says, as a pattern has none so long."
+  (and (or (string:match "[a-z]" it) (< (length it) 1000)) (>= (length it) 300) (<= (length it) 310)
+       (>= (or (nth 0 it) 0) 48) (<= (or (nth 0 it) 0) 57)))
+
+(deftrait natural (it i16) "Not below 0." (>= it 0))
+(deftrait tiny (it i8) "From 5." (>= it 5))
+(deftrait odd (it u32) "An odd one, which only its test says." (= (logand it 1) 1))
+(deftrait unit (it f32) "0 to 1." (and (>= it 0.0) (<= it 1.0)))
+(deftrait some-lines (it (list small-qty)) "Two or more." (>= (length it) 2))
+
+(deferrors not-one-error "What not-one raises." :one)
+
+(defenum color u8 "A color." red green blue)
+(deftrait warm (it color) "Not blue." (not (= it blue)))
+
+(defstruct line
+  "A line of an order."
+  (item short-name "What.")
+  (qty odd-qty "How many.")
+  (note (or slug nil) "What else."))
+
+(defstruct span "From a number to one." (from u8 "The first.") (to u8 "The last."))
+(deftrait ordered (it span) "Not backwards." (<= (.from it) (.to it)))
+
+(defstruct holder [t type] "Holds something." (it t "What.") (more (list t) "More of it."))
+(defstruct tree "Holds its own kind." (n bool "What.") (kids (list tree) "Those in it."))
+
+(defalias amounts (list (or small-qty nil)) "Some, one or another missing.")
+
+(defspec numbers ((small small-qty) (odd odd-qty) (signed inner) (top u128) (low i128) (but (not small-qty)) (both (and (min 3 u8) (max 5 u8)))) ()
+  "Integers."
+  (kwspec:check (>= small 1) (<= small 50) (<= odd 50) (= (logand odd 1) 1) (> signed -300) (< signed 7)
+                (or (= but 0) (> but 50)) (>= both 3) (<= both 5))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S ~S ~S" small odd signed top low but both))
+
+(defspec floats ((any f64) (part ratio) (single f32) (near narrow)) ()
+  "Floats."
+  (kwspec:check (> part 0.0) (<= part 1.0) (>= near -0.1) (< near 0.1))
+  (std:io:format-line std:io:err "~S ~S ~S ~S" any part single near))
+
+(defspec texts ((any string) (short short-name) (words slug) (size size-name) (odd escaped) (long (max 40 (min 20 slug)))) ()
+  "Strings, by their lengths and patterns."
+  (kwspec:check (>= (length short) 3) (<= (length short) 12)
+                (string:match "[a-z]+(-[a-z0-9]+)*" words)
+                (or (= size "small") (= size "large") (= size "extra large"))
+                (>= (length long) 20) (<= (length long) 40))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S ~S" any short words size odd long))
+
+(defspec patterns ((shout shouted) (hex (max 32 (min 32 id))) (even (max 13 (min 9 pairs))) (one either) (long endless)) ()
+  "Strings of a pattern and a length."
+  (kwspec:check (string:match "[A-Z]+" shout) (>= (length shout) 9) (<= (length shout) 12)
+                (string:match "[0-9A-F]+" hex) (= (length hex) 32)
+                (string:match "([0-9][A-F])+" even) (>= (length even) 9) (<= (length even) 13)
+                (or (string:match "[A-Z]+" one) (string:match "[0-9]+(,[0-9]+)*" one)) (>= (length one) 6) (<= (length one) 8)
+                (string:match "([A-Z]+ )+" long) (>= (length long) 300))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S" shout hex even one (length long)))
+
+(defspec long-patterns ((turns alternating) (z starts-with-z) (second second-way) (bands two-bands) (any long-either)) ()
+  "Strings of a pattern whose random ones are too short."
+  (kwspec:check (string:match "([A-Z][0-9])+" turns) (>= (length turns) 300) (<= (length turns) 310)
+                (string:match "Z[0-9]([A-Z][0-9])+" z) (>= (length z) 300) (<= (length z) 310)
+                (string:match "-([A-Z][0-9]|-[a-z][a-z]|[a-z])+" second) (= (length second) 100)
+                (string:match "[a-z]+(,[a-z]+)*" bands)
+                (or (and (>= (length bands) 3) (<= (length bands) 5)) (and (>= (length bands) 200) (<= (length bands) 203)))
+                (string:match "[0-9].*" any) (>= (length any) 300) (<= (length any) 310))
+  (std:io:format-line std:io:err "~D ~S ~S ~S ~S ~S" (length turns) turns z second bands any))
+
+(defspec widths ((low (and u8 natural)) (high (and u8 tiny)) (three (and i8 natural odd)) (nested (and i128 (max 5 (min 1 u8)) odd))
+                 (same (and odd-qty (max 40 u32))) (but (and u16 (not tiny))) (wide (and f64 unit))) ()
+  "Numbers refined by traits over types of another width."
+  (kwspec:check (>= high 5) (<= high 127) (> three 0) (= (logand three 1) 1) (>= nested 1) (<= nested 5) (= (logand nested 1) 1)
+                (<= same 40) (= (logand same 1) 1) (< but 5) (>= wide 0.0) (<= wide 1.0))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S ~S ~S" low high three nested same but wide))
+
+(defspec parts ((flag bool) (shade color) (hot warm) (line line) (span ordered) (held (holder small-qty)) (maybe (or color nil)) (known (or bool nil))) ()
+  "Bools, enums and structs."
+  (kwspec:check (not (= hot blue)))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S ~S ~S ~S" flag shade hot line span held maybe known))
+
+(defspec lists ((bytes (list u16)) (some some-lines) (rows (list (list bool))) (amounts amounts) (tree tree)) ()
+  "Lists, in lists and in structs."
+  (kwspec:check (>= (length some) 2))
+  (std:io:format-line std:io:err "~S ~S ~S ~S ~S" bytes some rows amounts tree))
+
+;; What DFL infers that a body or a CONFIG takes of its argument's type is all
+;; that is generated: a call with another value would raise.
+(defun hundreds ((n (and (min 2 u16) (max 9 u16))))
+  "N times 100."
+  (* n 100))
+
+(defun halved ((x (and (min 2.0 f64) (max 8.0 f64))))
+  "Half of X."
+  (/ x 2.0))
+
+(defspec what-it-takes ((n u16) (x f64)) ((driver.upstream.timeout_ms (hundreds n)))
+  "Its CONFIG takes few of N's numbers, and its body few of X's."
+  (std:io:format-line std:io:err "~S ~S ~S" n x (halved x)))
+
+(defun not-one ((n u8))
+  "N, unless it is 1."
+  (declare (raises :one))
+  (if (= n 1) (raise :one) n))
+
+(defspec config-raises ((n u8)) ((driver.upstream.timeout_ms (not-one (if (= n 255) 1 100))))
+  "Its CONFIG raises for its second input."
+  (std:io:format-line std:io:err "~S" n))
+
+(deftrait impossible (it u32) "None, which only its test says." (= (logand it 0) 1))
+
+(defspec no-inputs ((fine u8) (wrong (list impossible))) ()
+  "Has an argument no value is found for once its list has an element."
+  (std:io:format-line std:io:err "~S ~S" fine wrong))
+
+(defspec no-such-length ((wrong odd-pairs)) ()
+  "No string of its pattern has its length."
+  (std:io:format-line std:io:err "~S" wrong))
+
+(export numbers)

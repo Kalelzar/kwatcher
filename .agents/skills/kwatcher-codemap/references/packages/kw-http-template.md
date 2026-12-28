@@ -77,7 +77,7 @@ Public module exports are `WithTemplates`, `TemplateHandler`, and `TemplateOnlyH
 
 ## File Map (`packages/kw-http-template/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-http-template` module and `pub const build_templates`, `test`/`fmt`/`check` steps, sibling-or-vendored `kw_core`/`kw_http` resolution, and `zmpl` dependency
+- `build.zig`, `build.zig.zon` — Exposes `kw-http-template` module and `pub const build_templates`, `test`/`fmt`/`check` steps, path dependencies on `kw_core`/`kw_http`, and `zmpl` dependency
 - `build_templates.zig` — `TemplateSource`, `WireOptions`, `wire(b, opts)`, `packageSource(dep, prefix, subpath)`, and `resolvePaths`
 - `src/root.zig` — Public API: `WithTemplates`, `TemplateHandler`, `TemplateOnlyHandler`, and `Accept`-header `negotiate`
 - `src/template.zig` — Internal `Template(prefix, T, template_name)` response formatter

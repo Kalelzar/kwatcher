@@ -1,0 +1,4 @@
+;;; pkgdfl.lock: the packages the package kw-core depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
+;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
+(lockfile 4 :package kw-core)
+(lazy zettel :registry local :path "../zettel")

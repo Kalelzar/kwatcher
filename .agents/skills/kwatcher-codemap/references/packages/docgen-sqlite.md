@@ -89,7 +89,7 @@ Exports `docgen` and `emitRuntime`. Reads precomputed schema metadata directly o
 
 ## File Map (`packages/docgen-sqlite/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--sqlite`, `kw-introspect--sqlite`, `kw-sqlite-commit`, optional static lib (`-Dlib`/`-Dall`), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kwDependency` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--sqlite`, `kw-introspect--sqlite`, `kw-sqlite-commit`, optional static lib (`-Dlib`/`-Dall`), `check`/`test`/`fmt`/`docs` steps, path dependencies on the packages beside it
 - `src/root.zig` — `docgen` on-disk artifact emitter + `emitRuntime` re-export
 - `src/runtime.zig` — Self-contained `Sqlite*` manifest types + `sqlite_documents` emitter (`firstSentence` unit test)
 - `src/commit.zig` — Standalone `kw-sqlite-commit` CLI executable

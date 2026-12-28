@@ -4,7 +4,7 @@
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`, forwarded to `kw_core` and exposed via `build_config` with `metrics_package = "signal"`), `.lib` (`bool`, default `.all`), `.all` (`bool`, default `false`)
 - **Build Steps**: `check` (`lib` + `fmt`), `test` (`run_tests`; `lib` also depends on `run_tests`), `fmt` (checks `src/`, `build.zig`, `build.zig.zon`; wired into `check` and install), `docs` (`docs/`)
-- **Internal Dependencies**: `kw-core` (sibling-or-vendored via `kwDependency`, gated on `../../.kw-workspace`) plus `klib`
+- **Internal Dependencies**: `kw-core` plus `klib`
 - **Driver Kind**: `.signal` (`shared.DriverBuilder(DriverBuilder, false)` — no config path)
 
 Linux-only (`supported = builtin.os.tag == .linux`) POSIX signal driver using a raw `rt_sigtimedwait` listener loop for OS signal handling and graceful server shutdown.
@@ -80,7 +80,7 @@ const signal_routes = signal.From(MyRoutes) ++ signal.From(signal.default.Shutdo
 
 ## File Map (`packages/signal/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-signal` module, optional static lib (`-Dlib`), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core` + `klib` resolution
+- `build.zig`, `build.zig.zon` — Exposes `kw-signal` module, optional static lib (`-Dlib`), `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_core` + `klib`
 - `src/signal.zig` — Full driver implementation (`kind`, `Driver`, `DriverBuilder`, `supported`, `Signal`, `toSig`, `SignalInfo`, `default`, `ForSignal`, `routedSigset`, `blockRouted`, `From`, `CapabilityType`/`Capability`, `Meta`, `RouteBase`, `RouteParser`, comptime `AssertDriver` check, 2 unit tests)
 - `src/default.zig` — `signal.default.Shutdown` (`INT @shutdown-int` and `TERM @shutdown-term` graceful shutdown routes)
 

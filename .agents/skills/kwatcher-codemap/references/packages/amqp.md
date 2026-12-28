@@ -98,7 +98,7 @@ unrouted:<publish_event>
 
 ## File Map (`packages/amqp/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-amqp` module, `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_core`/`kw_cache` resolution, `klib` & vendored `zamqp`
+- `build.zig`, `build.zig.zon` — Exposes `kw-amqp` module, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_core`/`kw_cache`, `klib` & vendored `zamqp`
 - `src/amqp.zig` — Public module entrypoint: `kind`, `Driver`, `DriverBuilder`, `Method`, `From`, `RouteParser`, `RouteBase`, `Meta`, `CapabilityType`/`Capability`, `Provided`, `AmqpSchedulerShim`/`SchedulerBridge`/`BridgeShimCtx`, re-exports (`Client`/`clients`, `codec`, `default`, `defaultFor`, `Pool`, `replay`, `Replay*`)
 - `src/template.zig` — Comptime route scanner & parser (`scan`, `Template`, `ValueExpr`, `{Publish,Consume,Reply,Provide,Rejected,Unrouted}Expr`)
 - `src/codec.zig` — ZPack / JSON payload encoding & content-type-negotiated decoding (`encodePayload`, `decodePayload`, `Decoded`, `EncodedPayload`)

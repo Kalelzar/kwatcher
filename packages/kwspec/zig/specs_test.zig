@@ -1,0 +1,451 @@
+// This file is part of the kwatcher project.
+//
+// Copyright (C) 2025-2026 Borislav Atanasov
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, version 3 of the License only.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! Runs the specs of test/sut-specs against the SUT and checks what became of
+//! each:
+//!
+//!   specs_test DFL SUT     (in the package's directory)
+//!
+//! - every spec of `passing` passes, three times over;
+//! - every spec of `failing` exits with 1, and its report names the spec, the
+//!   kind of failure, the places of its defspec and of the form, and the
+//!   values involved, and that it failed each of the ten times it ran again;
+//! - a spec with arguments runs for ten cases, or as many as `--cases` says,
+//!   until one fails, whose inputs are in the report, and the smallest found
+//!   that fail the same way;
+//! - a harness asked for no spec, or for one there is not, exits with 2;
+//! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
+//!   written wrong do not compile, and the errors are where the mistakes are.
+
+const std = @import("std");
+
+/// The package of the specs.
+const package = "test/sut-specs";
+
+const passing = [_][]const u8{
+    "order-is-priced",
+    "any-order-is-priced",
+    "upstream-failure-is-502",
+    "upstream-recovers",
+    "each-await-has-its-window",
+    "order-effects-in-any-order",
+    "a-clause-has-its-own-it",
+    "an-await-has-its-own-it",
+    "a-handler-ends-with-its-body",
+    "a-handler-ends-with-its-let",
+    "a-handler-ends-with-its-when",
+    "a-handler-ends-with-its-iteration",
+    "a-threaded-handler-ends-with-its-iteration",
+    "a-threaded-handler-in-no-loop",
+    "a-threaded-form-with-an-ex-of-its-own",
+    "a-threaded-form-with-an-ex-of-any-type",
+    "a-threaded-ex-made-of-the-executor",
+    "a-handler-ends-with-its-clause",
+    "a-handler-ends-with-its-branch",
+    "each-handler-ends-with-its-own-form",
+    "a-handler-that-is-a-value",
+    "tick-publishes-one-heartbeat",
+    "priced",
+    "uses-priced",
+    "uses-priced-of-any",
+    "hands-on-what-is-at-the-top",
+    "used-handlers-last-to-the-end",
+    "hands-on-what-has-arguments",
+    "used-in-a-step",
+    "used-in-a-called",
+    "goes-on-with-the-responses",
+    "takes-what-it-is-given",
+    "uses-what-uses",
+    "uses-one-of-another-module",
+    "sets-what-another-module-says",
+    "sets-what-is-generated",
+    "uses-one-that-uses-another-module",
+    "uses-one-its-module-does-not-export",
+    "uses-a-spec-by-its-bare-name",
+    "gives-its-own-it",
+    "gives-what-it-narrows",
+    "gives-in-a-clause",
+};
+/// Those of `passing` that have inputs, their own or a used spec's.
+const generated = [_][]const u8{
+    "any-order-is-priced",
+    "priced",
+    "uses-priced-of-any",
+    "uses-one-of-another-module",
+    "sets-what-another-module-says",
+    "sets-what-is-generated",
+    "uses-one-that-uses-another-module",
+    "uses-one-its-module-does-not-export",
+    "gives-its-own-it",
+    "gives-what-it-narrows",
+    "gives-in-a-clause",
+};
+const rounds = 3;
+
+const Failing = struct {
+    spec: []const u8,
+    kind: []const u8,
+    /// How the form reported starts in specs/failing.dfl: the first after
+    /// the spec's `defspec`.
+    form: []const u8,
+    says: []const []const u8,
+    /// The channel of the `on` after `form`, which the report names with its
+    /// place; no report names another `on`.
+    later: ?[]const u8 = null,
+    /// The used spec that `form` is in, not the spec that runs, and how its
+    /// `use` starts there, the first of that text.
+    in: ?[]const u8 = null,
+    use: ?[]const u8 = null,
+};
+
+const failing = [_]Failing{
+    .{ .spec = "qty-below-100", .kind = "check", .form = "(check ", .says = &.{
+        "harness: the spec 'qty-below-100' failed in its case 2 of 10, seed 7: looking for smaller inputs",
+        "\n  seed 7\n  case 2 of 10\n    qty = 100\n  shrunk from\n    qty = 4294967295\n  fully minimal\n",
+        "\n  (< qty 100)\n     |\n     100\n",
+    } },
+    // 0, the first smaller quantity that is tried, fails as an await does.
+    .{ .spec = "none-of-0", .kind = "check", .form = "(check ", .says = &.{
+        "\n  case 1 of 10\n    qty = -100\n  shrunk from\n    qty = -2147483648\n  fully minimal\n",
+        "\n  (> qty -100)\n     |\n     -100\n",
+    } },
+    // The first of the two checks on the line is the one that fails from 100 on.
+    .{ .spec = "checks-of-a-line", .kind = "check", .form = "(check ", .says = &.{
+        "\n  case 2 of 10\n    n = 100\n  shrunk from\n    n = 255\n  fully minimal\n",
+    } },
+    .{ .spec = "undecodable", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "after 2000 ms 0 of 1 records match on amqp\n" ++
+            "  1 record on amqp did not decode as shipped-order:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" ++
+            "      missing-slot at $.carrier\n" ++
+            "  0 other records on amqp in the window\n",
+    } },
+    // Negative: a record that decodes and fails the predicate is an other
+    // one, with nothing between these lines.
+    .{ .spec = "refused-as-decoded", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "after 2000 ms 0 of 1 records match on amqp\n" ++
+            "  1 other records on amqp in the window:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
+    } },
+    .{ .spec = "wrong-total", .kind = "check", .form = "(check ", .says = &.{
+        "  (= (.total it) 9999)\n" ++
+            "     |       |\n" ++
+            "     |       #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
+            "     3750\n",
+    } },
+    .{ .spec = "wrong-item", .kind = "check", .form = "(check ", .says = &.{
+        "  (= (.item it) \"cup\")\n" ++
+            "     |      |\n" ++
+            "     |      #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 3 :total 3750)\n" ++
+            "     \"mug\"\n",
+    } },
+    // `=` of two structs shows the slots in which they differ (`kwspec:diff`).
+    .{ .spec = "wrong-order", .kind = "check", .form = "(check ", .says = &.{
+        "  (= it (make-priced-order :item \"mug\" :qty 2 :total 2500))\n",
+        "  the two differ:\n" ++
+            "    .qty: 3 ≠ 2\n" ++
+            "    .total: 3750 ≠ 2500\n",
+    } },
+    // It names the request no handler answered (§6.5), which is why. A
+    // record has no printed form.
+    .{ .spec = "wrong-status", .kind = "check", .form = "(check ", .says = &.{
+        "  (= (kwspec:http:status raw) 201)\n" ++
+            "     |\n" ++
+            "     502\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler\n",
+    } },
+    // Its timeout_ms is (* 3 100): the SUT gives up after 300 ms, as with "300".
+    .{ .spec = "unmatched-request", .kind = "closed-violation", .form = "(closed ", .says = &.{
+        "1 records on http-client were matched by no on and no await",
+        "http-client request GET http://upstream.test/price?item=mug",
+    } },
+    .{ .spec = "blocked", .kind = "blocked-send", .form = "(send ", .says = &.{
+        "no response in 10000 ms",
+        "http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler",
+    } },
+    // Its handler comes after the send; the one before it takes another path.
+    .{ .spec = "late-handler", .kind = "blocked-send", .form = "(send ", .later = "http-client", .says = &.{
+        "no response in 10000 ms",
+        "http-client request GET http://upstream.test/price?item=mug waited ",
+        " ms with no handler\n  an `on` for http-client comes after this form, at ",
+    } },
+    // The same of an await and of an await-all that time out.
+    .{ .spec = "late-handler-await", .kind = "await-timeout", .form = "(await ", .later = "http-client", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp",
+        " ms with no handler\n" ++
+            "  an `on` for http-client comes after this form, at ",
+    } },
+    .{ .spec = "late-handler-await-all", .kind = "await-timeout", .form = "(await-all ", .later = "http-client", .says = &.{
+        "after 700 ms 0 of 1 clauses are met",
+        " ms with no handler\n" ++
+            "  an `on` for http-client comes after this form, at ",
+    } },
+    // Negative: the `on` below the await is in the other branch of an `if`.
+    .{ .spec = "other-branch-handler", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp",
+        "http-client request GET http://upstream.test/price?item=mug waited ",
+    } },
+    .{ .spec = "never-published", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp",
+        "amqp publish amq.direct/sut.heartbeat {\"n\":1}",
+    } },
+    .{ .spec = "published-after-all", .kind = "await-violation", .form = "(await ", .says = &.{
+        "1 records match, and 0 may",
+        "amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}",
+    } },
+    .{ .spec = "one-clause-unmet", .kind = "await-timeout", .form = "(await-all ", .says = &.{
+        "after 2000 ms 1 of 2 clauses are met\n" ++
+            "  met: (exactly-once amqp priced-order (priced-p raw)): 1 of 1 records match on amqp\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" ++
+            "  0 other records on amqp in the window\n" ++
+            "  unmet: (some amqp (kwspec:amqp:publish-p raw \"amq.direct\" \"sut.heartbeat\")): 0 of 1 records match on amqp\n" ++
+            "  1 other records on amqp in the window:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
+    } },
+    .{ .spec = "one-clause-violated", .kind = "await-violation", .form = "(await-all ", .says = &.{
+        "  (none amqp (priced-p raw)): 1 records match, and 0 may:\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n",
+    } },
+    // The second order's record; the first holds.
+    .{ .spec = "breaks-an-invariant", .kind = "invariant", .form = "(check ", .says = &.{
+        "  the invariant orders-are-small does not hold, the definvariant at specs/failing.dfl:",
+        ":\n    No priced order is of 60 or more.\n" ++
+            "  (< (.qty it) 60)\n" ++
+            "     |     |\n" ++
+            "     |     #S(kwspec-sut-specs:orders:priced-order :item \"mug\" :qty 60 :total 75000)\n" ++
+            "     60\n" ++
+            "  of the record\n" ++
+            "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":60,\"total\":75000}\n",
+    } },
+    // A used spec's failure (§14.3), with the form that failed there.
+    .{ .spec = "precondition-fails", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20 :qty 30)", .says = &.{
+        "\n  precondition failed: `below-20`: check\n",
+        "\n  (< qty 20)\n     |\n     30\n",
+    } },
+    // What the second `use` does not give is an input, and made smaller; the
+    // one of the first is not.
+    .{ .spec = "precondition-of-a-generated", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20)", .says = &.{
+        "\n  case 1 of 10\n    qty = 1\n    below-20.qty = 20\n  shrunk from\n    qty = 1\n    below-20.qty = 50\n  fully minimal\n",
+        "\n  precondition failed: `below-20`: check\n",
+    } },
+    // D17: the outermost used spec, and those it is in.
+    .{ .spec = "precondition-in-a-used", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use uses-below-20 :qty 7)", .says = &.{
+        "\n    uses-below-20.below-20.qty = 20\n  shrunk from\n    uses-below-20.below-20.qty = 50\n",
+        "\n  precondition failed: `uses-below-20` (in `below-20`): check\n",
+    } },
+    // What a `use` gives a CONFIG takes no input from the spec: 255 is none
+    // that it is for.
+    .{ .spec = "configures-for-any", .kind = "check", .form = "(check ", .says = &.{
+        "\n    n = 10\n  shrunk from\n    n = 255\n  fully minimal\n",
+        "\n  (< n 10)\n     |\n     10\n",
+    } },
+    // What it gives a CONFIG divides by an input, and has a value for 0 too:
+    // the harness gets to the check.
+    .{ .spec = "configures-by-a-quotient", .kind = "check", .form = "(check ", .says = &.{
+        "\n    n = 0\n",
+        "\n  (> n 0)\n     |\n     0\n",
+    } },
+    .{ .spec = "precondition-times-out", .kind = "precondition", .form = "(await ", .in = "awaits-an-order", .use = "(use awaits-an-order)", .says = &.{
+        "\n  precondition failed: `awaits-an-order`: await-timeout\n",
+        "\n  after 300 ms 0 of 1 records match on amqp\n",
+    } },
+    // D17: a used spec's `closed` is of the whole run, and so no precondition.
+    .{ .spec = "closed-by-a-used", .kind = "closed-violation", .form = "(closed ", .in = "closes-amqp", .says = &.{
+        "\n  1 records on amqp were matched by no on and no await:\n    amqp publish amq.direct/sut.heartbeat ",
+    } },
+    // Negative: before and after a `use` a failure is the spec's own.
+    .{ .spec = "fails-after-a-use", .kind = "check", .form = "(check ", .says = &.{} },
+    .{ .spec = "fails-in-what-it-gives", .kind = "check", .form = "(check ", .says = &.{} },
+    .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
+        "the SUT ended while this form ran",
+        "its last KWEV record: event ",
+        "its last KWRC record: amqp publish amq.direct/sut.heartbeat {\"n\":1}",
+        "info(server): [0] Starting",
+    } },
+    .{ .spec = "crash-at-startup", .kind = "crash", .form = "(send ", .says = &.{
+        "the SUT ended while this form ran: exit status 1",
+        "error: InvalidCharacter",
+    } },
+};
+
+/// A file of test/ext-fixtures/refused that must not compile, here without
+/// kwspec's extension; ext_test.zig compiles it with it.
+const Fixture = struct {
+    name: []const u8,
+    errors: []const struct {
+        /// The first text of the file on the error's line; null: any line.
+        at: ?[]const u8 = null,
+        says: []const u8,
+    },
+};
+
+const refused = "argument type mismatch for 'clause of kwspec:refused' — expected ";
+
+const fixtures = [_]Fixture{
+    // `effect_outside_bound`, as `dfl --check` words it.
+    .{ .name = "impure-predicate-defun", .errors = &.{
+        .{ .says = "effect outside its with-effects bound in 'kwspec:fixtures:impure-predicate:impure'" },
+        .{ .says = "effect outside its with-effects bound in 'kwspec:fixtures:impure-predicate:impure-clause'" },
+        .{ .says = "loud-p has io, but the with-effects around it allows alloc" },
+    } },
+    .{ .name = "await-all-clauses", .errors = &.{
+        .{ .at = "(named-none ", .says = refused ++ "kwspec:some-or-exactly-once-clause" },
+        .{ .at = "((named-count ", .says = refused ++ "kwspec:some-or-exactly-once-clause" },
+        .{ .at = "(most ", .says = refused ++ "kwspec:host:quantifier" },
+        .{ .at = "(named-most ", .says = refused ++ "kwspec:host:quantifier" },
+        .{ .at = "(count amqp", .says = refused ++ "kwspec:host:quantifier" },
+        .{ .at = "(exactly-once amqp)", .says = refused ++ "kwspec:await-all-clause" },
+    } },
+    .{ .name = "await-all-empty", .errors = &.{
+        .{ .at = "() ;!", .says = "expected a form, found the empty list" },
+    } },
+};
+
+const Runner = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    failures: usize = 0,
+
+    fn run(r: *Runner, argv: []const []const u8) !std.process.RunResult {
+        return std.process.run(r.arena, r.io, .{ .argv = argv });
+    }
+
+    fn wrong(r: *Runner, comptime fmt: []const u8, args: anytype) void {
+        r.failures += 1;
+        std.debug.print("specs_test: " ++ fmt ++ "\n", args);
+    }
+
+    fn expect(r: *Runner, name: []const u8, text: []const u8, wanted: []const u8) void {
+        if (std.mem.find(u8, text, wanted) == null) r.wrong("{s}: no \"{s}\" in\n{s}", .{ name, wanted, text });
+    }
+
+    /// The line of the byte `at` of `source`.
+    fn lineOf(source: []const u8, at: usize) usize {
+        return std.mem.countScalar(u8, source[0..at], '\n') + 1;
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len != 3) {
+        std.debug.print("usage: specs_test DFL SUT\n", .{});
+        return 2;
+    }
+    var r: Runner = .{ .arena = arena, .io = init.io };
+    const dfl = args[1];
+    const sut = args[2];
+
+    // `dfl build` says where the executable is; its directory is named by
+    // a hash.
+    const built = try std.process.run(arena, init.io, .{ .argv = &.{ dfl, "build" }, .cwd = .{ .path = package } });
+    if (!built.term.success()) {
+        std.debug.print("specs_test: dfl build of {s} fails:\n{s}\n", .{ package, built.stderr });
+        return 1;
+    }
+    const said = "executable 'harness' (";
+    const at = (std.mem.find(u8, built.stderr, said) orelse {
+        std.debug.print("specs_test: dfl build names no harness:\n{s}\n", .{built.stderr});
+        return 1;
+    }) + said.len;
+    const dir = built.stderr[at..std.mem.findScalarPos(u8, built.stderr, at, ')').?];
+    const harness = try arena.print("{s}/{s}/zig-out/bin/harness{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
+
+    for (0..rounds) |_| for (passing) |spec| {
+        const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut });
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
+        r.expect(spec, got.stderr, try arena.print("spec {s}: passed\n", .{spec}));
+        // Nothing is said of the cases of a spec that has none.
+        const has_cases = for (generated) |g| {
+            if (std.mem.eql(u8, g, spec)) break true;
+        } else false;
+        if (has_cases != (std.mem.find(u8, got.stderr, "\n  cases 10, seed ") != null)) r.wrong("{s}: how many cases?\n{s}", .{ spec, got.stderr });
+    };
+
+    // The case that fails is the second.
+    const one = try r.run(&.{ harness, "--spec", "qty-below-100", "--cases", "1", "--seed", "7", "--sut", sut });
+    if (!std.meta.eql(one.term, .{ .exited = 0 })) r.wrong("--cases 1: {f}\n{s}", .{ one.term, one.stderr });
+    r.expect("--cases 1", one.stderr, "spec qty-below-100: passed\n  cases 1, seed 7\n");
+
+    const source = try std.Io.Dir.cwd().readFileAlloc(init.io, package ++ "/specs/failing.dfl", arena, .unlimited);
+    // One after the other, though each runs eleven times and two wait 10
+    // seconds each time: harnesses side by side may pick the same free port.
+    for (failing) |f| {
+        const got = try r.run(&.{ harness, "--spec", f.spec, "--seed", "7", "--sut", sut });
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.spec, got.term, got.stderr });
+        r.expect(f.spec, got.stderr, try arena.print("spec {s}: failed: {s}\n", .{ f.spec, f.kind }));
+        r.expect(f.spec, got.stderr, "\n  seed 7\n");
+        const defspec = std.mem.find(u8, source, try arena.print("(defspec {s} ", .{f.spec})).?;
+        r.expect(f.spec, got.stderr, try arena.print("\n  defspec at specs/failing.dfl:{d}\n", .{Runner.lineOf(source, defspec)}));
+        const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})).? else defspec;
+        const form = std.mem.findPos(u8, source, around, f.form).?;
+        r.expect(f.spec, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
+        for (f.says) |text| r.expect(f.spec, got.stderr, text);
+        if (f.use) |use| {
+            const line = Runner.lineOf(source, std.mem.findPos(u8, source, defspec, use).?);
+            r.expect(f.spec, got.stderr, try arena.print("\n  used at specs/failing.dfl:{d}: {s}\n", .{ line, use }));
+        } else if (std.mem.find(u8, got.stderr, "precondition") != null and std.mem.find(u8, f.spec, "precondition") == null)
+            r.wrong("{s}: a precondition is told of in\n{s}", .{ f.spec, got.stderr });
+        const named = std.mem.count(u8, got.stderr, "comes after this form");
+        if (named != @intFromBool(f.later != null)) r.wrong("{s}: {d} `on`s are named as coming after in\n{s}", .{ f.spec, named, got.stderr });
+        if (f.later) |channel| {
+            const after = std.mem.findPos(u8, source, form + 1, "(on ").?;
+            r.expect(f.spec, got.stderr, try arena.print("\n  an `on` for {s} comes after this form, at specs/failing.dfl:{d}\n", .{ channel, Runner.lineOf(source, after) }));
+        }
+    }
+
+    // D8: no `--spec` is usage.
+    for ([_]struct { argv: []const []const u8, says: []const u8 }{
+        .{ .argv = &.{ harness, "--spec", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
+        .{ .argv = &.{ harness, "--sut", sut }, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+        .{ .argv = &.{harness}, .says = "usage: harness --spec NAME [--seed S] [--cases N] --sut PATH\n" },
+    }) |case| {
+        const got = try r.run(case.argv);
+        if (!std.meta.eql(got.term, .{ .exited = 2 })) r.wrong("no such spec: {f}\n{s}", .{ got.term, got.stderr });
+        r.expect("no such spec", got.stderr, case.says);
+    }
+
+    for (fixtures) |f| {
+        const path = try arena.print("test/ext-fixtures/refused/{s}.dfl", .{f.name});
+        const got = try r.run(&.{
+            dfl,                          "--check",             "--library",           "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl", "src/kwspec/host.dfl", "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", path,
+        });
+        if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.name, got.term, got.stderr });
+        const output = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited);
+        for (f.errors) |e| {
+            const at_line = e.at orelse {
+                r.expect(f.name, output, e.says);
+                continue;
+            };
+            const line = Runner.lineOf(text, std.mem.find(u8, text, at_line).?);
+            r.expect(f.name, output, try arena.print("{s}.dfl:{d}: error: ", .{ f.name, line }));
+            const said_at = std.mem.find(u8, output, try arena.print("{s}.dfl:{d}: error: ", .{ f.name, line })) orelse continue;
+            r.expect(f.name, output[said_at .. std.mem.findScalarPos(u8, output, said_at, '\n') orelse output.len], e.says);
+        }
+    }
+
+    if (r.failures > 0) {
+        std.debug.print("specs_test: {d} failures\n", .{r.failures});
+        return 1;
+    }
+    std.debug.print("specs_test: {d} specs passed {d} times, {d} failed as they must, and {d} fixtures did not compile\n", .{ passing.len, rounds, failing.len, fixtures.len });
+    return 0;
+}

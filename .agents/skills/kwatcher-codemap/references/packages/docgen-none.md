@@ -3,7 +3,7 @@
 - **Module**: `@import("kw-docgen--none")` (`.zon`: `.kw_docgen_none`, v0.2.0)
 - **Layer**: 1 (Leaf Docgen & Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`), `.lib` (`bool`, default `all`), `.all` (`bool`, default `false`)
-- **Internal Dependencies**: `kw-docindex` (`../docindex` sibling or `vendor/docindex`)
+- **Internal Dependencies**: `kw-docindex`
 
 Explicit no-op docgen backend for `build_docgen.wire` backend maps on driver kinds that do not produce documentation artifacts or an IntrospectUI tab (such as `action`, or any driver skipped in headless builds). Note that `kw-docgen` also skips driver kinds omitted from the backend map altogether, so `docgen-none` is used when an explicit backend mapping is desired.
 
@@ -38,7 +38,7 @@ pub fn docgen(
 
 ## File Map (`packages/docgen-none/`)
 
-- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--none` module and optional static library (`-Dlib`/`-Dall`), `check`/`test`/`fmt`/`docs` steps, sibling-or-vendored `kw_docindex` resolution (v0.2.0, `minimum_zig_version = "0.17.0"`)
+- `build.zig`, `build.zig.zon` — Exposes `kw-docgen--none` module and optional static library (`-Dlib`/`-Dall`), `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_docindex` (v0.2.0, `minimum_zig_version = "0.17.0"`)
 - `src/root.zig` — Sole module root; exports `docgen(...)`
 - `src/meta_compat.zig` — Verbatim Zig 0.17 `@typeInfo` reflection compatibility helpers (`Field`, `fields`, `enumFields`, `params`, `declNames`, `repeat`, `fieldsOf`, `enumFieldsOf`, `paramsOf`, `refAllDeclsRecursive`); **not imported or re-exported** by `src/root.zig` (unused in module graph and tests)
 

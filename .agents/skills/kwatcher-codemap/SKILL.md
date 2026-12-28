@@ -72,6 +72,14 @@ Each subpackage under `packages/<name>` has a dedicated reference at `./referenc
 | `template` | 1 | `kw-placeholder` | Copy-and-rename starter scaffold for creating new driver packages | [template.md](./references/packages/template.md) |
 | `zettel` | 5 | `zettel`, exe `zettel` | `.ztl` wire schema compiler, ZPack codec & lockfile/migration verifier | [zettel.md](./references/packages/zettel.md) |
 
+## Repo Layout & CI
+
+- One repo: a change across packages is one commit, and nothing has to be relocked after it. A package names another as `../<name>` in its `build.zig.zon` (and in `package.dfl`).
+- Submodules are third-party code only (`packages/amqp/vendor/zamqp`, `packages/http/vendor/httpz`, `packages/kwev/vendor/zstd`, `packages/orm-sqlite/vendor/sqlite3`) and `packages/zettel`: `git submodule update --init --recursive`. When one moves, update its input in `flake.nix`/`flake.lock` too; `nix/scripts/check-pins.sh` compares them.
+- A new package needs a folder and its entry in the index above. Nix and CI find it, and what it depends on, by themselves.
+- CI (`.forgejo/workflows/build.yml`) runs `nix flake check`'s checks, one per package with only what it depends on. Run one: `nix build .#checks.x86_64-linux.<package> -L`.
+- Applications have this repo as the submodule `vendor/kwatcher` and as one flake input: [nix/README.md](../../../nix/README.md).
+
 ## Build & CLI Cheatsheet
 
 ```bash

@@ -1,0 +1,58 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The suite of the fixtures. The extension makes the harness's `main` here,
+;;; with the registry of the specs in names.dfl and orders.dfl.
+;;;
+;;;   fixtures --spec NAME --sut PATH
+
+(module kwspec-fixtures)
+(require kwspec)
+
+(defstruct credentials
+  "How the SUT's AMQP driver logs in."
+  (username string "The user.")
+  (password string "The password."))
+
+;; The names a generator and what runs a case would have.
+(defun kwspec-sut%generator-0 ((n u8))
+  "N."
+  n)
+
+(defun calls-its-case%case ()
+  "Is no case of a spec."
+  1)
+
+(defun calls-its-case%case-0 ()
+  "Is none either."
+  2)
+
+(defspec calls-its-case () ()
+  "Runs, beside functions called as what runs it would be."
+  (kwspec:check (= (calls-its-case%case) 1) (= (calls-its-case%case-0) 2)))
+
+(defsuite kwspec-sut
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :integration
+  :cases 4
+  :config ((driver.upstream.base_uri "http://suite.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(export credentials calls-its-case%case)
