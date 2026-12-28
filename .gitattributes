@@ -1,3 +1,15 @@
-packages export-ignore
+# The submodules, which Nix takes from the flake's inputs (nix/README.md). A submodule
+# that isn't listed is an empty folder on one machine and absent on another, and
+# then the same commit has two hashes.
+/packages/zettel export-ignore
+/packages/amqp/vendor export-ignore
+/packages/http/vendor export-ignore
+/packages/kwev/vendor export-ignore
+/packages/orm-sqlite/vendor export-ignore
+
 *.zig text eol=lf
 *.zon text eol=lf
+*.dfl text eol=lf
+*.lock text eol=lf
+*.sh text eol=lf
+*.nix text eol=lf

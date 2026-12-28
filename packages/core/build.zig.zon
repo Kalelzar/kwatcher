@@ -19,10 +19,5 @@
         "package.dfl",
         "pkgdfl.lock",
         "zettel.lock",
-        // Zettel's package files (zettel docs/package.md): what dfl compiler
-        // builds the project compiler from, and generated code's dfl_host.
-        "vendor/zettel/package.dfl",
-        "vendor/zettel/LICENSE",
-        "vendor/zettel/src",
     },
 }

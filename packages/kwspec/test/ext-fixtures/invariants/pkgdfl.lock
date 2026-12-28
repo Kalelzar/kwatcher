@@ -1,11 +1,7 @@
 ;;; pkgdfl.lock: the packages the package kwspec-invariants depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
 ;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
 (lockfile 4 :package kwspec-invariants)
-(package std:fs :registry builtin :version "0.1.0" :hash "91de1acf25a6ad5993dc0937d10793b1")
-(lazy kw-core :registry zig :path "../../../vendor/core")
-(lazy kw-kwev :registry zig :path "../../../vendor/kwev")
-(lazy kw-workspace :registry local :path "../../../../../.kw-workspace")
+(lazy kw-core :registry zig :path "../../../../core")
+(lazy kw-kwev :registry zig :path "../../../../kwev")
 (lazy kwspec :registry local :path "../../..")
-(lazy sibling-core :registry zig :path "../../../../core")
-(lazy sibling-kwev :registry zig :path "../../../../kwev")
 (expander dfull :packages (kwspec-invariants))

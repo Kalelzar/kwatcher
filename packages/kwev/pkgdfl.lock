@@ -1,10 +1,7 @@
 ;;; pkgdfl.lock: the packages the package kw-kwev depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
 ;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
 (lockfile 4 :package kw-kwev)
-(package std:fs :registry builtin :version "0.1.0" :hash "91de1acf25a6ad5993dc0937d10793b1")
 (package std:string :registry builtin :version "0.1.0" :hash "95c87051f1cb005a5ab6ce65ee0cdc4c")
 (package std:traits :registry builtin :version "0.1.0" :hash "a35067a6e16ca0c4d4d512f48a82ad36")
-(lazy kw-core :registry local :path "vendor/core")
-(lazy sibling-core :registry local :path "../core")
-(lazy sibling-zettel :registry local :path "../zettel")
-(lazy zettel :registry local :path "vendor/zettel")
+(lazy kw-core :registry local :path "../core")
+(lazy zettel :registry local :path "../zettel")

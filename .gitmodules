@@ -1,3 +1,15 @@
 [submodule "packages/zettel"]
 	path = packages/zettel
 	url = https://git.kalelzar.xyz/kalelzar/zettel.git
+[submodule "packages/amqp/vendor/zamqp"]
+	path = packages/amqp/vendor/zamqp
+	url = https://github.com/Kalelzar/zamqp.git
+[submodule "packages/http/vendor/httpz"]
+	path = packages/http/vendor/httpz
+	url = https://git.kalelzar.xyz/forks/http.zig.git
+[submodule "packages/kwev/vendor/zstd"]
+	path = packages/kwev/vendor/zstd
+	url = https://git.kalelzar.xyz/kalelzar/zstd.git
+[submodule "packages/orm-sqlite/vendor/sqlite3"]
+	path = packages/orm-sqlite/vendor/sqlite3
+	url = https://git.kalelzar.xyz/kalelzar/sqlite3.git

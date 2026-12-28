@@ -1,6 +1,0 @@
-[submodule "vendor/core"]
-	path = vendor/core
-	url = https://git.kalelzar.xyz/kalelzar/kw-core.git
-[submodule "vendor/protocol"]
-	path = vendor/protocol
-	url = https://git.kalelzar.xyz/kalelzar/kw-protocol.git

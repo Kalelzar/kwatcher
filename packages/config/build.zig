@@ -33,7 +33,7 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
 
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
+    const kw_core = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
     kw_config.addImport("kw-core", kw_core);
     // `-Dtest-client` goes on to kw-protocol only when set, so a production
     // build asks for the same dependency as before. Only a kw-protocol that
@@ -41,9 +41,9 @@ pub fn build(b: *std.Build) !void {
     // ignore it on another (an older vendored pin), so that fails here
     // instead.
     const kw_protocol_dep = if (test_client)
-        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+        b.dependency("kw_protocol", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
-        kwDependency(b, "kw_protocol", "kw_protocol_vendored", "protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+        b.dependency("kw_protocol", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
     if (test_client) requireOption(kw_protocol_dep, "kw-protocol", "test-client");
     const kw_protocol = kw_protocol_dep.module("kw-protocol");
     kw_config.addImport("kw-protocol", kw_protocol);
@@ -85,38 +85,6 @@ pub fn build(b: *std.Build) !void {
     fmt_step.dependOn(&fmt.step);
     check.dependOn(fmt_step);
     b.getInstallStep().dependOn(fmt_step);
-}
-
-fn kwWorkspace(b: *std.Build) bool {
-    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
-    return true;
-}
-
-fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.root.access(b.graph.io, path, .{}) catch return false;
-    return true;
-}
-
-/// Resolve a kw dependency: prefer the sibling checkout (umbrella packages/
-/// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
-/// marker) so every consumer shares one module instance; fall back to this
-/// package's own vendored submodule for standalone checkouts.
-fn kwDependency(
-    b: *std.Build,
-    comptime sibling_dep: []const u8,
-    comptime vendored_dep: []const u8,
-    comptime dir_name: []const u8,
-    args: anytype,
-) *std.Build.Dependency {
-    if (kwWorkspace(b) and kwAccessible(b, "../" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(sibling_dep, args);
-    if (kwAccessible(b, "vendor/" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(vendored_dep, args);
-    std.process.fatal(
-        "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
-            " run `git submodule update --init --recursive`",
-        .{ sibling_dep, dir_name, dir_name },
-    );
 }
 
 /// Fails the build when `dep` (the dependency `what`) doesn't declare the

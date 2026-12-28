@@ -20,7 +20,6 @@
 
 (module kwspec-schemas:package)
 (require pkgdfl)
-(require std:fs)
 
 (defpackage kwspec-schemas "kwspec's schema fixtures"
   "A suite and its specs, compiled with the extensions of kwspec and Zettel."
@@ -32,28 +31,21 @@
 (defdependency kwspec local "../.." :lazy)
 
 ;; The Zettel that kw-core, below, builds with.
-(defdependency sibling-zettel local "../../../zettel" :lazy)
-(defdependency zettel local "../../vendor/zettel" :lazy)
+(defdependency zettel local "../../../zettel" :lazy)
 
-;; What kwspec's host files import, chosen as kwspec's package file does.
-(defdependency kw-workspace local "../../../../.kw-workspace" :lazy)
-(defdependency sibling-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
-(defdependency kw-core zig "../../vendor/core" :lazy :module "kw-core" :args (:metrics #f))
-(defdependency sibling-kwev zig "../../../kwev" :lazy :module "kw-kwev")
-(defdependency kw-kwev zig "../../vendor/kwev" :lazy :module "kw-kwev")
+;; What kwspec's host files import, as in kwspec's package file.
+(defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
 
 (defartifact sources "src" "The suite and its specs.")
 
 (defstep harness ()
   "The harness: schemas --spec NAME --sut PATH."
-  (let ((siblings bool (and (std:fs:exists-p "../../../../.kw-workspace")
-                            (std:fs:exists-p "../../../core/build.zig.zon")
-                            (std:fs:exists-p "../../../kwev/build.zig.zon"))))
-    (pkgdfl:executable (pkgdfl:compile (sources) kwspec
-                                       (if (and siblings (std:fs:exists-p "../../../zettel/package.dfl")) sibling-zettel zettel)
-                                       (if siblings sibling-core kw-core)
-                                       (if siblings sibling-kwev kw-kwev))
-                       :main "kwspec-schemas:main"
-                       :name "schemas")))
+  (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                     zettel
+                                     kw-core
+                                     kw-kwev)
+                     :main "kwspec-schemas:main"
+                     :name "schemas"))
 
 (export kwspec-schemas harness)

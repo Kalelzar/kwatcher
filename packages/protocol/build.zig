@@ -97,7 +97,7 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core_dep = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    const kw_core_dep = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
     const kw_core = kw_core_dep.module("kw-core");
     // `-Dtest-client` goes on to kw-amqp and kw-cron only when set, so a
     // production build asks for the same dependencies as before. Only a
@@ -105,15 +105,15 @@ pub fn build(b: *std.Build) !void {
     // ignore it on another (an older vendored pin), so that fails here
     // instead.
     const kw_amqp_dep = if (test_client)
-        kwDependency(b, "kw_amqp", "kw_amqp_vendored", "amqp", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+        b.dependency("kw_amqp", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
-        kwDependency(b, "kw_amqp", "kw_amqp_vendored", "amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+        b.dependency("kw_amqp", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
     if (test_client) requireOption(kw_amqp_dep, "kw-amqp", "test-client");
     const kw_amqp = kw_amqp_dep.module("kw-amqp");
     const kw_cron_dep = if (test_client)
-        kwDependency(b, "kw_cron", "kw_cron_vendored", "cron", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+        b.dependency("kw_cron", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
-        kwDependency(b, "kw_cron", "kw_cron_vendored", "cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+        b.dependency("kw_cron", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
     if (test_client) requireOption(kw_cron_dep, "kw-cron", "test-client");
     const kw_cron = kw_cron_dep.module("kw-cron");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
@@ -260,38 +260,6 @@ fn addZettelCompileArgs(
     run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
-}
-
-fn kwWorkspace(b: *std.Build) bool {
-    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
-    return true;
-}
-
-fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.root.access(b.graph.io, path, .{}) catch return false;
-    return true;
-}
-
-/// Resolve a kw dependency: prefer the sibling checkout (umbrella packages/
-/// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
-/// marker) so every consumer shares one module instance; fall back to this
-/// package's own vendored submodule for standalone checkouts.
-fn kwDependency(
-    b: *std.Build,
-    comptime sibling_dep: []const u8,
-    comptime vendored_dep: []const u8,
-    comptime dir_name: []const u8,
-    args: anytype,
-) *std.Build.Dependency {
-    if (kwWorkspace(b) and kwAccessible(b, "../" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(sibling_dep, args);
-    if (kwAccessible(b, "vendor/" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(vendored_dep, args);
-    std.process.fatal(
-        "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
-            " run `git submodule update --init --recursive`",
-        .{ sibling_dep, dir_name, dir_name },
-    );
 }
 
 /// Fails the build when `dep` (the dependency `what`) doesn't declare the

@@ -7,11 +7,9 @@
         .kw_core = .{
             .path = "../core",
         },
-        .kw_core_vendored = .{ .path = "vendor/core" },
         .kw_protocol = .{
             .path = "../protocol",
         },
-        .kw_protocol_vendored = .{ .path = "vendor/protocol" },
     },
     .paths = .{
         "LICENSE",

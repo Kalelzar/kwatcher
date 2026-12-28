@@ -19,7 +19,6 @@
 
 (module kwspec-invariants:package)
 (require pkgdfl)
-(require std:fs)
 
 (defpackage kwspec-invariants "kwspec's invariants"
   "A suite with invariants and the specs that break them, compiled with the extension kwspec."
@@ -30,24 +29,18 @@
 ;; Lazy, as only such a path may leave this package's directory.
 (defdependency kwspec local "../../.." :lazy)
 
-;; What kwspec's host files import, chosen as kwspec's package file does.
-(defdependency kw-workspace local "../../../../../.kw-workspace" :lazy)
-(defdependency sibling-core zig "../../../../core" :lazy :module "kw-core" :args (:metrics #f))
-(defdependency kw-core zig "../../../vendor/core" :lazy :module "kw-core" :args (:metrics #f))
-(defdependency sibling-kwev zig "../../../../kwev" :lazy :module "kw-kwev")
-(defdependency kw-kwev zig "../../../vendor/kwev" :lazy :module "kw-kwev")
+;; What kwspec's host files import, as in kwspec's package file.
+(defdependency kw-core zig "../../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../../kwev" :lazy :module "kw-kwev")
 
 (defartifact sources "src" "The suite, its specs and its invariants.")
 
 (defstep harness ()
   "The harness: invariants --spec NAME --sut PATH."
-  (let ((siblings bool (and (std:fs:exists-p "../../../../../.kw-workspace")
-                            (std:fs:exists-p "../../../../core/build.zig.zon")
-                            (std:fs:exists-p "../../../../kwev/build.zig.zon"))))
-    (pkgdfl:executable (pkgdfl:compile (sources) kwspec
-                                       (if siblings sibling-core kw-core)
-                                       (if siblings sibling-kwev kw-kwev))
-                       :main "kwspec-invariants:main"
-                       :name "invariants")))
+  (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                     kw-core
+                                     kw-kwev)
+                     :main "kwspec-invariants:main"
+                     :name "invariants"))
 
 (export kwspec-invariants harness)

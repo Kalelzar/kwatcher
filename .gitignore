@@ -7,6 +7,11 @@ zig-pkg/
 *.~undo-tree~
 callgrind.out.*
 cachegrind.out.*
-/.recording/
-/.kwev/
+.recording/
+.kwev/
 *.kwev
+.dfl-cache/
+/result
+/result-*
+# What packages/kwspec/zig/ext_test.zig puts there.
+/packages/kwspec/test/schema-fixtures/*.lock

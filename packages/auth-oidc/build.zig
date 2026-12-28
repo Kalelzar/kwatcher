@@ -91,14 +91,14 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const kw_http = kwDependency(b, "kw_http", "kw_http_vendored", "http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
+    const kw_core = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
+    const kw_http = b.dependency("kw_http", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-http");
     // Only a test-client build passes the option on: a production build asks
     // for the same kw-http-client as before it existed (and as the app does).
     const kw_http_client = (if (test_client)
-        kwDependency(b, "kw_http_client", "kw_http_client_vendored", "http-client", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
+        b.dependency("kw_http_client", .{ .metrics = include_metrics, .@"test-client" = true, .target = target, .optimize = optimize })
     else
-        kwDependency(b, "kw_http_client", "kw_http_client_vendored", "http-client", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-http-client");
+        b.dependency("kw_http_client", .{ .metrics = include_metrics, .target = target, .optimize = optimize })).module("kw-http-client");
     const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
 
     // Imports:
@@ -107,36 +107,4 @@ pub fn build(b: *std.Build) !void {
     kw_auth_oidc.addImport("kw-http", kw_http);
     kw_auth_oidc.addImport("kw-http-client", kw_http_client);
     kw_auth_oidc.addImport("klib", klib);
-}
-
-fn kwWorkspace(b: *std.Build) bool {
-    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
-    return true;
-}
-
-fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.root.access(b.graph.io, path, .{}) catch return false;
-    return true;
-}
-
-/// Resolve a kw dependency: prefer the sibling checkout (umbrella packages/
-/// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
-/// marker) so every consumer shares one module instance; fall back to this
-/// package's own vendored submodule for standalone checkouts.
-fn kwDependency(
-    b: *std.Build,
-    comptime sibling_dep: []const u8,
-    comptime vendored_dep: []const u8,
-    comptime dir_name: []const u8,
-    args: anytype,
-) *std.Build.Dependency {
-    if (kwWorkspace(b) and kwAccessible(b, "../" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(sibling_dep, args);
-    if (kwAccessible(b, "vendor/" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(vendored_dep, args);
-    std.process.fatal(
-        "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
-            " run `git submodule update --init --recursive`",
-        .{ sibling_dep, dir_name, dir_name },
-    );
 }

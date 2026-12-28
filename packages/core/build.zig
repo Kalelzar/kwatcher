@@ -139,12 +139,6 @@ pub fn build(b: *std.Build) !void {
     // against these through the exported "schema-dir" named path, with
     // the "zettel-compile" tool and the "dfl_host" module below.
     // README.md says how to get dfl.
-    //
-    // Zettel is the sibling checkout or the vendored one: `dfl compiler`
-    // takes the one package.dfl's step selects, and dfl_host below is of the
-    // same one, by the same test (no .kw-workspace marker, which package.dfl
-    // can't know the place of).
-    const sibling_zettel = siblingPackage(b, "zettel");
     const schema_dir = b.addWriteFiles().addCopyDirectory(b.path("schema"), "schema", .{});
     const zettel_compile = zettelCompileTool(b, b.path("tools/zettel_compile.zig"));
     const lock_check = packageLockCheck(b, zettel_compile, b.path("."), "kw-core");
@@ -158,7 +152,7 @@ pub fn build(b: *std.Build) !void {
     // executable dfl builds of a package that depends on Zettel links Zettel's
     // own file as a module (its package.dfl's runtime-host), and may link
     // kw-core too, as a KWSPEC harness does.
-    const dfl_host_source = b.path(if (sibling_zettel) "../zettel/src/dfl_host.zig" else "vendor/zettel/src/dfl_host.zig");
+    const dfl_host_source = b.path("../zettel/src/dfl_host.zig");
     const dfl_host = b.addModule("dfl_host", .{
         .root_source_file = b.addWriteFiles().addCopyFile(dfl_host_source, "dfl_host.zig"),
         .target = target,
@@ -262,15 +256,4 @@ fn addZettelCompileArgs(
     run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
-}
-
-/// Whether `../NAME` is a DFL package, as package.dfl's step tests it. Zig
-/// keeps what build.zig decides: the directory whose entries say it is an
-/// input, so a sibling checked out or removed later is seen.
-fn siblingPackage(b: *std.Build, comptime name: []const u8) bool {
-    const io = b.graph.io;
-    const there = if (b.root.access(io, "../" ++ name, .{})) |_| true else |_| false;
-    b.dependOnDirectoryContents(b.path(if (there) "../" ++ name else ".."));
-    b.root.access(io, "../" ++ name ++ "/package.dfl", .{}) catch return false;
-    return true;
 }

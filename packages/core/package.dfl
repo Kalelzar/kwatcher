@@ -17,31 +17,26 @@
 ;;; kw-core's schemas as a DFL package (zettel docs/package.md,
 ;;; docs/migration-notes.md): `dfl lock` writes pkgdfl.lock and `zig build
 ;;; ztl-lock` zettel.lock; `dfl build` / `dfl check` / `dfl test` compile and
-;;; verify the schemas with Zettel's project compiler. Zettel is the sibling
-;;; checkout ../zettel when there is one (the kwatcher workspace, an app's
-;;; flat vendor/), else the vendor/zettel submodule: both are lazy, so the
-;;; one not selected need not be there and pkgdfl.lock is the same in either
-;;; layout. The test is of the package file, as an uninitialised submodule
-;;; is an empty directory. build.zig runs the same project compiler to
-;;; generate the kw-core-schema module; README.md says how to get dfl.
+;;; verify the schemas with Zettel's project compiler. Zettel is the package
+;;; beside this one, the submodule packages/zettel. It is lazy, as only such a
+;;; path may leave this package's directory, and so pkgdfl.lock doesn't change
+;;; with it. build.zig runs the same project compiler to generate the
+;;; kw-core-schema module; README.md says how to get dfl.
 
 (module kw-core:package)
 (require pkgdfl)
-(require std:fs)
 
 (defpackage kw-core "kw-core"
   "kwatcher's core schemas, versioned on the wire with Zettel."
   (version "0.2.0")
   (contents (schema-library)))
 
-(defdependency sibling-zettel local "../zettel" :lazy)
-(defdependency zettel local "vendor/zettel" :lazy)
+(defdependency zettel local "../zettel" :lazy)
 
 (defartifact schema "schema" "The schemas.")
 
 (defstep schema-library ()
   "Compile the schemas with Zettel's runtime."
-  (pkgdfl:compile (schema)
-                  (if (std:fs:exists-p "../zettel/package.dfl") sibling-zettel zettel)))
+  (pkgdfl:compile (schema) zettel))
 
 (export kw-core schema-library)

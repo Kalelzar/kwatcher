@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) !void {
 
     // Dependencies:
     // 1st Party:
-    const kw_core_dep = kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
+    const kw_core_dep = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize });
     const kw_core = kw_core_dep.module("kw-core");
 
     // 3rd Party:
@@ -110,7 +110,7 @@ pub fn build(b: *std.Build) !void {
     const kw_core_tool_dep = if (tool_optimize == optimize)
         kw_core_dep
     else
-        kwDependency(b, "kw_core", "kw_core_vendored", "core", .{ .metrics = include_metrics, .target = target, .optimize = tool_optimize });
+        b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = tool_optimize });
     const kw_core_tool = kw_core_tool_dep.module("kw-core");
     const kw_kwev_tool = if (tool_optimize == optimize) kw_kwev else blk: {
         const m = b.createModule(.{
@@ -287,36 +287,4 @@ fn addZettelCompileArgs(
     run.addFileArg2(b.findProgramLazy(.{ .names = &.{"dfl"} }), .{ .make_absolute = true });
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(package_dir, .{ .make_absolute = true });
-}
-
-fn kwWorkspace(b: *std.Build) bool {
-    b.root.access(b.graph.io, "../../.kw-workspace", .{}) catch return false;
-    return true;
-}
-
-fn kwAccessible(b: *std.Build, comptime path: []const u8) bool {
-    b.root.access(b.graph.io, path, .{}) catch return false;
-    return true;
-}
-
-/// Resolve a kw dependency: prefer the sibling checkout (umbrella packages/
-/// or another repo's flat vendor/ layout, gated on the ../../.kw-workspace
-/// marker) so every consumer shares one module instance; fall back to this
-/// package's own vendored submodule for standalone checkouts.
-fn kwDependency(
-    b: *std.Build,
-    comptime sibling_dep: []const u8,
-    comptime vendored_dep: []const u8,
-    comptime dir_name: []const u8,
-    args: anytype,
-) *std.Build.Dependency {
-    if (kwWorkspace(b) and kwAccessible(b, "../" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(sibling_dep, args);
-    if (kwAccessible(b, "vendor/" ++ dir_name ++ "/build.zig.zon"))
-        return b.dependency(vendored_dep, args);
-    std.process.fatal(
-        "kw dependency '{s}': neither ../{s} nor vendor/{s} is a valid checkout;" ++
-            " run `git submodule update --init --recursive`",
-        .{ sibling_dep, dir_name, dir_name },
-    );
 }
