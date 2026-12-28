@@ -376,6 +376,52 @@ fn summaryOf(arena: std.mem.Allocator, spec: []const u8) !?[]const u8 {
     return null;
 }
 
+/// The text after the name of the defspec of `spec`, which starts the line
+/// `number` of `source`; null when that line starts with none.
+fn defspecAt(arena: std.mem.Allocator, source: []const u8, spec: []const u8, number: []const u8) !?[]const u8 {
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    for (1..@max(1, std.fmt.parseInt(usize, number, 10) catch return null)) |_| _ = lines.next() orelse return null;
+    const rest = std.mem.cutPrefix(u8, lines.rest(), try arena.print("(defspec {s}", .{spec})) orelse return null;
+    return if (rest.len > 0 and std.mem.findScalar(u8, " \t\r\n(;", rest[0]) != null) rest else null;
+}
+
+/// The docstring of a defspec as `--list` writes it, with one space for each
+/// run of blanks: the first string in `text`, which follows the spec's name,
+/// that is not in the arglist or the CONFIG. Null when there is none.
+fn docOf(arena: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '(', '[' => depth += 1,
+        ')', ']' => depth = std.math.sub(usize, depth, 1) catch return null,
+        ';' => i = std.mem.findScalarPos(u8, text, i, '\n') orelse return null,
+        '"' => {
+            var out: std.ArrayList(u8) = .empty;
+            var blank = false;
+            i += 1;
+            while (i < text.len and text[i] != '"') {
+                var c: u21 = text[i];
+                if (c != '\\') i += 1 else switch (std.zig.string_literal.parseEscapeSequence(text, &i)) {
+                    .success => |escaped| c = escaped,
+                    .failure => return null,
+                }
+                if (c == ' ' or (c >= 9 and c <= 13)) {
+                    blank = true;
+                    continue;
+                }
+                if (blank) try out.append(arena, ' ');
+                blank = false;
+                // A byte of the source, or an escape, which no docstring
+                // needs for more than ASCII.
+                try out.append(arena, std.math.cast(u8, c) orelse return null);
+            }
+            if (depth == 0) return out.items;
+        },
+        else => {},
+    };
+    return null;
+}
+
 /// The specs `--list` names, in its order. Each is in one of the lists above
 /// and each of those is there, once, with its place and its docstring.
 fn listed(r: *Runner, harness: []const u8) ![]const []const u8 {
@@ -393,10 +439,12 @@ fn listed(r: *Runner, harness: []const u8) ![]const []const u8 {
         if (try summaryOf(r.arena, name) == null) r.wrong("{s} ({s}) is in no list of specs_test.zig", .{ name, site });
         const file = std.mem.cutScalar(u8, site, ':') orelse .{ site, "" };
         const source = std.Io.Dir.cwd().readFileAlloc(r.io, try r.arena.print("{s}/{s}", .{ package, file[0] }), r.arena, .unlimited) catch "";
-        const at = std.mem.find(u8, source, try r.arena.print("(defspec {s} (", .{name})) orelse 0;
-        const wanted = try r.arena.print("{d}", .{Runner.lineOf(source, at)});
-        const has_doc = doc.len > 0 and std.mem.findPos(u8, source, at, try r.arena.print("\n  \"{s}\"", .{doc})) != null;
-        if (!std.mem.eql(u8, file[1], wanted) or !has_doc or parts.next() != null) r.wrong("--list: not the place and the docstring of {s}: {s}", .{ name, line });
+        const defspec = try defspecAt(r.arena, source, name, file[1]) orelse {
+            r.wrong("--list: not the place of {s}: {s}", .{ name, line });
+            continue;
+        };
+        const wanted = try docOf(r.arena, defspec) orelse "";
+        if (wanted.len == 0 or !std.mem.eql(u8, doc, wanted) or parts.next() != null) r.wrong("--list: not the docstring of {s}, \"{s}\": {s}", .{ name, wanted, line });
     }
     const wanted = passing.len + failing.len + used.len;
     if (names.items.len != wanted) r.wrong("--list has {d} specs, and the lists of specs_test.zig {d}:\n{s}", .{ names.items.len, wanted, got.stdout });
@@ -534,6 +582,12 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .argv = &.{ harness, "--all", "--spec", "order-is-priced", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--all", "--list", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--list", "--spec", "order-is-priced" }, .says = usage },
+        // An empty NAME is no missing `--spec`.
+        .{ .argv = &.{ harness, "--spec", "", "--sut", sut }, .says = usage },
+        .{ .argv = &.{ harness, "--all", "--spec", "", "--sut", "no-such-sut" }, .says = usage },
+        .{ .argv = &.{ harness, "--all", "--spec=", "--sut", "no-such-sut" }, .says = usage },
+        .{ .argv = &.{ harness, "--list", "--spec", "" }, .says = usage },
+        .{ .argv = &.{ harness, "--list", "--spec=" }, .says = usage },
         .{ .argv = &.{ harness, "--all", "--seed", "x", "--sut", sut }, .says = "harness: --seed wants a number from 0 " },
     }) |case| {
         const got = try r.run(case.argv);

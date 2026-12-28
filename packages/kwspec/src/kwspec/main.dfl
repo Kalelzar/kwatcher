@@ -45,9 +45,12 @@
 (require std:json)
 (require std:random)
 
+;;; Without --spec, `spec` is a zero byte, which no argument of a program has:
+;;; `--spec ""` is given, and wrong. A default has to be a literal.
+
 (std:args:defparser cli
   "The arguments of a suite's harness."
-  (spec  string "" "The spec to run.")
+  (spec  string "\x00" "The spec to run.")
   (all   bool   #f "Run every spec, in the order of --list, and write how each ended.")
   (list  bool   #f "Write the name, the place and the docstring of each spec, and run none.")
   (seed  string "" "The seed of the generated inputs, a u64; a fresh one without it. It is reported.")
@@ -397,13 +400,14 @@
   (let ((parsed cli (catch (cli:parse args)
                       (#t (say usage) (return 2))))
         (name string (.spec parsed))
+        (named bool (not (= name "\x00")))
         (sut string (.sut parsed))
         (seed (or u64 nil) (number-of (.seed parsed)))
         (wanted (or u64 nil) (number-of (.cases parsed)))
         (found (or entry nil) (entry-named entries name)))
     (unless (and (number-p "--seed" (.seed parsed) 0) (number-p "--cases" (.cases parsed) 1))
       (return 2))
-    (unless (= (+ (if (= name "") 0 1) (if (.all parsed) 1 0) (if (.list parsed) 1 0)) 1)
+    (when (or (= name "") (not (= (+ (if named 1 0) (if (.all parsed) 1 0) (if (.list parsed) 1 0)) 1)))
       (say usage)
       (return 2))
     (when (.list parsed) (return (list-specs entries)))
