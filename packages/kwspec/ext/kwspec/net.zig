@@ -30,6 +30,7 @@
 const std = @import("std");
 const dfl = @import("dfl");
 const handlers = @import("handlers.zig");
+const Types = @import("check.zig").Types;
 const Checker = dfl.Typecheck.Checker;
 const Effects = dfl.Builtins.Effects;
 const EffectSet = dfl.Builtins.EffectSet;
@@ -60,7 +61,7 @@ pub fn check(pipeline: *dfl.Extension.Pipeline, specs: []const *EnvObject) !void
     checker.function_effects = try functions.clone(checker.allocator);
     checker.method_effects = try methods.clone(checker.allocator);
     checker.guarded_function_effects = try guarded.clone(checker.allocator);
-    var values: Values = .{ .a = a, .checker = checker, .name = try resolver.source.function_table.add("a lambda") };
+    var values: Values = .{ .a = a, .checker = checker, .types = .{ .a = a, .checker = checker }, .name = try resolver.source.function_table.add("a lambda") };
     defer values.restore();
     try values.follow(resolver);
     try inferWithoutWaiting(checker, resolver);
@@ -141,6 +142,7 @@ fn inferWithoutWaiting(checker: *Checker, resolver: *dfl.Resolver.Resolver) !voi
 const Values = struct {
     a: std.mem.Allocator,
     checker: *Checker,
+    types: Types,
     /// The name of a lambda in the way to an effect.
     name: u64,
     /// What each binding that nothing assigns holds.
@@ -240,38 +242,59 @@ const Values = struct {
     /// A value that is the functions that the one of `node` can be.
     fn known(v: *Values, node: *IrNode) anyerror!*IrNode {
         const value = node.valueTail();
-        var any: std.ArrayList(*IrNode) = .empty;
         switch (value.*) {
             .func_ref => |reference| return if (reference.target.* == .function) v.function(reference.target) else value,
             .lambda => return v.function(try v.lambda(value)),
-            .keyword_arg => |keyword| return v.known(keyword.value),
-            .ref => |ref| if (v.held.get(ref.target)) |held| return v.known(held),
-            .assign => |assign| return v.known(assign.value),
-            // Those that give an operand as it is.
-            .call => |c| if (c.target.* == .intrinsic) switch (c.target.intrinsic.kind) {
-                .id, .nothrow, .@"or" => {
-                    for (c.arguments.items) |operand| try any.append(v.a, try v.known(operand));
-                    return v.oneOf(any.items);
-                },
-                else => {},
-            },
-            .cond => |cond| {
-                for (cond.clauses.items) |clause| try any.append(v.a, try v.known(clause.value));
-                return v.oneOf(any.items);
-            },
-            .typecase => |typecase| {
-                for (typecase.clauses.items) |clause| if (clause.body.getLastOrNull()) |last| try any.append(v.a, try v.known(last));
-                if (typecase.default_body) |default| try any.append(v.a, try v.known(default));
-                return v.oneOf(any.items);
-            },
-            .@"catch" => |c| {
-                try any.append(v.a, try v.known(c.body));
-                for (c.clauses.items) |clause| try any.append(v.a, try v.known(clause.value));
-                return v.oneOf(any.items);
-            },
             else => {},
         }
-        return v.ofType((try v.checker.fnTypeOf(value)) orelse return value);
+        const forms = try v.givers(value) orelse return v.ofType((try v.checker.fnTypeOf(value)) orelse return value);
+        const any = try v.a.alloc(*IrNode, forms.len);
+        for (forms, any) |form, *one| one.* = try v.known(form);
+        return v.oneOf(any);
+    }
+
+    /// The forms one of which gives what `value` does, as it is. Null when the
+    /// program shows none.
+    fn givers(v: *Values, value: *IrNode) anyerror!?[]const *IrNode {
+        var any: std.ArrayList(*IrNode) = .empty;
+        switch (value.*) {
+            .keyword_arg => |keyword| try any.append(v.a, keyword.value),
+            .ref => |ref| try any.append(v.a, v.held.get(ref.target) orelse return null),
+            .assign => |assign| try any.append(v.a, assign.value),
+            .call => |c| switch (if (c.target.* == .intrinsic) c.target.intrinsic.kind else return null) {
+                .id, .nothrow => try any.appendSlice(v.a, c.arguments.items),
+                // None of those after one that is there.
+                .@"or" => for (c.arguments.items) |operand| {
+                    try any.append(v.a, operand);
+                    if (!try v.mayBeNil(operand)) break;
+                },
+                else => return null,
+            },
+            .cond => |cond| for (cond.clauses.items) |clause| try any.append(v.a, clause.value),
+            .typecase => |typecase| {
+                for (typecase.clauses.items) |clause| try any.append(v.a, clause.body.getLastOrNull() orelse try v.make(.nil));
+                if (typecase.default_body) |default| try any.append(v.a, default);
+            },
+            .@"catch" => |c| {
+                try any.append(v.a, c.body);
+                for (c.clauses.items) |clause| try any.append(v.a, clause.value);
+            },
+            else => return null,
+        }
+        return any.items;
+    }
+
+    /// Whether `node` may give nil: neither its type nor what the program
+    /// shows of its value says that it does not.
+    fn mayBeNil(v: *Values, node: *IrNode) anyerror!bool {
+        const value = node.valueTail();
+        if (value.* == .func_ref or value.* == .lambda or Environment.neverYields(value)) return false;
+        if (try v.types.of(value)) |t| if (!try v.types.mayBeNil(t)) return false;
+        const forms = try v.givers(value) orelse return true;
+        // An `or` gives nil only where its last operand does.
+        const is_or = value.* == .call and value.call.target.intrinsic.kind == .@"or";
+        for (if (is_or) forms[forms.len -| 1..] else forms) |form| if (try v.mayBeNil(form)) return true;
+        return false;
     }
 
     fn ofType(v: *Values, t: *EnvType) anyerror!*IrNode {

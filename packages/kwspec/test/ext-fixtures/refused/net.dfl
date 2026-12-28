@@ -137,6 +137,14 @@
   "DFL finds no net in the function that it calls."
   (ask-by-either ex #f)) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-either' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask-by-either → kwspec-fixtures:net:ask-quietly → kwspec-fixtures:net:ask → std:net:http:fetch
 
+(defspec asks-by-a-fallback ((p bool)) ()
+  "What `or` never comes to, after a value that is there, is not called; what it may come to is."
+  (let ((first (or (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) nil) (if p #'tick nil))
+        (waits (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'tick)
+        (asks (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'ask-quietly)) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-fallback' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask-quietly → kwspec-fixtures:net:ask → std:net:http:fetch
+    (funcall (or first waits asks) ex)
+    (funcall (or first asks waits) ex))) ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-fallback' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:net:ask-quietly → kwspec-fixtures:net:ask → std:net:http:fetch
+
 (defspec asks-by-a-type () ()
   "Gives a function that asks to one that calls it."
   (call ;! effect not allowed in 'kwspec-fixtures:net:asks-by-a-type' — a spec's body may have net only through kwspec's forms that wait, but net is reached: kwspec-fixtures:net:call → a call through a value of type (fn nil u16 :effects (alloc net)

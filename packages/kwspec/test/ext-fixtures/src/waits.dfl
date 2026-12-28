@@ -23,6 +23,7 @@
 (require kwspec:host)
 (require kwspec:http)
 (require kwspec-fixtures:orders)
+(require std:net:http :as web)
 
 (defun place ((ex kwspec:executor) (qty u32))
   "Orders QTY mugs, which must be priced."
@@ -63,6 +64,11 @@
   (declare (effects alloc io time (if p (net) ())))
   (when p (place ex 1)))
 
+(defun ask ((ex kwspec:executor)) :returns nil
+  "Asks another program, which a spec may not."
+  (declare (ignore ex))
+  (catch (progn (web:fetch web:method:get "http://upstream.test/") nil) (#t nil)))
+
 (defspec waits-by-known-values () ()
   "The type of a value that is called has `net`, or the guards of what it calls do; the value only waits."
   (kwspec:on http-client (kwspec-fixtures:orders:price-p raw)
@@ -70,6 +76,8 @@
   (let ((guarded $(((p bool)) (declare (ignore p)) (place-if ex #t)))
         (typed (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'place-one)
         (spare (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'place-one)
+        (none (or (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) nil) (if (> (length (.ids ex)) 99) #'place-one nil))
+        (asks (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) #'ask)
         (declared #'place-one))
     (let ((again (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) typed))
       (funcall guarded #t)
@@ -79,6 +87,7 @@
       (funcall (id typed) ex)
       (funcall (nothrow (id again)) ex)
       (funcall (or typed again) ex)
+      (funcall (or none typed asks) ex)
       (funcall (setf spare #'place-one) ex)))
   (await-published ex))
 
