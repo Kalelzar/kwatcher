@@ -12,7 +12,7 @@
     };
     # The dfl that Zettel pins (its submodule vendor/dataflow-lisp).
     dataflow-lisp = {
-      url = "git+ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git?exportIgnore=1&rev=01af7351f406a58ee789771b3252587e8f696ede";
+      url = "git+ssh://git@git.kalelzar.xyz/kalelzar/dataflow-lisp.git?exportIgnore=1&rev=f316ee7bae887c9a4910d08af5549d8c29ad1466";
       flake = false;
     };
     zamqp = {
