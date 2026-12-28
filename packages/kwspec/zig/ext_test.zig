@@ -377,7 +377,7 @@ fn lineOf(source: []const u8, at: usize) usize {
 /// The inputs of the specs of src/generated.dfl and src/shrunk.dfl: for a seed
 /// those of generated.txt and shrunk.txt, on every platform.
 fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
+    try inputs(r, harness, sut, fixtures ++ "/generated.txt", &.{ "numbers", "floats", "texts", "patterns", "long-patterns", "widths", "parts", "lists", "either-way", "no-payload", "unions", "variants-in-lists", "what-it-takes" }, &.{ "config-raises", "no-inputs", "no-such-length" });
     try inputs(r, harness, sut, fixtures ++ "/shrunk.txt", &.{}, &.{
         "shrinks-in-its-trait",     "shrinks-integers",       "shrinks-floats",     "shrinks-strings",        "shrinks-members",       "shrinks-a-list",
         "shrinks-to-an-empty-list", "shrinks-a-refined-list", "shrinks-structs",    "shrinks-parts-in-parts", "shrinks-what-it-takes", "shrinks-to-its-config",
@@ -387,6 +387,7 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "shrinks-in-a-use",         "shrinks-at-one-use",     "shrinks-at-a-check-of-a-use",
         "shrinks-in-a-variant",    "shrinks-to-a-variant-before", "shrinks-to-the-first-variant", "shrinks-to-no-other-failure",
         "shrinks-a-refined-union", "shrinks-unions-in-parts", "shrinks-a-union-in-itself", "shrinks-to-no-elements",
+        "shrinks-to-a-variant-of-its-kind", "shrinks-unions-in-each-other",
     });
 
     // Each variant of a union has its turn.
@@ -397,6 +398,15 @@ fn generated(r: *Runner, harness: []const u8, sut: []const u8) !void {
         for (&variants) |*variant| variant.seen = variant.seen or std.mem.startsWith(u8, got.stderr, variant.name);
     }
     for (variants) |variant| if (!variant.seen) r.wrong("either-way: no seed from 1 to 20 gives a {s}", .{variant.name});
+
+    // From a number the search goes to an earlier variant that must hold
+    // another of its kind, and to none in that.
+    const spec = "shrinks-to-a-variant-of-its-kind";
+    const shrunk = try r.run(&.{ harness, "--spec", spec, "--seed", "4", "--cases", "1", "--sut", sut }, ".");
+    if (!std.meta.eql(shrunk.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ spec, shrunk.term, shrunk.stderr });
+    if (!std.mem.startsWith(u8, shrunk.stderr, "0\n")) r.wrong("{s} does not start from a number:\n{s}", .{ spec, shrunk.stderr });
+    r.expect(spec, shrunk.stderr, " again 10 times\n(empty-or-more)\n(one-or-more (empty-or-more))\n");
+    r.expect(spec, shrunk.stderr, "    sum = (nil)\n  shrunk from\n    sum = 0\n  fully minimal\n  failed 10 of 10 re-runs\n");
 
     // Without --seed each run has its own, and as many cases as the
     // suite's :cases says.

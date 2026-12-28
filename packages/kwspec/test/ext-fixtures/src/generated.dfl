@@ -192,6 +192,43 @@
     (std:io:format-line std:io:err "~A | ~A | ~A, ~A~A | ~A" (settled-by how) (settled-by now)
                         (settled-by (.how bill)) (typecase tip (nil "none") ((paid-by tip))) others (written sum))))
 
+;; Unions in lists that must have elements: each variant has a value for as
+;; long as one fits, where a list has 8 elements at most, one in it 4, then 2,
+;; then 1, and then none.
+(defstruct pot "Holds plants, and some in it." (plants (min 1 (list plant)) "One at least.") (spare (or (min 1 (list plant)) nil) "Or none."))
+(defunion plant
+  "Holds its own kind."
+  (branch (min 1 (list plant)) "Of one at least.")
+  (fork (min 2 (list plant)) "Of two at least.")
+  (shelf (list pot) "Of any number, each of which has one.")
+  (bed (min 1 (list forked)) "Of one fork at least.")
+  (row (list forked) "Of forks alone.")
+  (leaf u8 "A number."))
+
+(defun plant-of ((p plant))
+  "P, with the variants named."
+  (typecase p
+    (plant:branch (let ((out string "(branch")) (foreach p (setf out (format "~A ~A" out (plant-of it)))) (concat out ")")))
+    (plant:fork (let ((out string "(fork")) (foreach p (setf out (format "~A ~A" out (plant-of it)))) (concat out ")")))
+    (plant:shelf (format "(shelf ~D)" (length p)))
+    (plant:bed (let ((out string "(bed")) (foreach p (let ((fork plant it)) (setf out (format "~A ~A" out (plant-of fork))))) (concat out ")")))
+    (plant:row (format "(row ~D)" (length p)))
+    (plant:leaf (format "~D" p))
+    ("")))
+
+(deftrait branched (p plant) "A branch." (typecase p (plant:branch #t) (#f)))
+(deftrait forked (p plant) "A fork." (typecase p (plant:fork #t) (#f)))
+(deftrait shelved (p plant) "A shelf." (typecase p (plant:shelf #t) (#f)))
+
+(defspec variants-in-lists ((plant plant)
+                            (forks (min 1 (list (min 1 (list forked)))))
+                            (branches (min 1 (list (min 1 (list (min 1 (list branched)))))))
+                            (shelves (min 1 (list (min 1 (list (min 1 (list shelved)))))))) ()
+  "The last lists in which there is a fork, a branch and a shelf."
+  (std:io:format-line std:io:err "~A | ~A | ~A | ~A" (plant-of plant)
+                      (plant-of (or (nth 0 (or (nth 0 forks) nil)) (plant:leaf 0)))
+                      (length branches) (length shelves)))
+
 ;; What DFL infers that a body or a CONFIG takes of its argument's type is all
 ;; that is generated: a call with another value would raise.
 (defun hundreds ((n (and (min 2 u16) (max 9 u16))))

@@ -145,6 +145,17 @@
                           (#t (between! r 0 most)))))
     (if (> wanted most) most wanted)))
 
+(defun variant! ((r std:random:rng) (w walk) (fits string))
+  "Which variant a union has at W, each equally likely of those that have a value there: FITS has a 1 for each depth from 0 to 4 at which the first has one, then those of the next, and so on. Any of them when none has, as its generator says so."
+  (let ((open (list u64) nil)
+        (here u64 (.depth w))
+        (count u64 0))
+    (while (< here (length fits))
+      (when (flag-p fits here) (push-back open count))
+      (setf here (+| u64 here 5))
+      (setf count (+| u64 count 1)))
+    (if (= (length open) 0) (between! r 0 (-| u64 count 1)) (any! r open))))
+
 (defun repeated ((byte u8) (count u64))
   "The string of COUNT times BYTE."
   (let ((out string ""))
@@ -344,6 +355,6 @@
 
 (export generation-error attempts case-seed
         walk argument slot again present element walks-p pick
-        between! offset! float! any! absent! length! repeated text! byte!
-        place matching!
+        between! offset! float! any! absent! length! variant! repeated text! byte!
+        flag-p place matching!
         span cuts without replaced member-p firsts smaller-strings distance closer steps closer-p nearer-floats)

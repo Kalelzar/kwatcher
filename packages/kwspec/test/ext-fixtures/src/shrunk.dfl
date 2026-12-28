@@ -363,4 +363,50 @@
   (std:io:format-line std:io:err "~A" (written sum))
   (kwspec:check (> (total sum) 100000)))
 
+;; Of a variant that must hold another of its kind there is a value to try too,
+;; the least deep. In it there is none, or it would grow for ever.
+(defunion some-sum
+  "Holds its own kind."
+  (empty-or-more (list some-sum) "Of any number.")
+  (one-or-more (min 1 (list some-sum)) "Of one at least.")
+  (leaf u8 "A number.")
+  (named short-name "A name."))
+
+(defun sum-of ((s some-sum))
+  "S, with the variants named."
+  (typecase s
+    (some-sum:empty-or-more (let ((out string "(empty-or-more")) (foreach s (setf out (format "~A ~A" out (sum-of it)))) (concat out ")")))
+    (some-sum:one-or-more (let ((out string "(one-or-more")) (foreach s (setf out (format "~A ~A" out (sum-of it)))) (concat out ")")))
+    (some-sum:leaf (format "~D" s))
+    (some-sum:named (format "~S" s))
+    ("")))
+
+(defspec shrinks-to-a-variant-of-its-kind ((sum some-sum)) ()
+  "Fails for all but the first variant."
+  (std:io:format-line std:io:err "~A" (sum-of sum))
+  (kwspec:check (typecase sum (some-sum:empty-or-more #t) (#f))))
+
+;; Two unions that hold each other, the variants that do so first.
+(defunion ask "Of answers." (all-of (min 2 (list answer)) "Two at least.") (plain u8 "A number."))
+(defunion answer "Of questions." (back (min 1 (list ask)) "One at least.") (word short-name "A word."))
+
+(defun ask-of ((a ask))
+  "A, with the variants named."
+  (typecase a
+    (ask:all-of (let ((out string "(all-of")) (foreach a (setf out (format "~A ~A" out (answer-of it)))) (concat out ")")))
+    (ask:plain (format "~D" a))
+    ("")))
+
+(defun answer-of ((a answer))
+  "A, with the variants named."
+  (typecase a
+    (answer:back (let ((out string "(back")) (foreach a (setf out (format "~A ~A" out (ask-of it)))) (concat out ")")))
+    (answer:word (format "~S" a))
+    ("")))
+
+(defspec shrinks-unions-in-each-other ((asks (list ask))) ()
+  "Fails for any that is asked."
+  (foreach asks (std:io:format-line std:io:err "~A" (ask-of it)))
+  (kwspec:check (= (length asks) 0)))
+
 (export shrinks-a-list)
