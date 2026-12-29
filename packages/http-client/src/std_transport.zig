@@ -1377,6 +1377,10 @@ fn milliseconds(ms: i64) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
 }
 
+/// For a client that has to send its hello before its time is up. In a debug
+/// build on an emulated CPU that alone can take several hundred milliseconds.
+const hello_in_time_ms = 2_000;
+
 /// One HTTPS request on a thread of its own, for its failure.
 const TlsAttempt = struct {
     result: ?anyerror = null,
@@ -1409,7 +1413,7 @@ test "a handshake that gets no answer fails at the request's timeout and closes 
     // takes as long as the timeout, only the handshake does.
     for ([_]bool{ false, true }) |trickling| {
         var attempt: TlsAttempt = .{};
-        const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, 300 });
+        const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, hello_in_time_ms });
         {
             defer thread.join();
             const conn = try stalled.accept();
@@ -1417,7 +1421,7 @@ test "a handshake that gets no answer fails at the request's timeout and closes 
             defer conn.close(t.io);
             // The start of a handshake record that is never completed. Half a
             // second goes by for every ten bytes.
-            const record = [_]u8{ 22, 3, 3, 0x40, 0 } ++ @as([35]u8, @splat(0));
+            const record = [_]u8{ 22, 3, 3, 0x40, 0 } ++ @as([95]u8, @splat(0));
             for (record) |byte| {
                 attempt.done.waitTimeout(t.io, milliseconds(50)) catch |err| switch (err) {
                     error.Timeout => {
@@ -1482,7 +1486,7 @@ test "a server that never stops sending can't hold a handshake past the timeout"
     // The client skips these records, so there is always more to read.
     const change_cipher_spec: [600][6]u8 = @splat(.{ 20, 3, 3, 0, 1, 1 });
     var attempt: TlsAttempt = .{};
-    const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, 300 });
+    const thread = try std.Thread.spawn(.{}, TlsAttempt.run, .{ &attempt, &tp, stalled.port, hello_in_time_ms });
     {
         defer thread.join();
         const conn = try stalled.accept();
