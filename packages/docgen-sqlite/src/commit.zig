@@ -23,7 +23,9 @@
 //! which the next build diffs to empty and the runner promotes the applied
 //! candidate row in place.
 //!
-//! Usage: kw-sqlite-commit <docs_dir> <migrations_dir> <name>
+//! Usage: kw-sqlite-commit <docs_dir> <migrations_dir> <name> [<driver kind>]
+//!
+//! The driver kind is `sqlite` if it is left out, or `postgres`.
 
 const std = @import("std");
 
@@ -39,10 +41,13 @@ pub fn main(init: std.process.Init) !void {
     const a = arena.allocator();
 
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 4) fail("usage: kw-sqlite-commit <docs_dir> <migrations_dir> <name>", .{});
+    if (args.len != 4 and args.len != 5) fail("usage: kw-sqlite-commit <docs_dir> <migrations_dir> <name> [<driver kind>]", .{});
     const docs_path = args[1];
     const migrations_path = args[2];
     const name = args[3];
+    const kind = if (args.len == 5) args[4] else "sqlite";
+    const migration_prefix = try a.print("{s}-migration-", .{kind});
+    const schema_prefix = try a.print("{s}-schema-", .{kind});
 
     for (name) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') {
@@ -55,16 +60,16 @@ pub fn main(init: std.process.Init) !void {
     defer docs.close(io);
 
     // Find the candidate pair and the snapshot. Exactly one candidate
-    // (one sqlite driver with pending changes) is supported for now.
+    // (one driver of the kind with pending changes) is supported for now.
     var up_name: ?[]const u8 = null;
     var snapshot_name: ?[]const u8 = null;
     var it = docs.iterate();
     while (try it.next(io)) |f| {
         if (f.kind != .file) continue;
-        if (std.mem.startsWith(u8, f.name, "sqlite-migration-") and std.mem.endsWith(u8, f.name, ".up.sql")) {
+        if (std.mem.startsWith(u8, f.name, migration_prefix) and std.mem.endsWith(u8, f.name, ".up.sql")) {
             if (up_name != null) fail("multiple candidate migrations in '{s}'; commit them one driver at a time", .{docs_path});
             up_name = try a.dupe(u8, f.name);
-        } else if (std.mem.startsWith(u8, f.name, "sqlite-schema-") and std.mem.endsWith(u8, f.name, ".zon")) {
+        } else if (std.mem.startsWith(u8, f.name, schema_prefix) and std.mem.endsWith(u8, f.name, ".zon")) {
             if (snapshot_name != null) fail("multiple schema snapshots in '{s}'; cannot pick one", .{docs_path});
             snapshot_name = try a.dupe(u8, f.name);
         }
