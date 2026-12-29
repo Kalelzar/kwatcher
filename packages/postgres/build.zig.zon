@@ -1,0 +1,24 @@
+.{
+    .name = .kw_postgres,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xd144e8ca151ca334,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .kw_orm_postgres = .{
+            .path = "../orm-postgres",
+        },
+        .kw_sql = .{
+            .path = "../sql",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "build_migrations.zig",
+        "src",
+    },
+}
