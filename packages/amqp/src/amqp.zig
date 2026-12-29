@@ -21,7 +21,7 @@ const klib = @import("klib");
 const core = @import("kw-core");
 
 pub const Client = @import("client/client.zig");
-pub const codec = @import("codec.zig");
+pub const codec = core.codec;
 pub const driver_metrics = @import("driver_metrics.zig");
 const schema = core.schema;
 const conftype = core.config.BaseConfig;

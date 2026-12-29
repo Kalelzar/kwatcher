@@ -236,8 +236,8 @@ fn contentTypesOf(comptime Return: type) []const []const u8 {
 /// Build the `content` map for one payload across the route's media types. A payload
 /// that pins its own content type (`pub const ContentType`) overrides the set and is
 /// emitted once with its structured schema. Otherwise each media type gets the
-/// structured schema if it's JSON-shaped, or a plain string schema otherwise —
-/// non-JSON representations (e.g. template-rendered `text/html`) are opaque text.
+/// structured schema if it's JSON-shaped (zpack carries the same fields), or a plain
+/// string schema otherwise — other representations (e.g. template-rendered `text/html`) are opaque text.
 fn buildContent(
     comptime Payload: type,
     comptime content_types: []const []const u8,
@@ -262,7 +262,7 @@ fn buildContent(
 }
 
 fn isJsonLike(comptime content_type: []const u8) bool {
-    return std.mem.endsWith(u8, content_type, "json");
+    return std.mem.endsWith(u8, content_type, "json") or std.mem.endsWith(u8, content_type, "zpack");
 }
 
 /// `Return` itself, a `value` field, or any single union-typed field — whichever

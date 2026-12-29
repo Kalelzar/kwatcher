@@ -65,8 +65,7 @@ pub fn Json(
             // NOTE: We might want to set content_type to application/problem+json for 400+ codes
             switch (self.value) {
                 inline else => |payload| {
-                    const Payload = @TypeOf(payload);
-                    if (Payload != void) {
+                    if (@TypeOf(payload) != void) {
                         const fmt = std.json.fmt(payload, .{});
                         try fmt.format(writer);
                     }
@@ -87,6 +86,32 @@ pub fn Json(
                 Eql,
             );
             return Json(Result, stats);
+        }
+    };
+}
+
+/// A schema, as zpack for everybody who doesn't ask for JSON (`Accept`).
+/// Errors are always JSON.
+pub fn Payload(
+    comptime Schema: type,
+    comptime expected_statuses: anytype,
+) type {
+    if (!core.codec.zpackEncodable(Schema)) @compileError(@typeName(Schema) ++ " can't be packed. Payload() takes the version of a schema.");
+    return struct {
+        const statuses = Enumize(expected_statuses);
+        /// For the docs.
+        pub const AllowedTypes = enum { @"application/zpack", @"application/json" };
+        value: ApiResult(Schema, ProblemDetails, expected_statuses),
+
+        pub fn writeAs(self: *const @This(), encoding: core.schema.Encoding, res: *http.Response) !void {
+            res.status = @backingInt(std.meta.activeTag(self.value));
+            switch (self.value) {
+                inline else => |payload| if (@TypeOf(payload) != void) {
+                    const encoded = try core.codec.encodePayload(payload, res.arena, if (@TypeOf(payload) == Schema) encoding else .json);
+                    res.header("Content-Type", encoded.content_type);
+                    try res.writer().writeAll(encoded.body);
+                },
+            }
         }
     };
 }

@@ -777,13 +777,17 @@ pub fn DriverBuilder(
                                         if (comptime @hasDecl(Body, "read")) {
                                             rctx.body = try Body.read(allocator, event.req.reader(5000));
                                         } else {
-                                            rctx.body = event.req.json(Body) catch |err| {
-                                                std.log.err(
-                                                    "TODO Failed to parse body: {t}",
+                                            const parsed: anyerror!?Body = if (comptime core.codec.zpackDecodable(Body)) blk: {
+                                                // A schema, which says how it comes.
+                                                const bytes = event.req.body() orelse break :blk null;
+                                                const decoded = core.codec.decodePayload(Body, allocator, bytes, event.req.header("content-type")) catch |err| break :blk err;
+                                                break :blk decoded.value;
+                                            } else event.req.json(Body);
+                                            rctx.body = parsed catch |err| {
+                                                std.log.warn(
+                                                    "Failed to parse body: {t}",
                                                     .{err},
                                                 );
-                                                event.res.body = "Bad Body";
-                                                event.res.status = 400;
                                                 return error.InvalidBody;
                                             } orelse return error.NoBody;
                                         }
@@ -885,6 +889,11 @@ pub fn DriverBuilder(
 
                                     const typed: *R.Return = @ptrCast(@alignCast(result));
                                     if (comptime @typeInfo(R.Return) == .@"struct" and
+                                        @hasDecl(R.Return, "writeAs"))
+                                    {
+                                        event.res.header("Vary", "Accept");
+                                        try typed.writeAs(core.codec.negotiate(event.req.header("accept"), .zpack), event.res);
+                                    } else if (comptime @typeInfo(R.Return) == .@"struct" and
                                         @hasDecl(R.Return, "write"))
                                     {
                                         try typed.write(try inj.require(std.Io), event.res.writer(), event.res);
@@ -1629,6 +1638,72 @@ test "a route with a body refuses one that was left on the connection" {
         try std.testing.expectEqual(unread == 0, fixture.res.keepalive);
         // Not on a real connection: nothing is left to drain.
         fixture.req.unread_body = 0;
+    }
+}
+
+test "Payload: zpack unless the client wants JSON, both ways" {
+    const User = core.schema.User.V1;
+    const Routes = comptime From(struct {
+        pub fn @"POST /user @user"(ctx: struct {
+            request: *Request,
+            response: *Response,
+            body: User,
+        }) !data.Payload(User, &.{ 200, 404 }) {
+            if (ctx.body.id.len == 0) return .{ .value = .{ .not_found = .{ .type = error.NoId, .title = "No id", .instance = "/user" } } };
+            return .{ .value = .{ .ok = ctx.body } };
+        }
+    }, void);
+    const D = comptime core.DriverRegistry.new().client(.{ .name = "payload-test" })
+        .registerHandler(Driver.new(.http).config("http").error_handler(DefaultErrorHandler).routes(Routes).build());
+    const ET = D.EventList();
+    var handler = D.Handlers(ET, D.EventValues())[1].init(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var props: core.event.Properties = .{ .correlation_id = .newRoot(std.testing.io, 0, 123) };
+    var scoped: mem.ScopedAllocator = .{ .value = arena.allocator() };
+    var io = std.testing.io;
+    var binders = [_]dep.StaticBinder{
+        .{ .ptr = &props, .tag = "all" },
+        .{ .ptr = &scoped, .tag = "all" },
+        .{ .ptr = &io, .tag = "all" },
+    };
+    var inj: dep.DepCtx = .{ .cache = .empty, .static = &binders, .value = &.{} };
+    defer inj.cache.deinit(std.testing.allocator);
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(*core.event.Properties), .{ .static_ctx = 0 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(mem.ScopedAllocator), .{ .static_ctx = 1 });
+    try inj.cache.put(std.testing.allocator, klib.meta.typeId(std.Io), .{ .static_ctx = 2 });
+
+    const user: User = .{ .hostname = "h", .username = "u", .id = "7" };
+    const packed_user = try core.codec.encodePayload(user, arena.allocator(), .zpack);
+    const json_user = try core.codec.encodePayload(user, arena.allocator(), .json);
+    const nobody = try core.codec.encodePayload(@as(User, .{ .hostname = "h", .username = "u", .id = "" }), arena.allocator(), .zpack);
+    for ([_]struct { core.codec.EncodedPayload, ?[]const u8, u16, []const u8 }{
+        .{ packed_user, null, 200, core.schema.content_type_zpack },
+        .{ json_user, "*/*", 200, core.schema.content_type_zpack },
+        .{ packed_user, "application/json", 200, core.schema.content_type_json },
+        // Problem details are JSON (RFC 7807), whatever the client takes.
+        .{ nobody, null, 404, core.schema.content_type_json },
+        .{ .{ .body = "ZPCK, but not really", .content_type = core.schema.content_type_zpack }, null, 400, "" },
+    }) |case| {
+        var fixture = httpz.testing.init(.{});
+        defer fixture.deinit();
+        fixture.req.method = .POST;
+        fixture.url("/user");
+        fixture.header("content-type", case[0].content_type);
+        if (case[1]) |accept| fixture.header("accept", accept);
+        fixture.body(case[0].body);
+        var ready: State = .waiting;
+        const event = try handler.routeEvent(fixture.req, fixture.res, &ready);
+        try handler.handle(.http_recv, event, &inj);
+        try std.testing.expectEqual(case[2], fixture.res.status);
+        if (case[2] == 400) continue;
+        try std.testing.expectEqualStrings(case[3], fixture.res.headers.get("Content-Type").?);
+        try std.testing.expectEqualStrings("Accept", fixture.res.headers.get("Vary").?);
+        if (case[2] != 200) continue;
+        const back = try core.codec.decodePayload(User, std.testing.allocator, fixture.res.buffer.writer.buffered(), case[3]);
+        defer back.deinit();
+        try std.testing.expectEqualStrings("7", back.value.id);
     }
 }
 

@@ -103,6 +103,13 @@ pub const DefaultErrorHandler = struct {
                 res,
                 io,
             ),
+            error.InvalidBody, error.NoBody => |fe| makeResult(
+                fe,
+                "The body can't be read",
+                400,
+                res,
+                io,
+            ),
             error.BodyTooBig => |fe| makeResult(
                 fe,
                 "Request body is too large",
