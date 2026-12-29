@@ -156,6 +156,7 @@ pub fn SqlDriver(comptime B: type) type {
         /// enum order = dispatch index).
         fn RealRoutes(comptime Rs: []const type) []const type {
             comptime {
+                @setEvalBranchQuota(schema_quota);
                 var routes: []const type = &.{};
                 for (Rs) |R| {
                     if (!isTableCarrier(R) and !isMigrationSource(R)) routes = routes ++ &[_]type{R};
@@ -167,6 +168,7 @@ pub fn SqlDriver(comptime B: type) type {
         /// The migration source extracted from the routes slice, if any.
         fn MigrationDef(comptime Rs: []const type) ?type {
             comptime {
+                @setEvalBranchQuota(schema_quota);
                 var found: ?type = null;
                 for (Rs) |R| {
                     if (isMigrationSource(R)) {
@@ -182,6 +184,7 @@ pub fn SqlDriver(comptime B: type) type {
         /// the application owns, or those that it doesn't (`External`).
         fn TableDefs(comptime Rs: []const type, comptime external: bool) []const type {
             comptime {
+                @setEvalBranchQuota(schema_quota);
                 var tables: []const type = &.{};
                 for (Rs) |R| {
                     if (isTableCarrier(R) and R.TableDef.external == external) tables = tables ++ &[_]type{R.TableDef};
