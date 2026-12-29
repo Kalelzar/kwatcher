@@ -286,4 +286,9 @@
   "The SUT refuses its config."
   (send public (order "mug" 3)))
 
+(defspec undelivered-to-its-own-exchange () ()
+  "Sends to an exchange that is none of the broker's own, whose type the harness cannot know."
+  (send amqp (amqp:message "orders" "sales.invoice" "{}"))
+  (await (some amqp (priced-p raw) :timeout (seconds 2))))
+
 (export shipped-order)

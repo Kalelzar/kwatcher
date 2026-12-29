@@ -249,6 +249,9 @@
 (extern :function record-header ((r record) (name string)) (or string nil)
   "The first header NAME of R, whatever the case of its letters; nil when it has none.")
 
+(extern :function op ((r record)) string
+  "What R is: `request`, `publish`, `deliver`, or `response` for the answer to a `send`.")
+
 (extern :function status ((r record)) u16
   "The status of R, a response; 0 for another record.")
 
@@ -259,4 +262,4 @@
         start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
         follow passed-p failed-p round-p may-p take again summary report
-        field record-header status body)
+        field record-header op status body)

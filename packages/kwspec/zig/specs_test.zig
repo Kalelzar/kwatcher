@@ -38,7 +38,9 @@
 //! - one given a SUT that is not there or does not start exits with 3, and
 //!   says of no spec that it failed;
 //! - one whose SUT closes the control channel and goes on running exits with
-//!   1, and its report says so; that SUT is this program (`closesControl`);
+//!   1, and its report says so; that SUT is this program (`closesControl`),
+//!   which also binds a pattern on an exchange of its own, and a message that
+//!   only a topic exchange would give it is not delivered;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
 //! - the hold-out and integration packages of `beside` build, and `--all` of
@@ -355,6 +357,10 @@ const failing = [_]Failing{
         "the SUT ended while this form ran: exit status 1",
         "error: InvalidCharacter",
     } },
+    .{ .spec = "undelivered-to-its-own-exchange", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "  amqp deliver orders/sales.invoice {} waited ",
+        " ms with no consumer bound for it\n",
+    } },
 };
 
 /// A file of test/ext-fixtures/refused that must not compile, here without
@@ -575,22 +581,47 @@ fn reportOf(arena: std.mem.Allocator, text: []const u8, spec: []const u8) ![]con
     return text[start .. std.mem.findScalarPos(u8, text, at + 1, '\n') orelse text.len];
 }
 
-/// As the SUT of a harness, whose control channel `fds` names: closes the end
-/// it would answer on, and nothing else, and outlives the 10 seconds a `send`
-/// waits.
-fn closesControl(io: std.Io, fds: []const u8) !u8 {
+/// The end a SUT writes to of the channel `fds` names.
+fn writesTo(fds: []const u8) !std.Io.File {
     const fd = try std.fmt.parseInt(usize, fds[std.mem.findScalar(u8, fds, ',').? + 1 ..], 10);
-    const replies: std.Io.File = .{
+    return .{
         .handle = if (@import("builtin").target.os.tag == .windows) @ptrFromInt(fd) else @intCast(fd),
         .flags = .{ .nonblocking = false },
     };
-    replies.close(io);
+}
+
+/// As the SUT of a harness, whose control and AMQP channels `control` and
+/// `amqp` name: binds `sales.*` on the exchange `orders`, closes the end it
+/// would answer control calls on, and nothing else, and outlives the 10
+/// seconds a `send` waits.
+fn closesControl(io: std.Io, control: []const u8, amqp: []const u8) !u8 {
+    var buffer: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try bind(&w);
+    try (try writesTo(amqp)).writeStreamingAll(io, w.buffered());
+    (try writesTo(control)).close(io);
     try io.sleep(.fromSeconds(30), .awake);
     return 0;
 }
 
+/// Writes a KWRC v4 recording of one `bind` (`kw-core`'s KWRC.md).
+fn bind(w: *std.Io.Writer) !void {
+    try w.writeAll("KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 4, 0 } ++ "amqp");
+    const start = w.end;
+    // The length, the op, and a correlation id.
+    try w.writeInt(u32, 0, .little);
+    try w.writeAll(&(.{ 5, 0, 32 } ++ @as([32]u8, @splat(1))));
+    // The queue, the routing key, the exchange, the channel, the consumer's tag.
+    for ([_]?[]const u8{ null, "sales.*", "orders", null, "sales" }) |field| if (field) |text| {
+        try w.writeInt(u32, @intCast(text.len), .little);
+        try w.writeAll(text);
+    } else try w.writeByte(0);
+    std.mem.writeInt(u32, w.buffer[start..][0..4], @intCast(w.end - start - 4), .little);
+    try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(w.buffer[start..w.end]), .little);
+}
+
 pub fn main(init: std.process.Init) !u8 {
-    if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds);
+    if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds, init.environ_map.get("KW_TEST_CLIENT_AMQP").?);
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 3) {
@@ -770,6 +801,15 @@ pub fn main(init: std.process.Init) !u8 {
         r.expect(name, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/heartbeat.dfl:{d}: (send cron (kwspec:cron:tick \"heartbeat\"))\n" ++
             "  the SUT closed the control channel and did not answer tick:heartbeat of cron\n", .{Runner.lineOf(text, send)}));
         try gate(&r, harness, self, &.{spec}, 0, &.{.{ .spec = spec, .summary = "failed transport" }});
+
+        const doubted = "undelivered-to-its-own-exchange";
+        const sent = try r.run(&.{ harness, "--spec", doubted, "--seed", "7", "--sut", self });
+        if (!std.meta.eql(sent.term, .{ .exited = 1 })) r.wrong("{s} with a pattern: {f}\n{s}", .{ doubted, sent.term, sent.stderr });
+        for ([_][]const u8{
+            "spec " ++ doubted ++ ": failed: await-timeout\n",
+            "  amqp deliver orders/sales.invoice {} waited ",
+            " ms with the binding sales.*, which takes it only if orders is a topic exchange, and that is not known\n",
+        }) |line| r.expect(doubted ++ " with a pattern", sent.stderr, line);
     }
 
     for (fixtures) |f| {

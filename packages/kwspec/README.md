@@ -60,7 +60,9 @@ On an `amqp` channel `send` publishes a message to the SUT's consumers, and
 ```
 
 A PAYLOAD is written as JSON, a string as it is. A message that no consumer is
-bound for waits for one, and is in the report of the form that times out
+bound for waits for one, and is in the report of the form that times out. So does
+one that only a pattern (`*`, `#`) would take, unless the exchange is `amq.topic`:
+the harness does not know the type of an application's own exchange
 ([docs/delta/2D-A1.md](docs/delta/2D-A1.md)).
 
 A spec may take arguments, whose values are generated from their types:

@@ -44,23 +44,23 @@
                             :exchange exchange :reply-to reply-to))
 
 (defun exchange ((r kwspec:host:record))
-  "The exchange of the publish R; \"\" for another record."
+  "The exchange of R, a publish or a message that was sent; \"\" for another record."
   (or (kwspec:host:field r "exchange") ""))
 
 (defun routing-key ((r kwspec:host:record))
-  "The routing key of the publish R; \"\" for another record."
+  "The routing key of R, a publish or a message that was sent; \"\" for another record."
   (or (kwspec:host:field r "routing-key") ""))
 
 (defun reply-to ((r kwspec:host:record))
-  "The reply-to property of the publish R, nil when it has none."
+  "The reply-to property of R, a publish or a message that was sent; nil when it has none."
   (kwspec:host:field r "reply-to"))
 
 (defun body ((r kwspec:host:record))
-  "The body of the publish R."
+  "The body of R, a publish or a message that was sent."
   (kwspec:host:body r))
 
 (defun publish-p ((r kwspec:host:record) (to string) (key string))
-  "Whether R publishes to the exchange TO with the routing key KEY."
-  (and (= (exchange r) to) (= (routing-key r) key)))
+  "Whether R publishes to the exchange TO with the routing key KEY. A message that was sent is no publish of the SUT's."
+  (and (= (kwspec:host:op r) "publish") (= (exchange r) to) (= (routing-key r) key)))
 
 (export payload reply message exchange routing-key reply-to body publish-p)

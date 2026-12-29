@@ -580,7 +580,7 @@ test "what kwspec's harness delivers and replies reaches kw-amqp's consumer as i
         .{ reply, 2, cause, null, "ask-7", "{\"item\":\"mug\",\"left\":9}" },
     }) |case| {
         const message, const tag, const id, const reply_to, const correlation_id, const body = case;
-        try testing.expect(records.takes(bound, message));
+        try testing.expectEqual(.yes, records.takes(bound, message));
         try records.deliver(&broker, message, bound, tag);
         var got = (try c.consume(5 * std.time.ns_per_s)) orelse return error.NothingDelivered;
         defer got.deinit();

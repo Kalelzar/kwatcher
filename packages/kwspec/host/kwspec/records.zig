@@ -402,18 +402,21 @@ pub fn replyTo(arena: std.mem.Allocator, r: *const Record, body: []const u8) !*R
     });
 }
 
+/// Whether a broker gives a message to a consumer.
+pub const Takes = enum { yes, no, unknown };
+
 /// Whether a broker gives the message `m` to the consumer whose `bind` is
-/// `consumer`. A `bind` does not say of what type its exchange is: `amq.direct`
-/// takes the key as it is, `amq.fanout` any, and another is taken for a topic
-/// exchange.
-pub fn takes(consumer: *const Record, m: *const Record) bool {
+/// `consumer`. A `bind` does not say of what type its exchange is, so only the
+/// broker's own are known: of another, a binding that is the key takes it
+/// whatever the type, and one that takes it as a pattern may.
+pub fn takes(consumer: *const Record, m: *const Record) Takes {
     const exchange = m.field("exchange").?;
-    const key = m.field("routing-key") orelse return false;
-    if (!std.mem.eql(u8, consumer.channel, m.channel) or !std.mem.eql(u8, consumer.field("exchange").?, exchange)) return false;
+    const key = m.field("routing-key") orelse return .no;
+    if (!std.mem.eql(u8, consumer.channel, m.channel) or !std.mem.eql(u8, consumer.field("exchange").?, exchange)) return .no;
     const binding = consumer.field("routing-key").?;
-    if (std.mem.eql(u8, exchange, "amq.fanout")) return true;
-    if (std.mem.eql(u8, exchange, "amq.direct")) return std.mem.eql(u8, binding, key);
-    return topicTakes(binding, key);
+    if (std.mem.eql(u8, exchange, "amq.fanout") or std.mem.eql(u8, binding, key)) return .yes;
+    if (std.mem.eql(u8, exchange, "amq.direct") or !topicTakes(binding, key)) return .no;
+    return if (std.mem.eql(u8, exchange, "amq.topic")) .yes else .unknown;
 }
 
 /// Whether the topic `pattern` takes `key`: words with dots between them, of
@@ -541,29 +544,34 @@ test "a record cut inside its fields, or of an op the SUT does not send, is refu
 }
 
 test "a message goes to the consumers a broker would give it to" {
-    for ([_]struct { []const u8, []const u8, []const u8, bool }{
-        .{ "amq.direct", "a.b", "a.b", true },
-        .{ "amq.direct", "a.b", "a.c", false },
+    for ([_]struct { []const u8, []const u8, []const u8, Takes }{
+        .{ "amq.direct", "a.b", "a.b", .yes },
+        .{ "amq.direct", "a.b", "a.c", .no },
         // No patterns there.
-        .{ "amq.direct", "a.*", "a.b", false },
-        .{ "amq.direct", "#", "a.b", false },
-        .{ "amq.fanout", "a", "b", true },
-        .{ "amq.topic", "a.b", "a.b", true },
-        .{ "amq.topic", "a.b", "a", false },
-        .{ "amq.topic", "a", "a.b", false },
-        .{ "amq.topic", "a.*", "a.b", true },
-        .{ "amq.topic", "a.*", "a", false },
-        .{ "amq.topic", "a.*", "a.b.c", false },
-        .{ "amq.topic", "*.b", "a.b", true },
-        .{ "amq.topic", "a.#", "a", true },
-        .{ "amq.topic", "a.#", "a.b.c", true },
-        .{ "amq.topic", "a.#", "b.c", false },
-        .{ "amq.topic", "#.c", "a.b.c", true },
-        .{ "amq.topic", "#.c", "a.b", false },
-        .{ "amq.topic", "a.#.c.#", "a.b.c.d", true },
-        .{ "amq.topic", "#", "", true },
-        // One of the application's own.
-        .{ "kw.grave", "client.*", "client.heartbeat", true },
+        .{ "amq.direct", "a.*", "a.b", .no },
+        .{ "amq.direct", "#", "a.b", .no },
+        .{ "amq.fanout", "a", "b", .yes },
+        .{ "amq.topic", "a.b", "a.b", .yes },
+        .{ "amq.topic", "a.b", "a", .no },
+        .{ "amq.topic", "a", "a.b", .no },
+        .{ "amq.topic", "a.*", "a.b", .yes },
+        .{ "amq.topic", "a.*", "a", .no },
+        .{ "amq.topic", "a.*", "a.b.c", .no },
+        .{ "amq.topic", "*.b", "a.b", .yes },
+        .{ "amq.topic", "a.#", "a", .yes },
+        .{ "amq.topic", "a.#", "a.b.c", .yes },
+        .{ "amq.topic", "a.#", "b.c", .no },
+        .{ "amq.topic", "#.c", "a.b.c", .yes },
+        .{ "amq.topic", "#.c", "a.b", .no },
+        .{ "amq.topic", "a.#.c.#", "a.b.c.d", .yes },
+        .{ "amq.topic", "#", "", .yes },
+        // One of the application's own, of whatever type.
+        .{ "orders", "sales.invoice", "sales.invoice", .yes },
+        .{ "orders", "sales.*", "sales.*", .yes },
+        .{ "orders", "sales.*", "sales.invoice", .unknown },
+        .{ "orders", "#", "sales.invoice", .unknown },
+        .{ "orders", "sales.*", "sales", .no },
+        .{ "orders", "sales.order", "sales.invoice", .no },
     }) |case| {
         const exchange, const binding, const key, const want = case;
         const consumer: Record = .{ .channel = "amqp", .driver = .amqp, .op = "bind", .correlation = null, .fields = &.{ .{ .name = "routing-key", .value = binding }, .{ .name = "exchange", .value = exchange } } };
@@ -571,12 +579,12 @@ test "a message goes to the consumers a broker would give it to" {
         errdefer std.debug.print("{s}: {s} takes {s}?\n", .{ exchange, binding, key });
         try testing.expectEqual(want, takes(&consumer, &m));
         m.channel = "other";
-        try testing.expect(!takes(&consumer, &m));
+        try testing.expectEqual(.no, takes(&consumer, &m));
         m.channel = "amqp";
         m.fields = &.{ .{ .name = "exchange", .value = "x" }, .{ .name = "routing-key", .value = key } };
-        try testing.expect(!takes(&consumer, &m));
+        try testing.expectEqual(.no, takes(&consumer, &m));
         // An answer to a publish that has no reply-to.
         m.fields = &.{.{ .name = "exchange", .value = exchange }};
-        try testing.expect(!takes(&consumer, &m));
+        try testing.expectEqual(.no, takes(&consumer, &m));
     }
 }

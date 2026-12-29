@@ -532,11 +532,14 @@ pub const Run = struct {
         if (!try run.delivered(site, m)) try run.undelivered.append(run.gpa, .{ .message = m, .since_ms = nowMs(run.proc.io) });
     }
 
-    /// Delivers `m` to each consumer that is bound for it; whether one is.
+    /// Delivers `m` to each consumer that is bound for it; whether one is. To
+    /// none while of one it is not known: what a spec then saw might be other
+    /// than with a broker.
     fn delivered(run: *Run, site: []const u8, m: *const records.Record) Error!bool {
+        if (run.inDoubt(m) != null) return false;
         const tag = run.deliveries;
         for (run.consumers.items) |consumer| {
-            if (!records.takes(consumer, m)) continue;
+            if (records.takes(consumer, m) != .yes) continue;
             run.deliveries += 1;
             records.deliver(&run.proc.channel(.amqp, m.channel).?.out.broker, m, consumer, run.deliveries) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -546,6 +549,13 @@ pub const Run = struct {
         if (run.deliveries == tag) return false;
         if (run.restarts(m)) run.delivered_ms = nowMs(run.proc.io);
         return true;
+    }
+
+    /// The first consumer of which it is not known whether it gets `m`.
+    fn inDoubt(run: *const Run, m: *const records.Record) ?*const records.Record {
+        return for (run.consumers.items) |consumer| {
+            if (records.takes(consumer, m) == .unknown) break consumer;
+        } else null;
     }
 
     /// Whether the message `m` restarts the settle period, as an event of its
@@ -565,8 +575,13 @@ pub const Run = struct {
     fn listedUndelivered(run: *Run) error{OutOfMemory}![]const u8 {
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
         for (run.undelivered.items) |w| {
-            const why = if (w.message.field("routing-key") == null) "no reply-to in the publish it answers" else "no consumer bound for it";
-            out.writer.print("  {f} waited {d} ms with {s}\n", .{ w.message, nowMs(run.proc.io) - w.since_ms, why }) catch return error.OutOfMemory;
+            out.writer.print("  {f} waited {d} ms with ", .{ w.message, nowMs(run.proc.io) - w.since_ms }) catch return error.OutOfMemory;
+            (if (run.inDoubt(w.message)) |consumer|
+                out.writer.print("the binding {s}, which takes it only if {s} is a topic exchange, and that is not known\n", .{ consumer.field("routing-key").?, w.message.field("exchange").? })
+            else if (w.message.field("routing-key") == null)
+                out.writer.writeAll("no reply-to in the publish it answers\n")
+            else
+                out.writer.writeAll("no consumer bound for it\n")) catch return error.OutOfMemory;
         }
         return out.written();
     }
@@ -2305,11 +2320,15 @@ test "a publish the SUT takes no confirmation of is its fault" {
 /// `f`'s SUT makes the call `op` of a consumer `tag` that is bound to `key` of
 /// the exchange amq.direct.
 fn consumes(f: *Fixture, op: []const u8, tag: []const u8, key: []const u8) !void {
+    return consumesOf(f, op, tag, "amq.direct", key);
+}
+
+fn consumesOf(f: *Fixture, op: []const u8, tag: []const u8, exchange: []const u8, key: []const u8) !void {
     try f.put(.amqp, op, "", null);
     const record = @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record);
     record.fields = try f.arena.allocator().dupe(records.Pair, &.{
         .{ .name = "routing-key", .value = key },
-        .{ .name = "exchange", .value = "amq.direct" },
+        .{ .name = "exchange", .value = exchange },
         .{ .name = "consumer-tag", .value = tag },
     });
 }
@@ -2375,6 +2394,53 @@ test "a message goes to each consumer that is bound for it when it is sent, or t
         try testing.expectEqual(number, try r.int(u64));
     }
     try testing.expectEqual(3, f.run.deliveries);
+}
+
+test "a message goes to no consumer while it is not known whether a pattern takes it, and its report says so" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .amqp);
+    defer w.deinit();
+    defer w.ch.sut_output.close(testing.io);
+    defer w.ch.sut_input.close(testing.io);
+    var invoice = to_stock;
+    invoice.exchange = "orders";
+    invoice.target = "sales.invoice";
+    try consumesOf(&f, "bind", "all", "orders", "sales.*");
+    try consumesOf(&f, "bind", "one", "orders", "sales.invoice");
+    _ = try f.run.send("s", "amqp", invoice, &.{}, None{});
+    try testing.expectError(error.SpecFailed, f.wait(.none, 0, "x"));
+    try testing.expectEqual(0, f.run.deliveries);
+    try f.expectFailure(.@"await-timeout", "  0 records match, as many as wanted, but a message waited for a consumer for 120 ms: the window did not settle\n" ++
+        "  amqp deliver orders/sales.invoice m waited ");
+    try f.expectFailure(.@"await-timeout", " ms with the binding sales.*, which takes it only if orders is a topic exchange, and that is not known\n");
+}
+
+test "a message to an exchange of the application's own goes to the consumer that is bound to its key" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .amqp);
+    defer w.deinit();
+    defer w.ch.sut_output.close(testing.io);
+    defer w.ch.sut_input.close(testing.io);
+    var m = to_stock;
+    m.exchange = "orders";
+    m.target = "sales.*";
+    try consumesOf(&f, "bind", "a", "orders", "sales.*");
+    try consumesOf(&f, "bind", "b", "orders", "sales.invoice");
+    _ = try f.run.send("s", "amqp", m, &.{}, None{});
+    try testing.expectEqual(1, f.run.deliveries);
+    // No longer in doubt once the pattern is gone.
+    m.target = "sales.invoice";
+    _ = try f.run.send("s", "amqp", m, &.{}, None{});
+    try testing.expectEqual(1, f.run.deliveries);
+    try consumesOf(&f, "unbind", "a", "orders", "sales.*");
+    _ = try f.wait(.none, 0, "x");
+    try testing.expectEqual(2, f.run.deliveries);
 }
 
 test "a message that waits for a consumer keeps every window open, and its report names it" {

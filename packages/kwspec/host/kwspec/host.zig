@@ -327,6 +327,10 @@ pub fn recordHeader(r: Record, name: []const u8) ?[]const u8 {
     return r.r.header(name);
 }
 
+pub fn op(r: Record) []const u8 {
+    return r.r.op;
+}
+
 pub fn status(r: Record) u16 {
     return r.r.status;
 }

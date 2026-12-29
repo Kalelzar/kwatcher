@@ -48,9 +48,10 @@
   (on http-client (and (price-p raw) (= (http-client:query raw) "item=mug"))
     (respond 200 "{\"price\":1250}"))
   (send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "mug" :qty 3) :reply-to "quotes.back")
-    (check (= (amqp:routing-key raw) "orders.quote") (= (amqp:reply-to raw) "quotes.back")))
+    (check (= (amqp:routing-key raw) "orders.quote") (= (amqp:reply-to raw) "quotes.back")
+           (not (amqp:publish-p raw "amq.direct" "orders.quote"))))
   (await (exactly-once amqp priced-order (amqp:publish-p raw "amq.direct" "quotes.back"))
-    (check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750))))
+    (check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750) (amqp:publish-p raw "amq.direct" "quotes.back"))))
 
 (defspec any-quote-is-answered ((qty u32)) ()
   "The same of any quantity."
