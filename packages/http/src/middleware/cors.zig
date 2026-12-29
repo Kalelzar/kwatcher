@@ -47,7 +47,8 @@ pub const Config = struct {
     /// Whether pages of the allowed origins may send and be given cookies
     /// (`fetch` with `credentials: "include"`). Browsers then take `*` in the
     /// other headers for a name, so of the request headers only
-    /// `Authorization` and `Content-Type` are allowed.
+    /// `Authorization`, `Content-Type` and `X-Correlation-Id`, which keeps a
+    /// request in the page's trace, are allowed.
     allow_credentials: bool = false,
 
     /// Whether `origin` (the request's `Origin`) is allowed. The middleware
@@ -146,7 +147,7 @@ const PreflightRouteHandlers = struct {
                             res.header("Access-Control-Allow-Origin", origin.?);
                             res.header("Access-Control-Allow-Methods", method_payload);
                             // The wildcard leaves out Authorization.
-                            res.header("Access-Control-Allow-Headers", if (conf.allow_credentials) "Authorization, Content-Type" else "*, Authorization");
+                            res.header("Access-Control-Allow-Headers", if (conf.allow_credentials) "Authorization, Content-Type, X-Correlation-Id" else "*, Authorization");
                             if (conf.allow_credentials) res.header("Access-Control-Allow-Credentials", "true");
                             res.header("Vary", "Origin");
                         }
