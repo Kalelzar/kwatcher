@@ -22,7 +22,9 @@
 ;;;   harness --list
 ;;;
 ;;; `--all` runs every spec, one after the other, and writes a line for each to
-;;; the standard output; `--list` runs none, and writes what there are.
+;;; the standard output; `--list` runs none, and writes what there are. In the
+;;; first a spec that failed is `blocked` when one it uses failed too
+;;; (`blockers`).
 ;;;
 ;;; A spec with arguments runs once for each of N cases, each with generated
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
@@ -113,6 +115,7 @@
   (doc string "Its docstring.")
   (site string "The FILE:LINE of its defspec.")
   (generated bool "Whether it has arguments, and so cases.")
+  (uses (list string) "The names of the specs its body has a `use` of.")
   (run (fn (case) ending :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
        "Generates the inputs of a case and runs it: how it ended."))
 
@@ -121,12 +124,24 @@
   (let ((out (list entry) nil))
     out))
 
-(defun with-entry ((entries (list entry)) (name string) (doc string) (site string) (generated bool)
+(defun no-uses ()
+  "No spec's name."
+  (let ((out (list string) nil))
+    out))
+
+(defun with-use ((uses (list string)) (name string))
+  "USES, then the spec NAME, unless it is there."
+  (let ((out (list string) nil))
+    (foreach uses (push-back out it))
+    (unless (kwspec:gen:member-p name uses) (push-back out name))
+    out))
+
+(defun with-entry ((entries (list entry)) (name string) (doc string) (site string) (generated bool) (uses (list string))
                  (run (fn (case) ending :effects (alloc io fs-read fs-write fs-create net proc random time mutable))))
   "ENTRIES, then the spec NAME."
   (let ((out (list entry) nil))
     (foreach entries (push-back out it))
-    (push-back out (make-entry :name name :doc doc :site site :generated generated :run run))
+    (push-back out (make-entry :name name :doc doc :site site :generated generated :uses uses :run run))
     out))
 
 ;;; The invariants of the suite (design §6.9). The extension holds one to its
@@ -380,19 +395,99 @@
         (setf status (tell (format "~A\t~A\t~A" (.name it) (.site it) (on-one-line (.doc it)))))))
     status))
 
+;;; A spec may use one that comes after it, so whether it is `blocked` is known
+;;; only once all that it uses have ended.
+
+(defstruct result
+  "A spec that a suite run has run."
+  (spec entry "The spec.")
+  (ended ending "How it ended."))
+
+(defun result-of ((results (list result)) (name string))
+  "That of RESULTS of the spec NAME, nil when it has not ended yet."
+  (let ((out (or result nil) nil))
+    (foreach results
+      (when (= (.name (.spec it)) name) (setf out it)))
+    out))
+
+(defun all-used ((entries (list entry)) (e entry))
+  "The names of the specs of ENTRIES that E uses, each once: those it uses itself, then those that these do, and so on."
+  (let ((out (list string) (.uses e))
+        (i u64 0))
+    (while (< i (length out))
+      (let ((used (or entry nil) (entry-named entries (or (nth i out) ""))))
+        (typecase used
+          (nil nil)
+          ((foreach (.uses used) (setf out (with-use out it))))))
+      (setf i (+| u64 i 1)))
+    out))
+
+(defun failed-used ((entries (list entry)) (results (list result)) (e entry))
+  "The names of the specs that E uses, directly or not, and that failed when they ran by themselves. One that came to no verdict did not."
+  (let ((out (list string) nil))
+    (foreach (all-used entries e)
+      (let ((name string it)
+            (used (or result nil) (result-of results name)))
+        (typecase used
+          (nil nil)
+          ((when (= (.status (.ended used)) 1) (push-back out name))))))
+    out))
+
+(defun blockers ((entries (list entry)) (results (list result)) (r result))
+  "The names of the specs that block the one of R: none unless it failed. They are those that `failed-used` has of it and that use none that failed."
+  (let ((out (list string) nil))
+    (when (= (.status (.ended r)) 1)
+      (foreach (failed-used entries results (.spec r))
+        (let ((name string it)
+              (used (or entry nil) (entry-named entries name)))
+          (typecase used
+            (nil nil)
+            ((when (= (length (failed-used entries results used)) 0) (push-back out name)))))))
+    out))
+
+(defun listed ((names (list string)))
+  "NAMES with a comma between them."
+  (let ((out string ""))
+    (foreach names
+      (setf out (if (= out "") it (concat out ", " it))))
+    out))
+
+(defun blockers-known-p ((entries (list entry)) (results (list result)) (r result))
+  "Whether RESULTS has all that `blockers` of R goes by."
+  (let ((out bool #t))
+    (when (= (.status (.ended r)) 1)
+      (foreach (all-used entries (.spec r))
+        (typecase (result-of results it)
+          (nil (setf out #f))
+          (nil))))
+    out))
+
 (defun run-all ((entries (list entry)) (sut string) (channels (list kwspec:host:channel)) (suite-config configure) (invariants (list invariant))
                 (seed u64) (cases u64))
-  "Runs ENTRIES one after the other, each as `run-spec` does and whatever became of those before, and writes how each ended, then how many ended so: the exit status."
-  (let ((status u8 0) (passes u64 0) (failures u64 0) (mistakes u64 0) (absences u64 0))
+  "Runs ENTRIES one after the other, each as `run-spec` does and whatever became of those before, and writes how each ended, in their order and as soon as it is known, then how many ended so: the exit status."
+  (let ((status u8 0) (passes u64 0) (failures u64 0) (blocks u64 0) (mistakes u64 0) (absences u64 0)
+        (results (list result) nil)
+        (told u64 0))
     (foreach entries
-      (let ((ended ending (run-spec it sut channels suite-config invariants seed cases)))
-        (setf status (worse status (worse (.status ended) (tell (format "~A\t~A" (.name it) (.summary ended))))))
-        (cond ((= (.status ended) 0) (setf passes (+| u64 passes 1)))
-              ((= (.status ended) 1) (setf failures (+| u64 failures 1)))
-              ((= (.summary ended) "environment") (setf absences (+| u64 absences 1)))
-              (#t (setf mistakes (+| u64 mistakes 1))))))
-    (worse status (tell (format "~D specs: ~D passed, ~D failed, ~D harness error, ~D environment; seed ~D"
-                                (length entries) passes failures mistakes absences seed)))))
+      (push-back results (make-result :spec it :ended (run-spec it sut channels suite-config invariants seed cases)))
+      ;; It, and those before it that waited for it. After the last there is
+      ;; nothing to wait for.
+      (let ((i u64 0))
+        (foreach results
+          (when (and (= i told) (or (= (length results) (length entries)) (blockers-known-p entries results it)))
+            (let ((ended ending (.ended it))
+                  (by string (listed (blockers entries results it)))
+                  (summary string (if (= by "") (.summary ended) (format "blocked by ~A" by))))
+              (setf told (+| u64 told 1))
+              (setf status (worse status (worse (.status ended) (tell (format "~A\t~A" (.name (.spec it)) summary)))))
+              (cond ((= (.status ended) 0) (setf passes (+| u64 passes 1)))
+                    ((not (= by "")) (setf blocks (+| u64 blocks 1)))
+                    ((= (.status ended) 1) (setf failures (+| u64 failures 1)))
+                    ((= summary "environment") (setf absences (+| u64 absences 1)))
+                    (#t (setf mistakes (+| u64 mistakes 1))))))
+          (setf i (+| u64 i 1)))))
+    (worse status (tell (format "~D specs: ~D passed, ~D failed, ~D blocked, ~D harness error, ~D environment; seed ~D"
+                                (length entries) passes failures blocks mistakes absences seed)))))
 
 (defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64)
             (invariants (list invariant)))
@@ -423,5 +518,5 @@
         (nil (run-all entries sut channels suite-config invariants chosen count))
         ((.status (run-spec found sut channels suite-config invariants chosen count)))))))
 
-(export configure spec-run case ending entry no-entries with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64
+(export configure spec-run case ending entry no-entries no-uses with-use with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64
         no-settings with-setting case-seed argument with-input ungenerated no-case outcome run-case begin shrunk end run-once run)

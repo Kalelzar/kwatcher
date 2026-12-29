@@ -25,7 +25,7 @@
 //!   the host where each subexpression is written;
 //! - `invariants/`, a package too: its specs hold its suite's invariants, or
 //!   break the ones they must; with `--all` each spec runs, those after one
-//!   that is wrong too;
+//!   that is wrong too, and one that uses a spec that failed is `blocked`;
 //! - both packages again, optimized: what such a harness does not know of an
 //!   error a body raised, its report does not say;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
@@ -373,8 +373,24 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "order-of-a-cup\tfailed invariant\n" ++
         "orders-of-glasses\tfailed invariant\n" ++
         "heartbeat-left\tfailed closed-violation\n" ++
-        "13 specs: 4 passed, 8 failed, 1 harness error, 0 environment; seed 7\n")) r.wrong("--all says\n{s}{s}", .{ all.stdout, all.stderr });
+        // blocked.dfl. What a spec uses may come after it.
+        "before-it\tblocked by is-0\n" ++
+        "before-it-through-another\tblocked by is-0\n" ++
+        "through-one-that-passes\tblocked by is-0\n" ++
+        "gives-0\tpassed\n" ++
+        "is-0\tfailed check\n" ++
+        "after-it\tblocked by is-0\n" ++
+        "after-it-through-another\tblocked by is-0\n" ++
+        "fails\tfailed check\n" ++
+        "uses-two\tblocked by is-0, fails\n" ++
+        "comes-first\tpassed\n" ++
+        // Negative: what it uses passed by itself, or came to no verdict.
+        "fails-only-in-the-use\tfailed precondition\n" ++
+        "uses-one-without-a-verdict\tfailed check\n" ++
+        "25 specs: 6 passed, 12 failed, 6 blocked, 1 harness error, 0 environment; seed 7\n")) r.wrong("--all says\n{s}{s}", .{ all.stdout, all.stderr });
     r.expect("--all", all.stderr, "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n");
+    // Its own report is what it is without the others.
+    r.expect("--all", all.stderr, "spec before-it: failed: precondition\n");
     // A docstring is on one line, whatever it has.
     const list = try r.run(&.{ harness, "--list" }, ".");
     if (!std.meta.eql(list.term, .{ .exited = 0 })) r.wrong("--list: {f}\n{s}", .{ list.term, list.stderr });

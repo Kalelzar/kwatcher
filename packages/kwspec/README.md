@@ -107,7 +107,8 @@ until the end of the spec that uses it, also after the form the `use` is in has
 ended. An argument that is not given is generated, and is in the report as
 `priced.qty`. Its CONFIG joins that of the spec that uses it: two that set one
 path do not compile. When the used spec fails, the report says "precondition
-failed: `priced`".
+failed: `priced`"; a run of the whole suite says `blocked` when `priced` fails by
+itself too.
 
 A `definvariant` is about every run of every spec of the program. It is looked
 at once the spec has ended, over all its records, and waits for nothing: the
@@ -191,18 +192,28 @@ and then how many there were:
 ```
 order-is-priced	passed
 wrong-total	failed check
+uses-below-20	blocked by below-20
 sends-nowhere	harness error
-3 specs: 1 passed, 1 failed, 1 harness error, 0 environment; seed 7
+below-20	failed check
+5 specs: 1 passed, 2 failed, 1 blocked, 1 harness error, 0 environment; seed 7
 ```
 
-A tab is between the name and `passed`, `failed KIND`, `harness error` or
-`environment`; the last line has none. `--all --seed` with that seed makes the
-same inputs again. The harness exits with
+A tab is between the name and `passed`, `failed KIND`, `blocked by NAME`,
+`harness error` or `environment`; the last line has none. `--all --seed` with
+that seed makes the same inputs again.
+
+A spec that failed is `blocked` when one that it uses, itself or through others,
+failed too as the run ran it by itself: mend that one first. There may be
+several, `blocked by NAME, NAME`; one that is blocked itself is not named, but
+what blocks it. A blocked spec has run, and its report on the standard error is
+the one it has alone. When it comes before a spec it uses, its line, and so
+those after it, are written once that spec has ended. `--spec` never says
+`blocked`. The harness exits with
 
 | Status | When | Who can fix it |
 |---|---|---|
 | 0 | the spec passed | |
-| 1 | it failed: `spec NAME: failed: KIND` and a report | who writes the SUT |
+| 1 | it failed: `spec NAME: failed: KIND` and a report; with `--all` it may be `blocked` | who writes the SUT |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
