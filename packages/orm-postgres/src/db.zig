@@ -212,7 +212,12 @@ pub fn execNext(
     db: *Db,
     allocator: std.mem.Allocator,
 ) !?RowT {
-    if (stmt_slot.* == null) stmt_slot.* = .{ .result = try db.conn.query(sql_text, wireArgs(args)) };
+    if (stmt_slot.* == null) {
+        // Not in one: the slot would be set before the query fails, and what
+        // is closed then isn't there.
+        const result = try db.conn.query(sql_text, wireArgs(args));
+        stmt_slot.* = .{ .result = result };
+    }
     const row = (try stmt_slot.*.?.result.next()) orelse return null;
     return try readRow(RowT, row, allocator);
 }

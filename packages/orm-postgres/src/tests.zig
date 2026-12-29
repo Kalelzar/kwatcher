@@ -237,6 +237,24 @@ test "a null where none was declared is an error" {
     try testing.expectEqual(1, try f.a.scalarInt("SELECT 1"));
 }
 
+test "a select that fails can be closed, and the connection goes on" {
+    var f: Fixture = try .init("kw_fail");
+    defer f.deinit();
+    const a = testing.allocator;
+    // Refused when it is prepared, when its parameters are read, and while it
+    // runs.
+    var p = Query.raw(struct { n: i64 }, "SELECT n FROM nothing WHERE ?", .{true});
+    try testing.expectError(error.PG, p.next(&f.a, a));
+    p.deinit(a);
+    var q = Query.raw(struct { same: bool }, "SELECT '{}'::jsonb = ?", .{o.Json{ .text = "\"\\u0000\"" }});
+    try testing.expectError(error.PG, q.next(&f.a, a));
+    q.deinit(a);
+    var r = Query.raw(struct { n: i64 }, "SELECT 1 / ?", .{@as(i64, 0)});
+    try testing.expectError(error.PG, r.next(&f.a, a));
+    r.deinit(a);
+    try testing.expectEqual(1, try f.a.scalarInt("SELECT 1"));
+}
+
 test "transactions" {
     var f: Fixture = try .init("kw_tx");
     defer f.deinit();
