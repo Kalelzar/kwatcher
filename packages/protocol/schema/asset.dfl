@@ -1,0 +1,37 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+(module kwatcher:protocol:asset)
+
+;;; What other programs tell kw-asset-hub.
+
+(defstruct offer-info
+  "A file that belongs to a source and that the source's own plugin can't get.
+The hub fetches it, keeps it and gives it to the analyzers of that source."
+  (source string "The source's name in the hub's addresses.")
+  (name string "What the file is. A newer one with this name takes its place.")
+  (url string "Where the hub gets it. It has to stay there: the offer may be read much
+later.")
+  (sha256 string "Hash of its bytes, 64 lowercase hex digits. What the hub already has it
+doesn't fetch, and anything else at that address it doesn't take.")
+  (bytes u64 "Its size."))
+
+(defschema offer offer-info "asset-offer"
+  "A file for one of the hub's sources."
+  (1 "From whoever has the file, when it is new and at every start."
+    source name url sha256 bytes))
+
+(export offer offer-info)
