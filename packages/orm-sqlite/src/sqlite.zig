@@ -38,6 +38,7 @@ pub const db = @import("db.zig");
 
 // Schema declaration.
 pub const Table = model.Table;
+pub const External = model.External;
 pub const PK = model.PK;
 pub const FK = model.FK;
 pub const Unique = model.Unique;
@@ -59,6 +60,7 @@ pub const SchemaIr = ir.SchemaIr;
 // DDL generation.
 pub const renderTable = generator.renderTable;
 pub const TableGen = generator.TableGen;
+pub const IndexGen = generator.IndexGen;
 
 // Migrations.
 pub const MigrationOp = migration.MigrationOp;
@@ -120,6 +122,92 @@ const Post = Table(
         title: []const u8,
     },
 );
+
+const Reading = Table(
+    .reading,
+    struct {
+        pub const constraints = .{ .unique = .{.{ .sensor, .at }} };
+        pub const indexes = .{ .reading_latest = .{ .on = .{ .sensor, .{ .desc = .at } } } };
+        id: PK(u64),
+        sensor: []const u8,
+        at: i64,
+        value: f64,
+    },
+);
+
+test "indexes: DDL, and a rebuild keeps them" {
+    try std.testing.expectEqualStrings(
+        "CREATE INDEX IF NOT EXISTS reading_latest ON reading(sensor,at DESC);\n",
+        IndexGen(Reading),
+    );
+    const Before = Table(.reading, struct { id: PK(u64), sensor: []const u8, at: i64, value: f64 });
+    const old = comptime SchemaIr(.{Before});
+    const new = comptime SchemaIr(.{Reading});
+    // The unique group forces the rebuild.
+    const up = comptime renderMigration(diff(old, new), .up);
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Before));
+    try conn.execAll(up);
+    try std.testing.expectEqual(1, try conn.scalarInt("SELECT count(*) FROM sqlite_master WHERE name = 'reading_latest'"));
+    try conn.execAll(comptime renderMigration(diff(old, new), .down));
+    try std.testing.expectEqual(0, try conn.scalarInt("SELECT count(*) FROM sqlite_master WHERE name = 'reading_latest'"));
+}
+
+test "indexes: added and changed without a rebuild" {
+    const Plain = Table(.reading, struct {
+        pub const constraints = .{ .unique = .{.{ .sensor, .at }} };
+        id: PK(u64),
+        sensor: []const u8,
+        at: i64,
+        value: f64,
+    });
+    const ops = comptime diff(SchemaIr(.{Plain}), SchemaIr(.{Reading}));
+    try std.testing.expectEqualStrings("CREATE INDEX IF NOT EXISTS reading_latest ON reading(sensor,at DESC);\n", comptime renderMigration(ops, .up));
+    try std.testing.expectEqualStrings("DROP INDEX reading_latest;\n", comptime renderMigration(ops, .down));
+    try std.testing.expectEqual(0, comptime diff(SchemaIr(.{Reading}), SchemaIr(.{Reading})).len);
+}
+
+test "limit, offset, first, raw" {
+    const a = std.testing.allocator;
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Reading));
+    for (0..5) |i| {
+        try Query.insertInto(Reading).values(.{ .sensor = "s", .at = @as(i64, @intCast(i)), .value = 0.5 }).exec(&conn);
+    }
+    const base = Query.from(.r, Reading).select(.{ .r = .{ .at = .at } }).where(.at, .gt, 0).orderby(.at, .desc);
+    try std.testing.expectEqualStrings("SELECT r.at AS at FROM reading r WHERE r.at > ? ORDER BY r.at DESC LIMIT ?", base.limit(1).sql());
+    try std.testing.expectEqual(4, (try base.limit(1).first(&conn, a)).?.at);
+
+    var page = base.limit(2).offset(1);
+    defer page.deinit(a);
+    try std.testing.expectEqual(3, (try page.next(&conn, a)).?.at);
+    try std.testing.expectEqual(2, (try page.next(&conn, a)).?.at);
+    try std.testing.expectEqual(null, try page.next(&conn, a));
+
+    var sums = Query.raw(struct { n: i64, total: f64 }, "SELECT count(*), sum(value) FROM reading WHERE at >= ?", .{@as(i64, 1)});
+    defer sums.deinit(a);
+    const row = (try sums.next(&conn, a)).?;
+    try std.testing.expectEqual(4, row.n);
+    try std.testing.expectEqual(2.0, row.total);
+}
+
+test "onConflict with a unique group" {
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Reading));
+    const insert = Query.insertInto(Reading).values(.{ .sensor = "s", .at = 1, .value = 1.0 });
+    try insert.exec(&conn);
+    try insert.onConflict(.{ .sensor, .at }).doNothing().exec(&conn);
+    const again = Query.insertInto(Reading).values(.{ .sensor = "s", .at = 1, .value = 2.0 }).onConflict(.{ .sensor, .at }).doUpdate(.{.value});
+    try std.testing.expectEqualStrings(
+        "INSERT INTO reading (sensor,at,value) VALUES (?,?,?) ON CONFLICT(sensor,at) DO UPDATE SET value = excluded.value",
+        again.sql(),
+    );
+    try again.exec(&conn);
+    try std.testing.expectEqual(1, try conn.scalarInt("SELECT count(*) FROM reading WHERE value = 2.0"));
+}
 
 fn getAllKinds(conn: *Db, id: u64, allocator: std.mem.Allocator) ![]const []const u8 {
     // This is just a prepared statement.

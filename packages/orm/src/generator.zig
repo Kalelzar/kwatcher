@@ -75,6 +75,27 @@ pub fn Generator(comptime B: type) type {
             return res ++ renderUniqueClauses(t) ++ ")";
         }
 
+        pub fn renderIndex(comptime table: []const u8, comptime index: model.Index) []const u8 {
+            comptime var res: []const u8 = (if (index.unique) "CREATE UNIQUE INDEX IF NOT EXISTS " else "CREATE INDEX IF NOT EXISTS ") ++
+                B.ident(index.name) ++ " ON " ++ B.ident(table) ++ "(";
+            for (index.columns, 0..) |c, i| {
+                if (i != 0) res = res ++ ",";
+                res = res ++ B.ident(c.name) ++ (if (c.desc) " DESC" else "");
+            }
+            return res ++ ");\n";
+        }
+
+        /// The statements for a table's indexes, "" if it has none.
+        pub fn renderIndexes(comptime t: ir.TableIr) []const u8 {
+            comptime var res: []const u8 = "";
+            for (t.indexes) |index| res = res ++ renderIndex(t.name, index);
+            return res;
+        }
+
+        pub fn IndexGen(comptime Tbl: type) []const u8 {
+            return comptime renderIndexes(ir.TableIrOf(Tbl));
+        }
+
         pub fn TableGen(comptime Tbl: type) []const u8 {
             return comptime renderTable(ir.TableIrOf(Tbl));
         }

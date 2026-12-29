@@ -122,8 +122,11 @@ pub fn renderRebuild(comptime from: ir.TableIr, comptime to: ir.TableIr) []const
     res = res ++ " FROM " ++ from.name ++ ";\n";
     res = res ++ "DROP TABLE " ++ from.name ++ ";\n";
     res = res ++ "ALTER TABLE _mig_" ++ to.name ++ " RENAME TO " ++ to.name ++ ";\n";
-    return res;
+    // They went with the old table.
+    return res ++ generator.renderIndexes(to);
 }
+
+pub const rebuild_recreates_indexes = true;
 
 /// Foreign keys are off around a migration: rebuild recipes contain DROP
 /// TABLE. The pragma is a no-op inside a transaction, so it goes outside.

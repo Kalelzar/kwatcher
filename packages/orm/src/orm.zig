@@ -34,6 +34,7 @@
 //! | `finish(sql)` | a complete statement; its parameters arrive as `?` |
 //! | `insert_ignore` | `.prefix` up to the table name and `.suffix` of an insert that skips conflicts |
 //! | `renderAddColumn(table, col)`, `renderRebuild(from, to)` | DDL that has no common form |
+//! | `rebuild_recreates_indexes` | whether `renderRebuild` leaves the table with the indexes of `to` |
 //! | `Db`, `Stmt` | connection and open statement; `Db` has `exec`, `execAll`, `lastError` |
 //! | `execDml`, `execDmlReturning`, `execNext` | running statements |
 //! | `beginMigration`, `commitMigration`, `rollbackMigration` | the runner's transaction |

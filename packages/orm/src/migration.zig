@@ -40,6 +40,8 @@ pub fn Migration(comptime B: type) type {
             add_column: struct { table: []const u8, column: ir.ColumnIr },
             drop_column: struct { table: []const u8, column: ir.ColumnIr },
             rebuild: struct { old: ir.TableIr, new: ir.TableIr },
+            create_index: struct { table: []const u8, index: model.Index },
+            drop_index: struct { table: []const u8, index: model.Index },
         };
 
         pub const Direction = enum { up, down };
@@ -108,6 +110,27 @@ pub fn Migration(comptime B: type) type {
             return false;
         }
 
+        fn indexEql(comptime a: model.Index, comptime b: model.Index) bool {
+            if (!std.mem.eql(u8, a.name, b.name) or a.unique != b.unique or a.columns.len != b.columns.len) return false;
+            for (a.columns, b.columns) |ca, cb| {
+                if (!std.mem.eql(u8, ca.name, cb.name) or ca.desc != cb.desc) return false;
+            }
+            return true;
+        }
+
+        /// The indexes of `a` that `b` doesn't have, or has differently.
+        fn indexesWithout(comptime a: ir.TableIr, comptime b: ir.TableIr) []const model.Index {
+            comptime var res: []const model.Index = &.{};
+            for (a.indexes) |ia| {
+                comptime var same = false;
+                for (b.indexes) |ib| {
+                    if (indexEql(ia, ib)) same = true;
+                }
+                if (!same) res = res ++ &[_]model.Index{ia};
+            }
+            return res;
+        }
+
         /// Column order is ignored: our SQL always names columns explicitly.
         /// Renames are undecidable from a diff and come out as drop+add (lossy);
         /// an explicit annotation can upgrade that later.
@@ -133,6 +156,17 @@ pub fn Migration(comptime B: type) type {
                 for (ot.columns) |oc| {
                     if (findColumn(nt, oc.name) == null and (!alterable(oc) or inUniqueGroup(ot, oc.name))) needs_rebuild = true;
                 }
+                if (needs_rebuild and B.rebuild_recreates_indexes) {
+                    ops = ops ++ &[_]MigrationOp{.{ .rebuild = .{ .old = ot, .new = nt } }};
+                    continue;
+                }
+                // An index goes before its columns and comes after them.
+                for (indexesWithout(ot, nt)) |index| {
+                    ops = ops ++ &[_]MigrationOp{.{ .drop_index = .{ .table = nt.name, .index = index } }};
+                }
+                defer for (indexesWithout(nt, ot)) |index| {
+                    ops = ops ++ &[_]MigrationOp{.{ .create_index = .{ .table = nt.name, .index = index } }};
+                };
                 if (needs_rebuild) {
                     ops = ops ++ &[_]MigrationOp{.{ .rebuild = .{ .old = ot, .new = nt } }};
                     continue;
@@ -158,21 +192,25 @@ pub fn Migration(comptime B: type) type {
 
         pub fn renderUp(comptime op: MigrationOp) []const u8 {
             return switch (op) {
-                .create_table => |t| generator.renderTable(t) ++ ";\n",
+                .create_table => |t| generator.renderTable(t) ++ ";\n" ++ generator.renderIndexes(t),
                 .drop_table => |t| "DROP TABLE " ++ B.ident(t.name) ++ ";\n",
                 .add_column => |a| B.renderAddColumn(a.table, a.column),
                 .drop_column => |d| "ALTER TABLE " ++ B.ident(d.table) ++ " DROP COLUMN " ++ B.ident(d.column.name) ++ ";\n",
                 .rebuild => |r| B.renderRebuild(r.old, r.new),
+                .create_index => |c| generator.renderIndex(c.table, c.index),
+                .drop_index => |d| "DROP INDEX " ++ B.ident(d.index.name) ++ ";\n",
             };
         }
 
         pub fn renderDown(comptime op: MigrationOp) []const u8 {
             return switch (op) {
                 .create_table => |t| "DROP TABLE " ++ B.ident(t.name) ++ ";\n",
-                .drop_table => |t| generator.renderTable(t) ++ ";\n",
+                .drop_table => |t| generator.renderTable(t) ++ ";\n" ++ generator.renderIndexes(t),
                 .add_column => |a| "ALTER TABLE " ++ B.ident(a.table) ++ " DROP COLUMN " ++ B.ident(a.column.name) ++ ";\n",
                 .drop_column => |d| B.renderAddColumn(d.table, d.column),
                 .rebuild => |r| B.renderRebuild(r.new, r.old),
+                .create_index => |c| "DROP INDEX " ++ B.ident(c.index.name) ++ ";\n",
+                .drop_index => |d| generator.renderIndex(d.table, d.index),
             };
         }
 

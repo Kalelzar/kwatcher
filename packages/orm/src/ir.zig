@@ -55,6 +55,8 @@ pub fn Ir(comptime B: type) type {
             /// is load-bearing: committed ZON snapshots written before this field
             /// existed omit it and rely on default tolerance at typed import.
             uniques: []const []const []const u8 = &.{},
+            /// The default matters here as well.
+            indexes: []const model.Index = &.{},
         };
 
         pub const Schema = struct {
@@ -179,7 +181,17 @@ pub fn Ir(comptime B: type) type {
                     ));
                 }
             }
-            return .{ .name = @tagName(Tbl.name), .columns = cols, .uniques = uniques };
+            const indexes = model.indexesOf(Tbl);
+            for (indexes) |index| {
+                for (index.columns) |ic| {
+                    comptime var found = false;
+                    for (cols) |c| {
+                        if (std.mem.eql(u8, c.name, ic.name)) found = true;
+                    }
+                    if (!found) @compileError("Table '" ++ @tagName(Tbl.name) ++ "': index '" ++ index.name ++ "' names '" ++ ic.name ++ "', which is not a column.");
+                }
+            }
+            return .{ .name = @tagName(Tbl.name), .columns = cols, .uniques = uniques, .indexes = indexes };
         }
 
         pub fn SchemaIr(comptime tables: anytype) Schema {
