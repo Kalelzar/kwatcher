@@ -66,6 +66,7 @@ pub const IndexGen = generator.IndexGen;
 pub const MigrationOp = migration.MigrationOp;
 pub const diff = migration.diff;
 pub const renderMigration = migration.renderMigration;
+pub const checkTable = Backend.checkTable;
 
 // Query building.
 pub const Query = query.Query;
@@ -166,6 +167,16 @@ test "indexes: added and changed without a rebuild" {
     try std.testing.expectEqualStrings("CREATE INDEX IF NOT EXISTS reading_latest ON reading(sensor,at DESC);\n", comptime renderMigration(ops, .up));
     try std.testing.expectEqualStrings("DROP INDEX reading_latest;\n", comptime renderMigration(ops, .down));
     try std.testing.expectEqual(0, comptime diff(SchemaIr(.{Reading}), SchemaIr(.{Reading})).len);
+}
+
+test "checkTable: what another application owns" {
+    const a = std.testing.allocator;
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Reading));
+    try checkTable(comptime TableIrOf(External(.reading, struct { at: i64 })), &conn, a);
+    try std.testing.expectError(error.ExternalTableMismatch, checkTable(comptime TableIrOf(External(.reading, struct { nope: i64 })), &conn, a));
+    try std.testing.expectError(error.ExternalTableMismatch, checkTable(comptime TableIrOf(External(.nowhere, struct { at: i64 })), &conn, a));
 }
 
 test "limit, offset, first, raw" {

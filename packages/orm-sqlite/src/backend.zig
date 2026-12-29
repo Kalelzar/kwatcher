@@ -150,3 +150,18 @@ fn enableForeignKeys(db: *Db) void {
     db.exec("PRAGMA foreign_keys = ON") catch
         std.log.scoped(.kw_orm_migrate).err("Failed to re-enable foreign keys after migrating.", .{});
 }
+
+/// Whether the database has the table with these columns. Their types aren't
+/// compared: sqlite stores what it is given.
+pub fn checkTable(comptime t: ir.TableIr, db: *Db, _: std.mem.Allocator) !void {
+    const sql = comptime blk: {
+        var res: []const u8 = "SELECT ";
+        for (t.columns, 0..) |c, i| res = res ++ (if (i != 0) "," else "") ++ t.name ++ "." ++ c.name;
+        break :blk res ++ " FROM " ++ t.name;
+    };
+    const stmt = db.conn.prepare(sql) catch {
+        std.log.scoped(.kw_orm_sqlite).warn("The table '{s}' isn't as declared: {s}", .{ t.name, db.lastError() });
+        return error.ExternalTableMismatch;
+    };
+    stmt.deinit();
+}
