@@ -20,6 +20,7 @@
 (module kwspec-fixtures:orders)
 (require kwspec)
 (require kwspec:amqp)
+(require kwspec:cron)
 (require kwspec:host)
 (require kwspec:http)
 (require kwspec:http-client)
@@ -29,6 +30,11 @@
   (item string "The item.")
   (qty u32 "How many.")
   (total u64 "What they cost, in cents."))
+
+(defstruct stock
+  "How many of an item are left."
+  (item string "The item.")
+  (left u32 "How many."))
 
 (defun price-p ((r kwspec:record))
   "Whether R asks the upstream for a price."
@@ -184,7 +190,7 @@
     (kwspec:send nowhere (order "mug" 1))))
 
 (defun answer-amqp ((ex kwspec:executor))
-  "Answers on a channel that takes no answer."
+  "Answers on a channel that takes another answer."
   (kwspec:body
     (kwspec:on amqp (priced-p raw)
       (respond 200 "{}"))))
@@ -203,8 +209,22 @@
   (kwspec:use sends-nowhere))
 
 (defspec answers-amqp () ()
-  "Calls a body that answers on a channel that takes no answer."
+  "Calls a body that answers on a channel that takes another answer."
   (answer-amqp ex))
+
+(defspec asks-and-replies () ()
+  "The harness asks the SUT over the broker, and answers what the SUT asks."
+  (kwspec:closed amqp)
+  (kwspec:on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (kwspec:on amqp (kwspec:amqp:publish-p raw "amq.direct" "stock.ask")
+    (reply (make-stock :item "mug" :left 1)))
+  (kwspec:send amqp (kwspec:amqp:message "amq.direct" "orders.quote" "{\"item\":\"mug\",\"qty\":3}" :reply-to "back"))
+  (kwspec:await (exactly-once amqp priced-order (kwspec:amqp:publish-p raw "amq.direct" "back"))
+    (kwspec:check (= (.total it) 3750)))
+  (kwspec:send cron (kwspec:cron:tick "stock_check"))
+  (kwspec:await (exactly-once amqp stock (kwspec:amqp:publish-p raw "amq.direct" "stock.low"))
+    (kwspec:check (= (.left it) 1))))
 
 (defspec requests-on-amqp () ()
   "Calls a body that sends a request on a channel that takes none."

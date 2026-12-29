@@ -15,7 +15,7 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; A body form names a channel the suite binds, and an `on` one whose driver
-;;; takes an answer (design §4.3, §9.2).
+;;; takes what it answers with (design §4.3, §9.2).
 
 (module kwspec-fixtures:channels)
 (require kwspec)
@@ -32,8 +32,16 @@
   (kwspec:closed amqp nothing)) ;! the suite has no channel 'nothing'
 
 (defspec answers-amqp () ()
-  "Answers a channel whose driver is the broker."
-  (kwspec:on amqp #t (respond 200 "{}"))) ;! no `on` may answer the channel 'amqp' — its driver is amqp
+  "Answers a channel whose driver is the broker as an HTTP request."
+  (kwspec:on amqp #t (respond 200 "{}"))) ;! no `on` may answer the channel 'amqp' — its driver is amqp, which takes `(reply PAYLOAD)` and no `respond`
+
+(defspec replies-to-idp () ()
+  "Answers an HTTP request as a publish."
+  (kwspec:on idp #t (reply "{}"))) ;! no `on` may answer the channel 'idp' — its driver is http-client, which takes `(respond STATUS BODY)` and no `reply`
+
+(defspec replies-to-public () ()
+  "Answers the channel it sends on."
+  (kwspec:on public #t (reply "{}"))) ;! no `on` may answer the channel 'public' — its driver is http, which takes no answer
 
 (defspec answers-public () ()
   "Answers the channel it sends on."

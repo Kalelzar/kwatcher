@@ -1,0 +1,61 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The answers of an `on` that are none (design §4.6, §9.2).
+
+(module kwspec-fixtures:replies)
+(require kwspec)
+
+(defsuite suite
+    ((amqp :inverted)
+     (idp :inverted :driver http-client))
+  "Binds two channels that take answers.")
+
+(defspec replies-with-nothing () ()
+  "Has no payload."
+  (kwspec:on amqp #t (reply))) ;! :malformed-form
+
+(defspec replies-with-a-status () ()
+  "Has more than a payload."
+  (kwspec:on amqp #t (reply 200 "{}"))) ;! :malformed-form
+
+(defspec answers-both-ways () ()
+  "Has a reply and a response: no channel takes both."
+  (kwspec:on amqp #t (reply "{}") (respond 200 "{}"))) ;! :malformed-form
+
+(defspec answers-both-ways-too () ()
+  "The same, the other way round."
+  (kwspec:on idp #t (respond 200 "{}") (reply "{}"))) ;! :malformed-form
+
+(defspec acks () ()
+  "Every publish is confirmed."
+  (kwspec:on amqp #t (acked))) ;! :unknown-response
+
+(defspec returns () ()
+  "Says a publish has no route."
+  (kwspec:on amqp #t (unroutable))) ;! :unknown-response
+
+(defspec faults () ()
+  "Says the broker fails."
+  (kwspec:on amqp #t (fault :closed))) ;! :unknown-response
+
+(defspec faults-after-a-reply () ()
+  "The same, after an answer."
+  (kwspec:on amqp #t (reply "{}") (fault :closed))) ;! :unknown-response
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

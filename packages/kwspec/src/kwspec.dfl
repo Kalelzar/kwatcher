@@ -38,6 +38,7 @@
 
 (module kwspec)
 (require dfull)
+(require kwspec:amqp)
 (require kwspec:host)
 (require std:json)
 
@@ -112,13 +113,13 @@
         (handlers (list handler) (.handlers ex)))
     $(((id u32) (n u32) (r record)) (run-handler ids handlers id n r))))
 
-(defun with-handler ((ex executor) (site string) (channel string) (run handler))
-  "EX with the handler RUN of CHANNEL after its others."
+(defun with-handler ((ex executor) (site string) (channel string) (answers string) (run handler))
+  "EX with the handler RUN of CHANNEL, which ANSWERS with `respond` or `reply`, after its others."
   (let ((ids (list u32) nil)
         (handlers (list handler) nil))
     (foreach (.ids ex) (push-back ids it))
     (foreach (.handlers ex) (push-back handlers it))
-    (push-back ids (kwspec:host:install (.sut ex) site channel))
+    (push-back ids (kwspec:host:install (.sut ex) site channel answers))
     (push-back handlers run)
     (make-executor :sut (.sut ex) :ids ids :handlers handlers :depth (.depth ex))))
 
@@ -584,7 +585,7 @@ top-level form has, as those one macro call makes have one column."
   (or (= name "contract") (= name "passthrough") (= name "respond-recorded")))
 
 (defmacro on (&whole form &rest forms)
-  "(on CHANNEL MATCHER (respond STATUS BODY)...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth response, those after the last with the last."
+  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish."
   (declare (transparent))
   (let ((site dfull:form (site-of "on" form forms))
         (channel dfull:form (string-form (name-of (item forms 0))))
@@ -593,6 +594,7 @@ top-level form has, as those one macro call makes have one column."
         (clauses (list dfull:form) nil)
         (n dfull:form (dfull:form:sym (dfull:gensym "n")))
         (raw dfull:form (symbol-form "raw"))
+        (answers string "")
         (at u64 0))
     ;; Before the rules of today's responses: one of phase 2d may be on any
     ;; channel, and `(contract NAME)` stands there without a matcher (§13.3).
@@ -600,15 +602,22 @@ top-level form has, as those one macro call makes have one column."
       (when (later-response-p (head-of it)) (raise :comes-with-phase-2d)))
     (when (= (length responses) 0) (raise :malformed-form))
     (foreach responses
-      (unless (= (head-of it) "respond") (raise :unknown-response))
+      (unless (or (= (head-of it) "respond") (= (head-of it) "reply")) (raise :unknown-response))
+      ;; No channel takes both.
+      (unless (or (= answers "") (= answers (head-of it))) (raise :malformed-form))
+      (setf answers (head-of it))
       (let ((parts (list dfull:form) (dfull:items it))
-            (answer dfull:form `(answer ,(item parts 1) ,(item parts 2)))
+            (replies bool (= answers "reply"))
+            (answer dfull:form (if replies
+                                   `(kwspec:amqp:reply ,(item parts 1))
+                                   `(answer ,(item parts 1) ,(item parts 2))))
             (number dfull:form (dfull:form:literal (dfull:literal:integer (format "~D" at)))))
+        (when (and replies (> (length parts) 2)) (raise :malformed-form))
         (setf at (+| u64 at 1))
         (push-back clauses `(,(if (= at (length responses)) '#t `(= ,n ,number)) ,answer))))
     `(setf ,(symbol-form "ex")
            (with-handler
-             ,(symbol-form "ex") ,site ,channel
+             ,(symbol-form "ex") ,site ,channel ,(string-form answers)
              (lambda ((,n u32) (,raw record))
                (declare (ignorable ,n ,raw))
                (with-effects (alloc) (if ,matcher (cond ,@clauses) nil)))))))

@@ -16,10 +16,32 @@
 
 ;;; The driver module of AMQP (KWSPEC design §9.2), bound `:inverted`: the
 ;;; harness is the broker, over KWRC v4, and confirms every call. Its records
-;;; are the SUT's publishes.
+;;; are the SUT's publishes; a handler answers one with `(reply PAYLOAD)`. A
+;;; message that is sent is delivered to the SUT's consumers.
 
 (module kwspec:amqp)
 (require kwspec:host)
+(require std:json)
+
+(defgeneric payload [t type] ((value t)) :returns string
+  "The body of a message with the payload VALUE.")
+
+(defmethod payload [[t type]] ((value t))
+  "VALUE as JSON."
+  (std:json:encode value))
+
+(defmethod payload [[s string]] ((value s))
+  "Of a string: itself, the text of the body."
+  value)
+
+(defun reply [t type] ((body t))
+  "What `(reply BODY)` answers a publish with. :refinement-violated when BODY has no JSON: a handler raises no error of its own."
+  (kwspec:host:make-response :status 0 :headers nil :body (catch (payload body) (#t (raise :refinement-violated)))))
+
+(defun message [t type] ((exchange string) (key string) (body t) &keyword (reply-to string))
+  "The message with the payload BODY that is published to EXCHANGE with the routing key KEY, to be answered on REPLY-TO."
+  (kwspec:host:make-message :kind kwspec:host:amqp-message :method "" :target key :headers nil :body (payload body)
+                            :exchange exchange :reply-to reply-to))
 
 (defun exchange ((r kwspec:host:record))
   "The exchange of the publish R; \"\" for another record."
@@ -41,4 +63,4 @@
   "Whether R publishes to the exchange TO with the routing key KEY."
   (and (= (exchange r) to) (= (routing-key r) key)))
 
-(export exchange routing-key reply-to body publish-p)
+(export payload reply message exchange routing-key reply-to body publish-p)

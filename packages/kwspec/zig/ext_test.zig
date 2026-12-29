@@ -139,7 +139,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []c
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -150,7 +150,7 @@ fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
         .{ .spec = "a-config-that-raises", .says = "harness error: the CONFIG of the spec 'a-config-that-raises' raised an error\n" },
         .{ .spec = "sends-nowhere", .says = "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n", .form = "(kwspec:send nowhere " },
         .{ .spec = "uses-what-sends-nowhere", .says = "harness error: the spec 'uses-what-sends-nowhere': the suite has no channel nowhere\n", .form = "(kwspec:send nowhere " },
-        .{ .spec = "answers-amqp", .says = "harness error: the spec 'answers-amqp': channel amqp is amqp, which takes no answer\n", .form = "(kwspec:on amqp " },
+        .{ .spec = "answers-amqp", .says = "harness error: the spec 'answers-amqp': channel amqp is amqp, which takes no `respond`\n", .form = "(kwspec:on amqp " },
         .{ .spec = "requests-on-amqp", .says = "harness error: the spec 'requests-on-amqp': channel amqp is amqp, which takes no such message\n", .form = "(kwspec:send amqp " },
     }) |case| {
         const got = try r.run(&.{ harness, "--spec", case.spec, "--sut", sut }, ".");

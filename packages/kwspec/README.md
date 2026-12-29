@@ -43,7 +43,23 @@ end of a spec wait until nothing more came for 500 ms. One rule says what
 restarts these: a record or a KWEV event of the spec's traces, and nothing
 uncorrelated. Before its first `send` a spec has no trace yet, and every record
 and event does. Of AMQP's calls only a publish ever does
-([docs/delta/2C-Q1.md](docs/delta/2C-Q1.md)).
+([docs/delta/2C-Q1.md](docs/delta/2C-Q1.md)). So does a message of the harness's
+when it is delivered, and nothing settles while one waits for a consumer.
+
+On an `amqp` channel `send` publishes a message to the SUT's consumers, and
+`(reply PAYLOAD)` answers what the SUT publishes, on its `reply_to`:
+
+```lisp
+(send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "mug" :qty 3) :reply-to "quotes.back"))
+(await (exactly-once amqp priced-order (amqp:publish-p raw "amq.direct" "quotes.back")))
+
+(on amqp (amqp:publish-p raw "amq.direct" "stock.ask")
+  (reply (make-stock :item "mug" :left 4)))
+```
+
+A PAYLOAD is written as JSON, a string as it is. A message that no consumer is
+bound for waits for one, and is in the report of the form that times out
+([docs/delta/2D-A1.md](docs/delta/2D-A1.md)).
 
 A spec may take arguments, whose values are generated from their types:
 

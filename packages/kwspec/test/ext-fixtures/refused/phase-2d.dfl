@@ -39,7 +39,7 @@
   (kwspec:on http-client #t (contract device-announce))) ;! :comes-with-phase-2d
 
 (defspec later-contract-on-amqp () ()
-  "Is the contract's handler of the design's §13.3, on a channel no handler answers yet."
+  "Is the contract's handler of the design's §13.3, on a channel whose handlers reply."
   (kwspec:on amqp (contract device-announce))) ;! :comes-with-phase-2d
 
 (defspec later-contract-matched () ()

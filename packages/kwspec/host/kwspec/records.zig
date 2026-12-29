@@ -100,6 +100,11 @@ pub const Record = struct {
         return r.driver == .amqp and !std.mem.eql(u8, r.op, "publish");
     }
 
+    /// Whether an `on` may answer it: a request, or a publish.
+    pub fn answerable(r: *const Record) bool {
+        return r.synchronous() or (r.driver == .amqp and !r.housekeeping());
+    }
+
     /// What a report says of it, on one line.
     pub fn format(r: *const Record, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{s} {s}", .{ r.channel, r.op });
@@ -123,7 +128,7 @@ pub const Record = struct {
 };
 
 const HttpClientOps = enum(u16) { unknown, request, response, @"error" };
-const AmqpOps = enum(u16) {
+pub const AmqpOps = enum(u16) {
     unknown,
     open_channel,
     close_channel,
@@ -284,9 +289,13 @@ pub fn Outbound(comptime Ops: type) type {
         writer: std.Io.File.Writer,
         buffer: [4096]u8,
         recorder: core.recorder.Recorder(Ops),
+        /// Of `Broker`: the task that reads the SUT's calls confirms them,
+        /// while the spec's thread delivers.
+        mutex: std.Io.Mutex,
 
         /// Initialises in place, and writes the recording's header.
         pub fn init(self: *Self, io: std.Io, gpa: std.mem.Allocator, file: std.Io.File, driver: Driver) !void {
+            self.mutex = .init;
             self.writer = file.writerStreaming(io, &self.buffer);
             self.recorder = try .init(io, gpa, &self.writer.interface, driver.wireName());
             errdefer self.recorder.deinit();
@@ -332,10 +341,110 @@ pub fn respond(out: *Upstream, r: *const Record, status: u16, headers: []const P
 /// Confirms the call `r`, when it is one a broker answers.
 pub fn confirm(out: *Broker, r: *const Record) !void {
     if (std.mem.eql(u8, r.op, "ack") or std.mem.eql(u8, r.op, "nack")) return;
+    out.mutex.lockUncancelable(out.recorder.io);
+    defer out.mutex.unlock(out.recorder.io);
     const rec = &out.recorder;
     try rec.begin(.ack, r.correlation_bytes);
     try rec.int(u64, try spanOf(r));
     try rec.strOpt(null);
+    try out.flush();
+}
+
+/// A message the harness has for a consumer of the SUT.
+pub const Message = struct {
+    channel: []const u8,
+    /// The trace it is in, and the id as its record carries it.
+    correlation: ?CorrelationID,
+    correlation_bytes: []const u8,
+    exchange: []const u8,
+    /// Null of an answer to a publish that has no reply-to.
+    routing_key: ?[]const u8,
+    reply_to: ?[]const u8 = null,
+    /// Its own `correlation_id` property.
+    correlation_id: ?[]const u8,
+    body: []const u8,
+};
+
+/// `m` as a record, all of it copied to `arena`.
+pub fn messageOf(arena: std.mem.Allocator, m: Message) !*Record {
+    var fields: Fields = .{ .arena = arena };
+    try fields.add("exchange", try arena.dupe(u8, m.exchange));
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "routing-key", m.routing_key },
+        .{ "reply-to", m.reply_to },
+        .{ "correlation-id", m.correlation_id },
+    }) |property| if (property[1]) |value| try fields.add(property[0], try arena.dupe(u8, value));
+    const out = try arena.create(Record);
+    out.* = .{
+        .channel = try arena.dupe(u8, m.channel),
+        .driver = .amqp,
+        .op = "deliver",
+        .correlation = m.correlation,
+        .correlation_bytes = try arena.dupe(u8, m.correlation_bytes),
+        .fields = fields.list.items,
+        .body = try arena.dupe(u8, m.body),
+    };
+    return out;
+}
+
+/// The message that answers the publish `r` with `body`, as a `reply` route of
+/// kw-amqp does: in its trace, to its reply-to on its exchange, and with its
+/// `correlation_id` property.
+pub fn replyTo(arena: std.mem.Allocator, r: *const Record, body: []const u8) !*Record {
+    return messageOf(arena, .{
+        .channel = r.channel,
+        .correlation = r.correlation,
+        .correlation_bytes = r.correlation_bytes,
+        .exchange = r.field("exchange") orelse "",
+        .routing_key = r.field("reply-to"),
+        .correlation_id = r.field("correlation-id"),
+        .body = body,
+    });
+}
+
+/// Whether a broker gives the message `m` to the consumer whose `bind` is
+/// `consumer`. A `bind` does not say of what type its exchange is: `amq.direct`
+/// takes the key as it is, `amq.fanout` any, and another is taken for a topic
+/// exchange.
+pub fn takes(consumer: *const Record, m: *const Record) bool {
+    const exchange = m.field("exchange").?;
+    const key = m.field("routing-key") orelse return false;
+    if (!std.mem.eql(u8, consumer.channel, m.channel) or !std.mem.eql(u8, consumer.field("exchange").?, exchange)) return false;
+    const binding = consumer.field("routing-key").?;
+    if (std.mem.eql(u8, exchange, "amq.fanout")) return true;
+    if (std.mem.eql(u8, exchange, "amq.direct")) return std.mem.eql(u8, binding, key);
+    return topicTakes(binding, key);
+}
+
+/// Whether the topic `pattern` takes `key`: words with dots between them, of
+/// which `*` is any one and `#` any number, none too.
+fn topicTakes(pattern: ?[]const u8, key: ?[]const u8) bool {
+    const p = pattern orelse return key == null;
+    const word, const rest = if (std.mem.cutScalar(u8, p, '.')) |cut| .{ cut[0], @as(?[]const u8, cut[1]) } else .{ p, null };
+    const first, const after = if (key) |k| (if (std.mem.cutScalar(u8, k, '.')) |cut| .{ cut[0], @as(?[]const u8, cut[1]) } else .{ k, null }) else {
+        return std.mem.eql(u8, word, "#") and topicTakes(rest, null);
+    };
+    if (std.mem.eql(u8, word, "#")) return topicTakes(rest, key) or topicTakes(pattern, after);
+    return (std.mem.eql(u8, word, "*") or std.mem.eql(u8, word, first)) and topicTakes(rest, after);
+}
+
+/// Delivers the message `m` as `tag` to the consumer whose `bind` is
+/// `consumer`. Its body is JSON.
+pub fn deliver(out: *Broker, m: *const Record, consumer: *const Record, tag: u64) !void {
+    out.mutex.lockUncancelable(out.recorder.io);
+    defer out.mutex.unlock(out.recorder.io);
+    const rec = &out.recorder;
+    try rec.begin(.deliver, m.correlation_bytes);
+    try rec.str(consumer.field("consumer-tag").?);
+    try rec.int(u64, tag);
+    try rec.int(u8, 0); // redelivered
+    try rec.str(m.field("exchange").?);
+    try rec.str(m.field("routing-key").?);
+    try rec.str(m.body);
+    try rec.strOpt(m.field("reply-to"));
+    try rec.strOpt(m.field("correlation-id"));
+    try rec.strOpt("application/json");
+    try rec.int(u32, 0); // headers
     try out.flush();
 }
 
@@ -429,4 +538,45 @@ test "a record cut inside its fields, or of an op the SUT does not send, is refu
         fn write(_: anytype) !void {}
     }.write);
     try testing.expectError(error.UnexpectedRecord, decode(arena, .amqp, "amqp", own));
+}
+
+test "a message goes to the consumers a broker would give it to" {
+    for ([_]struct { []const u8, []const u8, []const u8, bool }{
+        .{ "amq.direct", "a.b", "a.b", true },
+        .{ "amq.direct", "a.b", "a.c", false },
+        // No patterns there.
+        .{ "amq.direct", "a.*", "a.b", false },
+        .{ "amq.direct", "#", "a.b", false },
+        .{ "amq.fanout", "a", "b", true },
+        .{ "amq.topic", "a.b", "a.b", true },
+        .{ "amq.topic", "a.b", "a", false },
+        .{ "amq.topic", "a", "a.b", false },
+        .{ "amq.topic", "a.*", "a.b", true },
+        .{ "amq.topic", "a.*", "a", false },
+        .{ "amq.topic", "a.*", "a.b.c", false },
+        .{ "amq.topic", "*.b", "a.b", true },
+        .{ "amq.topic", "a.#", "a", true },
+        .{ "amq.topic", "a.#", "a.b.c", true },
+        .{ "amq.topic", "a.#", "b.c", false },
+        .{ "amq.topic", "#.c", "a.b.c", true },
+        .{ "amq.topic", "#.c", "a.b", false },
+        .{ "amq.topic", "a.#.c.#", "a.b.c.d", true },
+        .{ "amq.topic", "#", "", true },
+        // One of the application's own.
+        .{ "kw.grave", "client.*", "client.heartbeat", true },
+    }) |case| {
+        const exchange, const binding, const key, const want = case;
+        const consumer: Record = .{ .channel = "amqp", .driver = .amqp, .op = "bind", .correlation = null, .fields = &.{ .{ .name = "routing-key", .value = binding }, .{ .name = "exchange", .value = exchange } } };
+        var m: Record = .{ .channel = "amqp", .driver = .amqp, .op = "deliver", .correlation = null, .fields = &.{ .{ .name = "exchange", .value = exchange }, .{ .name = "routing-key", .value = key } } };
+        errdefer std.debug.print("{s}: {s} takes {s}?\n", .{ exchange, binding, key });
+        try testing.expectEqual(want, takes(&consumer, &m));
+        m.channel = "other";
+        try testing.expect(!takes(&consumer, &m));
+        m.channel = "amqp";
+        m.fields = &.{ .{ .name = "exchange", .value = "x" }, .{ .name = "routing-key", .value = key } };
+        try testing.expect(!takes(&consumer, &m));
+        // An answer to a publish that has no reply-to.
+        m.fields = &.{.{ .name = "exchange", .value = exchange }};
+        try testing.expect(!takes(&consumer, &m));
+    }
 }

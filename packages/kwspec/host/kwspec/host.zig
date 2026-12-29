@@ -93,8 +93,8 @@ fn startRun(run: *Run, path: []const u8, channels: anytype, config: anytype) !vo
     });
 }
 
-pub fn install(sut: Sut, site: []const u8, channel: []const u8) error{ SpecFailed, OutOfMemory }!u32 {
-    return sut.run.install(site, channel);
+pub fn install(sut: Sut, site: []const u8, channel: []const u8, answers: []const u8) error{ SpecFailed, OutOfMemory }!u32 {
+    return sut.run.install(site, channel, answers);
 }
 
 pub fn use(sut: Sut, site: []const u8, spec: []const u8, depth: u32) u32 {
@@ -132,11 +132,14 @@ pub fn send(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel
         .kind = switch (m.kind) {
             .http_request => .http_request,
             .cron_tick => .cron_tick,
+            .amqp_message => .amqp_message,
         },
         .method = m.method,
         .target = m.target,
         .headers = headers,
         .body = m.body,
+        .exchange = m.exchange,
+        .reply_to = m.reply_to,
     }, ids, dispatch);
 }
 

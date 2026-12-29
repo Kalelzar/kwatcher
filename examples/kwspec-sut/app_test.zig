@@ -26,6 +26,8 @@ const kwatcher = @import("kwatcher");
 const amqp = @import("kw-amqp");
 const client = @import("kw-http-client");
 const kwev = @import("kw-kwev");
+/// The records of kwspec's harness.
+const records = @import("kwspec-records");
 /// `exe`: the test-client build of the app, for the tests that spawn it.
 const sut_options = @import("sut_options");
 const sut = @import("main.zig");
@@ -45,8 +47,8 @@ comptime {
 const quiet: std.Io.Duration = .fromMilliseconds(500);
 
 /// The far side of every mount. Two tasks play the upstream (each request
-/// gets `answer`) and the broker (every call is acknowledged), and keep what
-/// the app sent them.
+/// gets `answer`) and the broker (every call it answers is acknowledged), and
+/// keep what the app sent them.
 const Harness = struct {
     port: u16,
     control: kwatcher.control.Harness,
@@ -61,6 +63,8 @@ const Harness = struct {
     answer: Answer = .{ .response = .{ .ok, "{\"price\":1250}" } },
     requests: std.ArrayList(client.test_transport.Received) = .empty,
     publishes: std.ArrayList(BrokerCall) = .empty,
+    /// How many deliveries the app acked.
+    acked: usize = 0,
 
     /// A record the broker's harness received (kw-amqp doesn't export it).
     const BrokerCall = @typeInfo(@typeInfo(@TypeOf(amqp.Client.Test.TestHarness.next)).@"fn".return_type.?).error_union.payload;
@@ -132,19 +136,54 @@ const Harness = struct {
     fn playBroker(self: *Harness) anyerror!void {
         while (true) {
             const call = self.broker.next() catch |err| return ended(err);
-            {
-                errdefer call.deinit(a);
-                try self.broker.ack(call);
-            }
-            if (call.entry.record != .publish) {
-                call.deinit(a);
-                continue;
-            }
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             errdefer call.deinit(a);
-            try self.publishes.append(a, call);
+            switch (call.entry.record) {
+                // A consumer's: a broker answers neither.
+                .ack, .nack => |_, op| {
+                    if (op == .ack) self.acked += 1;
+                    call.deinit(a);
+                },
+                .publish => {
+                    try self.broker.ack(call);
+                    try self.publishes.append(a, call);
+                },
+                else => {
+                    try self.broker.ack(call);
+                    call.deinit(a);
+                },
+            }
         }
+    }
+
+    /// Delivers `body` to the consumer `tag`, in the trace of `correlation`.
+    /// It waits in the app until the consumer is bound.
+    fn deliver(self: *Harness, correlation: []const u8, tag: []const u8, routing_key: []const u8, body: []const u8, reply_to: ?[]const u8) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try self.broker.send(correlation, .{ .deliver = .{
+            .consumer_tag = tag,
+            .delivery_tag = 1,
+            .redelivered = false,
+            .exchange = "amq.direct",
+            .routing_key = routing_key,
+            .body = body,
+            .properties = .{ .reply_to = reply_to, .content_type = "application/json" },
+        } });
+    }
+
+    /// Waits up to 5 s for the app to ack what `deliver` gave it.
+    fn expectAcked(self: *Harness) !void {
+        for (0..500) |_| {
+            {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                if (self.acked == 1) return;
+            }
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.NotAcked;
     }
 
     fn ended(err: anyerror) anyerror!void {
@@ -283,8 +322,9 @@ fn run(comptime play: fn (*Harness) anyerror!void) !void {
     try finish(&broker);
 }
 
-/// Ends a far side's task. An app that never published never opened its AMQP
-/// fds, so it didn't close them either: the broker is still reading.
+/// Ends a far side's task. An app that ended before its consumer connected never
+/// opened its AMQP fds, so it didn't close them either: the broker is still
+/// reading.
 fn finish(task: *std.Io.Future(anyerror!void)) !void {
     task.cancel(io) catch |err| if (err != error.Canceled) return err;
 }
@@ -406,6 +446,166 @@ test "an injected heartbeat tick publishes one heartbeat in the injected trace" 
     }.play);
 }
 
+test "a request for a quote is priced upstream and answered once on its reply_to, in the delivery's trace" {
+    try run(struct {
+        fn play(h: *Harness) anyerror!void {
+            const id = newTrace("quote");
+            try h.deliver(&id.toBytes(), "quote", "orders.quote", "{\"item\":\"mug\",\"qty\":3}", "quotes.back");
+            const published = try h.lastPublish(1);
+            const p = published.entry.record.publish;
+            try testing.expectEqualStrings("amq.direct", p.exchange);
+            try testing.expectEqualStrings("quotes.back", p.routing_key);
+            try testing.expectEqualStrings("{\"item\":\"mug\",\"qty\":3,\"total\":3750}", p.body);
+            try expectTrace(id, published.entry.correlation);
+            try testing.expectEqual(1, h.count(.requests));
+            try h.expectAcked();
+        }
+    }.play);
+}
+
+test "a stock check asks for the stock, and a low one in the answer is published, all in the tick's trace" {
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "{\"item\":\"mug\",\"left\":4}", "{\"item\":\"mug\",\"left\":4}" },
+        .{ "{\"item\":\"mug\",\"left\":5}", null },
+    }) |case| {
+        const Case = struct {
+            var answer: []const u8 = undefined;
+            var low: ?[]const u8 = undefined;
+
+            fn play(h: *Harness) anyerror!void {
+                const id = newTrace("stock");
+                try testing.expectEqual(kwatcher.control.Outcome.ok, try h.control.inject("cron", "tick:stock_check", id));
+                const asked = try h.lastPublish(1);
+                const p = asked.entry.record.publish;
+                try testing.expectEqualStrings("amq.direct", p.exchange);
+                try testing.expectEqualStrings("stock.ask", p.routing_key);
+                try testing.expectEqualStrings("sut.stock", p.reply_to.?);
+                try testing.expectEqualStrings("{\"item\":\"mug\"}", p.body);
+                try expectTrace(id, asked.entry.correlation);
+
+                try h.deliver(asked.entry.correlation, "stock", p.reply_to.?, answer, null);
+                try h.expectAcked();
+                const last = try h.lastPublish(if (low == null) 1 else 2);
+                const body = low orelse return;
+                try testing.expectEqualStrings("stock.low", last.entry.record.publish.routing_key);
+                try testing.expectEqualStrings(body, last.entry.record.publish.body);
+                try expectTrace(id, last.entry.correlation);
+            }
+        };
+        Case.answer, Case.low = case;
+        try run(Case.play);
+    }
+}
+
+test "what kwspec's harness delivers and replies reaches kw-amqp's consumer as it was, and the app's calls reach the harness as they were" {
+    var h: amqp.Client.Test.TestHarness = undefined;
+    try h.init(io, a);
+    defer h.deinit();
+    // In place of the pipe `init` wrote a header into: kwspec's has its own.
+    const pipe = try tc.testPipe();
+    h.sut_input.close(io);
+    h.sut_input = pipe[0];
+    defer pipe[1].close(io);
+    var broker: records.Broker = undefined;
+    try broker.init(io, a, pipe[1], .amqp);
+    defer broker.deinit();
+    const factory = try h.factory(0);
+    defer factory.deinit();
+    const member = try factory.make("amqp-0");
+    defer member.deinit();
+    const c = member.client;
+
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stream: tc.FrameStream = undefined;
+    stream.init(io, h.from_sut);
+    try stream.header("amqp");
+    const Far = struct {
+        stream: *tc.FrameStream,
+        broker: *records.Broker,
+        arena: std.mem.Allocator,
+
+        /// The app's next record of `op`, those until it confirmed too.
+        fn next(far: @This(), op: []const u8) !*records.Record {
+            while (true) {
+                const r = (try records.decode(far.arena, .amqp, "amqp", (try far.stream.next(far.arena)).?)).?;
+                try records.confirm(far.broker, r);
+                if (std.mem.eql(u8, r.op, op)) return r;
+            }
+        }
+    };
+    const far: Far = .{ .stream = &stream, .broker = &broker, .arena = arena };
+    const App = struct {
+        fn bind(client_: amqp.Client) anyerror![]const u8 {
+            return client_.bind(null, "sut.stock", "amq.direct", .{ .consumer_tag = "stock" });
+        }
+        fn publish(client_: amqp.Client, cause: []const u8) anyerror!void {
+            return client_.publish(.{ .body = "{\"item\":\"mug\"}", .options = .{
+                .exchange = "amq.direct",
+                .routing_key = "stock.ask",
+                .publisher_key = "stock-ask",
+                .norecord = false,
+                .reply_to = "sut.stock",
+                .correlation_id = "ask-7",
+            } }, .{ .correlation = cause });
+        }
+    };
+
+    var binding = try io.concurrent(App.bind, .{c});
+    const bound = try far.next("bind");
+    try testing.expectEqualStrings("stock", try binding.await(io));
+
+    const root = newTrace("deliver");
+    const sent = try records.messageOf(arena, .{
+        .channel = "amqp",
+        .correlation = root,
+        .correlation_bytes = &root.toBytes(),
+        .exchange = "amq.direct",
+        .routing_key = "sut.stock",
+        .reply_to = "back",
+        .correlation_id = "a-7",
+        .body = "{\"item\":\"mug\",\"left\":4}",
+    });
+    const cause = newTrace("reply").hop(io, 2);
+    const cause_bytes = cause.toBytes();
+    var publishing = try io.concurrent(App.publish, .{ c, &cause_bytes });
+    const published = try far.next("publish");
+    try publishing.await(io);
+    const reply = try records.replyTo(arena, published, "{\"item\":\"mug\",\"left\":9}");
+
+    for ([_]struct { *records.Record, u64, CorrelationID, ?[]const u8, []const u8, []const u8 }{
+        .{ sent, 1, root, "back", "a-7", "{\"item\":\"mug\",\"left\":4}" },
+        // In the publish's trace and with its span: no new root.
+        .{ reply, 2, cause, null, "ask-7", "{\"item\":\"mug\",\"left\":9}" },
+    }) |case| {
+        const message, const tag, const id, const reply_to, const correlation_id, const body = case;
+        try testing.expect(records.takes(bound, message));
+        try records.deliver(&broker, message, bound, tag);
+        var got = (try c.consume(5 * std.time.ns_per_s)) orelse return error.NothingDelivered;
+        defer got.deinit();
+        const m = got.incoming;
+        try testing.expectEqualStrings("stock", m.consumer_tag);
+        try testing.expectEqual(tag, m.delivery_tag);
+        try testing.expect(!m.redelivered);
+        try testing.expectEqualStrings("amq.direct", m.exchange);
+        try testing.expectEqualStrings("sut.stock", m.routing_key);
+        try testing.expectEqualStrings(body, m.message.body);
+        const properties = m.message.basic_properties;
+        try testing.expectEqual(reply_to == null, properties.reply_to == null);
+        if (reply_to) |to| try testing.expectEqualStrings(to, properties.reply_to.?);
+        try testing.expectEqualStrings(correlation_id, properties.correlation_id.?);
+        try testing.expectEqualStrings("application/json", properties.content_type.?);
+        try testing.expectEqual(0, properties.headers.count());
+        try testing.expectEqual(id, m.trace);
+
+        try c.ack(tag, .{});
+        const settled = try far.next("ack");
+        try testing.expectEqualStrings(try arena.print("{d}", .{tag}), settled.field("delivery-tag").?);
+        try testing.expectEqual(id, settled.correlation.?);
+    }
+}
+
 /// How the stream of control calls of a spawned app ends.
 const Ending = enum {
     /// The harness's process is killed while the app runs.
@@ -486,6 +686,9 @@ fn spawned(ending: Ending) !void {
     for (theirs) |f| f.close(io);
     // In QEMU the app is started by the machine itself, which can't always.
     var child = spawn catch |err| return if (sut_options.foreign and err == error.InvalidExe) error.SkipZigTest else err;
+    // The app's consumer waits for its answers as it connects.
+    var broker = try io.concurrent(Harness.playBroker, .{&h});
+    defer finish(&broker) catch {};
 
     const Exit = struct {
         term: ?std.process.Child.Term = null,
@@ -517,6 +720,7 @@ fn spawned(ending: Ending) !void {
         try h.order(newTrace("held"), "", .bad_request, "{\"error\":\"body\"}");
         // A killed harness's other streams end with it.
         h.upstream.close();
+        try finish(&broker);
         h.broker.close();
         if (builtin.os.tag != .windows) try std.posix.kill(holder.id.?, .KILL);
         // `TerminateProcess` on Windows.

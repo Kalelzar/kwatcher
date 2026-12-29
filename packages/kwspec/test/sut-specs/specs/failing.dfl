@@ -146,6 +146,18 @@
   (send cron (cron:tick "heartbeat"))
   (await (some amqp (priced-p raw) :timeout (ms 700))))
 
+(defspec undelivered () ()
+  "Sends to a key the SUT binds no consumer to, and awaits what one would do."
+  (send amqp (amqp:message "amq.direct" "orders.qoute" "{\"item\":\"mug\",\"qty\":3}" :reply-to "quotes.back"))
+  (await (some amqp (amqp:publish-p raw "amq.direct" "quotes.back") :timeout (ms 700))))
+
+(defspec replied-to-nowhere () ()
+  "Replies to a publish that has no reply-to."
+  (on amqp (amqp:publish-p raw "amq.direct" "sut.heartbeat")
+    (reply "{}"))
+  (send cron (cron:tick "heartbeat"))
+  (await (some amqp (priced-p raw) :timeout (ms 700))))
+
 (defspec published-after-all () ()
   "Says a priced order is not published."
   (on http-client (price-p raw)

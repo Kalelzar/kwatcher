@@ -16,8 +16,9 @@
 
 //! The system under test of KWSPEC's phase 2a spike: `POST /orders` asks an
 //! upstream for the item's price and publishes the priced order; a cron job
-//! publishes a heartbeat. `README.md` has the behaviour, and what a harness
-//! needs to drive the `-Dtest-client` build.
+//! publishes a heartbeat. Over the broker it answers a request for a quote on
+//! its `reply_to`, and asks for the stock of an item. `README.md` has the
+//! behaviour, and what a harness needs to drive the `-Dtest-client` build.
 
 const std = @import("std");
 const core = @import("kw-core");
@@ -51,6 +52,15 @@ const Price = struct { price: Strict(u64, .number) };
 const PricedOrder = struct { item: []const u8, qty: u32, total: u96 };
 const Refusal = struct { @"error": []const u8 };
 
+/// What the broker's messages to the app hold.
+const QuoteRequest = core.schema.Schema(1, "kwspec-sut.quote-request", struct { item: []const u8, qty: u32 });
+const Stock = core.schema.Schema(1, "kwspec-sut.stock", struct { item: []const u8, left: u32 });
+
+const StockRequest = struct { item: []const u8 };
+const LowStock = struct { item: []const u8, left: u32 };
+/// Fewer than these are left when the stock is low.
+const low_stock = 5;
+
 /// A `T` that is a JSON `token` on the wire; a number is an integer in
 /// digits. std.json alone also reads a number from a string, a string from an
 /// array of bytes, and an integer from a fraction or exponent, which it
@@ -80,7 +90,7 @@ const PublicRoutes = struct {
         const order = std.json.parseFromSliceLeaky(Order, ctx.response.arena, ctx.request.body() orelse "", .{}) catch
             return .{ .value = .{ .bad_request = .{ .@"error" = "body" } } };
 
-        const total = priceOf(order, inj) catch |err| {
+        const total = priceOf(order.item.value, order.qty.value, inj) catch |err| {
             log.warn("no price for '{s}': {t}", .{ order.item.value, err });
             return .{ .value = .{ .bad_gateway = .{ .@"error" = "upstream" } } };
         };
@@ -90,14 +100,14 @@ const PublicRoutes = struct {
         try broker.publishOwned(.{ .priced = .{priced} }, .{ .inj = inj });
         return .{ .value = .{ .created = priced } };
     }
-
-    /// What `order` costs at the upstream's price.
-    fn priceOf(order: Order, inj: *core.deps.DepCtx) !u96 {
-        const upstream = try inj.require(Scheduler(.upstream));
-        const answer = try upstream.invoke(.price, .{ .query = .{ .item = order.item.value } }, .{ .inj = inj });
-        return @as(u96, order.qty.value) * answer.success;
-    }
 };
+
+/// What `qty` of `item` cost at the upstream's price.
+fn priceOf(item: []const u8, qty: u32, inj: *core.deps.DepCtx) !u96 {
+    const upstream = try inj.require(Scheduler(.upstream));
+    const answer = try upstream.invoke(.price, .{ .query = .{ .item = item } }, .{ .inj = inj });
+    return @as(u96, qty) * answer.success;
+}
 
 /// `http.data.Json` with this app's error body instead of `ProblemDetails`.
 const OrderResponse = struct {
@@ -138,6 +148,27 @@ const AmqpRoutes = struct {
     pub fn @"publish:heartbeat amq.direct/sut.heartbeat"(ctx: struct { u64 }) struct { n: u64 } {
         return .{ .n = ctx[0] };
     }
+
+    /// Published to the request's `reply_to`. One that can't be priced is
+    /// rejected, and gets no answer.
+    pub fn @"reply:quote amq.direct/orders.quote"(request: QuoteRequest, inj: *core.deps.DepCtx) !PricedOrder {
+        return .{ .item = request.item, .qty = request.qty, .total = try priceOf(request.item, request.qty, inj) };
+    }
+
+    pub fn @"publish:stock-ask amq.direct/stock.ask"(ctx: struct { []const u8 }) core.schema.Message(StockRequest) {
+        return .{ .schema = .{ .item = ctx[0] }, .options = .{ .reply_to = "sut.stock" } };
+    }
+
+    /// The answer to `stock-ask`.
+    pub fn @"consume:stock amq.direct/sut.stock"(stock: Stock, inj: *core.deps.DepCtx) !void {
+        if (stock.left >= low_stock) return;
+        const broker = try inj.require(Scheduler(.amqp));
+        try broker.publishOwned(.{ .@"stock-low" = .{LowStock{ .item = stock.item, .left = stock.left }} }, .{ .inj = inj });
+    }
+
+    pub fn @"publish:stock-low amq.direct/stock.low"(ctx: struct { LowStock }) LowStock {
+        return ctx[0];
+    }
 };
 
 const CronRoutes = struct {
@@ -145,6 +176,11 @@ const CronRoutes = struct {
         const n = beats.count.fetchAdd(1, .monotonic) + 1;
         const broker = try inj.require(Scheduler(.amqp));
         try broker.publishOwned(.{ .heartbeat = .{n} }, .{ .inj = inj });
+    }
+
+    pub fn @"stock_check 0 0 * * * *"(inj: *core.deps.DepCtx) !void {
+        const broker = try inj.require(Scheduler(.amqp));
+        try broker.publishOwned(.{ .@"stock-ask" = .{"mug"} }, .{ .inj = inj });
     }
 };
 
@@ -173,8 +209,8 @@ const drivers = core.DriverRegistry.new()
         .build())
     .registerHandler(amqp.Driver.new(.amqp)
         .config("driver.amqp")
-        .listen(false)
-        .jobs(0)
+        .listen(true)
+        .jobs(1)
         .routes(amqp.From(AmqpRoutes, RouteContext))
         .build())
     .registerHandler(cron.Driver.new(.cron)

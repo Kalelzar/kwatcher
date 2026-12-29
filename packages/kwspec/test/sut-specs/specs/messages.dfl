@@ -1,0 +1,101 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The SUT as a consumer (KWSPEC design §9.1, §9.2): it answers a message on
+;;; its reply-to, and asks with one itself.
+
+(module kwspec-sut-specs:messages)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:cron :as cron)
+(require kwspec:http-client :as http-client)
+(require kwspec-sut-specs:orders :use)
+
+(defstruct quote-request
+  "What the SUT is asked for a quote with."
+  (item string "The item.")
+  (qty u32 "How many."))
+
+(defstruct stock
+  "How many of an item are left: what the SUT asks for, and publishes when it is low."
+  (item string "The item.")
+  (left u32 "How many."))
+
+(defun stock-ask-p ((r record))
+  "Whether R asks for the stock of an item."
+  (amqp:publish-p r "amq.direct" "stock.ask"))
+
+(defun low-p ((r record))
+  "Whether R publishes that the stock is low."
+  (amqp:publish-p r "amq.direct" "stock.low"))
+
+(defspec quote-is-answered () ()
+  "A request for a quote is priced upstream, and answered once on its reply-to."
+  (closed http-client amqp)
+  (on http-client (and (price-p raw) (= (http-client:query raw) "item=mug"))
+    (respond 200 "{\"price\":1250}"))
+  (send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "mug" :qty 3) :reply-to "quotes.back")
+    (check (= (amqp:routing-key raw) "orders.quote") (= (amqp:reply-to raw) "quotes.back")))
+  (await (exactly-once amqp priced-order (amqp:publish-p raw "amq.direct" "quotes.back"))
+    (check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750))))
+
+(defspec any-quote-is-answered ((qty u32)) ()
+  "The same of any quantity."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":2}"))
+  (send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "mug" :qty qty) :reply-to "quotes.back"))
+  (await (exactly-once amqp priced-order (amqp:publish-p raw "amq.direct" "quotes.back"))
+    (check (= (.qty it) qty) (= (.total it) (*| u64 qty 2)))))
+
+(defspec quote-with-no-price-is-not-answered () ()
+  "A request the upstream has no price for gets no answer."
+  (closed http-client amqp)
+  (on http-client (price-p raw)
+    (respond 500 "{}"))
+  (send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "mug" :qty 3) :reply-to "quotes.back"))
+  (await (some http-client (price-p raw)))
+  (await (none amqp #t)))
+
+(defspec quote-of-a-text () ()
+  "A payload that is a string is the body as it is."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send amqp (amqp:message "amq.direct" "orders.quote" "{\"item\":\"cup\",\"qty\":1}" :reply-to "quotes.back"))
+  (await (exactly-once amqp priced-order (amqp:publish-p raw "amq.direct" "quotes.back"))
+    (check (= (.item it) "cup"))))
+
+(defspec low-stock-is-published () ()
+  "The SUT asks for the stock, and publishes that the answer is low."
+  (closed amqp)
+  (on amqp (stock-ask-p raw)
+    (reply (make-stock :item "mug" :left 4)))
+  (send cron (cron:tick "stock_check"))
+  (await (exactly-once amqp stock (low-p raw))
+    (check (= (.item it) "mug") (= (.left it) 4))))
+
+(defspec enough-stock-is-not-published () ()
+  "The SUT publishes nothing more when enough are left. A second answer is of the second ask."
+  (closed amqp)
+  (on amqp (stock-ask-p raw)
+    (reply (make-stock :item "mug" :left 5))
+    (reply "{\"item\":\"mug\",\"left\":0}"))
+  (send cron (cron:tick "stock_check"))
+  (await (none amqp (low-p raw)))
+  (send cron (cron:tick "stock_check"))
+  (await (exactly-once amqp stock (low-p raw))
+    (check (= (.left it) 0))))
+
+(export quote-request stock stock-ask-p low-p)

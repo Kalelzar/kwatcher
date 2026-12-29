@@ -66,6 +66,12 @@ const passing = [_][]const u8{
     "each-handler-ends-with-its-own-form",
     "a-handler-that-is-a-value",
     "tick-publishes-one-heartbeat",
+    "quote-is-answered",
+    "any-quote-is-answered",
+    "quote-with-no-price-is-not-answered",
+    "quote-of-a-text",
+    "low-stock-is-published",
+    "enough-stock-is-not-published",
     "priced",
     "uses-priced",
     "uses-priced-of-any",
@@ -107,6 +113,7 @@ const used = [_]struct { spec: []const u8, summary: []const u8 }{
 /// Those of `passing` that have inputs, their own or a used spec's.
 const generated = [_][]const u8{
     "any-order-is-priced",
+    "any-quote-is-answered",
     "priced",
     "uses-priced-of-any",
     "uses-one-of-another-module",
@@ -228,6 +235,16 @@ const failing = [_]Failing{
     .{ .spec = "never-published", .kind = "await-timeout", .form = "(await ", .says = &.{
         "after 700 ms 0 of 1 records match on amqp",
         "amqp publish amq.direct/sut.heartbeat {\"n\":1}",
+    } },
+    // The harness's own messages that no consumer took.
+    .{ .spec = "undelivered", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "after 700 ms 0 of 1 records match on amqp\n  0 other records on amqp in the window\n" ++
+            "  amqp deliver amq.direct/orders.qoute {\"item\":\"mug\",\"qty\":3} waited ",
+        " ms with no consumer bound for it\n",
+    } },
+    .{ .spec = "replied-to-nowhere", .kind = "await-timeout", .form = "(await ", .says = &.{
+        "  amqp deliver amq.direct {} waited ",
+        " ms with no reply-to in the publish it answers\n",
     } },
     .{ .spec = "published-after-all", .kind = "await-violation", .form = "(await ", .says = &.{
         "1 records match, and 0 may",

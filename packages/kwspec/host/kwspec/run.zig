@@ -30,7 +30,9 @@
 //! - An `await-all` completes at the last record its clauses needed, or, when
 //!   one of them settles, at the moment the window settled.
 //! - `Inbox.restarts` says what restarts the settle period, and `Run.settle`
-//!   goes by it, for `await`, `await-all` and the end of a spec alike.
+//!   goes by it, for `await`, `await-all` and the end of a spec alike. So does
+//!   a message of the harness's: its delivery restarts the period, and while it
+//!   waits for a consumer nothing settles.
 //! - `exactly-once` and `(count N)` settle, as `none` does: until nothing
 //!   more comes, one more may.
 //! - `await` and `closed` see the records of the spec's traces and those
@@ -204,6 +206,9 @@ const Use = struct {
 /// of the type `of` names.
 const Handed = struct { depth: u32, of: [*:0]const u8, function: *const anyopaque };
 
+/// A message no consumer of the SUT was bound for when it was sent.
+const Waiting = struct { message: *const records.Record, since_ms: i64 };
+
 const Handler = struct {
     channel: []const u8,
     /// The first record in its reach.
@@ -232,6 +237,14 @@ pub const Run = struct {
     seen: std.ArrayList(Entry) = .empty,
     /// The inbox's `logged` so far.
     logged: std.ArrayList(i64) = .empty,
+    /// The `bind` of each of the SUT's consumers.
+    consumers: std.ArrayList(*const records.Record) = .empty,
+    /// The messages that wait for a consumer, in the order they were sent.
+    undelivered: std.ArrayList(Waiting) = .empty,
+    /// How many deliveries there were, the last one's tag.
+    deliveries: u64 = 0,
+    /// When the last was that restarts the settle period.
+    delivered_ms: i64 = 0,
     /// The first record the next `await` sees, and the next `on`.
     window: usize = 0,
     reach: usize = 0,
@@ -252,6 +265,8 @@ pub const Run = struct {
     pub fn deinit(run: *Run) void {
         run.seen.deinit(run.gpa);
         run.logged.deinit(run.gpa);
+        run.consumers.deinit(run.gpa);
+        run.undelivered.deinit(run.gpa);
         run.handlers.deinit(run.gpa);
         run.uses.deinit(run.gpa);
         run.closed_channels.deinit(run.gpa);
@@ -356,6 +371,10 @@ pub const Run = struct {
         if (!s.exited and (s.broken != null or s.request_failed != null)) s = try run.awaitExit();
         if (s.exited) return run.crashed(site);
         if (s.broken) |b| return run.fail(.transport, site, "  channel {s}: what the SUT wrote cannot be {s}: {t}\n", .{ b.channel, b.cannot_be, b.err });
+        var i: usize = 0;
+        while (i < run.undelivered.items.len) {
+            if (try run.delivered(site, run.undelivered.items[i].message)) _ = run.undelivered.orderedRemove(i) else i += 1;
+        }
         return s;
     }
 
@@ -383,6 +402,7 @@ pub const Run = struct {
         defer inbox.mutex.unlock(run.proc.io);
         for (inbox.arrivals.items[run.seen.items.len..]) |a| {
             try run.seen.append(run.gpa, .{ .record = a.record, .at_ms = a.at_ms });
+            try run.noteConsumer(a.record);
         }
         try run.logged.appendSlice(run.gpa, inbox.logged.items[run.logged.items.len..]);
         return .{
@@ -430,22 +450,29 @@ pub const Run = struct {
 
     // -- Handlers (§6.4) --------------------------------------------------
 
-    pub fn install(run: *Run, site: []const u8, channel: []const u8) Error!u32 {
+    /// `answers` is how the handler does: with `respond` or with `reply`.
+    pub fn install(run: *Run, site: []const u8, channel: []const u8, answers: []const u8) Error!u32 {
         try run.begin();
         const c = try run.known(site, channel);
         // The extension refuses this in a defspec; a defun is not checked.
-        if (c.driver != .http_client) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no answer\n", .{ channel, c.driver.wireName() });
+        const taken = switch (c.driver) {
+            .http_client => "respond",
+            .amqp => "reply",
+            .http, .cron, .control => "",
+        };
+        if (!std.mem.eql(u8, answers, taken)) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no `{s}`\n", .{ channel, c.driver.wireName(), answers });
         try run.handlers.append(run.gpa, .{ .channel = c.name, .from = run.reach });
         return @intCast(run.handlers.items.len - 1);
     }
 
-    /// Answers each request that waits, of the records at `from` up to `to`,
-    /// and that a handler of `ids` takes: the first, in installation order.
+    /// Answers each request that waits, and each publish, of the records at
+    /// `from` up to `to`, that a handler of `ids` takes: the first, in
+    /// installation order.
     /// `dispatch.call(id, n, record)` is the handler's response to its `n`th
     /// match, null when it is none.
     fn handle(run: *Run, site: []const u8, from: usize, to: usize, ids: []const u32, dispatch: anytype) !void {
         for (run.seen.items[from..to], from..) |*entry, i| {
-            if (entry.answered or !entry.record.synchronous()) continue;
+            if (entry.answered or !entry.record.answerable()) continue;
             for (ids) |id| {
                 const handler = &run.handlers.items[id];
                 if (i < handler.from or !std.mem.eql(u8, handler.channel, entry.record.channel)) continue;
@@ -460,6 +487,7 @@ pub const Run = struct {
     }
 
     fn answer(run: *Run, site: []const u8, r: *const records.Record, response: anytype) Error!void {
+        if (r.driver == .amqp) return run.deliver(site, try records.replyTo(run.proc.arena.allocator(), r, response.body));
         const channel = run.proc.channel(r.driver, r.channel).?;
         const headers = try run.gpa.alloc(records.Pair, response.headers.len);
         defer run.gpa.free(headers);
@@ -468,6 +496,66 @@ pub const Run = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return run.cutOff(site, "  {f} cannot be answered: {t}\n", .{ r, err }),
         };
+    }
+
+    // -- The SUT's consumers (§9.1) ---------------------------------------
+
+    /// Notes what `r` says of the SUT's consumers. One that is bound again, as
+    /// after a lost connection, has the same tag, and so have those of several
+    /// jobs of one route.
+    fn noteConsumer(run: *Run, r: *const records.Record) error{OutOfMemory}!void {
+        const binds = std.mem.eql(u8, r.op, "bind");
+        if (r.driver != .amqp or !(binds or std.mem.eql(u8, r.op, "unbind"))) return;
+        for (run.consumers.items, 0..) |c, i| {
+            if (!std.mem.eql(u8, c.channel, r.channel) or !std.mem.eql(u8, c.field("consumer-tag").?, r.field("consumer-tag").?)) continue;
+            _ = run.consumers.orderedRemove(i);
+            break;
+        }
+        if (binds) try run.consumers.append(run.gpa, r);
+    }
+
+    /// Delivers the message `m`, now or once the SUT binds a consumer for it.
+    fn deliver(run: *Run, site: []const u8, m: *const records.Record) Error!void {
+        if (!try run.delivered(site, m)) try run.undelivered.append(run.gpa, .{ .message = m, .since_ms = nowMs(run.proc.io) });
+    }
+
+    /// Delivers `m` to each consumer that is bound for it; whether one is.
+    fn delivered(run: *Run, site: []const u8, m: *const records.Record) Error!bool {
+        const tag = run.deliveries;
+        for (run.consumers.items) |consumer| {
+            if (!records.takes(consumer, m)) continue;
+            run.deliveries += 1;
+            records.deliver(&run.proc.channel(.amqp, m.channel).?.out.broker, m, consumer, run.deliveries) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return run.cutOff(site, "  {f} cannot be delivered: {t}\n", .{ m, err }),
+            };
+        }
+        if (run.deliveries == tag) return false;
+        if (run.restarts(m)) run.delivered_ms = nowMs(run.proc.io);
+        return true;
+    }
+
+    /// Whether the message `m` restarts the settle period, as an event of its
+    /// trace does.
+    fn restarts(run: *const Run, m: *const records.Record) bool {
+        return Inbox.restarts(run.proc.inbox.roots.items, .{ .event = m.correlation });
+    }
+
+    /// Whether a message waits for a consumer that nothing settles without.
+    fn holdsOpen(run: *const Run) bool {
+        return for (run.undelivered.items) |w| {
+            if (run.restarts(w.message)) break true;
+        } else false;
+    }
+
+    /// The messages that wait for a consumer, for a report.
+    fn listedUndelivered(run: *Run) error{OutOfMemory}![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        for (run.undelivered.items) |w| {
+            const why = if (w.message.field("routing-key") == null) "no reply-to in the publish it answers" else "no consumer bound for it";
+            out.writer.print("  {f} waited {d} ms with {s}\n", .{ w.message, nowMs(run.proc.io) - w.since_ms, why }) catch return error.OutOfMemory;
+        }
+        return out.written();
     }
 
     // -- use (§14) ----------------------------------------------------------
@@ -551,11 +639,15 @@ pub const Run = struct {
     // -- send -------------------------------------------------------------
 
     pub const Message = struct {
-        kind: enum { http_request, cron_tick },
+        kind: enum { http_request, cron_tick, amqp_message },
         method: []const u8,
+        /// Of an AMQP message, its routing key.
         target: []const u8,
         headers: []const records.Pair,
         body: ?[]const u8,
+        /// Of an AMQP message.
+        exchange: []const u8 = "",
+        reply_to: ?[]const u8 = null,
     };
 
     pub fn send(run: *Run, site: []const u8, channel: []const u8, m: Message, ids: []const u32, dispatch: anytype) !Record {
@@ -564,6 +656,7 @@ pub const Run = struct {
         const wanted: records.Driver = switch (m.kind) {
             .http_request => .http,
             .cron_tick => .cron,
+            .amqp_message => .amqp,
         };
         if (spec.driver != wanted) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no such message\n", .{ channel, spec.driver.wireName() });
         _ = try run.take(site);
@@ -574,7 +667,26 @@ pub const Run = struct {
         return switch (m.kind) {
             .http_request => run.request(site, spec, m, root, start, ids, dispatch),
             .cron_tick => run.tick(site, spec, m, root, start, ids, dispatch),
+            .amqp_message => run.message(site, spec, m, root),
         };
+    }
+
+    /// Nothing answers it: the message itself, as a record.
+    fn message(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype) !Record {
+        var id: [128]u8 = undefined;
+        const out = try records.messageOf(run.proc.arena.allocator(), .{
+            .channel = spec.name,
+            .correlation = root,
+            .correlation_bytes = &root.toBytes(),
+            .exchange = m.exchange,
+            .routing_key = m.target,
+            .reply_to = m.reply_to,
+            // As kw-amqp's own publishes have it.
+            .correlation_id = std.fmt.bufPrint(&id, "{f}", .{root}) catch unreachable,
+            .body = m.body orelse "",
+        });
+        try run.deliver(site, out);
+        return .{ .r = out };
     }
 
     fn request(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
@@ -676,11 +788,12 @@ pub const Run = struct {
                 const event: ?i64 = if (log < run.logged.items.len and (next == null or run.logged.items[log] <= next.?.at_ms)) run.logged.items[log] else null;
                 const time = event orelse if (next) |e| e.at_ms else now;
                 // A timeout shorter than the settle period shortens it.
-                const settled = last + @min(run.quiet_ms, limit);
+                const settled = @max(last, run.delivered_ms) + @min(run.quiet_ms, limit);
+                const open = run.holdsOpen();
                 const all = for (clauses, found) |c, f| {
                     if (!c.holds(f.matches.items.len)) break false;
                 } else true;
-                if (all and (!settles or (time > settled and settled <= deadline))) return .held;
+                if (all and (!settles or (!open and time > settled and settled <= deadline))) return .held;
                 if (time > deadline) return .timed_out;
                 if (event != null) {
                     last = @max(last, time);
@@ -688,7 +801,7 @@ pub const Run = struct {
                     continue;
                 }
                 const entry = next orelse {
-                    run.proc.waitChange(s.version, 1 + if (all) @min(settled, deadline) else deadline);
+                    run.proc.waitChange(s.version, 1 + if (all and !open) @min(settled, deadline) else deadline);
                     break;
                 };
                 try run.handle(site, at.*, at.* + 1, ids, dispatch);
@@ -808,7 +921,9 @@ pub const Run = struct {
     const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
 
     fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, to: usize, limit: i64, found: *const Found) Error {
-        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but more kept coming for {d} ms: the window did not settle\n{s}", .{ clause.wanted(), limit, try run.comesLater(to) });
+        if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but {s} for {d} ms: the window did not settle\n{s}{s}", .{
+            clause.wanted(), if (run.holdsOpen()) "a message waited for a consumer" else "more kept coming", limit, try run.listedUndelivered(), try run.comesLater(to),
+        });
         return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, to, found), try run.waiting(to), try run.comesLater(to) });
     }
 
@@ -821,7 +936,7 @@ pub const Run = struct {
             each.writer.print("  {s}: {s}: {s}", .{ if (holds) "met" else "unmet", c.text, try run.counted(c, from, to, f) }) catch return error.OutOfMemory;
         }
         return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}\n{s}{s}{s}", .{
-            limit, met, clauses.len, if (met == clauses.len) ", but more records kept coming: the window did not settle" else "", each.written(), try run.waiting(to), try run.comesLater(to),
+            limit, met, clauses.len, if (met != clauses.len) "" else if (run.holdsOpen()) ", but a message waited for a consumer: the window did not settle" else ", but more records kept coming: the window did not settle", each.written(), try run.waiting(to), try run.comesLater(to),
         });
     }
 
@@ -874,7 +989,7 @@ pub const Run = struct {
     }
 
     /// The SUT's requests no handler has answered (§6.5), of the records up to
-    /// `to`, for a report.
+    /// `to`, and the messages no consumer has taken, for a report.
     fn waiting(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         const now = nowMs(run.proc.io);
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
@@ -882,6 +997,7 @@ pub const Run = struct {
             if (entry.answered or !entry.record.synchronous()) continue;
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
         }
+        out.writer.writeAll(try run.listedUndelivered()) catch return error.OutOfMemory;
         return out.written();
     }
 
@@ -981,7 +1097,9 @@ pub const Run = struct {
         switch (try run.settle(site, &.{}, run.timeout_ms, &.{}, &at, Nothing{}, ids, dispatch)) {
             .held => run.seen.shrinkRetainingCapacity(at),
             .exceeded => unreachable,
-            .timed_out => return run.fail(.@"await-timeout", site, "  records kept coming for {d} ms: the spec did not settle\n", .{run.timeout_ms}),
+            .timed_out => return run.fail(.@"await-timeout", site, "  {s} for {d} ms: the spec did not settle\n{s}", .{
+                if (run.holdsOpen()) "a message waited for a consumer" else "records kept coming", run.timeout_ms, try run.listedUndelivered(),
+            }),
         }
     }
 
@@ -1250,7 +1368,7 @@ test "an await-all of some completes at the last record it needed" {
     for ([_][]const u8{ "x", "b", "c", "a", "a", "d" }) |body| try f.publish(body);
     try f.waitAll(&.{ onAmqp(.some, 0, "a"), onAmqp(.some, 0, "b") }, null);
     // The next on reaches the records it matched, from the first.
-    const id = try f.run.install("s", "http-client");
+    const id = try f.run.install("s", "http-client", "respond");
     try testing.expectEqual(1, f.run.handlers.items[id].from);
     // The second a is after it, c before.
     try testing.expectEqual(4, f.run.window);
@@ -1479,7 +1597,7 @@ test "a form's handlers answer the requests that came until it completed, and le
         const root: ?CorrelationID = if (sent) try f.run.proc.newRoot("a-spec") else null;
         f.run.quiet_ms = 10_000;
         f.run.timeout_ms = 60_000;
-        const first = try f.run.install("s", "http-client");
+        const first = try f.run.install("s", "http-client", "respond");
         const now = nowMs(testing.io);
         // `some` completes at a, those that settle at 12000. All is here when
         // they look.
@@ -1510,7 +1628,7 @@ test "a form's handlers answer the requests that came until it completed, and le
         // The first handler has ended: the request is one for the next `on`.
         // This form starts at 0 too, and is to see 13000.
         f.run.quiet_ms = 20_000;
-        const next = try f.run.install("s", "http-client");
+        const next = try f.run.install("s", "http-client", "respond");
         var new: Counted = .{};
         _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{next}, &new);
         try testing.expectEqual(@intFromBool(late), new.calls);
@@ -1531,7 +1649,7 @@ test "each form that settles answers a request from before its window that an `o
         try f.put(.http_client, "request", "r", try f.run.proc.newRoot("a-spec"));
         _ = try f.run.awaitRecords("s", "http-client", .some, 0, null, Is{ .body = "r" }, &.{}, None{});
         try testing.expectEqual(1, f.run.window);
-        const ids = [_]u32{try f.run.install("s", "http-client")};
+        const ids = [_]u32{try f.run.install("s", "http-client", "respond")};
         var counted: Counted = .{};
         const none = [_]Clause{onAmqp(.none, 0, "x")};
         var held: [1]Record = undefined;
@@ -1556,7 +1674,7 @@ test "a form that fails neither answers nor names a request that came after its 
         if (!late) try f.put(.http_client, "request", "r", null);
         try f.publish("b");
         if (late) try f.putAt(now + 20_000, .http_client, "request", "r", null);
-        const id = try f.run.install("s", "http-client");
+        const id = try f.run.install("s", "http-client", "respond");
         // Takes only what is late, which it must not be asked for.
         const Late = struct {
             late: bool,
@@ -1797,8 +1915,8 @@ test "handlers: the first installed that takes a request answers it, in sequence
 
     const id: CorrelationID = .newRoot(testing.io, 0, 1);
     try f.put(.http_client, "request", "before", id); // buffered, and in the first window
-    const a = try f.run.install("s", "http-client");
-    const b = try f.run.install("s", "http-client");
+    const a = try f.run.install("s", "http-client", "respond");
+    const b = try f.run.install("s", "http-client", "respond");
     try f.put(.http_client, "request", "zero", id);
     try f.put(.http_client, "request", "one", id);
     try f.put(.http_client, "request", "nobody", id);
@@ -1826,7 +1944,7 @@ test "an on reaches the record the await before it matched, and none before that
     try f.publish("a");
     try f.publish("b");
     _ = try f.wait(.some, 0, "b");
-    const id = try f.run.install("s", "http-client");
+    const id = try f.run.install("s", "http-client", "respond");
     try testing.expectEqual(1, f.run.handlers.items[id].from);
 }
 
@@ -1834,7 +1952,7 @@ test "a form after a failure fails with it, and the first is the one reported" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
-    try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope"));
+    try testing.expectError(error.SpecFailed, f.run.install("specs/x.dfl:1: (on nope)", "nope", "respond"));
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
     try testing.expectEqual(harness_error, f.run.failure.?.kind);
     try testing.expectEqualStrings("specs/x.dfl:1: (on nope)", f.run.failure.?.site);
@@ -1980,13 +2098,13 @@ test "a form a spec gets wrong at run time is a harness error, in a `use` and in
             defer if (f.run.invariant != null) f.run.judged(true);
             var held: [1]Record = undefined;
             const got: anyerror!void, const says: []const u8 = switch (form) {
-                0 => .{ if (f.run.install("s", "nope")) |_| {} else |err| err, none },
+                0 => .{ if (f.run.install("s", "nope", "respond")) |_| {} else |err| err, none },
                 1 => .{ if (f.run.send("s", "nope", get, &.{}, None{})) |_| {} else |err| err, none },
                 2 => .{ if (f.run.awaitRecords("s", "nope", .some, 0, null, Any{}, &.{}, None{})) |_| {} else |err| err, none },
                 3 => .{ f.run.awaitAll("s", &.{.{ .text = "a", .channel = "nope", .quantifier = .some, .n = 0 }}, null, Each{ .clauses = &.{} }, &.{}, None{}, &held), none },
                 4 => .{ f.run.closed("s", "nope"), none },
                 5 => .{ if (f.run.matching(f.arena.allocator(), "s", "nope", .some, 0, Any{})) |_| {} else |err| err, none },
-                6 => .{ if (f.run.install("s", "amqp")) |_| {} else |err| err, "  channel amqp is amqp, which takes no answer\n" },
+                6 => .{ if (f.run.install("s", "amqp", "respond")) |_| {} else |err| err, "  channel amqp is amqp, which takes no `respond`\n" },
                 7 => .{ if (f.run.send("s", "amqp", get, &.{}, None{})) |_| {} else |err| err, "  channel amqp is amqp, which takes no such message\n" },
                 // Nothing of these reaches the SUT.
                 8 => .{ if (f.run.send("s", "public", bad_method, &.{}, None{})) |_| {} else |err| err, "  the request cannot be sent: UnknownMethod\n" },
@@ -2136,7 +2254,7 @@ test "an answer or a tick the SUT does not take is its fault while it runs, and 
         defer if (exit) |*task| task.await(testing.io);
         if (driver == .http_client) {
             try f.put(.http_client, "request", "", id);
-            const handler = try f.run.install("s", "http-client");
+            const handler = try f.run.install("s", "http-client", "respond");
             try testing.expectError(error.SpecFailed, f.run.awaitRecords("s", "amqp", .some, 0, null, Any{}, &.{handler}, Always{}));
         } else {
             const tick: Run.Message = .{ .kind = .cron_tick, .method = "", .target = "beat", .headers = &.{}, .body = null };
@@ -2169,6 +2287,161 @@ test "a publish the SUT takes no confirmation of is its fault" {
     f.run.proc.readChannel(&w.ch);
     try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
     try f.expectFailure(.transport, "  channel amqp: what the SUT wrote cannot be confirmed: WriteFailed\n");
+}
+
+/// `f`'s SUT makes the call `op` of a consumer `tag` that is bound to `key` of
+/// the exchange amq.direct.
+fn consumes(f: *Fixture, op: []const u8, tag: []const u8, key: []const u8) !void {
+    try f.put(.amqp, op, "", null);
+    const record = @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record);
+    record.fields = try f.arena.allocator().dupe(records.Pair, &.{
+        .{ .name = "routing-key", .value = key },
+        .{ .name = "exchange", .value = "amq.direct" },
+        .{ .name = "consumer-tag", .value = tag },
+    });
+}
+
+/// `f`'s SUT publishes "ask" in the trace `id`, to be answered on `reply_to`.
+fn asks(f: *Fixture, id: CorrelationID, reply_to: ?[]const u8) !void {
+    try f.put(.amqp, "publish", "ask", id);
+    var fields: records.Fields = .{ .arena = f.arena.allocator() };
+    try fields.add("exchange", "amq.direct");
+    try fields.add("reply-to", reply_to);
+    @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record).fields = fields.list.items;
+}
+
+/// Replies to each "ask".
+const Replies = struct {
+    fn call(_: Replies, _: u32, _: u32, r: Record) error{}!?Response {
+        return if (std.mem.eql(u8, r.r.body, "ask")) .{ .status = 0, .headers = &.{}, .body = "answer" } else null;
+    }
+};
+
+const to_stock: Run.Message = .{ .kind = .amqp_message, .method = "", .target = "stock", .headers = &.{}, .body = "m", .exchange = "amq.direct" };
+
+test "a message goes to each consumer that is bound for it when it is sent, or to the first that is later" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .amqp);
+    defer w.deinit();
+    defer w.ch.sut_output.close(testing.io);
+    defer w.ch.sut_input.close(testing.io);
+    try consumes(&f, "bind", "a", "stock");
+    try consumes(&f, "bind", "b", "stock");
+    try consumes(&f, "bind", "other", "orders");
+    try consumes(&f, "bind", "gone", "stock");
+    try consumes(&f, "unbind", "gone", "stock");
+    // The connection of a was lost.
+    try consumes(&f, "bind", "a", "stock");
+    const sent = try f.run.send("s", "amqp", to_stock, &.{}, None{});
+    try testing.expectEqual(2, f.run.deliveries);
+    var late = to_stock;
+    late.target = "late";
+    _ = try f.run.send("s", "amqp", late, &.{}, None{});
+    try testing.expectEqual(2, f.run.deliveries);
+    try consumes(&f, "bind", "late", "late");
+    _ = try f.wait(.none, 0, "x");
+    try testing.expectEqual(0, f.run.undelivered.items.len);
+
+    var stream: core.test_client.FrameStream = undefined;
+    stream.init(testing.io, w.ch.sut_input);
+    try stream.header("amqp");
+    for ([_][]const u8{ "b", "a", "late" }, 1..) |tag, number| {
+        const Ops = enum(u16) { deliver = @backingInt(records.AmqpOps.deliver) };
+        var r = core.test_client.frameReader(Ops, (try stream.next(f.arena.allocator())).?, f.arena.allocator());
+        const entry = (try r.next()).?;
+        try testing.expectEqual(Ops.deliver, entry.op);
+        try testing.expectEqual(number == 3, !std.mem.eql(u8, sent.r.correlation_bytes, entry.correlation));
+        try testing.expectEqualStrings(tag, try r.str());
+        try testing.expectEqual(number, try r.int(u64));
+    }
+    try testing.expectEqual(3, f.run.deliveries);
+}
+
+test "a message that waits for a consumer keeps every window open, and its report names it" {
+    const waited = "  amqp deliver amq.direct/stock m waited ";
+    for (0..5) |form| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        _ = try f.run.send("s", "amqp", to_stock, &.{}, None{});
+        const clauses = [_]Clause{onAmqp(.none, 0, "x")};
+        switch (form) {
+            0 => {
+                try testing.expectError(error.SpecFailed, f.wait(.none, 0, "x"));
+                try f.expectFailure(.@"await-timeout", "  0 records match, as many as wanted, but a message waited for a consumer for 120 ms: the window did not settle\n" ++ waited);
+            },
+            1 => {
+                try testing.expectError(error.SpecFailed, f.waitAll(&clauses, null));
+                try f.expectFailure(.@"await-timeout", "  after 120 ms 1 of 1 clauses are met, but a message waited for a consumer: the window did not settle\n");
+                try f.expectFailure(.@"await-timeout", waited);
+            },
+            2 => {
+                try testing.expectError(error.SpecFailed, f.run.end(&.{}, None{}));
+                try f.expectFailure(.@"await-timeout", "  a message waited for a consumer for 120 ms: the spec did not settle\n" ++ waited);
+            },
+            3 => {
+                try testing.expectError(error.SpecFailed, f.wait(.some, 0, "x"));
+                try f.expectFailure(.@"await-timeout", "0 of 1 records match");
+                try f.expectFailure(.@"await-timeout", waited);
+            },
+            else => {
+                // Only `some`: nothing has to settle.
+                try f.publish("x");
+                _ = try f.wait(.some, 0, "x");
+                continue;
+            },
+        }
+        try f.expectFailure(.@"await-timeout", " ms with no consumer bound for it\n");
+    }
+}
+
+test "a reply is delivered in the trace of the publish it answers, and restarts the settle period" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .amqp);
+    defer w.deinit();
+    defer w.ch.sut_output.close(testing.io);
+    defer w.ch.sut_input.close(testing.io);
+    f.run.timeout_ms = 60_000;
+    const root = try f.run.proc.newRoot("a-spec");
+    const cause = root.hop(testing.io, 7);
+    try consumes(&f, "bind", "stock", "stock");
+    const id = try f.run.install("s", "amqp", "reply");
+    try asks(&f, cause, "stock");
+    try f.publish("y");
+    // Another's: no handler takes it.
+    try f.put(.amqp, "publish", "other", root);
+    const before = nowMs(testing.io);
+    // It came long ago for a harness that looks late, but is answered now.
+    for (f.run.proc.inbox.arrivals.items) |*a| a.at_ms = before - 10_000;
+    _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{id}, Replies{});
+    try testing.expectEqual(1, f.run.deliveries);
+    try testing.expect(f.run.delivered_ms >= before);
+    try testing.expect(nowMs(testing.io) > f.run.delivered_ms + f.run.quiet_ms);
+
+    var stream: core.test_client.FrameStream = undefined;
+    stream.init(testing.io, w.ch.sut_input);
+    try stream.header("amqp");
+    const Ops = enum(u16) { deliver = @backingInt(records.AmqpOps.deliver) };
+    var r = core.test_client.frameReader(Ops, (try stream.next(f.arena.allocator())).?, f.arena.allocator());
+    const entry = (try r.next()).?;
+    try testing.expectEqualSlices(u8, &cause.toBytes(), entry.correlation);
+}
+
+test "a reply to a publish that has no reply-to is not delivered, and the report says why" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const id = try f.run.install("s", "amqp", "reply");
+    try asks(&f, try f.run.proc.newRoot("a-spec"), null);
+    try testing.expectError(error.SpecFailed, f.run.end(&.{id}, Replies{}));
+    try f.expectFailure(.@"await-timeout", "  amqp deliver amq.direct answer waited ");
+    try f.expectFailure(.@"await-timeout", " ms with no reply-to in the publish it answers\n");
 }
 
 test "a tick the SUT answers with anything but ok is its fault, and backpressure what it was" {

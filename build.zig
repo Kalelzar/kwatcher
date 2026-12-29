@@ -293,6 +293,11 @@ pub fn build(b: *std.Build) !void {
     kwspec_sut_options.addOptionPath("exe", kwspec_sut_spawned.getEmittedBin());
     kwspec_sut_options.addOption(bool, "foreign", target.result.cpu.arch != b.graph.host.result.cpu.arch);
     kwspec_sut_test_module.addOptions("sut_options", kwspec_sut_options);
+    // What kwspec's harness writes to the app, for a test against kw-amqp.
+    kwspec_sut_test_module.addAnonymousImport("kwspec-records", .{
+        .root_source_file = b.path("packages/kwspec/host/kwspec/records.zig"),
+        .imports = &.{.{ .name = "kw-core", .module = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core") }},
+    });
     kwspec_sut_test_module.addImport("kw-kwev", b.dependency("kw_kwev", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-kwev"));
     const kwspec_sut_tests = b.addTest(.{
         .name = "kwspec-sut-test",

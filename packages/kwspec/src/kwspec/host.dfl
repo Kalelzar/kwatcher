@@ -64,18 +64,20 @@
 
 (defenum message-kind u8
   "What a message is, which says the driver that takes it."
-  http-request cron-tick)
+  http-request cron-tick amqp-message)
 
 (defstruct message
   "What `send` sends."
   (kind message-kind "What it is.")
-  (method string "The request's method; \"\" for a tick.")
-  (target string "The request's path and query, or the job's name.")
+  (method string "The request's method; \"\" for another message.")
+  (target string "The request's path and query, the job's name, or the AMQP message's routing key.")
   (headers (list header) "The request's headers.")
-  (body (or string nil) "The request's body."))
+  (body (or string nil) "The request's or the AMQP message's body.")
+  (exchange string "The AMQP message's exchange." :default "")
+  (reply-to (or string nil) "The AMQP message's reply-to property." :default nil))
 
 (defstruct response
-  "What an `on` handler answers a request with."
+  "What an `on` handler answers a request with, or a publish: then it has a body alone."
   (status u16 "The status.")
   (headers (list header) "The headers.")
   (body string "The body."))
@@ -108,13 +110,13 @@
   "Starts the SUT binary PATH for the spec NAME (docstring DOC, defined at SITE), whose generated arguments the report gives as the lines INPUTS (none when \"\"): in a temporary directory, on the config file CONFIG makes, with the fds of CHANNELS. It raises nothing: that the SUT cannot be started is what became of the run, and its first form fails."
   :effects (alloc io fs-read fs-write fs-create net proc random time))
 
-(extern :function install ((s sut) (site string) (channel string)) u32
-  "The number of a new handler on CHANNEL, for the records of the window now and those that follow."
+(extern :function install ((s sut) (site string) (channel string) (answers string)) u32
+  "The number of a new handler on CHANNEL, which ANSWERS (`respond` or `reply`) the records of the window now and those that follow."
   :effects (io) :raises (:spec-failed))
 
 (extern :function send ((s sut) (site string) (later string) (channel string) (m message) (ids (list u32))
                         (dispatch (fn (u32 u32 record) (or response nil)))) record
-  "Sends M, and waits for the response when the channel has one, running the handlers IDS."
+  "Sends M, and waits for the response when the channel has one, running the handlers IDS. Of an AMQP message, which has none, the message itself."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
 (extern :function await ((s sut) (site string) (later string) (channel string) (quantifier quantifier) (count u32) (timeout (or u64 nil))
