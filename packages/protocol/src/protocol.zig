@@ -23,6 +23,7 @@ pub const client_registration = @import("client-registration/client_registration
 pub const secret = @import("secret/v0/secret.zig");
 pub const advisory = @import("advisory/v1/advisory.zig");
 pub const ggx = @import("ggx/v1/ggx.zig");
+pub const asset = @import("asset/v1/asset.zig");
 
 pub const Kind = enum {
     client_registration,

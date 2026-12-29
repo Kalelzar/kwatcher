@@ -151,6 +151,7 @@ pub fn build(b: *std.Build) !void {
         .{ "kwatcher:protocol:secret", "kw-secret-schema" },
         .{ "kwatcher:protocol:advisory", "kw-advisory-schema" },
         .{ "kwatcher:protocol:ggx", "kw-ggx-schema" },
+        .{ "kwatcher:protocol:asset", "kw-asset-schema" },
     }) |domain| {
         const gen = zettelCompile(b, zettel_compile, b.path("."), lock_check, domain[1]);
         gen.addArgs(&.{ "--cache=off", "--root", domain[0] });
