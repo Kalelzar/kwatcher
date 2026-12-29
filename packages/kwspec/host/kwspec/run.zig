@@ -577,7 +577,7 @@ pub const Run = struct {
         for (run.undelivered.items) |w| {
             out.writer.print("  {f} waited {d} ms with ", .{ w.message, nowMs(run.proc.io) - w.since_ms }) catch return error.OutOfMemory;
             (if (run.inDoubt(w.message)) |consumer|
-                out.writer.print("the binding {s}, which takes it only if {s} is a topic exchange, and that is not known\n", .{ consumer.field("routing-key").?, w.message.field("exchange").? })
+                out.writer.print("the binding {s}, which may take it too: the type of the exchange {s} is not known\n", .{ consumer.field("routing-key").?, w.message.field("exchange").? })
             else if (w.message.field("routing-key") == null)
                 out.writer.writeAll("no reply-to in the publish it answers\n")
             else
@@ -2335,9 +2335,13 @@ fn consumesOf(f: *Fixture, op: []const u8, tag: []const u8, exchange: []const u8
 
 /// `f`'s SUT publishes "ask" in the trace `id`, to be answered on `reply_to`.
 fn asks(f: *Fixture, id: CorrelationID, reply_to: ?[]const u8) !void {
+    return asksOn(f, id, "amq.direct", reply_to);
+}
+
+fn asksOn(f: *Fixture, id: CorrelationID, exchange: []const u8, reply_to: ?[]const u8) !void {
     try f.put(.amqp, "publish", "ask", id);
     var fields: records.Fields = .{ .arena = f.arena.allocator() };
-    try fields.add("exchange", "amq.direct");
+    try fields.add("exchange", exchange);
     try fields.add("reply-to", reply_to);
     @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record).fields = fields.list.items;
 }
@@ -2354,6 +2358,7 @@ const Replies = struct {
 };
 
 const to_stock: Run.Message = .{ .kind = .amqp_message, .method = "", .target = "stock", .headers = &.{}, .body = "m", .exchange = "amq.direct" };
+const to_invoice: Run.Message = .{ .kind = .amqp_message, .method = "", .target = "sales.invoice", .headers = &.{}, .body = "m", .exchange = "orders" };
 
 test "a message goes to each consumer that is bound for it when it is sent, or to the first that is later" {
     var f: Fixture = undefined;
@@ -2396,29 +2401,34 @@ test "a message goes to each consumer that is bound for it when it is sent, or t
     try testing.expectEqual(3, f.run.deliveries);
 }
 
-test "a message goes to no consumer while it is not known whether a pattern takes it, and its report says so" {
-    var f: Fixture = undefined;
-    f.init();
-    defer f.deinit();
-    var w: Wire = undefined;
-    try w.init(&f, .amqp);
-    defer w.deinit();
-    defer w.ch.sut_output.close(testing.io);
-    defer w.ch.sut_input.close(testing.io);
-    var invoice = to_stock;
-    invoice.exchange = "orders";
-    invoice.target = "sales.invoice";
-    try consumesOf(&f, "bind", "all", "orders", "sales.*");
-    try consumesOf(&f, "bind", "one", "orders", "sales.invoice");
-    _ = try f.run.send("s", "amqp", invoice, &.{}, None{});
-    try testing.expectError(error.SpecFailed, f.wait(.none, 0, "x"));
-    try testing.expectEqual(0, f.run.deliveries);
-    try f.expectFailure(.@"await-timeout", "  0 records match, as many as wanted, but a message waited for a consumer for 120 ms: the window did not settle\n" ++
-        "  amqp deliver orders/sales.invoice m waited ");
-    try f.expectFailure(.@"await-timeout", " ms with the binding sales.*, which takes it only if orders is a topic exchange, and that is not known\n");
+test "a message goes to no consumer while it is not known whether another's binding takes it, and its report says so" {
+    for ([_][]const u8{ "sales.*", "audit" }) |other| for ([_]bool{ false, true }) |replies| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .amqp);
+        defer w.deinit();
+        defer w.ch.sut_output.close(testing.io);
+        defer w.ch.sut_input.close(testing.io);
+        try consumesOf(&f, "bind", "one", "orders", "sales.invoice");
+        try consumesOf(&f, "bind", "other", "orders", other);
+        if (replies) {
+            const id = try f.run.install("s", "amqp", "reply");
+            try asksOn(&f, try f.run.proc.newRoot("a-spec"), "orders", "sales.invoice");
+            try testing.expectError(error.SpecFailed, f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{id}, Replies{}));
+        } else {
+            _ = try f.run.send("s", "amqp", to_invoice, &.{}, None{});
+            try testing.expectError(error.SpecFailed, f.wait(.none, 0, "x"));
+        }
+        try testing.expectEqual(0, f.run.deliveries);
+        try f.expectFailure(.@"await-timeout", "  0 records match, as many as wanted, but a message waited for a consumer for 120 ms: the window did not settle\n");
+        try f.expectFailure(.@"await-timeout", if (replies) "  amqp deliver orders/sales.invoice answer waited " else "  amqp deliver orders/sales.invoice m waited ");
+        try f.expectFailure(.@"await-timeout", try f.arena.allocator().print(" ms with the binding {s}, which may take it too: the type of the exchange orders is not known\n", .{other}));
+    };
 }
 
-test "a message to an exchange of the application's own goes to the consumer that is bound to its key" {
+test "a message to an exchange of the application's own goes to the consumers that are bound to its key, when no other is" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
@@ -2427,20 +2437,39 @@ test "a message to an exchange of the application's own goes to the consumer tha
     defer w.deinit();
     defer w.ch.sut_output.close(testing.io);
     defer w.ch.sut_input.close(testing.io);
-    var m = to_stock;
-    m.exchange = "orders";
-    m.target = "sales.*";
-    try consumesOf(&f, "bind", "a", "orders", "sales.*");
+    try consumesOf(&f, "bind", "a", "orders", "sales.invoice");
     try consumesOf(&f, "bind", "b", "orders", "sales.invoice");
-    _ = try f.run.send("s", "amqp", m, &.{}, None{});
-    try testing.expectEqual(1, f.run.deliveries);
-    // No longer in doubt once the pattern is gone.
-    m.target = "sales.invoice";
-    _ = try f.run.send("s", "amqp", m, &.{}, None{});
-    try testing.expectEqual(1, f.run.deliveries);
-    try consumesOf(&f, "unbind", "a", "orders", "sales.*");
-    _ = try f.wait(.none, 0, "x");
+    // Of another exchange, so in nobody's way.
+    try consumesOf(&f, "bind", "c", "amq.direct", "audit");
+    _ = try f.run.send("s", "amqp", to_invoice, &.{}, None{});
     try testing.expectEqual(2, f.run.deliveries);
+    // In doubt until the other is gone.
+    try consumesOf(&f, "bind", "other", "orders", "audit");
+    _ = try f.run.send("s", "amqp", to_invoice, &.{}, None{});
+    try testing.expectEqual(2, f.run.deliveries);
+    try consumesOf(&f, "unbind", "other", "orders", "audit");
+    _ = try f.wait(.none, 0, "x");
+    try testing.expectEqual(4, f.run.deliveries);
+}
+
+test "a message to an exchange that looks at no key goes to all its consumers, and settles" {
+    for ([_][]const u8{ "amq.fanout", "kw.grave" }) |exchange| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .amqp);
+        defer w.deinit();
+        defer w.ch.sut_output.close(testing.io);
+        defer w.ch.sut_input.close(testing.io);
+        try consumesOf(&f, "bind", "one", exchange, "sales.invoice");
+        try consumesOf(&f, "bind", "other", exchange, "audit");
+        var m = to_invoice;
+        m.exchange = exchange;
+        _ = try f.run.send("s", "amqp", m, &.{}, None{});
+        _ = try f.wait(.none, 0, "x");
+        try testing.expectEqual(2, f.run.deliveries);
+    }
 }
 
 test "a message that waits for a consumer keeps every window open, and its report names it" {

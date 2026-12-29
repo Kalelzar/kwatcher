@@ -39,8 +39,8 @@
 //!   says of no spec that it failed;
 //! - one whose SUT closes the control channel and goes on running exits with
 //!   1, and its report says so; that SUT is this program (`closesControl`),
-//!   which also binds a pattern on an exchange of its own, and a message that
-//!   only a topic exchange would give it is not delivered;
+//!   which also binds two keys on an exchange of its own, and a message to one
+//!   is not delivered, as a fanout exchange would give it to both;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
 //! - the hold-out and integration packages of `beside` build, and `--all` of
@@ -597,22 +597,25 @@ fn writesTo(fds: []const u8) !std.Io.File {
 fn closesControl(io: std.Io, control: []const u8, amqp: []const u8) !u8 {
     var buffer: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    try bind(&w);
+    // The one in doubt first: the harness may deliver before it reads the other.
+    try w.writeAll("KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 4, 0 } ++ "amqp");
+    try bind(&w, "audit");
+    try bind(&w, "sales.invoice");
     try (try writesTo(amqp)).writeStreamingAll(io, w.buffered());
     (try writesTo(control)).close(io);
     try io.sleep(.fromSeconds(30), .awake);
     return 0;
 }
 
-/// Writes a KWRC v4 recording of one `bind` (`kw-core`'s KWRC.md).
-fn bind(w: *std.Io.Writer) !void {
-    try w.writeAll("KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 4, 0 } ++ "amqp");
+/// Writes the `bind` of a consumer to `key` of the exchange orders, as KWRC v4
+/// (`kw-core`'s KWRC.md).
+fn bind(w: *std.Io.Writer, key: []const u8) !void {
     const start = w.end;
     // The length, the op, and a correlation id.
     try w.writeInt(u32, 0, .little);
     try w.writeAll(&(.{ 5, 0, 32 } ++ @as([32]u8, @splat(1))));
     // The queue, the routing key, the exchange, the channel, the consumer's tag.
-    for ([_]?[]const u8{ null, "sales.*", "orders", null, "sales" }) |field| if (field) |text| {
+    for ([_]?[]const u8{ null, key, "orders", null, key }) |field| if (field) |text| {
         try w.writeInt(u32, @intCast(text.len), .little);
         try w.writeAll(text);
     } else try w.writeByte(0);
@@ -804,12 +807,12 @@ pub fn main(init: std.process.Init) !u8 {
 
         const doubted = "undelivered-to-its-own-exchange";
         const sent = try r.run(&.{ harness, "--spec", doubted, "--seed", "7", "--sut", self });
-        if (!std.meta.eql(sent.term, .{ .exited = 1 })) r.wrong("{s} with a pattern: {f}\n{s}", .{ doubted, sent.term, sent.stderr });
+        if (!std.meta.eql(sent.term, .{ .exited = 1 })) r.wrong("{s} with another key: {f}\n{s}", .{ doubted, sent.term, sent.stderr });
         for ([_][]const u8{
             "spec " ++ doubted ++ ": failed: await-timeout\n",
             "  amqp deliver orders/sales.invoice {} waited ",
-            " ms with the binding sales.*, which takes it only if orders is a topic exchange, and that is not known\n",
-        }) |line| r.expect(doubted ++ " with a pattern", sent.stderr, line);
+            " ms with the binding audit, which may take it too: the type of the exchange orders is not known\n",
+        }) |line| r.expect(doubted ++ " with another key", sent.stderr, line);
     }
 
     for (fixtures) |f| {

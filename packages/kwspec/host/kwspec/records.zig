@@ -405,18 +405,34 @@ pub fn replyTo(arena: std.mem.Allocator, r: *const Record, body: []const u8) !*R
 /// Whether a broker gives a message to a consumer.
 pub const Takes = enum { yes, no, unknown };
 
+/// How the exchanges whose type is known route: the broker's own, and the one
+/// that kw-amqp declares. A headers exchange gives a binding without arguments
+/// every message, as a fanout one does, and kw-amqp binds with none.
+const routing = std.StaticStringMap(enum { direct, topic, all }).initComptime(.{
+    .{ "amq.direct", .direct },
+    .{ "amq.topic", .topic },
+    .{ "amq.fanout", .all },
+    .{ "amq.headers", .all },
+    .{ "amq.match", .all },
+    .{ "kw.grave", .all },
+});
+
 /// Whether a broker gives the message `m` to the consumer whose `bind` is
-/// `consumer`. A `bind` does not say of what type its exchange is, so only the
-/// broker's own are known: of another, a binding that is the key takes it
-/// whatever the type, and one that takes it as a pattern may.
+/// `consumer`. A `bind` does not say of what type its exchange is. When that is
+/// not known, a binding that is the key takes the message whatever the type,
+/// and any other may: a fanout exchange looks at no key.
 pub fn takes(consumer: *const Record, m: *const Record) Takes {
     const exchange = m.field("exchange").?;
     const key = m.field("routing-key") orelse return .no;
     if (!std.mem.eql(u8, consumer.channel, m.channel) or !std.mem.eql(u8, consumer.field("exchange").?, exchange)) return .no;
     const binding = consumer.field("routing-key").?;
-    if (std.mem.eql(u8, exchange, "amq.fanout") or std.mem.eql(u8, binding, key)) return .yes;
-    if (std.mem.eql(u8, exchange, "amq.direct") or !topicTakes(binding, key)) return .no;
-    return if (std.mem.eql(u8, exchange, "amq.topic")) .yes else .unknown;
+    const equal = std.mem.eql(u8, binding, key);
+    const known = routing.get(exchange) orelse return if (equal) .yes else .unknown;
+    return if (switch (known) {
+        .direct => equal,
+        .topic => topicTakes(binding, key),
+        .all => true,
+    }) .yes else .no;
 }
 
 /// Whether the topic `pattern` takes `key`: words with dots between them, of
@@ -565,13 +581,17 @@ test "a message goes to the consumers a broker would give it to" {
         .{ "amq.topic", "#.c", "a.b", .no },
         .{ "amq.topic", "a.#.c.#", "a.b.c.d", .yes },
         .{ "amq.topic", "#", "", .yes },
+        // Headers exchanges, bound without arguments.
+        .{ "amq.headers", "a", "b", .yes },
+        .{ "amq.match", "a", "b", .yes },
+        .{ "kw.grave", "a", "b", .yes },
         // One of the application's own, of whatever type.
         .{ "orders", "sales.invoice", "sales.invoice", .yes },
         .{ "orders", "sales.*", "sales.*", .yes },
         .{ "orders", "sales.*", "sales.invoice", .unknown },
         .{ "orders", "#", "sales.invoice", .unknown },
-        .{ "orders", "sales.*", "sales", .no },
-        .{ "orders", "sales.order", "sales.invoice", .no },
+        .{ "orders", "sales.*", "sales", .unknown },
+        .{ "orders", "sales.order", "sales.invoice", .unknown },
     }) |case| {
         const exchange, const binding, const key, const want = case;
         const consumer: Record = .{ .channel = "amqp", .driver = .amqp, .op = "bind", .correlation = null, .fields = &.{ .{ .name = "routing-key", .value = binding }, .{ .name = "exchange", .value = exchange } } };
