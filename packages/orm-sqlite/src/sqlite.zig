@@ -14,22 +14,24 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! kw-orm-sqlite: a comptime schema/ORM sketch over the zqlite bindings.
+//! kw-orm-sqlite: kw-orm on sqlite, over the zqlite bindings.
 //!
-//! Tables are declared with the `Table`/`PK`/`FK` markers (model.zig); the
-//! reflection walk turns them into a serializable IR (ir.zig) that the DDL
-//! generator (generator.zig) renders. Queries are built with a typestate
-//! chain (query.zig) and run against a connection (db.zig) that wraps zqlite.
+//! The DSL, the query builder and the migrations are kw-orm's. Here are the
+//! connection (db.zig) and what sqlite does its own way (backend.zig).
 
 const std = @import("std");
-const metac = @import("meta_compat.zig");
+const kw_orm = @import("kw-orm");
+const metac = kw_orm.meta;
 
-pub const model = @import("model.zig");
-pub const ir = @import("ir.zig");
-pub const generator = @import("generator.zig");
-pub const migration = @import("migration.zig");
-pub const runner = @import("runner.zig");
-pub const query = @import("query.zig");
+pub const Backend = @import("backend.zig");
+const O = kw_orm.Orm(Backend);
+
+pub const model = O.model;
+pub const ir = O.ir;
+pub const generator = O.generator;
+pub const migration = O.migration;
+pub const runner = O.runner;
+pub const query = O.query;
 pub const db = @import("db.zig");
 
 // ==== Public surface ===============================================

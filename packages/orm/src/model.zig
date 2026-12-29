@@ -16,7 +16,6 @@
 
 const std = @import("std");
 const metac = @import("meta_compat.zig");
-const ir = @import("ir.zig");
 
 // Column and table shape is expressed with marker structs (PK/FK/Table).
 // A struct is one of ours only if it declares a `kind: Kind` decl, so a
@@ -53,7 +52,8 @@ pub fn assertTable(comptime T: type) void {
 /// wrapping another marker grabs its underlying `value` type (no nesting)
 /// and copies its properties forward, so `PK(Unique(u64))` and
 /// `Unique(PK(u64))` are the same shape.
-pub const FkAction = ir.FkAction;
+/// The referential actions of a REFERENCES constraint.
+pub const FkAction = enum { no_action, restrict, set_null, set_default, cascade };
 pub const Prop = union(enum) {
     unique,
     on_delete: FkAction,
@@ -108,7 +108,6 @@ fn assertWrappable(comptime marker: []const u8, comptime T: type) void {
 
 pub fn PK(comptime T: type) type {
     const V = stripMarker(T);
-    _ = ir.affinityOf(V); // reject types that can't back a column
     assertWrappable("PK", T);
     return struct {
         pub const kind: Kind = .primary_key;
@@ -119,7 +118,6 @@ pub fn PK(comptime T: type) type {
 
 pub fn FK(comptime Ref: type, comptime T: type) type {
     const V = stripMarker(T);
-    _ = ir.affinityOf(V);
     assertWrappable("FK", T);
     // Target validation (is-a-table, PK type match) is deferred to fkIr at
     // schema-gen time: touching Ref's fields here would force eager resolution
@@ -138,7 +136,6 @@ pub fn FK(comptime Ref: type, comptime T: type) type {
 /// forwarded properties.
 fn Wrapped(comptime T: type, comptime extra: []const Prop) type {
     const V = stripMarker(T);
-    _ = ir.affinityOf(V);
     const props = extra ++ forwardedProps(T);
 
     if (comptime isMarker(T, .table)) {
@@ -186,7 +183,7 @@ pub fn OnUpdate(comptime action: FkAction, comptime T: type) type {
 }
 
 /// ON DELETE CASCADE — the colloquial "cascade". ON UPDATE stays at
-/// sqlite's default; use OnUpdate explicitly for update propagation.
+/// the database's default; use OnUpdate explicitly for update propagation.
 pub fn Cascade(comptime T: type) type {
     return OnDelete(.cascade, T);
 }

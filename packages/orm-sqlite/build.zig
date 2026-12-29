@@ -95,7 +95,12 @@ pub fn build(b: *std.Build) !void {
     const zqlite = b.dependency("zqlite", .{ .target = target, .optimize = optimize }).module("zqlite");
     const sqlite3 = b.dependency("sqlite3", .{ .target = target, .optimize = optimize, .lib = true });
 
+    // 1st Party:
+    const kw_orm = b.dependency("kw_orm", .{ .target = target, .optimize = optimize }).module("kw-orm");
+
     // Imports:
+    // 1st Party:
+    kw_orm_sqlite.addImport("kw-orm", kw_orm);
     // 3rd Party:
     kw_orm_sqlite.addImport("zsqlite", zqlite);
     kw_orm_sqlite.linkLibrary(sqlite3.artifact("sqlite3"));
