@@ -44,6 +44,11 @@ pub const Config = struct {
     /// Response headers that scripts of another origin may read. Without
     /// being listed here, `X-Correlation-Id` for one is hidden from them.
     exposed_headers: []const []const u8 = &.{},
+    /// Whether pages of the allowed origins may send and be given cookies
+    /// (`fetch` with `credentials: "include"`). Browsers then take `*` in the
+    /// other headers for a name, so of the request headers only
+    /// `Authorization` and `Content-Type` are allowed.
+    allow_credentials: bool = false,
 
     /// Whether `origin` (the request's `Origin`) is allowed. The middleware
     /// only leaves out the headers for one that isn't: the request still runs.
@@ -141,7 +146,8 @@ const PreflightRouteHandlers = struct {
                             res.header("Access-Control-Allow-Origin", origin.?);
                             res.header("Access-Control-Allow-Methods", method_payload);
                             // The wildcard leaves out Authorization.
-                            res.header("Access-Control-Allow-Headers", "*, Authorization");
+                            res.header("Access-Control-Allow-Headers", if (conf.allow_credentials) "Authorization, Content-Type" else "*, Authorization");
+                            if (conf.allow_credentials) res.header("Access-Control-Allow-Credentials", "true");
                             res.header("Vary", "Origin");
                         }
 
@@ -198,6 +204,7 @@ const WrapRouteHandlers = struct {
 
                             if (is_allowed) {
                                 res.header("Access-Control-Allow-Origin", origin.?);
+                                if (conf.allow_credentials) res.header("Access-Control-Allow-Credentials", "true");
                                 if (conf.exposed_headers.len > 0) {
                                     res.header("Access-Control-Expose-Headers", try std.mem.join(res.arena, ", ", conf.exposed_headers));
                                 }

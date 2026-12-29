@@ -913,6 +913,10 @@ test "runner: committing a candidate promotes the row and keeps its data" {
     try std.testing.expectEqual(@as(i64, 1), try conn.scalarInt("SELECT COUNT(*) FROM _db_migrations WHERE version = '0002.add_colour'"));
 }
 
+test {
+    _ = @import("memory.zig");
+}
+
 test "getAllKinds returns both kinds for parent 1" {
     var conn = try openSeededDb();
     defer conn.close();
