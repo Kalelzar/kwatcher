@@ -28,7 +28,7 @@ Standalone comptime SQLite ORM, typestate query builder, schema IR/DDL generator
 ## Database Wrapper (`src/db.zig`)
 
 - **`Db`**: Thin owner over public field `conn: zqlite.Conn` (escape hatch for `transaction()`, `commit()`, `rollback()`, `lastError()`).
-  - `Db.open(path: [:0]const u8) !Db` — opens with `Create | ReadWrite | EXResCode` (`error.OpenFailed`), executes `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, and `PRAGMA synchronous = NORMAL`, then queries `PRAGMA journal_mode` and returns `error.WalUnavailable` unless the mode is `"wal"` or `"memory"` (prevents silent fallback to rollback journal).
+  - `Db.open(path: [:0]const u8) !Db` — installs SQLite's allocator (`memory.zig`, once per process), opens with `Create | ReadWrite | EXResCode` (`error.OpenFailed`), executes `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, and `PRAGMA synchronous = NORMAL`, then queries `PRAGMA journal_mode` and returns `error.WalUnavailable` unless the mode is `"wal"` or `"memory"` (prevents silent fallback to rollback journal).
   - `db.close()` — closes the underlying connection.
   - `db.exec(sql_text: []const u8) !void` — executes one statement with no bind arguments.
   - `db.execAll(sql_text: []const u8) !void` — splits on `;`, trims whitespace, skips empty segments, executes each via `exec`.
@@ -132,6 +132,7 @@ SQL text is assembled at comptime; bound values travel in a typed `@Tuple`.
 
 - `build.zig`, `build.zig.zon` — Exposes `kw-orm-sqlite` module (`use_llvm = true`), `check`/`test`/`fmt`/`docs` steps (`lib` depends on `run_tests`), links `zqlite` (as `"zsqlite"`) + vendored `sqlite3`
 - `src/sqlite.zig` — Public module entrypoint, re-exports, and full unit/integration test suite
+- `src/memory.zig` — SQLite's own allocator, installed by the first `Db.open` (`SQLITE_CONFIG_MALLOC`). In static Linux builds libc's `malloc` is Zig's `SmpAllocator`, which scatters SQLite's short-lived blocks over all CPUs' free lists and grows by hundreds of MB
 - `src/db.zig` — `Db` connection wrapper (WAL/FK pragmas), `Stmt`, `execDml`/`execDmlReturning`/`execNext`, `u64` bit-cast binding
 - `src/model.zig` — `Table`, `PK`, `FK`, `Unique`, `OnDelete`, `OnUpdate`, `Cascade`, `PrimaryOf`, `constraints.unique` validation, marker/FK helpers
 - `src/ir.zig` — Serializable `Schema`/`TableIr`/`ColumnIr`/`FkIr` types, `affinityOf`, `TableIrOf`, `SchemaIr`

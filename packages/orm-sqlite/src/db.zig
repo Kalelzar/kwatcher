@@ -17,6 +17,7 @@
 const std = @import("std");
 const metac = @import("meta_compat.zig");
 const zqlite = @import("zsqlite");
+const memory = @import("memory.zig");
 
 /// A connection to a sqlite database. Thin owner over `zqlite.Conn` that pins
 /// down the couple of behaviours the ORM relies on: foreign keys enforced per
@@ -26,6 +27,7 @@ pub const Db = struct {
     conn: zqlite.Conn,
 
     pub fn open(path: [:0]const u8) !Db {
+        memory.install();
         const flags = zqlite.OpenFlags.Create |
             zqlite.OpenFlags.ReadWrite |
             zqlite.OpenFlags.EXResCode;
