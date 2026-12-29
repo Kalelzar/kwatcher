@@ -38,7 +38,9 @@
 //!   types it compares too, compiles without it;
 //! - `refused/`: each program, a file or a directory of them, has the errors
 //!   its `;! TEXT` comments say, each on its line, and no other; and the
-//!   same diagnostics with the analysis cache off, empty and filled.
+//!   same diagnostics with the analysis cache off, empty and filled;
+//! - `second-suite/`, a package with a suite that depends on test/sut-specs,
+//!   does not build: a program is one suite, and that is its one error.
 
 const std = @import("std");
 
@@ -93,6 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
     try optimized(&r, args[2]);
     try schemas(&r, args[2]);
+    try secondSuite(&r);
 
     const found = try r.run(&.{ r.dfl, "compiler" }, ".");
     if (!found.term.success()) {
@@ -595,6 +598,17 @@ fn schemas(r: *Runner, sut: []const u8) !void {
     const gate = try r.run(&.{ harness, "--all", "--must-fail", "below-50", "--seed", "7", "--sut", sut }, ".");
     if (!std.meta.eql(gate.term, .{ .exited = 0 }) or std.mem.count(u8, gate.stdout, "\tpassed\n") != 3) r.wrong("--all --must-fail: {f}\n{s}{s}", .{ gate.term, gate.stdout, gate.stderr });
     r.expect("--all --must-fail", gate.stdout, "\nmust-fail below-50: ok\n");
+}
+
+/// The package that has a suite of its own and depends on the visible spec
+/// package, not for its data alone: that one's suite is a second.
+fn secondSuite(r: *Runner) !void {
+    const got = try r.run(&.{ r.dfl, "build" }, fixtures ++ "/second-suite");
+    if (got.term.success()) return r.wrong("second-suite builds", .{});
+    r.expect("second-suite", got.stderr, "sut-specs/specs/suite.dfl:");
+    r.expect("second-suite", got.stderr, "error: a second defsuite in the program: 'kwspec-sut' — ");
+    r.expect("second-suite", got.stderr, "its first, 'second-suite', is at src/suite.dfl:");
+    r.expect("second-suite", got.stderr, "refusing to emit: 1 error(s) reported above");
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s

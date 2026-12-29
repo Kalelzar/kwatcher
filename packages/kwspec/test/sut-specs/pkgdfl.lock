@@ -4,4 +4,5 @@
 (lazy kw-core :registry zig :path "../../../core")
 (lazy kw-kwev :registry zig :path "../../../kwev")
 (lazy kwspec :registry local :path "../..")
+(lazy kwspec-spec-library :registry local :path "../spec-library")
 (expander dfull :packages (kwspec-sut-specs))

@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Orders of examples/kwspec-sut: POST /orders asks the upstream for a
-;;; price, answers with the total and publishes the priced order.
+;;; price, answers with the total and publishes the priced order. What the
+;;; other suites share of it is in ../../spec-library.
 
 (module kwspec-sut-specs:orders)
 (require kwspec :use)
@@ -23,29 +24,8 @@
 (require kwspec:cron :as cron)
 (require kwspec:http :as http)
 (require kwspec:http-client :as http-client)
+(require kwspec-spec-library:orders :use)
 (require kwspec-sut-specs:upstream :use)
-
-(defstruct priced-order
-  "What the SUT answers an order with, and publishes."
-  (item string "The item.")
-  (qty u32 "How many.")
-  (total u64 "What they cost, in cents."))
-
-(defun price-p ((r record))
-  "Whether R asks the upstream for a price."
-  (http-client:get-p r "/price"))
-
-(defun asks-p ((r record) (item string))
-  "Whether R asks the upstream for the price of ITEM."
-  (and (price-p r) (= (http-client:query r) (concat "item=" item))))
-
-(defun priced-p ((r record))
-  "Whether R publishes a priced order."
-  (amqp:publish-p r "amq.direct" "orders.priced"))
-
-(defun order ((item string) (qty u32))
-  "The request that orders QTY of ITEM."
-  (http:post "/orders" :body (format "{\"item\":\"~A\",\"qty\":~D}" item qty)))
 
 (defspec order-is-priced () ()
   "An order is answered with its total, and published once with the same."
@@ -57,7 +37,6 @@
   (await (exactly-once amqp priced-order (priced-p raw))
     (check (= (.item it) "mug") (= (.qty it) 3) (= (.total it) 3750))))
 
-(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
 (deftrait item-name (it string) "3 to 12 lowercase letters."
   (and (string:match "[a-z]+" it) (>= (length it) 3) (<= (length it) 12)))
 
@@ -403,4 +382,4 @@
   (send public (order "mug" 3)
     (check (= (http:status raw) 502))))
 
-(export priced-order price-p priced-p order small-qty order-is-priced)
+(export order-is-priced)

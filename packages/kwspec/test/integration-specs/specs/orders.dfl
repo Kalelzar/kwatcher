@@ -1,0 +1,34 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An integration spec with an argument: it runs for 5 cases.
+
+(module kwspec-sut-integration:orders)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:http :as http)
+(require kwspec-spec-library:orders :use)
+
+(defspec an-order-of-any-quantity-is-priced ((qty small-qty)) ()
+  "An order of any quantity is answered and published with its total."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order "mug" qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.qty it) qty) (= (.total it) (* 1250 qty)))))
+
+(export an-order-of-any-quantity-is-priced)
