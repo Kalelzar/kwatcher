@@ -670,6 +670,12 @@ pub fn main(init: std.process.Init) !u8 {
         } else std.mem.eql(u8, f.kind, "check") or std.mem.eql(u8, f.kind, "blocked-send");
         if (!known) try gate(&r, harness, sut, &.{f.spec}, 0, &.{.{ .spec = f.spec, .summary = try arena.print("failed {s}", .{f.kind}) }});
     }
+    // One that is blocked has failed too, though what it uses itself, and is
+    // between it and what blocks it, does not run.
+    try gate(&r, harness, sut, &.{ "precondition-in-a-used", "below-20" }, 0, &.{
+        .{ .spec = "below-20", .summary = "failed check" },
+        .{ .spec = "precondition-in-a-used", .summary = "blocked by below-20" },
+    });
     // With --all a spec that is not named must pass. Of a SUT that exits at
     // once, which `dfl` without arguments is, every spec fails.
     {
@@ -682,6 +688,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!std.meta.eql(got.term, .{ .exited = 1 }) or oks != specs.len - 1 or std.mem.count(u8, got.stdout, "must-fail ") != oks)
             r.wrong("--all --must-fail of all but {s}: {f}\n{s}", .{ unnamed, got.term, got.stdout });
         r.expect("--all --must-fail", got.stdout, unnamed ++ "\tfailed crash\n");
+        r.expect("--all --must-fail", got.stdout, "\nprecondition-fails\tblocked by below-20\nmust-fail precondition-fails: ok\n");
     }
 
     // D-env: the SUT runs on, so it is no `crash`, and can answer no more, so

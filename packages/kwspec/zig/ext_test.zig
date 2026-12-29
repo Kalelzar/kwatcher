@@ -25,7 +25,8 @@
 //!   the host where each subexpression is written;
 //! - `invariants/`, a package too: its specs hold its suite's invariants, or
 //!   break the ones they must; with `--all` each spec runs, those after one
-//!   that is wrong too, and one that uses a spec that failed is `blocked`;
+//!   that is wrong too, and one that uses a spec that failed is `blocked`,
+//!   also when the file has its specs the other way round (`reversed`);
 //! - both packages again, optimized: what such a harness does not know of an
 //!   error a body raised, its report does not say;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
@@ -391,6 +392,22 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     r.expect("--all", all.stderr, "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n");
     // Its own report is what it is without the others.
     r.expect("--all", all.stderr, "spec before-it: failed: precondition\n");
+    try reversed(r, all.stdout, sut);
+    // One that is blocked has failed, as --must-fail wants. What is between it
+    // and what blocks it does not run, and need not.
+    const blocked = try r.run(&.{ harness, "--must-fail", "before-it-through-another", "--must-fail", "is-0", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(blocked.term, .{ .exited = 0 }) or !std.mem.eql(u8, blocked.stdout, "before-it-through-another\tblocked by is-0\n" ++
+        "must-fail before-it-through-another: ok\n" ++
+        "is-0\tfailed check\n" ++
+        "must-fail is-0: ok\n" ++
+        "2 specs: 0 passed, 1 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n")) r.wrong("--must-fail of a blocked one: {f}\n{s}{s}", .{ blocked.term, blocked.stdout, blocked.stderr });
+    // Negative: what did not run blocks nothing.
+    const alone = try r.run(&.{ harness, "--must-fail", "before-it", "--must-fail", "fails", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(alone.term, .{ .exited = 0 }) or !std.mem.eql(u8, alone.stdout, "before-it\tfailed precondition\n" ++
+        "must-fail before-it: ok\n" ++
+        "fails\tfailed check\n" ++
+        "must-fail fails: ok\n" ++
+        "2 specs: 0 passed, 2 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n")) r.wrong("--must-fail without what it uses: {f}\n{s}{s}", .{ alone.term, alone.stdout, alone.stderr });
     // A spec that is wrong does not fail as --must-fail wants: 3, not 0 or 1.
     const gate = try r.run(&.{ harness, "--must-fail", "sends-nowhere", "--must-fail", "order-is-refused", "--must-fail", "order-is-priced", "--seed", "7", "--sut", sut }, ".");
     if (!std.meta.eql(gate.term, .{ .exited = 3 })) r.wrong("--must-fail: {f}\n{s}", .{ gate.term, gate.stderr });
@@ -406,6 +423,64 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     if (!std.meta.eql(list.term, .{ .exited = 0 })) r.wrong("--list: {f}\n{s}", .{ list.term, list.stderr });
     const nowhere = std.mem.find(u8, source, "(defspec sends-nowhere ").?;
     r.expect("--list", list.stdout, try r.arena.print("\nsends-nowhere\t{s}:{d}\tIs wrong itself: a harness error.\n", .{ file, lineOf(source, nowhere) }));
+}
+
+/// Run the suite of invariants/ with the specs of its blocked.dfl from the last
+/// to the first: each user of a spec that came before it comes after it, and
+/// the other way round. Each spec must end as in `forward`, what `--all` said
+/// of the file as it is, and there must be as many of each.
+fn reversed(r: *Runner, forward: []const u8, sut: []const u8) !void {
+    // As deep as invariants/, whose package.dfl names its dependencies by
+    // their relative paths.
+    const package = "zig/.zig-cache/reversed";
+    const from = fixtures ++ "/invariants/";
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(r.io, package ++ "/src");
+    for ([_][]const u8{ "package.dfl", "pkgdfl.lock", "src/invariants.dfl" }) |file|
+        try cwd.writeFile(r.io, .{ .sub_path = try r.arena.print("{s}/{s}", .{ package, file }), .data = try r.read(try r.arena.print("{s}{s}", .{ from, file })) });
+
+    const source = try r.read(from ++ "src/blocked.dfl");
+    const first = std.mem.find(u8, source, "(defspec ").?;
+    const end = std.mem.findPos(u8, source, first, "(export ").?;
+    var text: std.ArrayList(u8) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
+    try text.appendSlice(r.arena, source[0..first]);
+    var forms = std.mem.splitBackwardsSequence(u8, source[first..end], "(defspec ");
+    while (forms.next()) |form| {
+        if (form.len == 0) continue;
+        try text.print(r.arena, "(defspec {s}", .{form});
+        try names.append(r.arena, std.mem.cutScalar(u8, form, ' ').?[0]);
+    }
+    try text.appendSlice(r.arena, source[end..]);
+    try cwd.writeFile(r.io, .{ .sub_path = package ++ "/src/blocked.dfl", .data = text.items });
+
+    // The lines of `forward`, those of the file's specs in their new order.
+    var wanted: std.ArrayList(u8) = .empty;
+    var moved: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, forward, '\n');
+    while (lines.next()) |line| {
+        const of_file = for (names.items) |name| {
+            if (isLineOf(line, name)) break true;
+        } else false;
+        if (!of_file) {
+            try wanted.print(r.arena, "{s}\n", .{line});
+            continue;
+        }
+        var again = std.mem.tokenizeScalar(u8, forward, '\n');
+        while (again.next()) |other| if (isLineOf(other, names.items[moved])) try wanted.print(r.arena, "{s}\n", .{other});
+        moved += 1;
+    }
+    if (moved < 2) return r.wrong("reversed: --all has {d} specs of blocked.dfl", .{moved});
+
+    const harness = try build(r, package, "invariants", &.{}) orelse return r.wrong("reversed: no harness", .{});
+    const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stdout, wanted.items))
+        r.wrong("reversed: {f}, and --all says\n{s}not\n{s}\n{s}", .{ got.term, got.stdout, wanted.items, got.stderr });
+}
+
+/// Whether `line`, of the summary of a suite run, is that of `spec`.
+fn isLineOf(line: []const u8, spec: []const u8) bool {
+    return std.mem.startsWith(u8, line, spec) and line.len > spec.len and line[spec.len] == '\t';
 }
 
 /// An optimized harness does not know where an error was raised, in a body or

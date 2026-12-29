@@ -16,7 +16,9 @@
 
 ;;; Specs that use ones that fail, for a suite run to call `blocked` or not
 ;;; (KWSPEC design §14.3). Those that `is-0` blocks come before it and after
-;;; it. zig/ext_test.zig has what the run says of each.
+;;; it. zig/ext_test.zig has what the run says of each, and runs them in the
+;;; opposite order too: only defspecs may be between the first one and the
+;;; export.
 
 (module kwspec-invariants:blocked)
 (require kwspec :use)
