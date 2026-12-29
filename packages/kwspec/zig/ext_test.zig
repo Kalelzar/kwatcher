@@ -391,6 +391,16 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     r.expect("--all", all.stderr, "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n");
     // Its own report is what it is without the others.
     r.expect("--all", all.stderr, "spec before-it: failed: precondition\n");
+    // A spec that is wrong does not fail as --must-fail wants: 3, not 0 or 1.
+    const gate = try r.run(&.{ harness, "--must-fail", "sends-nowhere", "--must-fail", "order-is-refused", "--must-fail", "order-is-priced", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(gate.term, .{ .exited = 3 })) r.wrong("--must-fail: {f}\n{s}", .{ gate.term, gate.stderr });
+    if (!std.mem.eql(u8, gate.stdout, "order-is-priced\tfailed invariant\n" ++
+        "must-fail order-is-priced: ok\n" ++
+        "order-is-refused\tpassed\n" ++
+        "must-fail order-is-refused: does not fail on the unmodified app (passed)\n" ++
+        "sends-nowhere\tharness error\n" ++
+        "must-fail sends-nowhere: does not fail on the unmodified app (harness error)\n" ++
+        "3 specs: 1 passed, 1 failed, 0 blocked, 1 harness error, 0 environment; seed 7\n")) r.wrong("--must-fail says\n{s}{s}", .{ gate.stdout, gate.stderr });
     // A docstring is on one line, whatever it has.
     const list = try r.run(&.{ harness, "--list" }, ".");
     if (!std.meta.eql(list.term, .{ .exited = 0 })) r.wrong("--list: {f}\n{s}", .{ list.term, list.stderr });
@@ -506,6 +516,10 @@ fn schemas(r: *Runner, sut: []const u8) !void {
         harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
     }
     try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders", "contents" }, &.{"below-50"}, 1);
+    // Its one spec that fails must, and the others pass: the gate is open.
+    const gate = try r.run(&.{ harness, "--all", "--must-fail", "below-50", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(gate.term, .{ .exited = 0 }) or std.mem.count(u8, gate.stdout, "\tpassed\n") != 3) r.wrong("--all --must-fail: {f}\n{s}{s}", .{ gate.term, gate.stdout, gate.stderr });
+    r.expect("--all --must-fail", gate.stdout, "\nmust-fail below-50: ok\n");
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s

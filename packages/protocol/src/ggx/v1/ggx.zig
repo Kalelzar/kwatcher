@@ -28,6 +28,8 @@ pub const Question = Json(schema.GgxQuestion.V1);
 pub const Answer = Json(schema.GgxAnswer.V1);
 pub const Climb = Json(schema.GgxClimb.V1);
 pub const Climbed = Json(schema.GgxClimbed.V1);
+pub const RollCall = Json(schema.GgxRollCall.V1);
+pub const Present = Json(schema.GgxPresent.V1);
 
 pub const Status = schema.Status;
 pub const Outcome = schema.Outcome;
