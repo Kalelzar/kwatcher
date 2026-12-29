@@ -59,14 +59,14 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
         .ran = "the-first-beat-is-numbered-0\tfailed check\n" ++
             "a-quote-is-multiplied\tpassed\n" ++
             "a-next-order-is-priced-once\tpassed\n" ++
-            "3 specs: 2 passed, 1 failed, 0 harness error, 0 environment; seed 7\n",
+            "3 specs: 2 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
         .says = &.{ "spec the-first-beat-is-numbered-0: failed: check\n", "  (= (.n it) 0)\n" },
     },
     .{
         .package = "test/integration-specs",
         .exit = 0,
         .ran = "an-order-of-any-quantity-is-priced\tpassed\n" ++
-            "1 specs: 1 passed, 0 failed, 0 harness error, 0 environment; seed 7\n",
+            "1 specs: 1 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
         .says = &.{"spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n"},
     },
 };
@@ -703,9 +703,9 @@ pub fn main(init: std.process.Init) !u8 {
     // D-gate. The specs run in the order of the suite, each once.
     try gate(&r, harness, sut, &.{"wrong-total"}, 0, &.{.{ .spec = "wrong-total", .summary = "failed check" }});
     try gate(&r, harness, sut, &.{"order-is-priced"}, 1, &.{.{ .spec = "order-is-priced", .summary = "passed" }});
-    try gate(&r, harness, sut, &.{ "wrong-total", "order-is-priced", "wrong-total" }, 1, &.{
-        .{ .spec = "order-is-priced", .summary = "passed" },
+    try gate(&r, harness, sut, &.{ "order-is-priced", "wrong-total", "order-is-priced" }, 1, &.{
         .{ .spec = "wrong-total", .summary = "failed check" },
+        .{ .spec = "order-is-priced", .summary = "passed" },
     });
     // Nothing is known of the application.
     try gate(&r, harness, "no-such-sut", &.{"wrong-total"}, 3, &.{.{ .spec = "wrong-total", .summary = "environment" }});
