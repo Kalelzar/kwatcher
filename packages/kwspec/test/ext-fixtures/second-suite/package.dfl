@@ -1,0 +1,52 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A spec package that must not compile: it has a suite of its own and an
+;;; ordinary dependency on the visible spec package, ../../sut-specs, whose
+;;; suite is then a second one of the program. zig/ext_test.zig builds it.
+
+(module kwspec-second-suite:package)
+(require pkgdfl)
+
+(defpackage kwspec-second-suite "kwspec's second-suite fixture"
+  "A suite beside that of the package it depends on."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory: ordinary all
+;; the same, as its modules are compiled here.
+(defdependency kwspec-sut-specs local "../../sut-specs" :lazy)
+
+;; What kwspec-sut-specs depends on: only the root's are resolved.
+(defdependency kwspec local "../../.." :lazy)
+(defdependency kwspec-spec-library local "../../spec-library" :lazy)
+(defdependency kw-core zig "../../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../../kwev" :lazy :module "kw-kwev")
+
+(defartifact sources "src" "The second suite.")
+
+(defstep harness ()
+  "Does not compile."
+  (pkgdfl:executable (pkgdfl:compile (sources) kwspec-sut-specs
+                                     kwspec
+                                     kwspec-spec-library
+                                     kw-core
+                                     kw-kwev)
+                     :main "kwspec-second-suite:main"
+                     :name "harness"))
+
+(export kwspec-second-suite harness)

@@ -37,7 +37,9 @@
 //!   types it compares too, compiles without it;
 //! - `refused/`: each program, a file or a directory of them, has the errors
 //!   its `;! TEXT` comments say, each on its line, and no other; and the
-//!   same diagnostics with the analysis cache off, empty and filled.
+//!   same diagnostics with the analysis cache off, empty and filled;
+//! - `second-suite/`, a package with a suite that depends on test/sut-specs,
+//!   does not build: a program is one suite, and that is its one error.
 
 const std = @import("std");
 
@@ -92,6 +94,7 @@ pub fn main(init: std.process.Init) !u8 {
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
     try optimized(&r, args[2]);
     try schemas(&r, args[2]);
+    try secondSuite(&r);
 
     const found = try r.run(&.{ r.dfl, "compiler" }, ".");
     if (!found.term.success()) {
@@ -375,6 +378,16 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "heartbeat-left\tfailed closed-violation\n" ++
         "13 specs: 4 passed, 8 failed, 1 harness error, 0 environment; seed 7\n")) r.wrong("--all says\n{s}{s}", .{ all.stdout, all.stderr });
     r.expect("--all", all.stderr, "harness error: the spec 'sends-nowhere': the suite has no channel nowhere\n");
+    // A spec that is wrong does not fail as --must-fail wants: 3, not 0 or 1.
+    const gate = try r.run(&.{ harness, "--must-fail", "sends-nowhere", "--must-fail", "order-is-refused", "--must-fail", "order-is-priced", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(gate.term, .{ .exited = 3 })) r.wrong("--must-fail: {f}\n{s}", .{ gate.term, gate.stderr });
+    if (!std.mem.eql(u8, gate.stdout, "order-is-priced\tfailed invariant\n" ++
+        "must-fail order-is-priced: ok\n" ++
+        "order-is-refused\tpassed\n" ++
+        "must-fail order-is-refused: does not fail on the unmodified app (passed)\n" ++
+        "sends-nowhere\tharness error\n" ++
+        "must-fail sends-nowhere: does not fail on the unmodified app (harness error)\n" ++
+        "3 specs: 1 passed, 1 failed, 1 harness error, 0 environment; seed 7\n")) r.wrong("--must-fail says\n{s}{s}", .{ gate.stdout, gate.stderr });
     // A docstring is on one line, whatever it has.
     const list = try r.run(&.{ harness, "--list" }, ".");
     if (!std.meta.eql(list.term, .{ .exited = 0 })) r.wrong("--list: {f}\n{s}", .{ list.term, list.stderr });
@@ -490,6 +503,21 @@ fn schemas(r: *Runner, sut: []const u8) !void {
         harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
     }
     try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders", "contents" }, &.{"below-50"}, 1);
+    // Its one spec that fails must, and the others pass: the gate is open.
+    const gate = try r.run(&.{ harness, "--all", "--must-fail", "below-50", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(gate.term, .{ .exited = 0 }) or std.mem.count(u8, gate.stdout, "\tpassed\n") != 3) r.wrong("--all --must-fail: {f}\n{s}{s}", .{ gate.term, gate.stdout, gate.stderr });
+    r.expect("--all --must-fail", gate.stdout, "\nmust-fail below-50: ok\n");
+}
+
+/// The package that has a suite of its own and depends on the visible spec
+/// package, not for its data alone: that one's suite is a second.
+fn secondSuite(r: *Runner) !void {
+    const got = try r.run(&.{ r.dfl, "build" }, fixtures ++ "/second-suite");
+    if (got.term.success()) return r.wrong("second-suite builds", .{});
+    r.expect("second-suite", got.stderr, "sut-specs/specs/suite.dfl:");
+    r.expect("second-suite", got.stderr, "error: a second defsuite in the program: 'kwspec-sut' — ");
+    r.expect("second-suite", got.stderr, "its first, 'second-suite', is at src/suite.dfl:");
+    r.expect("second-suite", got.stderr, "refusing to emit: 1 error(s) reported above");
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s

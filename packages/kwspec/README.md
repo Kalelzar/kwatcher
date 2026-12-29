@@ -6,7 +6,9 @@ spike, found out whether the design's semantics hold
 ([docs/spike-findings.md](docs/spike-findings.md)); phase 2b replaced its
 hand-written parts with a compiler extension, card by card. Where the design
 must say something else is in [docs/delta/](docs/delta/). Hold-out and
-integration executables and `kwspec:test` are phase 2c.
+integration suites are spec packages of their own ([below](#hidden-suites));
+what each audience is shown of them, and `dfl test` running a suite, are still
+to come in phase 2c.
 
 A spec starts the application (the SUT) as a subprocess, talks to it over
 loopback HTTP, plays its upstream, its broker and its timers, and checks what
@@ -171,10 +173,46 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
-| `test/sut-specs/` | the suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, and programs it must refuse |
+| `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
+| `test/holdout-specs/` | its hold-out suite, a package of its own |
+| `test/integration-specs/` | its integration suite, a package of its own; no channel of it has an upstream yet |
+| `test/spec-library/` | what the three suites share: structs, a trait and predicates |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one with a second suite, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
+
+## Hidden suites
+
+A program is one suite, so a suite that the implementer is not to see is a spec
+package of its own: in a directory of its own, or a repository of its own.
+What it shares with the visible suite (predicates, structs, traits) is in a
+spec library, a package with no `defsuite`. Here:
+
+```
+test/spec-library/       no defsuite, no defspec
+test/sut-specs/          (defsuite kwspec-sut ...)
+test/holdout-specs/      (defsuite kwspec-sut-holdout ... :holdout)
+test/integration-specs/  (defsuite kwspec-sut-integration ... :integration)
+```
+
+Each suite has a `package.dfl` that depends on kwspec and on the library by
+path, both `:lazy` as the paths leave its directory, and builds a harness of
+its own. It names kw-core and kw-kwev too, and everything the library depends
+on: a dependency's `:lazy` dependencies are not resolved.
+
+- **Hiding is by not having the files.** The implementer's checkout does not
+  hold the hidden package; no code of kwspec's enforces that.
+- **A hidden spec can `use` only specs of its own package or of the library**,
+  as `use` names a spec of the same program.
+- **A spec in the library is in every suite that compiles it**, the visible one
+  too: every module of a dependency is compiled, whatever is required of it.
+  So a `defspec` shared through the library hides nothing, and the library has
+  none. A `definvariant` there is one of every such suite.
+- **A hidden package cannot depend on the visible spec package** to share with
+  it: that compiles the visible `defsuite` too, and a second suite in a program
+  does not compile (`test/ext-fixtures/second-suite/`).
+- `:holdout` changes nothing yet, and `:integration` only the number of cases:
+  every report is in full.
 
 ## Building and running
 
@@ -188,13 +226,16 @@ dfl build                                         # the library
 dfl test                                          # the executor's unit tests
 (cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
 (cd test/sut-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
+(cd test/holdout-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
+(cd test/integration-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
 On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
-harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]
+harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
+        [--sut PATH] [--seed S] [--cases N]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -213,21 +254,45 @@ sends-nowhere	harness error
 
 A tab is between the name and `passed`, `failed KIND`, `harness error` or
 `environment`; the last line has none. `--all --seed` with that seed makes the
-same inputs again. The harness exits with
+same inputs again.
+
+`--must-fail` is the gate for new specs, before anything is implemented: run
+against the application as it is, each new spec must fail, or it asks for
+nothing new. It is given once for each NAME. Alone it runs only those specs; with
+`--all` it runs all, and those it does not name must pass. After the line of each
+spec it names is a line of its own, with no tab:
+
+```
+order-is-priced	passed
+must-fail order-is-priced: does not fail on the unmodified app (passed)
+wrong-total	failed check
+must-fail wrong-total: ok
+2 specs: 1 passed, 1 failed, 0 harness error, 0 environment; seed 7
+```
+
+A failure of any KIND is `ok`. In place of `passed` there may be `environment`
+or `harness error`: the spec came to no verdict, which is no failure. The last
+line counts how the specs ended, whatever the gate wants of them. Which specs
+are new is for the caller to know: those that `--list` has and did not have
+before, for example.
+
+The harness exits with
 
 | Status | When | Who can fix it |
 |---|---|---|
-| 0 | the spec passed | |
+| 0 | the spec passed, or failed when `--must-fail` names it | |
 | 1 | it failed: `spec NAME: failed: KIND` and a report | who writes the SUT |
-| 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
+| 1 | it passed, and `--must-fail` names it | who writes the spec |
+| 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
-With `--all` it is the greatest of what the specs alone would give. With 3 there
+Of several specs it is the greatest of what each alone would give. With 3 there
 is no verdict: nothing is said of the SUT. What the SUT does wrong once it has
 started is a failure: it exits (`crash`), or refuses or resets a connection,
 tears a record, takes no answer or closes the channel it was to answer on
 (`transport`).
 
 A spec added to `test/sut-specs/specs/` is in the harness with no further line,
-and `zig/specs_test.zig` fails until one of its lists says how it ends.
+and `zig/specs_test.zig` fails until one of its lists says how it ends. So it
+does for one added to a hidden suite, until `beside` there has its line.

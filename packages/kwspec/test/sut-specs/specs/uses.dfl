@@ -22,7 +22,7 @@
 (require kwspec:cron :as cron)
 (require kwspec:http :as http)
 (require kwspec:http-client :as http-client)
-(require kwspec-sut-specs:orders :use)
+(require kwspec-spec-library:orders :use)
 
 (defun asks-for-p ((r record) (item string))
   "Whether R asks the upstream for the price of ITEM."

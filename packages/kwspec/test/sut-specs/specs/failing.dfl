@@ -23,7 +23,7 @@
 (require kwspec:host :as host)
 (require kwspec:http :as http)
 (require kwspec:http-client :as http-client)
-(require kwspec-sut-specs:orders :use)
+(require kwspec-spec-library:orders :use)
 
 (defstruct shipped-order
   "A priced order with a slot the SUT's publish lacks."

@@ -1,0 +1,50 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Orders of examples/kwspec-sut: POST /orders asks the upstream for a
+;;; price, answers with the total and publishes the priced order.
+
+(module kwspec-spec-library:orders)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:http :as http)
+(require kwspec:http-client :as http-client)
+
+(defstruct priced-order
+  "What the SUT answers an order with, and publishes."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents."))
+
+(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+
+(defun price-p ((r record))
+  "Whether R asks the upstream for a price."
+  (http-client:get-p r "/price"))
+
+(defun asks-p ((r record) (item string))
+  "Whether R asks the upstream for the price of ITEM."
+  (and (price-p r) (= (http-client:query r) (concat "item=" item))))
+
+(defun priced-p ((r record))
+  "Whether R publishes a priced order."
+  (amqp:publish-p r "amq.direct" "orders.priced"))
+
+(defun order ((item string) (qty u32))
+  "The request that orders QTY of ITEM."
+  (http:post "/orders" :body (format "{\"item\":\"~A\",\"qty\":~D}" item qty)))
+
+(export priced-order small-qty price-p asks-p priced-p order)
