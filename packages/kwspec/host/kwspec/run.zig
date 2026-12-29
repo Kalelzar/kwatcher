@@ -2310,10 +2310,14 @@ fn asks(f: *Fixture, id: CorrelationID, reply_to: ?[]const u8) !void {
     @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record).fields = fields.list.items;
 }
 
-/// Replies to each "ask".
+/// Replies to each "ask", after `slow_ms`.
 const Replies = struct {
-    fn call(_: Replies, _: u32, _: u32, r: Record) error{}!?Response {
-        return if (std.mem.eql(u8, r.r.body, "ask")) .{ .status = 0, .headers = &.{}, .body = "answer" } else null;
+    slow_ms: i64 = 0,
+
+    fn call(replies: Replies, _: u32, _: u32, r: Record) error{}!?Response {
+        if (!std.mem.eql(u8, r.r.body, "ask")) return null;
+        testing.io.sleep(.fromMilliseconds(replies.slow_ms), .awake) catch {};
+        return .{ .status = 0, .headers = &.{}, .body = "answer" };
     }
 };
 
@@ -2417,11 +2421,11 @@ test "a reply is delivered in the trace of the publish it answers, and restarts 
     // Another's: no handler takes it.
     try f.put(.amqp, "publish", "other", root);
     const before = nowMs(testing.io);
-    // It came long ago for a harness that looks late, but is answered now.
-    for (f.run.proc.inbox.arrivals.items) |*a| a.at_ms = before - 10_000;
-    _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{id}, Replies{});
+    // The settle period of the publish is over when the reply goes out.
+    const slow = f.run.quiet_ms * 3;
+    _ = try f.run.awaitRecords("s", "amqp", .none, 0, null, Is{ .body = "x" }, &.{id}, Replies{ .slow_ms = slow });
     try testing.expectEqual(1, f.run.deliveries);
-    try testing.expect(f.run.delivered_ms >= before);
+    try testing.expect(f.run.delivered_ms >= before + slow);
     try testing.expect(nowMs(testing.io) > f.run.delivered_ms + f.run.quiet_ms);
 
     var stream: core.test_client.FrameStream = undefined;

@@ -22,7 +22,7 @@
 (require kwspec:amqp :as amqp)
 (require kwspec:cron :as cron)
 (require kwspec:http-client :as http-client)
-(require kwspec-sut-specs:orders :use)
+(require kwspec-spec-library:orders :use)
 
 (defstruct quote-request
   "What the SUT is asked for a quote with."
