@@ -417,6 +417,19 @@ pub const Run = struct {
         };
     }
 
+    /// The SUT's last record, for a report. AMQP's housekeeping, which its
+    /// consumers do whatever the spec is about, is it only when there is no
+    /// other.
+    fn lastRecord(run: *const Run) ?*const records.Record {
+        const seen = run.seen.items;
+        var i = seen.len;
+        while (i > 0) {
+            i -= 1;
+            if (!seen[i].record.housekeeping()) return seen[i].record;
+        }
+        return if (seen.len > 0) seen[seen.len - 1].record else null;
+    }
+
     fn crashed(run: *Run, site: []const u8) Error {
         const term = run.proc.reap();
         const arena = run.proc.arena.allocator();
@@ -426,7 +439,7 @@ pub const Run = struct {
             else => "unknown status",
         };
         const kwev = if (run.proc.log.last.items.len > 0) run.proc.log.last.items else "none";
-        const kwrc = if (run.seen.items.len > 0) try arena.print("{f}", .{run.seen.items[run.seen.items.len - 1].record}) else "none";
+        const kwrc = if (run.lastRecord()) |r| try arena.print("{f}", .{r}) else "none";
         return run.fail(.crash, site,
             \\  the SUT ended while this form ran: {s}
             \\  its last KWEV record: {s}
@@ -2435,6 +2448,20 @@ test "a reply is delivered in the trace of the publish it answers, and restarts 
     var r = core.test_client.frameReader(Ops, (try stream.next(f.arena.allocator())).?, f.arena.allocator());
     const entry = (try r.next()).?;
     try testing.expectEqualSlices(u8, &cause.toBytes(), entry.correlation);
+}
+
+test "the last record of a report is no housekeeping of the SUT's consumers, unless there is no other" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expectEqual(null, f.run.lastRecord());
+    try consumes(&f, "bind", "a", "stock");
+    _ = try f.run.take("s");
+    try testing.expectEqualStrings("bind", f.run.lastRecord().?.op);
+    try f.publish("x");
+    try consumes(&f, "bind", "b", "stock");
+    _ = try f.run.take("s");
+    try testing.expectEqualStrings("x", f.run.lastRecord().?.body);
 }
 
 test "a reply to a publish that has no reply-to is not delivered, and the report says why" {
