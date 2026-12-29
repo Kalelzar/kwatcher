@@ -7,12 +7,11 @@
         .kw_core = .{
             .path = "../core",
         },
-        .klib = .{
-            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
-            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
-        },
         .kw_orm_sqlite = .{
             .path = "../orm-sqlite",
+        },
+        .kw_sql = .{
+            .path = "../sql",
         },
     },
     .paths = .{

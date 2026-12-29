@@ -1,0 +1,21 @@
+.{
+    .name = .kw_orm_postgres,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xef735a0b755c542c,
+    .dependencies = .{
+        .kw_orm = .{
+            .path = "../orm",
+        },
+        .pg = .{
+            .url = "git+https://github.com/karlseguin/pg.zig#e3e9bed61e0962969aefe60308d8ade47ad831d4",
+            .hash = "pg-0.0.0-Wp_7gQ1uBwDbHAXBmpIUn224-zpskmotUClE59EN6a6a",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

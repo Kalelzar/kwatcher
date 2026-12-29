@@ -35,8 +35,10 @@
 //!                    INVARIANTS)
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
-//! "FILE:LINE" GENERATED #'NAME%case)` over `(kwspec:main:no-entries)`,
-//! GENERATED whether the spec has arguments. `NAME%case` is gen.zig's.
+//! "FILE:LINE" GENERATED USES #'NAME%case)` over `(kwspec:main:no-entries)`,
+//! GENERATED whether the spec has arguments, USES a chain of
+//! `(kwspec:main:with-use USES "NAME")` over `(kwspec:main:no-uses)`, of the
+//! specs it has a `use` of (use.zig). `NAME%case` is gen.zig's.
 //! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
 //! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`.
 
@@ -165,12 +167,15 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
     var entries = try c.call(loc, "kwspec:main:no-entries", &.{});
     for (specs) |spec| {
         const p = spec.payload;
+        var uses = try c.call(spec.loc, "kwspec:main:no-uses", &.{});
+        for (p.uses) |used| uses = try c.call(spec.loc, "kwspec:main:with-use", &.{ uses, Code.string(spec.loc, used.name) });
         entries = try c.call(spec.loc, "kwspec:main:with-entry", &.{
             entries,
             Code.string(spec.loc, p.name),
             Code.string(spec.loc, p.function.function_definition.docstring),
             Code.string(spec.loc, try a.print("{s}:{d}", .{ p.file, spec.loc.line })),
             if (p.what.spec.args.len > 0) .{ .t = .{} } else .{ .f = .{} },
+            uses,
             .{ .func_ref = .{ .loc = spec.loc, .symbol_id = try module.function_table.add(p.case) } },
         });
     }

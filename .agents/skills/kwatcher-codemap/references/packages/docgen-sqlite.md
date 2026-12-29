@@ -45,7 +45,7 @@ Exports `docgen` and `emitRuntime`. Reads precomputed schema metadata directly o
 
 ## Migration Commit CLI (`kw-sqlite-commit` — `src/commit.zig`)
 
-- **Usage**: `kw-sqlite-commit <docs_dir> <migrations_dir> <name>` (wired in consumers as `zig build commit-migration -Dmigration-name=<name>`).
+- **Usage**: `kw-sqlite-commit <docs_dir> <migrations_dir> <name> [<driver kind>]` (kind: `sqlite` unless given; the names below start with it. Wired in consumers as `zig build commit-migration -Dmigration-name=<name>`).
 - **Behavior**:
   - Validates `<name>` characters strictly against `[A-Za-z0-9_-]`.
   - Scans `<docs_dir>` for `sqlite-migration-*.up.sql` and `sqlite-schema-*.zon`, derives the matching `.down.sql` filename (fails if missing).

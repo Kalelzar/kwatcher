@@ -1,0 +1,80 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that use ones that fail, for a suite run to call `blocked` or not
+;;; (KWSPEC design §14.3). Those that `is-0` blocks come before it and after
+;;; it. zig/ext_test.zig has what the run says of each, and runs them in the
+;;; opposite order too: only defspecs may be between the first one and the
+;;; export.
+
+(module kwspec-invariants:blocked)
+(require kwspec :use)
+(require kwspec-invariants)
+
+(defspec before-it () ()
+  "Uses one that comes later, and fails in it."
+  (use is-0 :n 1))
+
+(defspec before-it-through-another () ()
+  "Uses one that is blocked itself."
+  (use before-it))
+
+(defspec through-one-that-passes () ()
+  "Fails by itself. What it uses passes, but uses one that fails."
+  (use gives-0)
+  (check #f))
+
+(defspec gives-0 () ()
+  "Uses one that fails, and passes."
+  (use is-0 :n 0))
+
+(defspec is-0 ((n u8)) ()
+  "Fails for any number but 0."
+  (check (= n 0)))
+
+(defspec after-it () ()
+  "Uses one that came before, and fails in it."
+  (use is-0 :n 1))
+
+(defspec after-it-through-another () ()
+  "Uses one that is blocked itself."
+  (use after-it))
+
+(defspec fails () ()
+  "Fails."
+  (check #f))
+
+(defspec uses-two () ()
+  "Uses two that fail, one of them twice."
+  (use is-0 :n 0)
+  (use is-0 :n 0)
+  (use fails))
+
+(defspec comes-first () ()
+  "Says that no handler is in force: by itself it passes."
+  (check (= (length (.ids ex)) 0)))
+
+(defspec fails-only-in-the-use () ()
+  "Uses one that passes by itself, and fails there."
+  (on http-client #t (respond 200 "{}"))
+  (use comes-first))
+
+(defspec uses-one-without-a-verdict () ()
+  "Fails before it uses one that is wrong itself."
+  (check (= (length (.ids ex)) 1))
+  (use kwspec-invariants::sends-nowhere))
+
+(export gives-0)

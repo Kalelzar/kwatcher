@@ -14,18 +14,18 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Payload encode/decode for the AMQP driver.
+//! Payload encode/decode for the drivers whose messages carry a content type
+//! (AMQP, HTTP).
 //!
 //! Egress defaults to ZPack for schema types that support it and JSON for
 //! everything else; ingress dispatches on the message content type, so
 //! `application/json` peers keep working. ZPack support is probed
-//! structurally (`@hasDecl`): the driver has no zettel dependency, and
+//! structurally (`@hasDecl`): the drivers have no zettel dependency, and
 //! handwritten `Schema()` payloads simply lack the decls.
 
 const std = @import("std");
-const core = @import("kw-core");
-
-const schema = core.schema;
+const schema = @import("schema_companion.zig");
+const json = @import("utils/json.zig");
 
 /// A serialized payload together with the content type describing it.
 pub const EncodedPayload = struct {
@@ -33,11 +33,11 @@ pub const EncodedPayload = struct {
     content_type: []const u8,
 };
 
-fn zpackEncodable(comptime T: type) bool {
+pub fn zpackEncodable(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "pack");
 }
 
-fn zpackDecodable(comptime T: type) bool {
+pub fn zpackDecodable(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct") return false;
     return @hasDecl(T, "unpackCompatBytes") or @hasDecl(T, "unpackBytes");
 }
@@ -159,7 +159,73 @@ pub fn decodePayload(
         }
     }
 
-    return .{ .arena = arena, .value = try core.json.parseLenient(T, alloc, body) };
+    return .{ .arena = arena, .value = try json.parseLenient(T, alloc, body) };
+}
+
+/// The encoding for a peer that says what it takes in an HTTP `Accept` header.
+/// `preferred` decides if it takes both equally, by a wildcard for example, or
+/// says nothing. What it refuses (`q=0`) or doesn't name only comes about if it
+/// takes neither.
+pub fn negotiate(accept: ?[]const u8, preferred: schema.Encoding) schema.Encoding {
+    const list = accept orelse return preferred;
+    const other: schema.Encoding = if (preferred == .zpack) .json else .zpack;
+    return if (quality(list, other) > quality(list, preferred)) other else preferred;
+}
+
+/// In thousandths. The most specific range that matches counts.
+fn quality(accept: []const u8, encoding: schema.Encoding) u16 {
+    const name = switch (encoding) {
+        .json => schema.content_type_json,
+        .zpack => schema.content_type_zpack,
+    };
+    var specificity: u8 = 0;
+    var res: u16 = 0;
+    var ranges = std.mem.splitScalar(u8, accept, ',');
+    while (ranges.next()) |range| {
+        const base = baseContentType(range);
+        const s: u8 = if (std.ascii.eqlIgnoreCase(base, name))
+            3
+        else if (std.ascii.eqlIgnoreCase(base, "application/*"))
+            2
+        else if (std.mem.eql(u8, base, "*/*"))
+            1
+        else
+            continue;
+        if (s < specificity) continue;
+        specificity = s;
+        res = 1000;
+        var params = std.mem.splitScalar(u8, range, ';');
+        _ = params.first();
+        while (params.next()) |p| {
+            const param = std.mem.trim(u8, p, " \t");
+            if (param.len < 2 or std.ascii.toLower(param[0]) != 'q' or param[1] != '=') continue;
+            const q = std.fmt.parseFloat(f32, param[2..]) catch continue;
+            if (q >= 0 and q <= 1) res = @trunc(q * 1000);
+        }
+    }
+    return res;
+}
+
+test "negotiate" {
+    const t = std.testing;
+    for ([_]struct { ?[]const u8, schema.Encoding, schema.Encoding }{
+        // Accept, for a type that prefers zpack, for one that prefers JSON
+        .{ null, .zpack, .json },
+        .{ "*/*", .zpack, .json },
+        .{ "application/*", .zpack, .json },
+        .{ "text/html", .zpack, .json },
+        .{ "application/json", .json, .json },
+        .{ "application/zpack", .zpack, .zpack },
+        .{ "application/zpack, application/json;q=0.5", .zpack, .zpack },
+        .{ "application/json, */*;q=0.1", .json, .json },
+        .{ "application/zpack;q=0, */*", .json, .json },
+        .{ "Application/JSON ; charset=utf-8 ; q=0.2 , application/zpack; q=0.9", .zpack, .zpack },
+        .{ "application/json;q=nan, application/zpack;q=0.3", .json, .json },
+        .{ "", .zpack, .json },
+    }) |c| {
+        try t.expectEqual(c[1], negotiate(c[0], .zpack));
+        try t.expectEqual(c[2], negotiate(c[0], .json));
+    }
 }
 
 const PlainV1 = struct {

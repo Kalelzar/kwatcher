@@ -125,7 +125,8 @@ until the end of the spec that uses it, also after the form the `use` is in has
 ended. An argument that is not given is generated, and is in the report as
 `priced.qty`. Its CONFIG joins that of the spec that uses it: two that set one
 path do not compile. When the used spec fails, the report says "precondition
-failed: `priced`".
+failed: `priced`"; a run of the whole suite says `blocked` when `priced` fails by
+itself too.
 
 A `definvariant` is about every run of every spec of the program. It is looked
 at once the spec has ended, over all its records, and waits for nothing: the
@@ -248,13 +249,23 @@ and then how many there were:
 ```
 order-is-priced	passed
 wrong-total	failed check
+uses-below-20	blocked by below-20
 sends-nowhere	harness error
-3 specs: 1 passed, 1 failed, 1 harness error, 0 environment; seed 7
+below-20	failed check
+5 specs: 1 passed, 2 failed, 1 blocked, 1 harness error, 0 environment; seed 7
 ```
 
-A tab is between the name and `passed`, `failed KIND`, `harness error` or
-`environment`; the last line has none. `--all --seed` with that seed makes the
-same inputs again.
+A tab is between the name and `passed`, `failed KIND`, `blocked by NAME`,
+`harness error` or `environment`; the last line has none. `--all --seed` with
+that seed makes the same inputs again.
+
+A spec that failed is `blocked` when one that it uses, itself or through others,
+failed too as the run ran it by itself: mend that one first. There may be
+several, `blocked by NAME, NAME`; one that is blocked itself is not named, but
+what blocks it. A blocked spec has run, and its report on the standard error is
+the one it has alone. When it comes before a spec it uses, its line, and so
+those after it, are written once that spec has ended. `--spec` never says
+`blocked`.
 
 `--must-fail` is the gate for new specs, before anything is implemented: run
 against the application as it is, each new spec must fail, or it asks for
@@ -267,21 +278,22 @@ order-is-priced	passed
 must-fail order-is-priced: does not fail on the unmodified app (passed)
 wrong-total	failed check
 must-fail wrong-total: ok
-2 specs: 1 passed, 1 failed, 0 harness error, 0 environment; seed 7
+2 specs: 1 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7
 ```
 
-A failure of any KIND is `ok`. In place of `passed` there may be `environment`
-or `harness error`: the spec came to no verdict, which is no failure. The last
-line counts how the specs ended, whatever the gate wants of them. Which specs
-are new is for the caller to know: those that `--list` has and did not have
-before, for example.
+A failure of any KIND is `ok`, and so is a spec that is `blocked`: it failed too.
+Without `--all` a spec that is used but not named does not run by itself, and so
+blocks none. In place of `passed` there may be `environment` or `harness error`:
+the spec came to no verdict, which is no failure. The last line counts how the
+specs ended, whatever the gate wants of them. Which specs are new is for the
+caller to know: those that `--list` has and did not have before, for example.
 
 The harness exits with
 
 | Status | When | Who can fix it |
 |---|---|---|
 | 0 | the spec passed, or failed when `--must-fail` names it | |
-| 1 | it failed: `spec NAME: failed: KIND` and a report | who writes the SUT |
+| 1 | it failed: `spec NAME: failed: KIND` and a report; `blocked` counts as this | who writes the SUT |
 | 1 | it passed, and `--must-fail` names it | who writes the spec |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |

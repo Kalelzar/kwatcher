@@ -94,7 +94,7 @@ pub fn build(b: *std.Build) !void {
     // Dependencies:
     // 1st Party:
     const kw_core = b.dependency("kw_core", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-core");
-    const klib = b.dependency("klib", .{ .target = target, .optimize = optimize }).module("klib");
+    const kw_sql = b.dependency("kw_sql", .{ .metrics = include_metrics, .target = target, .optimize = optimize }).module("kw-sql");
     // The ORM brings its own zqlite bindings and the vendored sqlite3 static
     // lib attached at module level, so no linkLibrary is needed here.
     const kw_orm_sqlite = b.dependency("kw_orm_sqlite", .{ .target = target, .optimize = optimize }).module("kw-orm-sqlite");
@@ -102,6 +102,6 @@ pub fn build(b: *std.Build) !void {
     // Imports:
     // 1st Party:
     kw_sqlite.addImport("kw-core", kw_core);
-    kw_sqlite.addImport("klib", klib);
     kw_sqlite.addImport("kw-orm-sqlite", kw_orm_sqlite);
+    kw_sqlite.addImport("kw-sql", kw_sql);
 }

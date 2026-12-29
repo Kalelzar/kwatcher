@@ -65,8 +65,7 @@ pub fn Json(
             // NOTE: We might want to set content_type to application/problem+json for 400+ codes
             switch (self.value) {
                 inline else => |payload| {
-                    const Payload = @TypeOf(payload);
-                    if (Payload != void) {
+                    if (@TypeOf(payload) != void) {
                         const fmt = std.json.fmt(payload, .{});
                         try fmt.format(writer);
                     }
@@ -87,6 +86,32 @@ pub fn Json(
                 Eql,
             );
             return Json(Result, stats);
+        }
+    };
+}
+
+/// A schema, as zpack for everybody who doesn't ask for JSON (`Accept`).
+/// Errors are always JSON.
+pub fn Payload(
+    comptime Schema: type,
+    comptime expected_statuses: anytype,
+) type {
+    if (!core.codec.zpackEncodable(Schema)) @compileError(@typeName(Schema) ++ " can't be packed. Payload() takes the version of a schema.");
+    return struct {
+        const statuses = Enumize(expected_statuses);
+        /// For the docs.
+        pub const AllowedTypes = enum { @"application/zpack", @"application/json" };
+        value: ApiResult(Schema, ProblemDetails, expected_statuses),
+
+        pub fn writeAs(self: *const @This(), encoding: core.schema.Encoding, res: *http.Response) !void {
+            res.status = @backingInt(std.meta.activeTag(self.value));
+            switch (self.value) {
+                inline else => |payload| if (@TypeOf(payload) != void) {
+                    const encoded = try core.codec.encodePayload(payload, res.arena, if (@TypeOf(payload) == Schema) encoding else .json);
+                    res.header("Content-Type", encoded.content_type);
+                    try res.writer().writeAll(encoded.body);
+                },
+            }
         }
     };
 }
@@ -187,58 +212,170 @@ pub fn Captured(comptime Body: ?type, comptime Captures: type) type {
     return RequestWith(Body, null, Captures);
 }
 
-/// A result type that can return a file from disk.
+/// The part of a file that a `Range` header asks for.
+pub const Range = union(enum) {
+    /// No range, or one that may be ignored: several at once, another unit.
+    whole,
+    part: struct { first: u64, len: u64 },
+    /// Nothing of it is in the file.
+    outside,
+
+    pub fn parse(header: []const u8, size: u64) Range {
+        const unit = "bytes=";
+        const text = std.mem.trim(u8, header, " \t");
+        if (!std.ascii.startsWithIgnoreCase(text, unit)) return .whole;
+        const spec = std.mem.trim(u8, text[unit.len..], " \t");
+        const dash = std.mem.findScalar(u8, spec, '-') orelse return .whole;
+        const from = number(spec[0..dash]) catch return .whole;
+        const to = number(spec[dash + 1 ..]) catch return .whole;
+        const first = from orelse {
+            // The last so many bytes.
+            const n = to orelse return .whole;
+            if (n == 0 or size == 0) return .outside;
+            return .{ .part = .{ .first = size - @min(n, size), .len = @min(n, size) } };
+        };
+        if (to) |last| if (last < first) return .whole;
+        if (first >= size) return .outside;
+        return .{ .part = .{ .first = first, .len = @min(to orelse size, size - 1) - first + 1 } };
+    }
+
+    fn number(text: []const u8) !?u64 {
+        if (text.len == 0) return null;
+        for (text) |c| if (!std.ascii.isDigit(c)) return error.NotANumber;
+        return try std.fmt.parseInt(u64, text, 10);
+    }
+};
+
+/// A result type that sends a file from disk, of any size, and closes it. Give it the request's
+/// `Range` and `If-Range` headers and it sends only the part that was asked for (206, or 416), which
+/// is what a browser needs to seek in a video. Freshness is the caller's, as with `InternalFile`.
+///
+/// The handler's thread is busy until the client has taken the bytes. Behind a proxy that buffers
+/// that is short.
 /// @see InternalFile for files embedded in the executable.
 pub fn File(
     comptime _ContentType: []const u8,
 ) type {
     return struct {
         pub const ContentType = _ContentType;
-        value: std.fs.File,
+        value: std.Io.File,
+        /// If only the handler knows it.
+        type: []const u8 = ContentType,
+        tag: ?[]const u8 = null,
+        range: ?[]const u8 = null,
+        if_range: ?[]const u8 = null,
 
         pub fn write(self: *const @This(), io: std.Io, writer: *std.Io.Writer, res: *http.Response) !void {
-            _ = io;
-            _ = writer;
-            defer self.value.close();
-            res.header("Content-Type", ContentType);
+            defer self.value.close(io);
+            const size = (try self.value.stat(io)).size;
+            const range: Range = range: {
+                const header = self.range orelse break :range .whole;
+                // A part of what is there now is no use to somebody who has the start of another file.
+                if (self.if_range) |known| if (self.tag == null or !std.mem.eql(u8, known, self.tag.?)) break :range .whole;
+                break :range .parse(header, size);
+            };
 
-            var buffer: [1024]u8 = undefined;
+            if (self.tag) |t| res.header("ETag", t);
+            res.header("Accept-Ranges", "bytes");
+            res.content_type = null;
+            const first, const len = switch (range) {
+                .whole => .{ 0, size },
+                .part => |p| part: {
+                    res.status = 206;
+                    res.header("Content-Range", try std.fmt.allocPrint(res.arena, "bytes {d}-{d}/{d}", .{ p.first, p.first + p.len - 1, size }));
+                    break :part .{ p.first, p.len };
+                },
+                .outside => {
+                    res.status = 416;
+                    res.header("Content-Range", try std.fmt.allocPrint(res.arena, "bytes */{d}", .{size}));
+                    return;
+                },
+            };
+            res.header("Content-Type", self.type);
+            if (len == 0) return;
 
-            const file_size = (try self.value.stat()).size;
-            var temp: [64]u8 = undefined;
-            res.header("Content-Length", try std.fmt.bufPrint(&temp, "{d}", .{file_size}));
-
-            var reader = self.value.readerStreaming(&.{});
-            try res.writeHeader();
-
-            res.written = true;
-
-            var streamWriter = res.conn.stream.writer(&buffer);
-            const wi = &streamWriter.interface;
-
-            var switched_to_blocking = false;
-            defer if (switched_to_blocking) res.conn.nonblockingMode() catch {};
-
-            while (true) {
-                const n = wi.sendFile(&reader, .unlimited) catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    else => return err,
-                };
-                if (n != 0) continue;
-
-                // No progress: either a stashed error or a benign mode-switch retry.
-                const se = streamWriter.file_writer.sendfile_err orelse continue;
-                streamWriter.file_writer.sendfile_err = null;
-                if (se != error.WouldBlock) return se;
-                if (!switched_to_blocking) {
-                    try res.conn.blockingMode();
-                    switched_to_blocking = true;
-                }
+            // Answers to pipelined requests are written in their order later, so not from here.
+            if (res.pipelined) {
+                const into = try writer.writableSlice(std.math.cast(usize, len) orelse return error.FileTooBig);
+                if (try self.value.readPositionalAll(io, into, first) != into.len) return error.FileChanged;
+                return;
             }
 
-            try wi.flush();
+            const buffer = try res.arena.alloc(u8, @min(len, 64 * 1024));
+            // The first bytes before the head: a file that can't be read is still an error with a status.
+            var have = try self.value.readPositionalAll(io, buffer, first);
+            if (have != buffer.len) return error.FileChanged;
+            res.header("Content-Length", try std.fmt.allocPrint(res.arena, "{d}", .{len}));
+            // From here on the client counts bytes. If they don't all come, only closing says so.
+            res.written = true;
+            errdefer res.conn.handover = .close;
+            try res.writeHeader();
+            var sent: u64 = 0;
+            while (true) {
+                try res.conn.writeAll(buffer[0..have]);
+                sent += have;
+                if (sent == len) return;
+                have = try self.value.readPositionalAll(io, buffer[0..@min(buffer.len, len - sent)], first + sent);
+                if (have == 0) return error.FileChanged;
+            }
         }
     };
+}
+
+test Range {
+    const Case = struct { []const u8, u64, Range };
+    for ([_]Case{
+        .{ "bytes=0-", 10, .{ .part = .{ .first = 0, .len = 10 } } },
+        .{ "bytes=2-4", 10, .{ .part = .{ .first = 2, .len = 3 } } },
+        .{ "bytes=8-99", 10, .{ .part = .{ .first = 8, .len = 2 } } },
+        .{ "bytes=-3", 10, .{ .part = .{ .first = 7, .len = 3 } } },
+        .{ "bytes=-30", 10, .{ .part = .{ .first = 0, .len = 10 } } },
+        .{ "bytes=10-", 10, .outside },
+        .{ "bytes=-0", 10, .outside },
+        .{ "bytes=0-", 0, .outside },
+        .{ "bytes=4-2", 10, .whole },
+        .{ "bytes=0-1,4-5", 10, .whole },
+        .{ "bytes=-", 10, .whole },
+        .{ "bytes=+1-2", 10, .whole },
+        .{ "bytes=99999999999999999999-", 10, .whole },
+        .{ "lines=1-2", 10, .whole },
+        .{ "", 10, .whole },
+    }) |c| try std.testing.expectEqual(c[2], Range.parse(c[0], c[1]));
+}
+
+test File {
+    const httpz = @import("httpz");
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    try dir.dir.writeFile(io, .{ .sub_path = "empty", .data = "" });
+
+    const Case = struct { file: []const u8 = "f", range: ?[]const u8 = null, if_range: ?[]const u8 = null, status: u16 = 200, body: []const u8, part: ?[]const u8 = null, pipelined: bool = false };
+    for ([_]Case{
+        .{ .body = "0123456789" },
+        .{ .range = "bytes=2-4", .status = 206, .body = "234", .part = "bytes 2-4/10" },
+        .{ .range = "bytes=2-4", .if_range = "\"a\"", .status = 206, .body = "234", .part = "bytes 2-4/10" },
+        .{ .range = "bytes=2-4", .if_range = "\"b\"", .body = "0123456789" },
+        .{ .range = "bytes=10-", .status = 416, .body = "", .part = "bytes */10" },
+        .{ .file = "empty", .body = "" },
+        .{ .range = "bytes=-1", .status = 206, .body = "9", .part = "bytes 9-9/10", .pipelined = true },
+    }) |c| {
+        var fixture = httpz.testing.init(.{});
+        defer fixture.deinit();
+        fixture.res.pipelined = c.pipelined;
+        const reply: File("application/octet-stream") = .{ .value = try dir.dir.openFile(io, c.file, .{}), .type = "video/mp4", .tag = "\"a\"", .range = c.range, .if_range = c.if_range };
+        try reply.write(io, fixture.res.writer(), fixture.res);
+        fixture.res.pipelined = false;
+        try std.testing.expectEqual(c.status, fixture.res.status);
+        try std.testing.expect(fixture.res.keepalive);
+        const got = try fixture.parseResponse();
+        try std.testing.expectEqualStrings(c.body, got.body);
+        try got.expectHeader("Content-Range", c.part);
+        try got.expectHeader("Accept-Ranges", "bytes");
+        try got.expectHeader("ETag", "\"a\"");
+        if (c.status != 416) try got.expectHeader("Content-Type", "video/mp4");
+    }
 }
 
 /// A strong ETag (quoted hash) for `bytes`, computable at comptime — so an `@embedFile`'d
@@ -416,6 +553,7 @@ comptime {
     _ = H.ContentType;
 
     _ = &InternalFile("image/svg+xml").write;
+    _ = &File("video/mp4").write;
 
     // Mirror real usage: `Many`'s `T` is the status union (a formatter's `value` field), and each
     // formatter must have a `write`. Reuse `J` (a `Json`) above as that formatter (the template

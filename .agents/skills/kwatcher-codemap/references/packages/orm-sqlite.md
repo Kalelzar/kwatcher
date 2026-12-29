@@ -3,7 +3,7 @@
 - **Module**: `@import("kw-orm-sqlite")` (`.zon`: `.kw_orm_sqlite`, v0.2.0, Zig 0.17.0+)
 - **Layer**: 5 (Dependency-Free Foundations)
 - **Build Options**: `.all` (`bool`, default `false`), `.lib` (`bool`, default `all`) — no `.metrics` option
-- **Internal Dependencies**: None
+- **Internal Dependencies**: `kw-orm`, whose DSL, queries, IR and runner these are ([orm.md](./orm.md)). Only `src/{sqlite,backend,db,memory}.zig` are in this package; the other files named below are in `packages/orm/src`.
 - **External / Vendored Dependencies**:
   - `zqlite` (git dependency `karlseguin/zqlite.zig`, imported internally as `"zsqlite"`) — Zig bindings + sqlite3 C header
   - `sqlite3` (vendored at `vendor/sqlite3`, SQLite 3.50.4 static C library) — compiled with hardening flags including `-DSQLITE_THREADSAFE=1` (serialized), `-DSQLITE_DQS=0`, `-DSQLITE_DEFAULT_FILE_PERMISSIONS=0600`, `-DSQLITE_ENABLE_API_ARMOR=1`, `-DSQLITE_ENABLE_UNLOCK_NOTIFY`, `-DSQLITE_OMIT_LOAD_EXTENSION=1`
@@ -51,7 +51,7 @@ Standalone comptime SQLite ORM, typestate query builder, schema IR/DDL generator
   - `Unique(T)` — Column-level `UNIQUE`.
   - `OnDelete(action, T)`, `OnUpdate(action, T)` — Referential actions using `FkAction = enum { no_action, restrict, set_null, set_default, cascade }`.
   - `Cascade(T)` — Shorthand for `OnDelete(.cascade, T)` (`ON UPDATE` remains `.no_action`).
-  - *Not implemented*: No `Default`, `Index`, `Autoincrement`, or composite `PK` markers.
+  - *Not implemented*: No `Default`, `Autoincrement`, or composite `PK` markers. Indexes: [orm.md](./orm.md).
 - **Composition rules (important)**:
   - Property wrappers flatten, so `PK(Unique(u64))` == `Unique(PK(u64))` and `Unique(FK(U, u64))` == `FK(U, Unique(u64))`.
   - `PK` and `FK` cannot wrap each other (only plain types or `.wrapper` like `Unique`).
@@ -103,7 +103,7 @@ SQL text is assembled at comptime; bound values travel in a typed `@Tuple`.
   try Query.update(Other).set(.{ .flag = false }).where(.kind, .equals, "probe").exec(&db);
   try Query.delete(Other).where(.kind, .equals, "probe").andWhere(.flag, .equals, false).exec(&db);
   ```
-- **Not implemented in `query.zig`**: `LEFT JOIN`, `LIMIT`/`OFFSET`, `DISTINCT`, computed/literal projections, aggregates/`GROUP BY`/`HAVING`, SQL functions or column-to-column predicates in `WHERE`, predicate grouping/parens, multi-key `ORDER BY`, composite `ON CONFLICT`, `UPDATE`/`DELETE ... RETURNING`, CTEs/`EXISTS`.
+- **Not implemented in `query.zig`**: `LEFT JOIN`, `DISTINCT`, computed/literal projections, aggregates/`GROUP BY`/`HAVING`, SQL functions or column-to-column predicates in `WHERE`, predicate grouping/parens, multi-key `ORDER BY`, `UPDATE`/`DELETE ... RETURNING`, CTEs/`EXISTS`. `Query.raw` takes what is missing for a select.
 
 ---
 

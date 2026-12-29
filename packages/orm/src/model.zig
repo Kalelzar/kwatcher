@@ -16,7 +16,6 @@
 
 const std = @import("std");
 const metac = @import("meta_compat.zig");
-const ir = @import("ir.zig");
 
 // Column and table shape is expressed with marker structs (PK/FK/Table).
 // A struct is one of ours only if it declares a `kind: Kind` decl, so a
@@ -53,7 +52,8 @@ pub fn assertTable(comptime T: type) void {
 /// wrapping another marker grabs its underlying `value` type (no nesting)
 /// and copies its properties forward, so `PK(Unique(u64))` and
 /// `Unique(PK(u64))` are the same shape.
-pub const FkAction = ir.FkAction;
+/// The referential actions of a REFERENCES constraint.
+pub const FkAction = enum { no_action, restrict, set_null, set_default, cascade };
 pub const Prop = union(enum) {
     unique,
     on_delete: FkAction,
@@ -108,7 +108,6 @@ fn assertWrappable(comptime marker: []const u8, comptime T: type) void {
 
 pub fn PK(comptime T: type) type {
     const V = stripMarker(T);
-    _ = ir.affinityOf(V); // reject types that can't back a column
     assertWrappable("PK", T);
     return struct {
         pub const kind: Kind = .primary_key;
@@ -119,7 +118,6 @@ pub fn PK(comptime T: type) type {
 
 pub fn FK(comptime Ref: type, comptime T: type) type {
     const V = stripMarker(T);
-    _ = ir.affinityOf(V);
     assertWrappable("FK", T);
     // Target validation (is-a-table, PK type match) is deferred to fkIr at
     // schema-gen time: touching Ref's fields here would force eager resolution
@@ -138,7 +136,6 @@ pub fn FK(comptime Ref: type, comptime T: type) type {
 /// forwarded properties.
 fn Wrapped(comptime T: type, comptime extra: []const Prop) type {
     const V = stripMarker(T);
-    _ = ir.affinityOf(V);
     const props = extra ++ forwardedProps(T);
 
     if (comptime isMarker(T, .table)) {
@@ -186,7 +183,7 @@ pub fn OnUpdate(comptime action: FkAction, comptime T: type) type {
 }
 
 /// ON DELETE CASCADE — the colloquial "cascade". ON UPDATE stays at
-/// sqlite's default; use OnUpdate explicitly for update propagation.
+/// the database's default; use OnUpdate explicitly for update propagation.
 pub fn Cascade(comptime T: type) type {
     return OnDelete(.cascade, T);
 }
@@ -195,6 +192,19 @@ pub fn Table(comptime table_name: @EnumLiteral(), comptime T: type) type {
     return struct {
         pub const kind: Kind = .table;
         pub const name = table_name;
+        pub const external = false;
+        data: T,
+    };
+}
+
+/// A table that another application owns and migrates. `T` names the columns
+/// this one reads or writes, which needn't be all of them. It never takes part
+/// in migrations; the driver checks at startup that the columns are there.
+pub fn External(comptime table_name: @EnumLiteral(), comptime T: type) type {
+    return struct {
+        pub const kind: Kind = .table;
+        pub const name = table_name;
+        pub const external = true;
         data: T,
     };
 }
@@ -273,6 +283,63 @@ pub fn uniqueGroupsOf(comptime Tbl: type) []const []const []const u8 {
         groups = groups ++ &[_][]const []const u8{names};
     }
     return groups;
+}
+
+pub const IndexColumn = struct {
+    name: []const u8,
+    desc: bool = false,
+};
+
+pub const Index = struct {
+    name: []const u8,
+    columns: []const IndexColumn,
+    unique: bool = false,
+};
+
+/// Indexes declared as `pub const indexes` on the payload struct, one field
+/// for each, named as the index is in the database:
+///
+///     pub const indexes = .{
+///         .visit_latest = .{ .on = .{ .user_id, .{ .desc = .at } } },
+///         .visit_token = .{ .on = .{.token}, .unique = true },
+///     };
+///
+/// The decl must be `pub`, like `constraints`. That the columns exist is
+/// checked in TableIrOf.
+pub fn indexesOf(comptime Tbl: type) []const Index {
+    assertTable(Tbl);
+    const Data = @FieldType(Tbl, "data");
+    if (!@hasDecl(Data, "indexes")) return &.{};
+    const tbl = "Table '" ++ @tagName(Tbl.name) ++ "'";
+    const decl = Data.indexes;
+    comptime var res: []const Index = &.{};
+    inline for (metac.fields(@TypeOf(decl))) |f| {
+        const spec = @field(decl, f.name);
+        inline for (metac.fields(@TypeOf(spec))) |sf| {
+            if (!std.mem.eql(u8, sf.name, "on") and !std.mem.eql(u8, sf.name, "unique")) {
+                @compileError(tbl ++ ": index '" ++ f.name ++ "' has an unknown field '" ++ sf.name ++ "' (supported: on, unique).");
+            }
+        }
+        if (!@hasField(@TypeOf(spec), "on") or metac.fields(@TypeOf(spec.on)).len == 0) {
+            @compileError(tbl ++ ": index '" ++ f.name ++ "' needs its columns, e.g. .{ .on = .{ .a, .{ .desc = .b } } }");
+        }
+        comptime var cols: []const IndexColumn = &.{};
+        inline for (spec.on) |el| {
+            const col: IndexColumn = if (@TypeOf(el) == @EnumLiteral())
+                .{ .name = @tagName(el) }
+            else if (@hasField(@TypeOf(el), "desc"))
+                .{ .name = @tagName(el.desc), .desc = true }
+            else
+                @compileError(tbl ++ ": index '" ++ f.name ++ "': a column is .name or .{ .desc = .name }.");
+            cols = cols ++ &[_]IndexColumn{col};
+        }
+        res = res ++ &[_]Index{.{
+            .name = f.name,
+            .columns = cols,
+            .unique = if (@hasField(@TypeOf(spec), "unique")) spec.unique else false,
+        }};
+    }
+    return res;
 }
 
 // ==== Shape helpers ================================================

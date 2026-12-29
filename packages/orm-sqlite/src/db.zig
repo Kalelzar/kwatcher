@@ -15,7 +15,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const metac = @import("meta_compat.zig");
+const metac = @import("kw-orm").meta;
 const zqlite = @import("zsqlite");
 const memory = @import("memory.zig");
 
@@ -67,6 +67,11 @@ pub const Db = struct {
 
     pub fn close(self: *Db) void {
         self.conn.close();
+    }
+
+    /// What sqlite says about the last failure.
+    pub fn lastError(self: *Db) [*:0]const u8 {
+        return self.conn.lastError();
     }
 
     /// One statement, no results expected (DDL, INSERT, PRAGMA).

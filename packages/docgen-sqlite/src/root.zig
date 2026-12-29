@@ -18,14 +18,15 @@ const std = @import("std");
 const metac = @import("meta_compat.zig");
 const docindex = @import("kw-docindex");
 
-/// Write the sqlite driver's schema as build-time artifacts: the rendered
+/// Write a database driver's schema as build-time artifacts, named after its
+/// kind (kw-docgen--postgres uses this, too): the rendered
 /// DDL (`.sql`) and the serializable schema IR snapshot (`.zon`). The `.sql`
 /// is the embeddable "create everything" script; the `.zon` is the diffing
 /// input for migration generation (compare a committed snapshot against the
 /// freshly generated one).
 ///
 /// The table data comes off the driver type itself (`Driver.schema` /
-/// `Driver.schema_sql`, published by kw-sqlite). This backend deliberately
+/// `Driver.schema_sql`, published by kw-sql). This backend deliberately
 /// does NOT import kw-orm-sqlite: a second module instance in the generator
 /// graph would not be marker-identity-compatible with the app's table types.
 pub fn docgen(
@@ -50,7 +51,8 @@ pub fn docgen(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const sql_name = try a.print("sqlite-schema-{s}-{s}-{s}.sql", .{
+    const sql_name = try a.print("{s}-schema-{s}-{s}-{s}.sql", .{
+        @tagName(Driver.kind),
         name,
         @tagName(Driver.key),
         version,
@@ -66,7 +68,8 @@ pub fn docgen(
         try wi.flush();
     }
 
-    const zon_name = try a.print("sqlite-schema-{s}-{s}-{s}.zon", .{
+    const zon_name = try a.print("{s}-schema-{s}-{s}-{s}.zon", .{
+        @tagName(Driver.kind),
         name,
         @tagName(Driver.key),
         version,
@@ -92,7 +95,8 @@ pub fn docgen(
         return;
     }
     inline for (.{ .{ "up", Driver.candidate_up }, .{ "down", Driver.candidate_down } }) |pair| {
-        const file_name = try a.print("sqlite-migration-{s}-{s}-{s}.{s}.sql", .{
+        const file_name = try a.print("{s}-migration-{s}-{s}-{s}.{s}.sql", .{
+            @tagName(Driver.kind),
             name,
             @tagName(Driver.key),
             version,

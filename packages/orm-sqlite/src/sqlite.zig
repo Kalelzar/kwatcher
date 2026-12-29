@@ -14,28 +14,31 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! kw-orm-sqlite: a comptime schema/ORM sketch over the zqlite bindings.
+//! kw-orm-sqlite: kw-orm on sqlite, over the zqlite bindings.
 //!
-//! Tables are declared with the `Table`/`PK`/`FK` markers (model.zig); the
-//! reflection walk turns them into a serializable IR (ir.zig) that the DDL
-//! generator (generator.zig) renders. Queries are built with a typestate
-//! chain (query.zig) and run against a connection (db.zig) that wraps zqlite.
+//! The DSL, the query builder and the migrations are kw-orm's. Here are the
+//! connection (db.zig) and what sqlite does its own way (backend.zig).
 
 const std = @import("std");
-const metac = @import("meta_compat.zig");
+const kw_orm = @import("kw-orm");
+const metac = kw_orm.meta;
 
-pub const model = @import("model.zig");
-pub const ir = @import("ir.zig");
-pub const generator = @import("generator.zig");
-pub const migration = @import("migration.zig");
-pub const runner = @import("runner.zig");
-pub const query = @import("query.zig");
+pub const Backend = @import("backend.zig");
+const O = kw_orm.Orm(Backend);
+
+pub const model = O.model;
+pub const ir = O.ir;
+pub const generator = O.generator;
+pub const migration = O.migration;
+pub const runner = O.runner;
+pub const query = O.query;
 pub const db = @import("db.zig");
 
 // ==== Public surface ===============================================
 
 // Schema declaration.
 pub const Table = model.Table;
+pub const External = model.External;
 pub const PK = model.PK;
 pub const FK = model.FK;
 pub const Unique = model.Unique;
@@ -57,11 +60,13 @@ pub const SchemaIr = ir.SchemaIr;
 // DDL generation.
 pub const renderTable = generator.renderTable;
 pub const TableGen = generator.TableGen;
+pub const IndexGen = generator.IndexGen;
 
 // Migrations.
 pub const MigrationOp = migration.MigrationOp;
 pub const diff = migration.diff;
 pub const renderMigration = migration.renderMigration;
+pub const checkTable = Backend.checkTable;
 
 // Query building.
 pub const Query = query.Query;
@@ -118,6 +123,102 @@ const Post = Table(
         title: []const u8,
     },
 );
+
+const Reading = Table(
+    .reading,
+    struct {
+        pub const constraints = .{ .unique = .{.{ .sensor, .at }} };
+        pub const indexes = .{ .reading_latest = .{ .on = .{ .sensor, .{ .desc = .at } } } };
+        id: PK(u64),
+        sensor: []const u8,
+        at: i64,
+        value: f64,
+    },
+);
+
+test "indexes: DDL, and a rebuild keeps them" {
+    try std.testing.expectEqualStrings(
+        "CREATE INDEX IF NOT EXISTS reading_latest ON reading(sensor,at DESC);\n",
+        IndexGen(Reading),
+    );
+    const Before = Table(.reading, struct { id: PK(u64), sensor: []const u8, at: i64, value: f64 });
+    const old = comptime SchemaIr(.{Before});
+    const new = comptime SchemaIr(.{Reading});
+    // The unique group forces the rebuild.
+    const up = comptime renderMigration(diff(old, new), .up);
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Before));
+    try conn.execAll(up);
+    try std.testing.expectEqual(1, try conn.scalarInt("SELECT count(*) FROM sqlite_master WHERE name = 'reading_latest'"));
+    try conn.execAll(comptime renderMigration(diff(old, new), .down));
+    try std.testing.expectEqual(0, try conn.scalarInt("SELECT count(*) FROM sqlite_master WHERE name = 'reading_latest'"));
+}
+
+test "indexes: added and changed without a rebuild" {
+    const Plain = Table(.reading, struct {
+        pub const constraints = .{ .unique = .{.{ .sensor, .at }} };
+        id: PK(u64),
+        sensor: []const u8,
+        at: i64,
+        value: f64,
+    });
+    const ops = comptime diff(SchemaIr(.{Plain}), SchemaIr(.{Reading}));
+    try std.testing.expectEqualStrings("CREATE INDEX IF NOT EXISTS reading_latest ON reading(sensor,at DESC);\n", comptime renderMigration(ops, .up));
+    try std.testing.expectEqualStrings("DROP INDEX reading_latest;\n", comptime renderMigration(ops, .down));
+    try std.testing.expectEqual(0, comptime diff(SchemaIr(.{Reading}), SchemaIr(.{Reading})).len);
+}
+
+test "checkTable: what another application owns" {
+    const a = std.testing.allocator;
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Reading));
+    try checkTable(comptime TableIrOf(External(.reading, struct { at: i64 })), &conn, a);
+    try std.testing.expectError(error.ExternalTableMismatch, checkTable(comptime TableIrOf(External(.reading, struct { nope: i64 })), &conn, a));
+    try std.testing.expectError(error.ExternalTableMismatch, checkTable(comptime TableIrOf(External(.nowhere, struct { at: i64 })), &conn, a));
+}
+
+test "limit, offset, first, raw" {
+    const a = std.testing.allocator;
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Reading));
+    for (0..5) |i| {
+        try Query.insertInto(Reading).values(.{ .sensor = "s", .at = @as(i64, @intCast(i)), .value = 0.5 }).exec(&conn);
+    }
+    const base = Query.from(.r, Reading).select(.{ .r = .{ .at = .at } }).where(.at, .gt, 0).orderby(.at, .desc);
+    try std.testing.expectEqualStrings("SELECT r.at AS at FROM reading r WHERE r.at > ? ORDER BY r.at DESC LIMIT ?", base.limit(1).sql());
+    try std.testing.expectEqual(4, (try base.limit(1).first(&conn, a)).?.at);
+
+    var page = base.limit(2).offset(1);
+    defer page.deinit(a);
+    try std.testing.expectEqual(3, (try page.next(&conn, a)).?.at);
+    try std.testing.expectEqual(2, (try page.next(&conn, a)).?.at);
+    try std.testing.expectEqual(null, try page.next(&conn, a));
+
+    var sums = Query.raw(struct { n: i64, total: f64 }, "SELECT count(*), sum(value) FROM reading WHERE at >= ?", .{@as(i64, 1)});
+    defer sums.deinit(a);
+    const row = (try sums.next(&conn, a)).?;
+    try std.testing.expectEqual(4, row.n);
+    try std.testing.expectEqual(2.0, row.total);
+}
+
+test "onConflict with a unique group" {
+    var conn = try Db.open(":memory:");
+    defer conn.close();
+    try conn.exec(TableGen(Reading));
+    const insert = Query.insertInto(Reading).values(.{ .sensor = "s", .at = 1, .value = 1.0 });
+    try insert.exec(&conn);
+    try insert.onConflict(.{ .sensor, .at }).doNothing().exec(&conn);
+    const again = Query.insertInto(Reading).values(.{ .sensor = "s", .at = 1, .value = 2.0 }).onConflict(.{ .sensor, .at }).doUpdate(.{.value});
+    try std.testing.expectEqualStrings(
+        "INSERT INTO reading (sensor,at,value) VALUES (?,?,?) ON CONFLICT(sensor,at) DO UPDATE SET value = excluded.value",
+        again.sql(),
+    );
+    try again.exec(&conn);
+    try std.testing.expectEqual(1, try conn.scalarInt("SELECT count(*) FROM reading WHERE value = 2.0"));
+}
 
 fn getAllKinds(conn: *Db, id: u64, allocator: std.mem.Allocator) ![]const []const u8 {
     // This is just a prepared statement.

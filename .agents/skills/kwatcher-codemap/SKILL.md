@@ -2,8 +2,8 @@
 name: kwatcher-codemap
 description: >-
   Comprehensive codemap and development guide for the kwatcher Zig 0.17 application framework
-  and its 30 subpackages under packages/. Use this skill whenever developing with kwatcher,
-  adding or modifying routes, drivers, protocols, secrets/configs, SQLite tables/migrations,
+  and its 35 subpackages under packages/. Use this skill whenever developing with kwatcher,
+  adding or modifying routes, drivers, protocols, secrets/configs, SQLite/Postgres tables/migrations,
   OIDC auth, docgen/introspection UI, kwev recordings, or zettel schemas, so you can locate
   the exact subpackage, module import, and API without crawling the repository.
 ---
@@ -55,6 +55,7 @@ Each subpackage under `packages/<name>` has a dedicated reference at `./referenc
 | `docgen-http` | 1 | `kw-docgen--http`, `kw-introspect--http` | OpenAPI 3.2.0 docgen & HTTP IntrospectUI tab | [docgen-http.md](./references/packages/docgen-http.md) |
 | `docgen-http-client` | 1 | `kw-docgen--http_client` | Structural OpenAPI client docgen backend | [docgen-http-client.md](./references/packages/docgen-http-client.md) |
 | `docgen-none` | 1 | `kw-docgen--none` | No-op docgen backend for undocumented drivers | [docgen-none.md](./references/packages/docgen-none.md) |
+| `docgen-postgres` | 1 | `kw-docgen--postgres` | Postgres schema/migration docgen, as `docgen-sqlite` does it | [docgen-postgres.md](./references/packages/docgen-postgres.md) |
 | `docgen-signal` | 1 | `kw-docgen--signal`, `kw-introspect--signal` | Signal IntrospectUI backend & templates | [docgen-signal.md](./references/packages/docgen-signal.md) |
 | `docgen-sqlite` | 1 | `kw-docgen--sqlite`, `kw-introspect--sqlite`, exe `kw-sqlite-commit` | SQLite schema/migration docgen, IntrospectUI SQL console & commit CLI | [docgen-sqlite.md](./references/packages/docgen-sqlite.md) |
 | `docindex` | 5 | `kw-docindex` | Dependency-free Zig AST `///` doc-comment miner | [docindex.md](./references/packages/docindex.md) |
@@ -63,10 +64,14 @@ Each subpackage under `packages/<name>` has a dedicated reference at `./referenc
 | `http-core` | 5 | `kw-http-core` | Dependency-free shared HTTP route-string grammar & AST | [http-core.md](./references/packages/http-core.md) |
 | `kw-http-template` | 3 | `kw-http-template` | `zmpl` HTML template rendering & content negotiation for HTTP routes | [kw-http-template.md](./references/packages/kw-http-template.md) |
 | `kwev` | 3 | `kw-kwev`, exe `kwev` | Binary/ZON event trace format, recorder & inspection CLI | [kwev.md](./references/packages/kwev.md) |
-| `orm-sqlite` | 5 | `kw-orm-sqlite` | Dependency-free SQLite ORM markers, typestate queries & migration IR/runner | [orm-sqlite.md](./references/packages/orm-sqlite.md) |
+| `orm` | 5 | `kw-orm` | ORM markers, typestate queries & migration IR/runner for any SQL backend | [orm.md](./references/packages/orm.md) |
+| `orm-postgres` | 5 | `kw-orm-postgres` | `kw-orm` on Postgres (pg.zig) | [orm-postgres.md](./references/packages/orm-postgres.md) |
+| `orm-sqlite` | 5 | `kw-orm-sqlite` | `kw-orm` on SQLite | [orm-sqlite.md](./references/packages/orm-sqlite.md) |
+| `postgres` | 2 | `kw-postgres` | Postgres driver: pool, late connection string, tables shared between applications | [postgres.md](./references/packages/postgres.md) |
 | `protocol` | 2 | `kw-protocol` | Reusable AMQP/Cron/Lifecycle protocols (`client_registration`, `secret`, `advisory`) | [protocol.md](./references/packages/protocol.md) |
 | `runtime` | 3 | `kwatcher` | `Server` event loop, default DI helpers & runtime route middleware | [runtime.md](./references/packages/runtime.md) |
 | `signal` | 1 | `kw-signal` | Linux POSIX signal driver & graceful shutdown routes | [signal.md](./references/packages/signal.md) |
+| `sql` | 2 | `kw-sql` | What the SQL drivers share: routes, scheduler, migrations, introspection bridge | [sql.md](./references/packages/sql.md) |
 | `sqlite` | 2 | `kw-sqlite` | SQLite driver, table/migration route stitching & `build_migrations` helper | [sqlite.md](./references/packages/sqlite.md) |
 | `stream` | 1 | `kw-stream`, `kw-jsonrpc` | fd stream driver: messages over an fd pair, per-mount framing, KWRC v4 test client; JSON-RPC 2.0 middleware over messages | [stream.md](./references/packages/stream.md) |
 | `template` | 1 | `kw-placeholder` | Copy-and-rename starter scaffold for creating new driver packages | [template.md](./references/packages/template.md) |
