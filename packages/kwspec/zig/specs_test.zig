@@ -28,7 +28,8 @@
 //!   that fail the same way;
 //! - `--list` names every spec there is, each in one of the lists here, and
 //!   where it is; `--all` runs them all in that order, and each ends as its
-//!   list says, with the report it has when it runs alone;
+//!   list says, with the report it has when it runs alone; one that failed is
+//!   `blocked` there when a spec it uses failed too;
 //! - `--must-fail` wants each spec it names to fail, of whatever kind, and
 //!   with `--all` every other to pass; one that comes to no verdict is no
 //!   failure (`gate`);
@@ -58,14 +59,14 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
         .ran = "the-first-beat-is-numbered-0\tfailed check\n" ++
             "a-quote-is-multiplied\tpassed\n" ++
             "a-next-order-is-priced-once\tpassed\n" ++
-            "3 specs: 2 passed, 1 failed, 0 harness error, 0 environment; seed 7\n",
+            "3 specs: 2 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
         .says = &.{ "spec the-first-beat-is-numbered-0: failed: check\n", "  (= (.n it) 0)\n" },
     },
     .{
         .package = "test/integration-specs",
         .exit = 0,
         .ran = "an-order-of-any-quantity-is-priced\tpassed\n" ++
-            "1 specs: 1 passed, 0 failed, 0 harness error, 0 environment; seed 7\n",
+            "1 specs: 1 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
         .says = &.{"spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n"},
     },
 };
@@ -125,7 +126,7 @@ const used = [_]struct { spec: []const u8, summary: []const u8 }{
     .{ .spec = "used-in-a-used", .summary = "passed" },
     .{ .spec = "gives-up", .summary = "passed" },
     .{ .spec = "below-20", .summary = "failed check" },
-    .{ .spec = "uses-below-20", .summary = "failed precondition" },
+    .{ .spec = "uses-below-20", .summary = "blocked by below-20" },
     .{ .spec = "waits-longer", .summary = "passed" },
     .{ .spec = "waits", .summary = "passed" },
     .{ .spec = "awaits-an-order", .summary = "failed await-timeout" },
@@ -161,6 +162,9 @@ const Failing = struct {
     /// `use` starts there, the first of that text.
     in: ?[]const u8 = null,
     use: ?[]const u8 = null,
+    /// The spec it uses, directly or not, that fails by itself: what a suite
+    /// run says instead of `kind` (KWSPEC design §14.3).
+    blocked_by: ?[]const u8 = null,
 };
 
 const failing = [_]Failing{
@@ -285,18 +289,18 @@ const failing = [_]Failing{
             "    amqp publish amq.direct/orders.priced {\"item\":\"mug\",\"qty\":60,\"total\":75000}\n",
     } },
     // A used spec's failure (§14.3), with the form that failed there.
-    .{ .spec = "precondition-fails", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20 :qty 30)", .says = &.{
+    .{ .spec = "precondition-fails", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20 :qty 30)", .blocked_by = "below-20", .says = &.{
         "\n  precondition failed: `below-20`: check\n",
         "\n  (< qty 20)\n     |\n     30\n",
     } },
     // What the second `use` does not give is an input, and made smaller; the
     // one of the first is not.
-    .{ .spec = "precondition-of-a-generated", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20)", .says = &.{
+    .{ .spec = "precondition-of-a-generated", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use below-20)", .blocked_by = "below-20", .says = &.{
         "\n  case 1 of 10\n    qty = 1\n    below-20.qty = 20\n  shrunk from\n    qty = 1\n    below-20.qty = 50\n  fully minimal\n",
         "\n  precondition failed: `below-20`: check\n",
     } },
     // D17: the outermost used spec, and those it is in.
-    .{ .spec = "precondition-in-a-used", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use uses-below-20 :qty 7)", .says = &.{
+    .{ .spec = "precondition-in-a-used", .kind = "precondition", .form = "(check ", .in = "below-20", .use = "(use uses-below-20 :qty 7)", .blocked_by = "below-20", .says = &.{
         "\n    uses-below-20.below-20.qty = 20\n  shrunk from\n    uses-below-20.below-20.qty = 50\n",
         "\n  precondition failed: `uses-below-20` (in `below-20`): check\n",
     } },
@@ -312,7 +316,7 @@ const failing = [_]Failing{
         "\n    n = 0\n",
         "\n  (> n 0)\n     |\n     0\n",
     } },
-    .{ .spec = "precondition-times-out", .kind = "precondition", .form = "(await ", .in = "awaits-an-order", .use = "(use awaits-an-order)", .says = &.{
+    .{ .spec = "precondition-times-out", .kind = "precondition", .form = "(await ", .in = "awaits-an-order", .use = "(use awaits-an-order)", .blocked_by = "awaits-an-order", .says = &.{
         "\n  precondition failed: `awaits-an-order`: await-timeout\n",
         "\n  after 300 ms 0 of 1 records match on amqp\n",
     } },
@@ -320,9 +324,10 @@ const failing = [_]Failing{
     .{ .spec = "closed-by-a-used", .kind = "closed-violation", .form = "(closed ", .in = "closes-amqp", .says = &.{
         "\n  1 records on amqp were matched by no on and no await:\n    amqp publish amq.direct/sut.heartbeat ",
     } },
-    // Negative: before and after a `use` a failure is the spec's own.
-    .{ .spec = "fails-after-a-use", .kind = "check", .form = "(check ", .says = &.{} },
-    .{ .spec = "fails-in-what-it-gives", .kind = "check", .form = "(check ", .says = &.{} },
+    // Negative: before and after a `use` a failure is the spec's own. A suite
+    // run says `blocked` of any that uses a spec that failed.
+    .{ .spec = "fails-after-a-use", .kind = "check", .form = "(check ", .blocked_by = "below-20", .says = &.{} },
+    .{ .spec = "fails-in-what-it-gives", .kind = "check", .form = "(check ", .blocked_by = "below-20", .says = &.{} },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",
         "its last KWEV record: event ",
@@ -398,7 +403,7 @@ const Runner = struct {
 /// when none has it.
 fn summaryOf(arena: std.mem.Allocator, spec: []const u8) !?[]const u8 {
     for (passing) |name| if (std.mem.eql(u8, name, spec)) return "passed";
-    for (failing) |f| if (std.mem.eql(u8, f.spec, spec)) return try arena.print("failed {s}", .{f.kind});
+    for (failing) |f| if (std.mem.eql(u8, f.spec, spec)) return if (f.blocked_by) |by| try arena.print("blocked by {s}", .{by}) else try arena.print("failed {s}", .{f.kind});
     for (used) |u| if (std.mem.eql(u8, u.spec, spec)) return u.summary;
     return null;
 }
@@ -499,15 +504,17 @@ fn suite(r: *Runner, harness: []const u8, sut: []const u8, specs: []const []cons
     const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut });
     if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("--all: {f}", .{got.term});
     var passes: usize = 0;
+    var blocks: usize = 0;
     var lines = std.mem.splitScalar(u8, got.stdout, '\n');
     for (specs) |spec| {
         const summary = try summaryOf(r.arena, spec) orelse continue;
         if (std.mem.eql(u8, summary, "passed")) passes += 1;
+        if (std.mem.startsWith(u8, summary, "blocked by ")) blocks += 1;
         const wanted = try r.arena.print("{s}\t{s}", .{ spec, summary });
         const line = lines.next() orelse "";
         if (!std.mem.eql(u8, line, wanted)) r.wrong("--all: not \"{s}\" but \"{s}\"", .{ wanted, line });
     }
-    const totals = try r.arena.print("{d} specs: {d} passed, {d} failed, 0 harness error, 0 environment; seed 7\n", .{ specs.len, passes, specs.len - passes });
+    const totals = try r.arena.print("{d} specs: {d} passed, {d} failed, {d} blocked, 0 harness error, 0 environment; seed 7\n", .{ specs.len, passes, specs.len - passes - blocks, blocks });
     if (!std.mem.eql(u8, lines.rest(), totals)) r.wrong("--all: not \"{s}\" at the end but \"{s}\"", .{ totals, lines.rest() });
     if (r.failures > 0) std.debug.print("specs_test: --all says\n{s}{s}", .{ got.stdout, got.stderr });
     return got.stderr;
@@ -523,11 +530,12 @@ fn gate(r: *Runner, harness: []const u8, sut: []const u8, named: []const []const
     const got = try r.run(argv.items);
 
     var wanted: std.ArrayList(u8) = .empty;
-    var counts: struct { passed: usize = 0, failed: usize = 0, environment: usize = 0 } = .{};
+    var counts: struct { passed: usize = 0, failed: usize = 0, blocked: usize = 0, environment: usize = 0 } = .{};
     for (runs) |one| {
         try wanted.print(r.arena, "{s}\t{s}\n", .{ one.spec, one.summary });
-        const failed = std.mem.startsWith(u8, one.summary, "failed ");
-        if (failed) counts.failed += 1 else if (std.mem.eql(u8, one.summary, "passed")) counts.passed += 1 else counts.environment += 1;
+        const blocked = std.mem.startsWith(u8, one.summary, "blocked by ");
+        const failed = blocked or std.mem.startsWith(u8, one.summary, "failed ");
+        if (blocked) counts.blocked += 1 else if (failed) counts.failed += 1 else if (std.mem.eql(u8, one.summary, "passed")) counts.passed += 1 else counts.environment += 1;
         for (named) |spec| {
             if (!std.mem.eql(u8, spec, one.spec)) continue;
             if (failed)
@@ -537,7 +545,7 @@ fn gate(r: *Runner, harness: []const u8, sut: []const u8, named: []const []const
             break;
         }
     }
-    try wanted.print(r.arena, "{d} specs: {d} passed, {d} failed, 0 harness error, {d} environment; seed 7\n", .{ runs.len, counts.passed, counts.failed, counts.environment });
+    try wanted.print(r.arena, "{d} specs: {d} passed, {d} failed, {d} blocked, 0 harness error, {d} environment; seed 7\n", .{ runs.len, counts.passed, counts.failed, counts.blocked, counts.environment });
     if (!std.meta.eql(got.term, .{ .exited = status }) or !std.mem.eql(u8, got.stdout, wanted.items))
         r.wrong("--must-fail: {f}, not {d}, and\n{s}not\n{s}\n{s}", .{ got.term, status, got.stdout, wanted.items, got.stderr });
 }
@@ -686,7 +694,7 @@ pub fn main(init: std.process.Init) !u8 {
         const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", "no-such-sut" });
         var wanted: std.ArrayList(u8) = .empty;
         for (specs) |spec| try wanted.print(arena, "{s}\tenvironment\n", .{spec});
-        try wanted.print(arena, "{0d} specs: 0 passed, 0 failed, 0 harness error, {0d} environment; seed 7\n", .{specs.len});
+        try wanted.print(arena, "{0d} specs: 0 passed, 0 failed, 0 blocked, 0 harness error, {0d} environment; seed 7\n", .{specs.len});
         if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stdout, wanted.items)) r.wrong("--all without a SUT: {f}\n{s}", .{ got.term, got.stdout });
         const times = std.mem.count(u8, got.stderr, "the SUT no-such-sut cannot be started: ");
         if (times != specs.len) r.wrong("--all without a SUT: {d} specs say so, not {d}", .{ times, specs.len });
@@ -695,20 +703,27 @@ pub fn main(init: std.process.Init) !u8 {
     // D-gate. The specs run in the order of the suite, each once.
     try gate(&r, harness, sut, &.{"wrong-total"}, 0, &.{.{ .spec = "wrong-total", .summary = "failed check" }});
     try gate(&r, harness, sut, &.{"order-is-priced"}, 1, &.{.{ .spec = "order-is-priced", .summary = "passed" }});
-    try gate(&r, harness, sut, &.{ "wrong-total", "order-is-priced", "wrong-total" }, 1, &.{
-        .{ .spec = "order-is-priced", .summary = "passed" },
+    try gate(&r, harness, sut, &.{ "order-is-priced", "wrong-total", "order-is-priced" }, 1, &.{
         .{ .spec = "wrong-total", .summary = "failed check" },
+        .{ .spec = "order-is-priced", .summary = "passed" },
     });
     // Nothing is known of the application.
     try gate(&r, harness, "no-such-sut", &.{"wrong-total"}, 3, &.{.{ .spec = "wrong-total", .summary = "environment" }});
     // Every other kind that `failing` has counts, but that `blocked-send`,
-    // which takes two minutes, is left to the unit test of `exitStatus`.
+    // which takes two minutes, is left to the unit test of `exitStatus`. What
+    // the spec uses does not run by itself, and so does not block it.
     for (failing, 0..) |f, i| {
         const known = for (failing[0..i]) |before| {
             if (std.mem.eql(u8, before.kind, f.kind)) break true;
         } else std.mem.eql(u8, f.kind, "check") or std.mem.eql(u8, f.kind, "blocked-send");
-        if (!known) try gate(&r, harness, sut, &.{f.spec}, 0, &.{.{ .spec = f.spec, .summary = (try summaryOf(arena, f.spec)).? }});
+        if (!known) try gate(&r, harness, sut, &.{f.spec}, 0, &.{.{ .spec = f.spec, .summary = try arena.print("failed {s}", .{f.kind}) }});
     }
+    // One that is blocked has failed too, though what it uses itself, and is
+    // between it and what blocks it, does not run.
+    try gate(&r, harness, sut, &.{ "precondition-in-a-used", "below-20" }, 0, &.{
+        .{ .spec = "below-20", .summary = "failed check" },
+        .{ .spec = "precondition-in-a-used", .summary = "blocked by below-20" },
+    });
     // With --all a spec that is not named must pass. Of a SUT that exits at
     // once, which `dfl` without arguments is, every spec fails.
     {
@@ -721,6 +736,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!std.meta.eql(got.term, .{ .exited = 1 }) or oks != specs.len - 1 or std.mem.count(u8, got.stdout, "must-fail ") != oks)
             r.wrong("--all --must-fail of all but {s}: {f}\n{s}", .{ unnamed, got.term, got.stdout });
         r.expect("--all --must-fail", got.stdout, unnamed ++ "\tfailed crash\n");
+        r.expect("--all --must-fail", got.stdout, "\nprecondition-fails\tblocked by below-20\nmust-fail precondition-fails: ok\n");
     }
 
     // D-env: the SUT runs on, so it is no `crash`, and can answer no more, so
