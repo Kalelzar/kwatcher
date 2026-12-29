@@ -20,14 +20,7 @@
 (require kwspec :use)
 (require kwspec:amqp :as amqp)
 (require kwspec:cron :as cron)
-
-(defstruct beat
-  "A heartbeat."
-  (n u64 "How many there were since the SUT started, with this one."))
-
-(defun beat-p ((r record))
-  "Whether R publishes a heartbeat."
-  (amqp:publish-p r "amq.direct" "sut.heartbeat"))
+(require kwspec-spec-library:heartbeat :use)
 
 (defspec tick-publishes-one-heartbeat () ()
   "A tick of the job heartbeat publishes one heartbeat."
@@ -36,4 +29,4 @@
   (await (exactly-once amqp beat (beat-p raw))
     (check (= (.n it) 1))))
 
-(export beat beat-p)
+(export tick-publishes-one-heartbeat)

@@ -16,7 +16,8 @@
 
 ;;; The specs of examples/kwspec-sut, as a package that depends on kwspec by
 ;;; path, as a user's does: a suite (specs/suite.dfl) and its specs, those
-;;; that must fail in specs/failing.dfl. zig/specs_test.zig runs them.
+;;; that must fail in specs/failing.dfl. What it shares with the hold-out and
+;;; integration suites is in ../spec-library. zig/specs_test.zig runs them.
 
 (module kwspec-sut-specs:package)
 (require pkgdfl)
@@ -29,6 +30,7 @@
 
 ;; Lazy, as only such a path may leave this package's directory.
 (defdependency kwspec local "../.." :lazy)
+(defdependency kwspec-spec-library local "../spec-library" :lazy)
 
 ;; What kwspec's host files import, as in kwspec's package file.
 (defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
@@ -39,6 +41,7 @@
 (defstep harness ()
   "The harness: harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]."
   (pkgdfl:executable (pkgdfl:compile (specs) kwspec
+                                     kwspec-spec-library
                                      kw-core
                                      kw-kwev)
                      :main "kwspec-sut-specs:main"

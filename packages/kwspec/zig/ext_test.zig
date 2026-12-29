@@ -37,7 +37,9 @@
 //!   types it compares too, compiles without it;
 //! - `refused/`: each program, a file or a directory of them, has the errors
 //!   its `;! TEXT` comments say, each on its line, and no other; and the
-//!   same diagnostics with the analysis cache off, empty and filled.
+//!   same diagnostics with the analysis cache off, empty and filled;
+//! - `second-suite/`, a package with a suite that depends on test/sut-specs,
+//!   does not build: a program is one suite, and that is its one error.
 
 const std = @import("std");
 
@@ -92,6 +94,7 @@ pub fn main(init: std.process.Init) !u8 {
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
     try optimized(&r, args[2]);
     try schemas(&r, args[2]);
+    try secondSuite(&r);
 
     const found = try r.run(&.{ r.dfl, "compiler" }, ".");
     if (!found.term.success()) {
@@ -490,6 +493,17 @@ fn schemas(r: *Runner, sut: []const u8) !void {
         harness = try r.arena.print("{s}/{s}/zig-out/bin/schemas{s}", .{ package, dir, @import("builtin").target.exeFileExt() });
     }
     try inputs(r, harness, sut, package ++ "/generated.txt", &.{ "versions", "holders", "contents" }, &.{"below-50"}, 1);
+}
+
+/// The package that has a suite of its own and depends on the visible spec
+/// package, not for its data alone: that one's suite is a second.
+fn secondSuite(r: *Runner) !void {
+    const got = try r.run(&.{ r.dfl, "build" }, fixtures ++ "/second-suite");
+    if (got.term.success()) return r.wrong("second-suite builds", .{});
+    r.expect("second-suite", got.stderr, "sut-specs/specs/suite.dfl:");
+    r.expect("second-suite", got.stderr, "error: a second defsuite in the program: 'kwspec-sut' — ");
+    r.expect("second-suite", got.stderr, "its first, 'second-suite', is at src/suite.dfl:");
+    r.expect("second-suite", got.stderr, "refusing to emit: 1 error(s) reported above");
 }
 
 /// The calls of the program's functions in the Zig of `checks/once.dfl`'s

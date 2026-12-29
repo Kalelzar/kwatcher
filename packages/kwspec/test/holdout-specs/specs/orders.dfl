@@ -1,0 +1,43 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Hold-out specs of orders, one of which uses the other.
+
+(module kwspec-sut-holdout:orders)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:http :as http)
+(require kwspec-spec-library:orders :use)
+
+(defspec a-quote-is-multiplied ((qty small-qty)) ()
+  "An order costs what the upstream quotes times its quantity: how many."
+  (on http-client (asks-p raw "jar")
+    (respond 200 "{\"price\":70}"))
+  (send public (order "jar" qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) (* 70 qty))))
+  qty)
+
+(defspec a-next-order-is-priced-once () ()
+  "After one order the next is priced too, and published once."
+  (let ((first-qty u32 (use a-quote-is-multiplied :qty 2)))
+    (send public (order "jar" (+| u32 first-qty 1))
+      (check (= (http:status raw) 201)))
+    (await (exactly-once amqp priced-order (priced-p raw))
+      (check (= (.qty it) 3) (= (.total it) 210)))))
+
+(export a-quote-is-multiplied)

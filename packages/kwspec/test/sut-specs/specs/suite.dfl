@@ -19,11 +19,7 @@
 
 (module kwspec-sut-specs)
 (require kwspec)
-
-(defstruct credentials
-  "How the SUT's AMQP driver logs in."
-  (username string "The user.")
-  (password string "The password."))
+(require kwspec-spec-library:credentials :use)
 
 (defsuite kwspec-sut
     ((public :real :driver http)
@@ -34,4 +30,4 @@
   :config ((driver.upstream.base_uri "http://upstream.test")
            (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
 
-(export credentials)
+(export kwspec-sut)
