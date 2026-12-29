@@ -175,6 +175,7 @@ Foundation layer of the framework (DI, driver registry, event/tracing model, all
 - `build.zig`, `build.zig.zon` — Exposes `kw-core` & `kw-core-schema` modules, `"schema-dir"` lazy path, `check`/`test`/`test-tsan`/`fmt`/`docs`/`ztl-*` steps
 - `schema/core.ztl`, `zettel.lock` — Core Zettel schemas (`user`, `client` v1/v2) and wire-layout lockfile
 - `src/root.zig` — Public module re-exports
+- `src/codec.zig` — `core.codec`: ZPack/JSON encoding, decoding by content type, `negotiate` for an `Accept` header ([amqp.md](./amqp.md) § Payload Codec)
 - `src/driver.zig`, `src/lifecycle.zig`, `src/scheduler.zig` — `Drivers` registry, `AssertDriver`, lifecycle routes, `InternalDriver` & `InternalSchedulerShim`
 - `src/event.zig`, `src/correlation.zig`, `src/io_ctx.zig`, `src/schema_companion.zig` — Event model, 256-bit `CorrelationID`, `IoCtx`/`EnvCtx`, transport & schema companions
 - `src/dep.zig`, `src/dep/{analyser,container,ctx,hub,map,scope}.zig` — Comptime-verified DI system and `Scope` RAII helper

@@ -4,7 +4,7 @@
 - **Build Helper** (`build.zig`): `pub const build_migrations = @import("build_migrations.zig");`
 - **Layer**: 2 (Generators, Protocols & Domain Drivers)
 - **Build Options**: `.metrics` (`bool`, default `false`), `.all` (`bool`, default `false`), `.lib` (`bool`, default `build_all`)
-- **Internal Dependencies**: `kw-core`, `kw-orm-sqlite` (plus `klib`); `kw-orm-sqlite` attaches `zqlite` and the vendored `sqlite3` static library at module level
+- **Internal Dependencies**: `kw-core`, `kw-orm-sqlite`, `kw-sql` ([sql.md](./sql.md): everything below but the connection and `rawQuery` is in `packages/sql/src/driver.zig`); `kw-orm-sqlite` attaches `zqlite` and the vendored `sqlite3` static library at module level
 - **Driver Kind**: `.sqlite` (`shared.DriverBuilder(DriverBuilder, true)` — config-taking)
 
 Non-listening, config-taking SQLite driver (`.listen(false).jobs(0)`) fronting `kw-orm-sqlite` (re-exported as `sqlite.orm` and `sqlite.Db = orm.Db`). Opens a single `THREADSAFE=1` (serialized) connection at init, collects ORM table definitions from route containers, and runs either committed + candidate migrations or transactional auto-migration.
@@ -14,7 +14,7 @@ Non-listening, config-taking SQLite driver (`.listen(false).jobs(0)`) fronting `
 ## Route, Table & Migration Containers (`src/driver.zig`)
 
 - **`From(Container)`**: Iterates `std.meta.declarations(Container)`:
-  - `pub` type declarations with `orm.model.markerKind(T) == .table` are wrapped in `TableCarrier(T)` (`__kw_sqlite_table`, `TableDef`). Other `pub` types are skipped.
+  - `pub` type declarations with `orm.model.markerKind(T) == .table` are wrapped in `TableCarrier(T)` (`__kw_sql_table`, `TableDef`). Other `pub` types are skipped.
   - `pub fn` declarations are parsed via `RouteParser`; other non-function declarations are skipped.
 - **Route signature rules**:
   - **Call context**: First parameter is `CallContext` **only if it is a tuple struct** (`@typeInfo(T).@"struct".is_tuple == true`, e.g. `struct { i64, []const u8 }`). Otherwise `CallContext` defaults to `struct {}`.
@@ -34,7 +34,7 @@ Non-listening, config-taking SQLite driver (`.listen(false).jobs(0)`) fronting `
   };
   ```
 - **Capabilities & `Meta`**: `CapabilityType = enum { name }`, `Capability = union(CapabilityType) { name: []const u8 }`. Supports `swap`, `wrap`, `requires(.name)`, `satisfies(...)`, `mod(.{ .name = "..." })`, `query(.name)`. `Meta = struct { raw: []const u8 }` preserves the original function name across renames for doc-index keying. `RouteBase.name(inj)` formats `"sqlite: <fnname>"`.
-- **Migrations carrier**: `Migrations(snapshot: orm.ir.Schema, Embedded: type) []const type` returns `&.{MigrationSource(snapshot, Embedded)}` (`__kw_sqlite_migrations`, `committed_snapshot`, `EmbeddedMigrations`) to concatenate onto `.routes(...)`:
+- **Migrations carrier**: `Migrations(snapshot: orm.ir.Schema, Embedded: type) []const type` returns `&.{MigrationSource(snapshot, Embedded)}` (`__kw_sql_migrations`, `committed_snapshot`, `EmbeddedMigrations`) to concatenate onto `.routes(...)`:
   ```zig
   .routes(sqlite.From(Routes) ++ sqlite.Migrations(snapshot, embedded))
   ```

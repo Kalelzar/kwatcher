@@ -38,7 +38,7 @@ unrouted:<publish_event>
 
 ---
 
-## Payload Codec (`src/codec.zig`, exported as `amqp.codec`)
+## Payload Codec (`packages/core/src/codec.zig`, `core.codec`, also exported as `amqp.codec`)
 
 - **`encodePayload(value, alloc, override: ?schema.Encoding) !EncodedPayload`**: Structurally probes `@hasDecl(T, "pack")` (no `zettel` dependency). Defaults to `.zpack` (`application/zpack`) when supported, else `.json` (`application/json`). Requesting `.zpack` on a non-zpack type warns and degrades to JSON.
 - **`decodePayload(T, gpa, body, content_type: ?[]const u8) !Decoded(T)`**: Strips `;...` parameters. Dispatches `application/json` -> `core.json.parseLenient`, `application/zpack` -> `T.unpackCompatBytes` (preferred) or `T.unpackBytes` (or `error.UnsupportedContentType` if `T` has neither). Missing/unknown content types sniff `"ZPCK"` magic if `T` is zpack-decodable, else fall back to lenient JSON. Caller must `decoded.deinit()`.
@@ -52,7 +52,7 @@ unrouted:<publish_event>
   - Reserves **6 event IDs** (`EventType = enum(u12)`): `send` (`= block_start`), `recv`, `unrouted`, `replay`, `raw`, `send_owned` -> global `<key>_send`, `<key>_recv`, `<key>_unrouted`, `<key>_replay`, `<key>_raw`, `<key>_send_owned`.
   - `RouteKeys` enumerates `ConsRoutes ++ PubRoutes ++ .{ ReplayRoute, RawRoute }` (`"replay"` and `"raw"` are internal pseudo-routes excluded from `Routes`/docgen).
   - `Dependencies` merges `Routes ++ .{ReplayRoute}` plus `Client` and `*core.mem.PersistentAllocator`. (`ReplayRoute` requires `Client`, `*BreakerRegistry`, `*core.config.BaseConfig`, `mem.TaggedAllocator`.)
-  - **Consumer loop (`watch` / `watch_inner`)**: Spawns `jobs` concurrent loops via `group.concurrent`. Retries DI scope actualization every 500 ms (`stop()` broadcasts `cond`). Polls `client.consume(1s)`; rejects with `requeue = true` if queue push fails, **acks immediately after enqueueing** (before handler execution), and panics on unknown `consumer_tag`. After `publish`/`publishRawEvent`, `handleReturns` polls `client.getReturns(0)` and pushes `_unrouted` (`catch unreachable` on full queue).
+  - **Consumer loop (`watch` / `watch_inner`)**: Spawns `jobs` concurrent loops via `group.concurrent`. Retries DI scope actualization every 500 ms (`stop()` broadcasts `cond`). Polls `client.consume(1s)`; rejects with `requeue = true` if queue push fails, settles a message after its handler (`src/settlement.zig`): ack when it returns, reject when it fails, back to the queue for anybody with `error.Requeue`, and panics on unknown `consumer_tag`. After `publish`/`publishRawEvent`, `handleReturns` polls `client.getReturns(0)` and pushes `_unrouted` (`catch unreachable` on full queue).
 - **Scheduler (`Scheduler(.amqp)`)**:
   - **`publish(data: PublishData, extra: struct { inj: ?*dep.DepCtx = null }) !void`**: Enqueues `<key>_send` (1 ms timeout). Slices in `data` must outlive dispatch. **Panics on `error.WouldBlock`** (`@panic("Preemptive execution is not implemented!")`).
   - **`publishLater(data: PublishData, extra: struct { inj: ?*dep.DepCtx = null }) !E`**: Constructs `<key>_send` without enqueueing.
@@ -101,7 +101,6 @@ unrouted:<publish_event>
 - `build.zig`, `build.zig.zon` — Exposes `kw-amqp` module, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_core`/`kw_cache`, `klib` & vendored `zamqp`
 - `src/amqp.zig` — Public module entrypoint: `kind`, `Driver`, `DriverBuilder`, `Method`, `From`, `RouteParser`, `RouteBase`, `Meta`, `CapabilityType`/`Capability`, `Provided`, `AmqpSchedulerShim`/`SchedulerBridge`/`BridgeShimCtx`, re-exports (`Client`/`clients`, `codec`, `default`, `defaultFor`, `Pool`, `replay`, `Replay*`)
 - `src/template.zig` — Comptime route scanner & parser (`scan`, `Template`, `ValueExpr`, `{Publish,Consume,Reply,Provide,Rejected,Unrouted}Expr`)
-- `src/codec.zig` — ZPack / JSON payload encoding & content-type-negotiated decoding (`encodePayload`, `decodePayload`, `Decoded`, `EncodedPayload`)
 - `src/amqp/default.zig` — `Static`, `Scoped`, `default`, `defaultFor` DI fixtures
 - `src/amqp/pool.zig` — `ClientPool`, `AmqpClientContext`
 - `src/client/client.zig` — `Client` vtable interface, `Response`, `MessageResponse`, `ReturnedMessage`, `Properties`, `ChannelOpts`, `BindOpts`
