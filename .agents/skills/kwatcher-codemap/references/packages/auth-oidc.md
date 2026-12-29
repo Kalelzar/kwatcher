@@ -12,7 +12,7 @@ OIDC **resource server** for HTTP routes (no login/session flow): validates `Aut
 ## Public Exports (`src/root.zig`)
 
 - **Submodules**: `jwk`, `jwt`, `discovery`, `egress`, `Timers`
-- **Middleware**: `WithAuth`, `Opts`, `stripBearer`
+- **Middleware**: `WithAuth`, `Opts`, `stripBearer`, `setCookie`, `CookieError`
 - **Types & DI**: `Settings`, `Identity`, `AuthState`, `AuthStateCtx`, `AuthCtx`, `DiscoveryStore`, `DiscoveryStoreCtx`, `Lifecycle`, `extension`, `ResolvedSettings`
 
 ---
@@ -20,12 +20,13 @@ OIDC **resource server** for HTTP routes (no login/session flow): validates `Aut
 ## Route Auth Middleware (`src/middleware.zig`)
 
 - **`WithAuth(routes, opts: Opts) []const type`**: Comptime HTTP route transform (no-op if `routes.len == 0`).
-  - `Opts`: `{ .scheme: []const u8 = "bearer", .scopes: []const []const u8 = &.{}, .roles: []const []const u8 = &.{} }`.
+  - `Opts`: `{ .scheme: []const u8 = "bearer", .scopes: []const []const u8 = &.{}, .roles: []const []const u8 = &.{}, .cookie: ?[]const u8 = null }`.
   - Wraps each route via `R.wrapWith(...)`, attaching `http.security.SecurityRequirement{ .scheme = opts.scheme, .kind = .http_bearer, .scopes = opts.scopes }` for OpenAPI / IntrospectUI.
   - **`scopes` is documentation-only** (never enforced at runtime). **`roles` is enforced with AND semantics** against `resource_access.<audience>.roles`.
+  - **`cookie`** names a cookie that may carry the token when there is no `Authorization` header (`<img>`, `<audio>`). GET routes only, a compile error otherwise. A header that is there always wins, also a malformed one.
   - Appends `*Settings`, `*AuthState`, `*AuthCtx`, `*DiscoveryStore` to each route's `Dependencies` (also requires `std.Io`, and best-effort `egress.Scheduler` for refresh kicks).
 - **Runtime verification flow (strictly network-free)**:
-  1. Reads `authorization` header; missing -> `WWW-Authenticate: Bearer` + `error.Unauthorized`.
+  1. Reads `authorization` header, or without one the cookie `opts.cookie`; neither -> `WWW-Authenticate: Bearer` + `error.Unauthorized`.
   2. `stripBearer(header)` (case-insensitive `"Bearer "`, trims leading spaces); non-match -> `WWW-Authenticate: Bearer error="invalid_request"` + `error.Unauthorized`.
   3. Initializes a per-request `std.heap.ArenaAllocator` on `auth_ctx.arena` from `state.alloc` (`error.NotInitialized` if unset) because the pooled request allocator is only a 4KiB bump block.
   4. Reads `store.latestKeys(io)`: if `null`, calls debounced `kickKeysRefresh` (30s cooldown via `store.shouldKickRefresh`, enqueues `.oidcJwks` if `egress.Scheduler` is bound) and returns `WWW-Authenticate: Bearer` + `error.Unauthorized`.
@@ -33,6 +34,7 @@ OIDC **resource server** for HTTP routes (no login/session flow): validates `Aut
   6. Reads `store.wellKnown(io)` (`null` -> `Bearer` + `error.Unauthorized`) and runs `jwt.validate` (failure -> `invalid_token` + `error.Unauthorized`).
   7. Extracts `roles` via `identity.resourceRoles(arena, parsed.additional_claims, settings.audience)`. Any missing role in `opts.roles` -> `WWW-Authenticate: Bearer error="insufficient_scope"` + `error.Forbidden`.
   8. Populates `auth_ctx.identity` and invokes the inner handler.
+- **`setCookie(res, identity, io, name, path) CookieError!void`**: Hands the verified token back as an `HttpOnly; Secure; SameSite=Strict` cookie that ends with the token. `error.TokenTooBig` above 4096 bytes with the name, which a browser would drop silently. Call it from a route wrapped *without* `cookie`.
 
 ---
 
@@ -106,7 +108,7 @@ Discovery and JWKS fetches ride an app-owned `http-client` driver so outbound Id
 
 - `build.zig`, `build.zig.zon` — Exposes `kw-auth-oidc` module, `check`/`test`/`fmt`/`docs` steps, path dependencies on `kw_*`
 - `src/root.zig` — Public module re-exports and comptime instantiation self-checks
-- `src/middleware.zig` — `WithAuth`, `Opts`, `stripBearer`, debounced JWKS refresh kick, role enforcement
+- `src/middleware.zig` — `WithAuth`, `Opts`, `stripBearer`, `setCookie`, debounced JWKS refresh kick, role enforcement
 - `src/identity.zig` — `Identity`, `hasRole`, `resourceRoles`
 - `src/settings.zig` — `Settings` (`well_known`, `audience`)
 - `src/di.zig` — `extension(config_path)`, `ResolvedSettings`
