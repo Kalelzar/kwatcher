@@ -218,7 +218,8 @@ dfl test                                          # the executor's unit tests
 On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
-harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]
+harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
+        [--sut PATH] [--seed S] [--cases N]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -237,17 +238,40 @@ sends-nowhere	harness error
 
 A tab is between the name and `passed`, `failed KIND`, `harness error` or
 `environment`; the last line has none. `--all --seed` with that seed makes the
-same inputs again. The harness exits with
+same inputs again.
+
+`--must-fail` is the gate for new specs, before anything is implemented: run
+against the application as it is, each new spec must fail, or it asks for
+nothing new. It is given once for each NAME. Alone it runs only those specs; with
+`--all` it runs all, and those it does not name must pass. After the line of each
+spec it names is a line of its own, with no tab:
+
+```
+order-is-priced	passed
+must-fail order-is-priced: does not fail on the unmodified app (passed)
+wrong-total	failed check
+must-fail wrong-total: ok
+2 specs: 1 passed, 1 failed, 0 harness error, 0 environment; seed 7
+```
+
+A failure of any KIND is `ok`. In place of `passed` there may be `environment`
+or `harness error`: the spec came to no verdict, which is no failure. The last
+line counts how the specs ended, whatever the gate wants of them. Which specs
+are new is for the caller to know: those that `--list` has and did not have
+before, for example.
+
+The harness exits with
 
 | Status | When | Who can fix it |
 |---|---|---|
-| 0 | the spec passed | |
+| 0 | the spec passed, or failed when `--must-fail` names it | |
 | 1 | it failed: `spec NAME: failed: KIND` and a report | who writes the SUT |
-| 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
+| 1 | it passed, and `--must-fail` names it | who writes the spec |
+| 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
-With `--all` it is the greatest of what the specs alone would give. With 3 there
+Of several specs it is the greatest of what each alone would give. With 3 there
 is no verdict: nothing is said of the SUT. What the SUT does wrong once it has
 started is a failure: it exits (`crash`), or refuses or resets a connection,
 tears a record, takes no answer or closes the channel it was to answer on

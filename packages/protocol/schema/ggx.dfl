@@ -17,7 +17,8 @@
 (module kwatcher:protocol:ggx)
 
 ;;; What the kw-ggx programs tell each other: kw-ggx asks kw-ggx-planner about
-;;; teams, and kw-ggx-search shares its battles with every kw-ggx-worker.
+;;; teams, and kw-ggx-search shares its battles with every kw-ggx-worker. Its
+;;; page of the workers asks who is there.
 ;;; These messages travel as JSON. Programs built before this file send and
 ;;; read them too, so version 1 has their field names, order and defaults.
 ;;; Bytes are base64.
@@ -233,6 +234,27 @@ last number.")
   (engine string "Hash of the simulator that tells.")
   (gamedata string "Hash of its game data."))
 
+(defstruct roll-call-info
+  "Who is there? For every worker and planner, whatever simulator it has."
+  (id u64 "The question's number. Every answer carries it too."))
+
+(defstruct present-info
+  "One that is."
+  (id u64 "The question's number.")
+  (program string "What it is: its client name.")
+  (version string "Which one: its client version.")
+  (engine string "Hash of its simulator.")
+  (host string "The machine it runs on.")
+  (name string "Tells it from every other process, also on the same machine.")
+  (threads u32 "How many it computes with." :default 0)
+  (since i64 "When it started, in ms since 1970." :default 0)
+  (last i64 "When it last finished something, likewise. 0: not yet." :default 0)
+  (busy bool "Whether it is computing." :default #f)
+  (failing bool "Whether the last thing it did failed." :default #f)
+  (jobs u64 "What it has finished: batches, or questions and climbs." :default 0)
+  (failed u64 "What it couldn't." :default 0)
+  (battles u64 "How many battles that were, where it counts them." :default 0))
+
 (defschema batch batch-info "ggx-batch"
   "Battles to fight."
   (1 "From kw-ggx-search to one worker." id gamedata bundles body))
@@ -270,8 +292,18 @@ search learns who is there."
     id n news stage quest party memories found wins fights mean why missing text
     values beat low mid high raises fits links engine gamedata))
 
-(export batch scores blob question answer climb climbed
+(defschema roll-call roll-call-info "ggx-roll-call"
+  "Who is there?"
+  (1 "From kw-ggx to everybody who computes for it." id))
+
+(defschema present present-info "ggx-present"
+  "The answer to a roll call."
+  (1 "From a worker or planner to the kw-ggx that asked."
+    id program version engine host name threads since last busy failing jobs
+    failed battles))
+
+(export batch scores blob question answer climb climbed roll-call present
         batch-info scores-info blob-info question-info answer-info climb-info
-        climbed-info
+        climbed-info roll-call-info present-info
         status outcome kind news why upgrade
         rung team price raise module-stats fit goal link)

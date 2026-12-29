@@ -65,7 +65,60 @@ pub const Opts = struct {
     /// strings; checks the route split can't express go through
     /// `Identity.hasRole` in the handler instead.
     roles: []const []const u8 = &.{},
+    /// The cookie a request without an `Authorization` header may carry the
+    /// token in, for what a browser asks for by itself: `<img>`, `<audio>`
+    /// and `<video>` can't send the header. Null accepts only the header.
+    /// GET routes only, anything else doesn't compile: a browser also sends
+    /// cookies with requests that another site makes it send. `setCookie`
+    /// makes the cookie.
+    cookie: ?[]const u8 = null,
 };
+
+/// The most a browser keeps of one cookie, with its name (RFC 6265bis). It
+/// drops a bigger one without telling anyone.
+pub const max_cookie = 4096;
+
+pub const CookieError = error{ TokenExpired, TokenTooBig, OutOfMemory };
+
+/// Hand the token of a verified request back as a cookie, for the routes
+/// below `path` whose `Opts.cookie` is `name`. It ends with the token, so a
+/// page calls the route that does this again after every refresh. That route
+/// itself must be wrapped without `Opts.cookie`.
+pub fn setCookie(res: *http.Response, identity: *const Identity, io: std.Io, name: []const u8, path: []const u8) CookieError!void {
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    const age = try cookieAge(identity, now, name);
+    res.setCookie(name, identity.token, .{
+        .path = path,
+        .max_age = age,
+        .secure = true,
+        .http_only = true,
+        .same_site = .strict,
+    }) catch return error.OutOfMemory; // It only writes to memory.
+}
+
+/// How many seconds the cookie may live.
+fn cookieAge(identity: *const Identity, now: i64, name: []const u8) CookieError!i32 {
+    if (name.len + identity.token.len > max_cookie) return error.TokenTooBig;
+    const left = @as(i128, identity.claims.exp) - now;
+    if (left <= 0) return error.TokenExpired;
+    return std.math.lossyCast(i32, left);
+}
+
+const Presented = union(enum) {
+    token: []const u8,
+    nothing,
+    /// There is a header, but no bearer token in it.
+    malformed,
+};
+
+/// The token a request carries. The header wins, also when it is no good:
+/// what a client says explicitly is never quietly replaced by a cookie.
+fn presented(req: anytype, comptime cookie: ?[]const u8) Presented {
+    if (req.header("authorization")) |header|
+        return if (stripBearer(header)) |token| .{ .token = token } else .malformed;
+    if (cookie) |name| if (req.cookies().get(name)) |token| if (token.len != 0) return .{ .token = token };
+    return .nothing;
+}
 
 /// Strip a case-insensitive `Bearer ` prefix. Null when the header does not
 /// carry a bearer token at all.
@@ -81,6 +134,8 @@ pub fn WithAuth(comptime routes: []const type, comptime opts: Opts) []const type
 
     comptime var nroutes: [routes.len]type = undefined;
     inline for (routes, 0..) |R, i| {
+        if (opts.cookie != null and R.method != .get)
+            @compileError("WithAuth: only GET routes can take the token from a cookie, not '" ++ R.id ++ "'");
         nroutes[i] = R.wrapWith(WrapRouteHandlers(opts).create, http.security.SecurityRequirement{
             .scheme = opts.scheme,
             .kind = .http_bearer,
@@ -116,10 +171,11 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             const req = ctx.request;
                             const res = ctx.response;
 
-                            const raw_header = req.header("authorization") orelse
-                                return fail(res, null);
-                            const token = stripBearer(raw_header) orelse
-                                return fail(res, "invalid_request");
+                            const token = switch (presented(req, opts.cookie)) {
+                                .token => |t| t,
+                                .nothing => return fail(res, null),
+                                .malformed => return fail(res, "invalid_request"),
+                            };
 
                             const settings = try inj.require(*Settings);
                             const state = try inj.require(*state_mod.AuthState);
@@ -230,4 +286,44 @@ test "stripBearer" {
     try std.testing.expect(stripBearer("Bearer") == null);
     try std.testing.expect(stripBearer("") == null);
     try std.testing.expect(stripBearer("Bearertok") == null);
+}
+
+test "the token comes from the header, and from the cookie only where that is allowed" {
+    const Fake = struct {
+        authorization: ?[]const u8 = null,
+        cookie: []const u8 = "",
+
+        fn header(self: @This(), name: []const u8) ?[]const u8 {
+            std.debug.assert(std.mem.eql(u8, name, "authorization"));
+            return self.authorization;
+        }
+
+        fn cookies(self: @This()) http.Request.Cookie {
+            return .{ .header = self.cookie };
+        }
+    };
+    const t = std.testing;
+    const both: Fake = .{ .authorization = "Bearer h", .cookie = "a=1; kw=c" };
+    try t.expectEqualStrings("h", presented(both, "kw").token);
+    const only: Fake = .{ .cookie = "a=1; kw=c" };
+    try t.expectEqualStrings("c", presented(only, "kw").token);
+    try t.expectEqual(.nothing, presented(only, null));
+    try t.expectEqual(.nothing, presented(only, "k"));
+    try t.expectEqual(.nothing, presented(Fake{ .cookie = "kw=" }, "kw"));
+    try t.expectEqual(.nothing, presented(Fake{}, "kw"));
+    try t.expectEqual(.malformed, presented(Fake{ .authorization = "Basic x", .cookie = "kw=c" }, "kw"));
+}
+
+test "a cookie ends with its token and is never too big to be kept" {
+    const t = std.testing;
+    const big: [max_cookie]u8 = @splat('x');
+    var id: Identity = .{ .token = "a.b.c", .claims = .{ .exp = 1300 } };
+    try t.expectEqual(300, try cookieAge(&id, 1000, "kw"));
+    try t.expectError(error.TokenExpired, cookieAge(&id, 1300, "kw"));
+    id.claims.exp = std.math.maxInt(u64);
+    try t.expectEqual(std.math.maxInt(i32), try cookieAge(&id, 1000, "kw"));
+    id.token = big[0 .. max_cookie - 2];
+    _ = try cookieAge(&id, 1000, "kw");
+    id.token = big[0 .. max_cookie - 1];
+    try t.expectError(error.TokenTooBig, cookieAge(&id, 1000, "kw"));
 }

@@ -19,7 +19,9 @@
 //! An OIDC *resource server*: verifies `Authorization: Bearer <jwt>` against
 //! the provider's JWKS (discovered via `.well-known`), validates the claims,
 //! and exposes the verified `Identity` to downstream handlers through DI.
-//! There is no login/session flow here.
+//! There is no login/session flow here. For what a browser asks for by itself
+//! (images, sound) GET routes can also take the token from a cookie:
+//! `Opts.cookie` and `setCookie`.
 //!
 //! Usage sketch:
 //! ```zig
@@ -57,6 +59,8 @@ pub const Lifecycle = @import("timers.zig").Lifecycle;
 pub const WithAuth = @import("middleware.zig").WithAuth;
 pub const Opts = @import("middleware.zig").Opts;
 pub const stripBearer = @import("middleware.zig").stripBearer;
+pub const setCookie = @import("middleware.zig").setCookie;
+pub const CookieError = @import("middleware.zig").CookieError;
 
 pub const extension = @import("di.zig").extension;
 pub const ResolvedSettings = @import("di.zig").ResolvedSettings;
@@ -90,7 +94,7 @@ comptime {
     if (req.kind != .http_bearer) @compileError("BUG: wrong scheme kind");
 
     // Force analysis of the wrapper call body.
-    for (secured) |CR| {
+    for (secured ++ WithAuth(Rts, .{ .cookie = "kw" })) |CR| {
         _ = &CR.call;
     }
 

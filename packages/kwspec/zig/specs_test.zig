@@ -29,6 +29,9 @@
 //! - `--list` names every spec there is, each in one of the lists here, and
 //!   where it is; `--all` runs them all in that order, and each ends as its
 //!   list says, with the report it has when it runs alone;
+//! - `--must-fail` wants each spec it names to fail, of whatever kind, and
+//!   with `--all` every other to pass; one that comes to no verdict is no
+//!   failure (`gate`);
 //! - a harness asked for no spec, for one there is not, or given no SUT, exits
 //!   with 2;
 //! - one given a SUT that is not there or does not start exits with 3, and
@@ -365,7 +368,7 @@ const fixtures = [_]Fixture{
     } },
 };
 
-const usage = "usage: harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N]\n";
+const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N]\n";
 
 const Runner = struct {
     arena: std.mem.Allocator,
@@ -510,6 +513,35 @@ fn suite(r: *Runner, harness: []const u8, sut: []const u8, specs: []const []cons
     return got.stderr;
 }
 
+/// The gate for new specs (design §2.2): runs `named` with `--must-fail`,
+/// and wants the exit status `status` and that the specs of `runs` ran, in
+/// this order, each once, and ended as `summary` says.
+fn gate(r: *Runner, harness: []const u8, sut: []const u8, named: []const []const u8, status: u8, runs: []const struct { spec: []const u8, summary: []const u8 }) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(r.arena, &.{ harness, "--seed", "7", "--sut", sut });
+    for (named) |spec| try argv.appendSlice(r.arena, &.{ "--must-fail", spec });
+    const got = try r.run(argv.items);
+
+    var wanted: std.ArrayList(u8) = .empty;
+    var counts: struct { passed: usize = 0, failed: usize = 0, environment: usize = 0 } = .{};
+    for (runs) |one| {
+        try wanted.print(r.arena, "{s}\t{s}\n", .{ one.spec, one.summary });
+        const failed = std.mem.startsWith(u8, one.summary, "failed ");
+        if (failed) counts.failed += 1 else if (std.mem.eql(u8, one.summary, "passed")) counts.passed += 1 else counts.environment += 1;
+        for (named) |spec| {
+            if (!std.mem.eql(u8, spec, one.spec)) continue;
+            if (failed)
+                try wanted.print(r.arena, "must-fail {s}: ok\n", .{spec})
+            else
+                try wanted.print(r.arena, "must-fail {s}: does not fail on the unmodified app ({s})\n", .{ spec, one.summary });
+            break;
+        }
+    }
+    try wanted.print(r.arena, "{d} specs: {d} passed, {d} failed, 0 harness error, {d} environment; seed 7\n", .{ runs.len, counts.passed, counts.failed, counts.environment });
+    if (!std.meta.eql(got.term, .{ .exited = status }) or !std.mem.eql(u8, got.stdout, wanted.items))
+        r.wrong("--must-fail: {f}, not {d}, and\n{s}not\n{s}\n{s}", .{ got.term, status, got.stdout, wanted.items, got.stderr });
+}
+
 /// Of the report of `spec` in `text`, the lines up to that of the form which
 /// failed: its inputs too, and nothing that another run says otherwise.
 fn reportOf(arena: std.mem.Allocator, text: []const u8, spec: []const u8) ![]const u8 {
@@ -617,6 +649,17 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .argv = &.{ harness, "--list", "--spec", "" }, .says = usage },
         .{ .argv = &.{ harness, "--list", "--spec=" }, .says = usage },
         .{ .argv = &.{ harness, "--all", "--seed", "x", "--sut", sut }, .says = "harness: --seed wants a number from 0 " },
+        // Whichever of its NAMEs it is, and with --all too: no spec runs.
+        .{ .argv = &.{ harness, "--must-fail", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
+        .{ .argv = &.{ harness, "--must-fail", "nope", "--must-fail", "wrong-total", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
+        .{ .argv = &.{ harness, "--all", "--must-fail", "wrong-total", "--must-fail", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
+        .{ .argv = &.{ harness, "--must-fail", "wrong-total" }, .says = usage },
+        .{ .argv = &.{ harness, "--sut", sut, "--must-fail" }, .says = usage },
+        .{ .argv = &.{ harness, "--must-fail=", "--must-fail", "wrong-total", "--sut", sut }, .says = usage },
+        .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--spec", "order-is-priced", "--sut", sut }, .says = usage },
+        .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--list" }, .says = usage },
+        // What follows another option is its value.
+        .{ .argv = &.{ harness, "--sut", "--must-fail" }, .says = usage },
     }) |case| {
         const got = try r.run(case.argv);
         if (!std.meta.eql(got.term, .{ .exited = 2 }) or got.stdout.len > 0) r.wrong("no such spec: {f}\n{s}{s}", .{ got.term, got.stdout, got.stderr });
@@ -649,6 +692,37 @@ pub fn main(init: std.process.Init) !u8 {
         if (times != specs.len) r.wrong("--all without a SUT: {d} specs say so, not {d}", .{ times, specs.len });
     }
 
+    // D-gate. The specs run in the order of the suite, each once.
+    try gate(&r, harness, sut, &.{"wrong-total"}, 0, &.{.{ .spec = "wrong-total", .summary = "failed check" }});
+    try gate(&r, harness, sut, &.{"order-is-priced"}, 1, &.{.{ .spec = "order-is-priced", .summary = "passed" }});
+    try gate(&r, harness, sut, &.{ "wrong-total", "order-is-priced", "wrong-total" }, 1, &.{
+        .{ .spec = "order-is-priced", .summary = "passed" },
+        .{ .spec = "wrong-total", .summary = "failed check" },
+    });
+    // Nothing is known of the application.
+    try gate(&r, harness, "no-such-sut", &.{"wrong-total"}, 3, &.{.{ .spec = "wrong-total", .summary = "environment" }});
+    // Every other kind that `failing` has counts, but that `blocked-send`,
+    // which takes two minutes, is left to the unit test of `exitStatus`.
+    for (failing, 0..) |f, i| {
+        const known = for (failing[0..i]) |before| {
+            if (std.mem.eql(u8, before.kind, f.kind)) break true;
+        } else std.mem.eql(u8, f.kind, "check") or std.mem.eql(u8, f.kind, "blocked-send");
+        if (!known) try gate(&r, harness, sut, &.{f.spec}, 0, &.{.{ .spec = f.spec, .summary = (try summaryOf(arena, f.spec)).? }});
+    }
+    // With --all a spec that is not named must pass. Of a SUT that exits at
+    // once, which `dfl` without arguments is, every spec fails.
+    {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ harness, "--all", "--seed", "7", "--sut", dfl });
+        const unnamed = "order-is-priced";
+        for (specs) |spec| if (!std.mem.eql(u8, spec, unnamed)) try argv.appendSlice(arena, &.{ "--must-fail", spec });
+        const got = try r.run(argv.items);
+        const oks = std.mem.count(u8, got.stdout, ": ok\n");
+        if (!std.meta.eql(got.term, .{ .exited = 1 }) or oks != specs.len - 1 or std.mem.count(u8, got.stdout, "must-fail ") != oks)
+            r.wrong("--all --must-fail of all but {s}: {f}\n{s}", .{ unnamed, got.term, got.stdout });
+        r.expect("--all --must-fail", got.stdout, unnamed ++ "\tfailed crash\n");
+    }
+
     // D-env: the SUT runs on, so it is no `crash`, and can answer no more, so
     // it is no `blocked-send`.
     {
@@ -662,6 +736,7 @@ pub fn main(init: std.process.Init) !u8 {
         r.expect(name, got.stderr, "spec " ++ spec ++ ": failed: transport\n");
         r.expect(name, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/heartbeat.dfl:{d}: (send cron (kwspec:cron:tick \"heartbeat\"))\n" ++
             "  the SUT closed the control channel and did not answer tick:heartbeat of cron\n", .{Runner.lineOf(text, send)}));
+        try gate(&r, harness, self, &.{spec}, 0, &.{.{ .spec = spec, .summary = "failed transport" }});
     }
 
     for (fixtures) |f| {

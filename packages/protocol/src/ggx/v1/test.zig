@@ -119,6 +119,21 @@ test "what older programs send reads as the same message, and is written as the 
     try testing.expectEqual(null, old.next());
 }
 
+test "a roll call and its answer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const call: ggx.RollCall = .{ .id = big };
+    const present: ggx.Present = .{ .id = big, .program = "ggx-worker", .version = "0.2.0", .engine = "abc", .host = "pc", .name = text, .threads = 8, .since = 1, .last = 2, .busy = true, .failing = true, .jobs = 3, .failed = 4, .battles = 5 };
+    inline for (.{ call, present }) |m| try testing.expectEqualDeep(m, try std.json.parseFromSliceLeaky(@TypeOf(m), a, try a.print("{f}", .{std.json.fmt(m, .{})}), .{}));
+    try testing.expectEqualDeep(
+        ggx.Present{ .id = 1, .program = "p", .version = "v", .engine = "e", .host = "h", .name = "n", .threads = 0, .since = 0, .last = 0, .busy = false, .failing = false, .jobs = 0, .failed = 0, .battles = 0 },
+        try std.json.parseFromSliceLeaky(ggx.Present, a,
+            \\{"id":1,"program":"p","version":"v","engine":"e","host":"h","name":"n"}
+        , .{}),
+    );
+}
+
 test "fields with a default may be missing, and unknown ones ignored" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
