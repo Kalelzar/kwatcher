@@ -41,6 +41,6 @@
     inherit inputs;
     # What Zig downloads for the root and all packages together
     # (nix/scripts/update-deps-hash.sh).
-    depsHash = "sha256-da/O56lRBZeskmjIeken8kjo8eJ+iGciXNjEl/ZpFDI=";
+    depsHash = "sha256-rQh0yJSuV43IT1sbbOPsW8MExIl94GsGj4bN+fTMopw=";
   };
 }
