@@ -1619,7 +1619,10 @@ pub fn DriverBuilder(
 
                         /// Handle a consume event. The delivery is acked when
                         /// its route is done with it, declining included, and
-                        /// rejected when it fails. `release` frees it.
+                        /// rejected when it fails. With `error.Requeue` the
+                        /// broker hands it out again, at once and to anybody:
+                        /// for a route that can't go on, at shutdown for
+                        /// example. `release` frees it.
                         fn consume(
                             self: *@This(),
                             event: ConsumeData,
@@ -1628,7 +1631,11 @@ pub fn DriverBuilder(
                             client: Client,
                         ) anyerror!void {
                             self.runConsumer(event, evprop, injector, client) catch |err| {
-                                event.settle(if (err == error.Canceled) .ack else .reject);
+                                event.settle(switch (err) {
+                                    error.Canceled => .ack,
+                                    error.Requeue => .requeue,
+                                    else => .reject,
+                                });
                                 return err;
                             };
                             event.settle(.ack);
@@ -2978,6 +2985,7 @@ const owned_fixture = struct {
 
         pub fn @"consume:delivery amq.direct/owned"(msg: Schema, _: std.Io, delivery: Delivery) !void {
             if (msg.value == 1) return error.HandlerFailed;
+            if (msg.value == 5) return error.Requeue;
             if (delivery.redelivered) return error.SeenBefore;
         }
 
@@ -3275,7 +3283,7 @@ test "receive admission and consumer route outcome are independent" {
     const make = struct {
         fn delivery(tag: u64) !Client.MessageResponse {
             const a = std.testing.allocator;
-            const body = try a.dupe(u8, "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":1}");
+            const body = try a.dupe(u8, if (tag == 5) "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":5}" else "{\"schema_name\":\"owned\",\"schema_version\":1,\"value\":1}");
             errdefer a.free(body);
             const route = try a.dupe(u8, "owned");
             errdefer a.free(route);
@@ -3320,6 +3328,16 @@ test "receive admission and consumer route outcome are independent" {
     try std.testing.expectEqual(@as(?u64, 1), broker.rejected);
     try std.testing.expect(!broker.requeued);
 
+    // Unless it asks for the message to be handed out again.
+    try h.acceptDelivery(std.testing.allocator, client, &settlements, try make.delivery(5));
+    const again = try queue.pop(io);
+    try std.testing.expectError(error.Requeue, h.consume(again.event_data.amqp.recv, ep, &inj.ctx, client));
+    again.event_data.amqp.recv.release();
+    try h.sendSettled(client, &settlements);
+    try std.testing.expectEqual(null, broker.acknowledged);
+    try std.testing.expectEqual(@as(?u64, 5), broker.rejected);
+    try std.testing.expect(broker.requeued);
+
     // An event whose handler never ran goes back once.
     for ([_]u64{ 3, 4 }) |tag| {
         var delivery = try make.delivery(tag);
@@ -3332,8 +3350,8 @@ test "receive admission and consumer route outcome are independent" {
     }
     if (driver_metrics.enabled) {
         const after = h.snapshotDriverMetrics().?;
-        try std.testing.expectEqual(3, after.get(.admitted));
-        try std.testing.expectEqual(1, after.get(.consumer_route_errors));
+        try std.testing.expectEqual(4, after.get(.admitted));
+        try std.testing.expectEqual(2, after.get(.consumer_route_errors));
         try std.testing.expectEqual(0, after.get(.consumer_routes_completed));
         // A simulated ACK isn't a broker-transport ACK.
         try std.testing.expectEqual(0, after.get(.acked));
