@@ -30,6 +30,10 @@
 //! The whole sequence runs inside one transaction, which the backend opens
 //! and closes (`beginMigration`), with what it needs around it.
 //!
+//! A database that several applications have tables in has one bookkeeping
+//! table for all of them. Each then passes its name as the owner
+//! (`applyAs`), which goes in front of its versions, and sees no others.
+//!
 //! The bookkeeping table is itself an ORM table; the only raw SQL in here
 //! is the migrations' own payload.
 
@@ -78,13 +82,36 @@ pub fn Runner(comptime B: type) type {
             return e;
         }
 
+        /// For a database of the application's own.
         pub fn apply(io: std.Io, db: *Db, committed: []const Committed, candidate: ?Candidate, allocator: std.mem.Allocator) !void {
+            return applyAs(io, db, "", committed, candidate, allocator);
+        }
+
+        /// The version as the bookkeeping has it.
+        fn key(a: std.mem.Allocator, owner: []const u8, version: []const u8) ![]const u8 {
+            return if (owner.len == 0) version else a.print("{s}/{s}", .{ owner, version });
+        }
+
+        /// The version behind `key`, null if it is another owner's.
+        fn versionOf(owner: []const u8, stored: []const u8) ?[]const u8 {
+            if (owner.len == 0) return stored;
+            if (stored.len <= owner.len or stored[owner.len] != '/' or !std.mem.startsWith(u8, stored, owner)) return null;
+            return stored[owner.len + 1 ..];
+        }
+
+        pub fn applyAs(io: std.Io, db: *Db, owner: []const u8, committed: []const Committed, candidate: ?Candidate, allocator: std.mem.Allocator) !void {
+            // Before the first look at the bookkeeping, so that two instances
+            // starting together don't both find a migration missing.
+            B.beginMigration(db) catch |e| return sqlErr(e, "Failed to begin the migration transaction: {s}", db);
+            errdefer B.rollbackMigration(db);
+
             db.exec(comptime generator.TableGen(DbMigrations)) catch |e|
                 return sqlErr(e, "Failed to create the migration table: {s}", db);
 
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const a = arena.allocator();
+            const candidate_key = try key(a, owner, candidate_version);
 
             var applied = std.StringHashMap(u32).init(a);
             var cand_row: ?AppliedCandidate = null;
@@ -94,10 +121,11 @@ pub fn Runner(comptime B: type) type {
                     .select(.{ .m = .{ .version = .version, .crc = .crc, .down_sql = .down_sql } });
                 defer q.deinit(a);
                 while (q.next(db, a) catch |e| return sqlErr(e, "Failed to query applied migrations: {s}", db)) |row| {
-                    if (std.mem.eql(u8, row.version, candidate_version)) {
+                    const version = versionOf(owner, row.version) orelse continue;
+                    if (std.mem.eql(u8, version, candidate_version)) {
                         cand_row = .{ .crc = row.crc, .down = row.down_sql orelse "" };
                     } else {
-                        try applied.put(row.version, row.crc);
+                        try applied.put(version, row.crc);
                     }
                 }
             }
@@ -106,9 +134,6 @@ pub fn Runner(comptime B: type) type {
                 (if (cnd.up.len != 0) std.hash.Crc32.hash(cnd.up) else null)
             else
                 null;
-
-            B.beginMigration(db) catch |e| return sqlErr(e, "Failed to begin the migration transaction: {s}", db);
-            errdefer B.rollbackMigration(db);
 
             // 1. Reconcile the previously applied candidate, if any.
             if (cand_row) |cr| {
@@ -124,8 +149,8 @@ pub fn Runner(comptime B: type) type {
                     // without running any SQL, so its data survives the commit.
                     log.info("Promoting the applied candidate migration to '{s}'.", .{version});
                     Query.update(DbMigrations)
-                        .set(.{ .version = version, .down_sql = null })
-                        .where(.version, .equals, candidate_version)
+                        .set(.{ .version = try key(a, owner, version), .down_sql = null })
+                        .where(.version, .equals, candidate_key)
                         .exec(db) catch |e| return sqlErr(e, "Failed to promote the candidate migration: {s}", db);
                     try applied.put(version, cr.crc);
                     cand_row = null;
@@ -135,7 +160,7 @@ pub fn Runner(comptime B: type) type {
                     log.info("Tearing down the superseded candidate migration.", .{});
                     db.execAll(cr.down) catch |e| return sqlErr(e, "Failed to tear down the candidate migration: {s}", db);
                     Query.delete(DbMigrations)
-                        .where(.version, .equals, candidate_version)
+                        .where(.version, .equals, candidate_key)
                         .exec(db) catch |e| return sqlErr(e, "Failed to delete the candidate migration row: {s}", db);
                     cand_row = null;
                 }
@@ -159,7 +184,7 @@ pub fn Runner(comptime B: type) type {
                 log.info("Applying migration '{s}'.", .{m.version});
                 db.execAll(m.up) catch |e| return sqlErr(e, "Failed to apply the migration: {s}", db);
                 Query.insertInto(DbMigrations).values(.{
-                    .version = m.version,
+                    .version = try key(a, owner, m.version),
                     .applied_at = std.Io.Clock.real.now(io).toSeconds(),
                     .crc = crc,
                     .down_sql = null,
@@ -174,7 +199,7 @@ pub fn Runner(comptime B: type) type {
                     log.info("Applying the candidate migration (make it permanent with `zig build commit-migration`).", .{});
                     db.execAll(cnd.up) catch |e| return sqlErr(e, "Failed to apply the candidate migration: {s}", db);
                     Query.insertInto(DbMigrations).values(.{
-                        .version = candidate_version,
+                        .version = candidate_key,
                         .applied_at = std.Io.Clock.real.now(io).toSeconds(),
                         .crc = crc,
                         .down_sql = cnd.down,
