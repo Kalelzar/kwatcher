@@ -1,0 +1,46 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts whose names are right, and whose code DFL refuses.
+
+(module kwspec-fixtures:contract-code)
+(require kwspec)
+(require kwspec:http :as http)
+(require std:io)
+
+(defcontract wrong-argument ()
+  "Its path is a number."
+  (request http (http:get 3)) ;! argument type mismatch for 'path of kwspec:http:get' — expected string, got a number
+  (response http (http:status 200) string))
+
+(defcontract other-arguments ()
+  "A keyword of its message is not the builder's, and it has one path too many."
+  (request http (http:post "/price" "/orders" :text "3")) ;! unknown keyword ':text' ;! the function takes 1 positional argument(s) and the call gives 2
+  (response http (http:status 200) string))
+
+(defcontract impure ()
+  "Its predicate has an effect."
+  (request http (http:get "/orders"))
+  (response http (http:status 200) string (progn (std:io:format-line std:io:err "asked") #t))) ;! effect outside its with-effects bound in 'kwspec-fixtures:contract-code:impure%holds' — the call of std:io:format-line has io, but the with-effects around it allows alloc
+
+(defcontract no-predicate ()
+  "Its predicate is no truth value."
+  (request http (http:get "/orders"))
+  (response http (http:status 200) string 3)) ;! argument type mismatch for 'matches of kwspec:verdict' — expected bool, got a number
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

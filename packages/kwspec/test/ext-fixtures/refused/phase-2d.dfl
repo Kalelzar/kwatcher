@@ -18,9 +18,12 @@
 
 (module kwspec-fixtures:phase-2d)
 (require kwspec)
+(require kwspec:http)
 
-(defcontract device-announce (name) ;! `defcontract` comes with KWSPEC's phase 2d
-  "A contract.")
+(defcontract device-announce ()
+  "A contract, for the forms below that use one."
+  (request http (kwspec:http:get "/device"))
+  (response http (kwspec:http:status 200) string))
 
 (defstate (a-device-exists name) ;! `defstate` comes with KWSPEC's phase 2d
   "A state.")

@@ -1,0 +1,1 @@
+(defcontract counts-items ((note string)) "Says how many there are.\n\nTwo lines later, the \"rest\"." (given stocked note #t) (request http (http:post "/items?all=1\tx" :body note)) (response http (http:status 200) u32 (at-least 0)))
