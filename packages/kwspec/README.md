@@ -156,6 +156,24 @@ spec with arguments is a run.
     (check (or (= (http:status raw) 201) (= (http:status raw) 502)))))
 ```
 
+A `defcontract` is what two sides of a protocol agree on: a request, and what
+answers it.
+
+```lisp
+(defcontract prices-an-order ((o order))
+  "An order is answered with what it costs."
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order (> (.qty it) 0)))
+```
+
+The request is a call of `http:get`, `http:post` or `http:request`, of literals
+and of the contract's parameters alone, so that it can be read backwards too:
+whether it could have made a request, and of which parameters. A value is
+generated for each parameter and for the response, so a type that has no
+generator does not compile. Nothing uses a contract yet: `verify`, `defstate` and
+`(on CHANNEL (contract NAME))` come with later cards of phase 2d
+([docs/delta/2D-K1.md](docs/delta/2D-K1.md)).
+
 The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
 by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that
 reaches `net` otherwise, itself or in a function it calls, does not compile, and
@@ -222,7 +240,8 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
+| `src/kwspec/contract.dfl` | what the functions of a `defcontract` are made of |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own, whose upstream `zig/specs_test.zig` starts |

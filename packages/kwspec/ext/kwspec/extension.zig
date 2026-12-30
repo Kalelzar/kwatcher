@@ -16,7 +16,7 @@
 
 //! KWSPEC's compiler extension (KWSPEC design §3.5), which package.dfl's
 //! `defextension kwspec` names and a project compiler links in: the
-//! top-level forms `defspec`, `defsuite` and `definvariant`.
+//! top-level forms `defspec`, `defsuite`, `definvariant` and `defcontract`.
 //!
 //! - `form.zig` reads the forms (§4.2, §4.3, §4.8) and what they lower to,
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
@@ -28,6 +28,7 @@
 //!   every input.
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
 //!   case with their values (§7.1).
+//! - `contract.zig` makes the functions of a `defcontract` (§13.2).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
 //!   and the `on`s that come after each form that waits.
 //! - `invariant.zig` gives the body forms their meaning in a `definvariant`
@@ -54,6 +55,7 @@ const std = @import("std");
 const dfl = @import("dfl");
 const channels = @import("channels.zig");
 const check = @import("check.zig");
+const contract = @import("contract.zig");
 const diff = @import("diff.zig");
 const form = @import("form.zig");
 const handlers = @import("handlers.zig");
@@ -192,6 +194,12 @@ fn translate(payload: *anyopaque, t: Extension.Translation) error{OutOfMemory}!v
     try translateNode(&p.configure, t);
     try translateNode(&p.entry, t);
     for (p.config()) |*setting| try translateNode(&setting.value, t);
+    if (p.what == .contract) {
+        const c = &p.what.contract;
+        for ([_]*Parser.Node{ &c.holds, &c.envelope }) |node| try translateNode(node, t);
+        if (c.payload) |*node| try translateNode(node, t);
+        for (c.given) |*node| try translateNode(node, t);
+    }
 }
 
 fn translateNode(node: *Parser.Node, t: Extension.Translation) error{OutOfMemory}!void {
@@ -210,6 +218,7 @@ const kinds = struct {
     const no_suite = kind("no_suite", "a spec in a program without a defsuite:");
     const no_suite_of_invariant = kind("no_suite", "an invariant in a program without a defsuite:");
     const duplicate_spec = kind("duplicate_spec", "a second spec of the program named");
+    const duplicate_contract = kind("duplicate_contract", "a second contract of the module named");
     const ungeneratable_argument = kind("ungeneratable_argument", "no value is generated for the argument");
 };
 
@@ -244,7 +253,7 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     } else return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what != .suite) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
+        if (p.what == .spec or p.what == .invariant) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
     }
 }
 
@@ -289,6 +298,15 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 try define(a, module, node.loc, p.function.function_definition);
                 try define(a, module, node.loc, p.entry.function_definition);
                 if (verdict.problem == null) try invariants.append(a, .{ .payload = p, .loc = node.loc });
+            },
+            .contract => |c| {
+                // The types in a parameter's may be of modules its own does
+                // not require.
+                try require(a, module, p.module, &contract.needed);
+                try require(a, module, p.module, try requiredBy(a, module, p.module));
+                for ([_]Parser.Node{ p.function, c.holds, c.envelope }) |function| try define(a, module, node.loc, function.function_definition);
+                for (c.given) |function| try define(a, module, node.loc, function.function_definition);
+                try contract.define(pipeline, module, node, p);
             },
         }
     }
@@ -339,6 +357,10 @@ fn lowerTyped(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         const p = payloadOf(node) orelse continue;
         if (p.what == .spec and p.defined) try start.check(pipeline.allocator, module, resolver, checker, p);
     }
+    for (module.extension_forms) |node| {
+        const p = payloadOf(node) orelse continue;
+        if (p.what == .contract and p.defined) try contract.generate(pipeline, module, resolver, checker, node, p);
+    }
     try encode(pipeline, module, resolver, checker);
     try generate(pipeline, module, resolver, checker);
 }
@@ -350,7 +372,7 @@ const Refusals = struct {
 
     pub fn argument(r: *Refusals, arg: form.Arg, why: []const u8) !void {
         r.count += 1;
-        const detail = try r.resolver.allocator.print("{s}; a spec's inputs are integers, floats, bools, strings, enums, structs, unions, lists, and each of these or nil", .{why});
+        const detail = try r.resolver.allocator.print("{s}; a spec's inputs are " ++ gen.generated, .{why});
         try r.resolver.ctx.diagFullAt(kinds.ungeneratable_argument, .err, arg.loc, arg.name, "", detail);
     }
 };
@@ -561,16 +583,21 @@ fn judge(pipeline: *const Extension.Pipeline, module: *const Resolver.PreparedMo
                 continue,
             // DFL refuses a second of one module, and no option names one.
             .invariant => continue,
+            .contract => if (std.mem.eql(u8, other.name, p.name) and std.mem.eql(u8, other.module, p.module))
+                .{ .kind = kinds.duplicate_contract, .name = p.name, .detail = try a.print("the first is at {s}:{d}", .{ first.file, first.line }) }
+            else
+                continue,
         };
         // In one module DFL would refuse the second function of the name
         // too, saying the same.
         const same = std.mem.eql(u8, other.name, p.name) and std.mem.eql(u8, other.module, p.module);
         return .{ .problem = problem, .define = !same };
     }
-    // After an error in a file the defsuite may be what was refused.
-    if (!has_suite and pipeline.errors == 0) {
+    // After an error in a file the defsuite may be what was refused. A
+    // contract is of a library too, which two programs share.
+    if (!has_suite and pipeline.errors == 0 and p.what != .contract) {
         // Said once, at the first form.
-        for (nodes[0..i]) |other| if (payloadOf(other) != null) return .{};
+        for (nodes[0..i]) |other| if (payloadOf(other)) |before| if (before.what != .contract) return .{};
         return .{ .problem = .{ .kind = if (p.what == .spec) kinds.no_suite else kinds.no_suite_of_invariant, .name = p.name, .detail = "a program is one suite, whose defsuite binds the channels its specs name" } };
     }
     return .{};
@@ -603,6 +630,7 @@ fn report(resolver: *Resolver.Resolver, stage: Extension.ResolveStage) anyerror!
             },
             .after_types => {},
             .after_functions => {
+                if (p.what == .contract and p.defined) try contract.checkNames(resolver, p);
                 if (!p.defined or p.refused_early.len + p.refused_late.len == 0) continue;
                 const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
                 for (p.refused_early, 1..) |r, number| {
@@ -638,7 +666,9 @@ fn checkSpecEffects(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         const context = switch (p.what) {
-            .suite => continue,
+            // PRED has its own `with-effects`; what else a contract is
+            // made of is run by the forms that use it.
+            .suite, .contract => continue,
             .spec => spec_context,
             .invariant => invariant_context,
         };

@@ -1,0 +1,122 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts whose form is wrong, each with its error at the item. No suite is
+;;; needed for one.
+
+(module kwspec-fixtures:contracts)
+(require kwspec)
+(require kwspec:http :as http)
+
+(defcontract no-builder ((path string))
+  "Its message is no call."
+  (request http path) ;! in defcontract no-builder: expected a call of a message builder, http:get, http:post or http:request, found the symbol `path`
+  (response http (http:status 200) string))
+
+(defcontract other-builder ((path string))
+  "Its message is a call of no builder."
+  (request http (concat path "x")) ;! expected a call of a message builder, http:get, http:post or http:request
+  (response http (http:status 200) string))
+
+(defcontract computed ((x u32))
+  "An argument is computed."
+  (request http (http:post "/price" :body (+ x 1))) ;! expected a literal or a parameter of the contract, found the list `(+ x 1)`
+  (response http (http:status 200) string))
+
+(defcontract unknown-argument ()
+  "An argument names no parameter, and two are wrong."
+  (request http (http:post path :body (list 1))) ;! expected a literal or a parameter of the contract, found the symbol `path` ;! expected a literal or a parameter of the contract, found the list `(list 1)`
+  (response http (http:status 200) string))
+
+(defcontract two-bodies ((x u32))
+  "Its message has two bodies, of which the builder would take the first."
+  (request http (http:post "/price" :body "3" :body x)) ;! in defcontract two-bodies: :body is given twice, first at line 46
+  (response http (http:status 200) string))
+
+(defcontract missing-argument ()
+  "Its message has no path."
+  (request http (http:get)) ;! expected the path, found the end of the form
+  (response http (http:status 200) string))
+
+(defcontract missing-body ((method string))
+  "Its message has no body."
+  (request http (http:request method "/" nil)) ;! expected the body, found the end of the form
+  (response http (http:status 200) string))
+
+(defcontract of-a-driver ()
+  "FAMILY is a driver."
+  (request http-client (http:get "/")) ;! expected a driver family, http or amqp, found the symbol `http-client`
+  (response http-client (http:status 200) string))
+
+(defcontract of-two ()
+  "The families differ."
+  (request http (http:get "/"))
+  (response amqp string)) ;! the response is of the family amqp, and the request of http: a contract is of one
+
+(defcontract of-amqp ((body string))
+  "What comes later."
+  (request amqp (amqp:message "amq.direct" "x" body)) ;! a contract of the family amqp comes with KWSPEC's phase 2d
+  (response amqp string))
+
+(defcontract with-a-channel ((channel string)) ;! the argument `channel` would be taken for the :channel of `verify`
+  "A parameter is verify's keyword."
+  (request http (http:get channel))
+  (response http (http:status 200) string))
+
+(defcontract no-envelope ()
+  "The status is missing."
+  (request http (http:get "/"))
+  (response http string)) ;! expected the envelope, (http:status N), found the symbol `string`
+
+(defcontract no-status ()
+  "The status is none."
+  (request http (http:get "/"))
+  (response http (http:status 99) string)) ;! expected a status, 100 to 599, found the number 99
+
+(defcontract no-type ()
+  "The TYPE is missing."
+  (request http (http:get "/"))
+  (response http (http:status 200))) ;! expected the TYPE of the payload
+
+(defcontract no-response ()
+  "Nothing answers it."
+  (request http (http:get "/"))) ;! expected (response FAMILY ENVELOPE TYPE [PREDICATE]), found the end of the form
+
+(defcontract no-request ()
+  "Nothing is asked."
+  (given stocked)
+  (response http (http:status 200) string)) ;! expected (request FAMILY MESSAGE), found the list
+
+(defcontract no-state ((id u32))
+  "Its state has no name, and is no call by keywords."
+  (given :id id) ;! expected the name of a state, found the keyword `:id`
+  (request http (http:get "/"))
+  (response http (http:status 200) string))
+
+(defcontract two-values ()
+  "The response says what comes after the PREDICATE."
+  (request http (http:get "/"))
+  (response http (http:status 200) string #t #t)) ;! expected the end of the form, found
+
+(defcontract too-long ()
+  "Something follows."
+  (request http (http:get "/"))
+  (response http (http:status 200) string)
+  (response http (http:status 404) string)) ;! expected the end of the form
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

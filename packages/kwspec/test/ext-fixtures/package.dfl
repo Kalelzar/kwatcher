@@ -21,6 +21,7 @@
 ;;;   src/       a defsuite and defspecs
 ;;;   invariants/  a package of its own: a suite with invariants
 ;;;   lowering/  one spec written twice: a defspec, and the defun it stands for
+;;;   identity/  a contract, and the text its identity is the hash of
 ;;;   diff/      a program that prints and compares values, and what it writes
 ;;;   refused/   programs that must not compile, each with its errors
 

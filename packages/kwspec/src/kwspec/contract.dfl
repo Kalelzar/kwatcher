@@ -1,0 +1,175 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `defcontract` is made of (KWSPEC design §13.2). The extension makes
+;;; the functions of each contract (ext/kwspec/contract.zig), of these: a spec
+;;; calls nothing here.
+;;;
+;;; A body, a request's or a response's, is written and read as an AMQP
+;;; payload is: a value of a string type is the text itself, any other is JSON.
+
+(module kwspec:contract)
+(require kwspec:amqp)
+(require kwspec:host)
+(require std:json)
+
+(defstruct request
+  "What a contract's MESSAGE makes of an HTTP request, and nothing else a client sends."
+  (method string "The method.")
+  (target string "The path, and after a ? the query, still encoded.")
+  (content-type (or string nil) "The header content-type, nil without one.")
+  (body string "The body, \"\" without one."))
+
+(defstruct contract
+  "A contract, for the forms that use one. The two that make a message take a seed and the number of the case, from 0: the same two give the same one. They raise :no-candidate when a type has no value."
+  (name string "Its NAME.")
+  (family string "The driver family it is of, `http`.")
+  (form string "The BLAKE3 hash of its form as printed, in hexadecimal: whatever the file's spaces, comments and line ends, it is the same.")
+  (matches (fn (request) bool) "Whether MESSAGE could have made the request.")
+  (check (fn (u16 string) kwspec:host:verdict) "What the contract makes of a response's status and body.")
+  (request (fn (u64 u64) kwspec:host:message :effects (alloc io) :raises (:no-candidate)) "MESSAGE, of generated parameters.")
+  (answer (fn (u64 u64) kwspec:host:response :effects (alloc io) :raises (:no-candidate)) "A response of the envelope and a generated TYPE, which the PREDICATE may refuse: `check` tells."))
+
+(defstruct reading [t type]
+  "What a part of a message says."
+  (values (list t) "The T it writes, alone; empty when it writes none. No `(or t nil)`, as nil may be a T.")
+  (failure (or std:json:failure nil) "Why it writes no T; nil when it writes one."))
+
+;;; Requests.
+
+(defun request-of ((r kwspec:host:record))
+  "The request R, a record of an `http-client` channel; one without a method for another record."
+  (let ((path string (or (kwspec:host:field r "path") ""))
+        (query (or string nil) (kwspec:host:field r "query")))
+    (make-request :method (if (= (kwspec:host:op r) "request") (or (kwspec:host:field r "method") "") "")
+                  :target (typecase query (nil path) ((concat path "?" query)))
+                  :content-type (kwspec:host:record-header r "content-type")
+                  :body (kwspec:host:body r))))
+
+(defun until-byte ((text string) (byte u8))
+  "TEXT up to the first BYTE in it; all of it without one."
+  (let ((out string "")
+        (found bool #f))
+    (foreach text
+      (when (= it byte) (setf found #t))
+      (unless found (push-back out it)))
+    out))
+
+(defun fields ((target string))
+  "The `NAME=VALUE`s of the query of TARGET, in order; none without a query."
+  (let ((out (list string) nil)
+        (field string "")
+        (query bool #f))
+    (foreach target
+      (cond ((and query (= it 38)) (push-back out field) (setf field ""))
+            (query (push-back field it))
+            ((= it 63) (setf query #t))
+            (#t nil)))
+    (when query (push-back out field))
+    out))
+
+(defun named ((fields (list string)) (name string))
+  "Those of FIELDS that are of NAME, in order, as one text."
+  (let ((out string ""))
+    (foreach fields
+      (when (= (until-byte it 61) name) (setf out (concat out it "&"))))
+    out))
+
+(defun same-target-p ((a string) (b string))
+  "Whether A and B are one path with one query. The order of a query's fields says nothing, but for those of one name."
+  (let ((ours (list string) (fields a))
+        (theirs (list string) (fields b))
+        (same bool (and (= (until-byte a 63) (until-byte b 63)) (= (length ours) (length theirs)))))
+    (foreach ours
+      (let ((name string (until-byte it 61)))
+        (unless (= (named ours name) (named theirs name)) (setf same #f))))
+    same))
+
+(defun media-type ((header string))
+  "The media type of HEADER, a content-type, in lowercase and without its parameters."
+  (let ((out string ""))
+    (foreach (until-byte header 59)
+      (cond ((or (= it 32) (= it 9)) nil)
+            ((and (>= it 65) (<= it 90)) (push-back out (+| u8 it 32)))
+            (#t (push-back out it))))
+    out))
+
+(defun media-type-p ((header (or string nil)) (wanted string))
+  "Whether HEADER, a content-type, has the media type of WANTED."
+  (typecase header
+    (nil #f)
+    ((= (media-type header) (media-type wanted)))))
+
+;;; Reading and writing values.
+
+(defun json-of [[t type]] ((text string))
+  "The T that the JSON text TEXT writes."
+  (let ((values (list t) nil)
+        (failure (or std:json:failure nil) nil))
+    (catch (push-back values (std:json:decode-or-raise [t] text))
+      (:out-of-memory (raise :out-of-memory))
+      (#t (setf failure (or (std:json:decode-failure [t] text) (std:json:fail std:json:failure-kind:malformed "$")))))
+    (make-reading [t] :values values :failure failure)))
+
+(defgeneric payload-of [t type] ((text string)) :returns (reading t)
+  "The T that TEXT, a body, writes.")
+
+(defmethod payload-of [[t type]] ((text string)) :returns (reading t)
+  "From JSON."
+  (json-of [t] text))
+
+(defmethod payload-of [[s string]] ((text string)) :returns (reading s)
+  "Of a string: TEXT itself, when it is one of the type."
+  (let ((values (list s) nil)
+        (x string text))
+    (typecase x
+      (s (push-back values x))
+      (nil))
+    (make-reading [s] :values values
+                      :failure (if (= (length values) 1) nil (std:json:fail std:json:failure-kind:refinement-violated "$")))))
+
+(defun header-of [[t type]] ((value (or string nil)))
+  "The T that VALUE, of a header that may not be there, is: a string, or nil."
+  (json-of [t] (catch (std:json:encode value) (:out-of-memory (raise :out-of-memory)) (#t ""))))
+
+(defun written [[t type]] ((value t))
+  "The body that VALUE is. :refinement-violated when it has no JSON, as `kwspec:amqp:reply` has it."
+  (catch (kwspec:amqp:payload [t] value)
+    (:out-of-memory (raise :out-of-memory))
+    (#t (raise :refinement-violated))))
+
+;;; What a function returns before the extension knows the types it is made of,
+;;; and after: DFL wants of the two that they return one type.
+
+(defun body-text ((text string))
+  "TEXT, of a `NAME%payload`."
+  text)
+
+(defun whether ((matches bool))
+  "MATCHES, of a `NAME%matches`."
+  matches)
+
+;;; Responses.
+
+(defun unmet ((expected string) (failure (or std:json:failure nil)))
+  "That a response is not the contract's, whose TYPE is written EXPECTED: for FAILURE, or, when that is nil, for its status or the PREDICATE."
+  (kwspec:host:make-verdict :matches #f :expected expected :undecodable failure))
+
+(defun no-message ()
+  "A message that is none, until the extension knows how to generate one."
+  (kwspec:host:make-message :kind kwspec:host:http-request :method "" :target "" :headers nil :body nil))
+
+(export request contract reading request-of same-target-p media-type-p payload-of header-of written body-text whether unmet no-message)

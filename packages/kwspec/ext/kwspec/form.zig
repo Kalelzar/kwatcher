@@ -20,6 +20,8 @@
 //!   (defspec NAME ((ARG TYPE)...) ((PATH VALUE)...) "DOC" FORM...)
 //!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"] [:upstream URL])...) "DOC" OPTION...)
 //!   (definvariant NAME "DOC" FORM)
+//!   (defcontract NAME ((PARAM TYPE)...) "DOC" [(given STATE ARG...)]
+//!     (request FAMILY MESSAGE) (response FAMILY ENVELOPE TYPE [PRED]))
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
 //! runs it, and NAME%config, its CONFIG; each takes the spec's arguments,
@@ -27,7 +29,8 @@
 //! (its channels), NAME%config and the program's `main`. The %settings
 //! functions NAME%config calls are made in registry.zig, as their names are
 //! those of no module's `require`. A `definvariant` is the function NAME and
-//! NAME%run, as a spec's.
+//! NAME%run, as a spec's. A `defcontract` is the function NAME, which makes
+//! MESSAGE of the PARAMs, and those contract.zig says.
 //!
 //! An error is reported at the item it is about, or at the `)` of the list
 //! an item is missing from. The forms and options of later phases are known
@@ -60,7 +63,7 @@ pub const Payload = struct {
     /// The name of the function that runs a case of a spec (gen.zig), once
     /// the program it is in is known.
     case: []const u8 = "",
-    what: union(enum) { spec: Spec, suite: Suite, invariant },
+    what: union(enum) { spec: Spec, suite: Suite, invariant, contract: Contract },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
     /// What its body forms may not say: an `on` in a lambda (handlers.zig),
@@ -76,7 +79,7 @@ pub const Payload = struct {
 
     pub fn config(p: *Payload) []Setting {
         return switch (p.what) {
-            .invariant => &.{},
+            .invariant, .contract => &.{},
             inline else => |w| w.config,
         };
     }
@@ -127,6 +130,58 @@ pub const Suite = struct {
 
 pub const ReportHoldout = enum { count, none };
 pub const ReportIntegration = enum { full, count, none };
+
+/// The driver families a contract may be of (§13.2): `http` is the drivers
+/// `http` and `http-client`.
+pub const Family = enum { http, amqp };
+const family_names = "a driver family, http or amqp";
+
+/// A contract, of the family `http`.
+pub const Contract = struct {
+    /// Those of `Payload.function`, in order.
+    params: []const Arg,
+    message: Message,
+    /// The N of `(http:status N)`, and where that is.
+    status: u16,
+    envelope_loc: dfl.Parser.SrcLoc,
+    /// TYPE as written.
+    type_text: []const u8,
+    type_loc: dfl.Parser.SrcLoc,
+    /// `NAME%holds`: what PRED makes of `it`, a TYPE, as a verdict.
+    holds: Node,
+    /// `NAME%envelope`: calls what ENVELOPE names, for DFL to resolve it.
+    envelope: Node,
+    /// `NAME%given-K` of the params: the K-th ARG of `(given STATE ARG...)`.
+    /// The forms of the later cards of phase 2d run STATE with them.
+    given: []Node,
+    state: ?[]const u8,
+    /// A function of the parameter that is the body of MESSAGE, when one is,
+    /// which has its type for contract.zig's `NAME%payload`.
+    payload: ?Node,
+    /// The BLAKE3 hash of the form as `canonical` prints it, in hexadecimal.
+    hash: []const u8,
+};
+
+/// A MESSAGE of the family `http`: what a request has that it could have made.
+pub const Message = struct {
+    loc: dfl.Parser.SrcLoc,
+    /// The builder, as written and by its full name.
+    written: []const u8,
+    builder: []const u8,
+    parts: std.EnumArray(Part, Value),
+
+    pub const Part = enum { method, target, @"content-type", body };
+    pub const Value = union(enum) {
+        text: []const u8,
+        /// That there is none.
+        nil,
+        /// The parameter of this number.
+        param: usize,
+        /// An argument that is missing, or of no type the builder takes: DFL
+        /// says so.
+        wrong,
+    };
+};
 
 /// A `(PATH VALUE)` of a CONFIG, VALUE an expression of the form's module.
 pub const Setting = struct {
@@ -200,7 +255,10 @@ pub const heads = [_]Head{
         .items = &.{ .raw, .raw, .raw },
         .rest = .code,
     } } },
-    .{ .name = "defcontract", .parse = parseLater, .syntax = .raw },
+    .{ .name = "defcontract", .parse = parseContract, .syntax = .{ .list = &.{
+        .items = &.{ .raw, .raw, .raw, .raw },
+        .rest = .code,
+    } } },
     .{ .name = "defstate", .parse = parseLater, .syntax = .raw },
 };
 
@@ -227,7 +285,19 @@ pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const 
         };
     } else if (isHead(items, "definvariant")) {
         if (items.len > 3) for (items[3..]) |*item| try out.append(a, item);
-    } else if (!isHead(items, "defcontract") and !isHead(items, "defstate")) return null;
+    } else if (isHead(items, "defcontract")) {
+        // The ARGs of `given`, and PRED: MESSAGE is no code, as a macro in it
+        // is no builder.
+        if (items.len > 4) for (items[4..]) |*clause| {
+            const at: usize, const parts = if (partsOf(clause, "given")) |parts|
+                .{ 1, parts }
+            else if (partsOf(clause, "response")) |parts|
+                .{ if (isHead(parts, "http")) 3 else 2, parts }
+            else
+                continue;
+            if (parts.len > at) for (parts[at..]) |*part| try out.append(a, part);
+        };
+    } else if (!isHead(items, "defstate")) return null;
     return out.items;
 }
 
@@ -379,6 +449,15 @@ fn parseSuite(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemo
     return r.payload(suite);
 }
 
+fn parseContract(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
+    var r: Reading = try .init(p, form);
+    const contract = r.contract() catch |err| switch (err) {
+        error.Refused => return .{ .err = lastError(r.p) },
+        error.OutOfMemory => |e| return e,
+    };
+    return r.payload(contract);
+}
+
 fn parseInvariant(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
     var r: Reading = try .init(p, form);
     const invariant = r.invariant() catch |err| switch (err) {
@@ -452,7 +531,7 @@ const Reading = struct {
         try r.readName("the spec's name, a symbol without a module's path");
         const written = (if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null) orelse
             return r.expected(r.form, 2, "the arglist, a list of (NAME TYPE)");
-        const args = try r.arguments(written);
+        const args = try r.arguments(written, "ex", "has the name of the executor the body forms use");
         if (r.items.len <= 3) return r.expected(r.form, 3, "the CONFIG, a list of (PATH VALUE)");
         const settings = try r.config(r.form, 3);
         const doc = try r.docstring(4);
@@ -526,6 +605,217 @@ const Reading = struct {
         };
     }
 
+    fn contract(r: *Reading) Error!Payload {
+        try r.readName("the contract's name, a symbol without a module's path");
+        const written = (if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null) orelse
+            return r.expected(r.form, 2, "the arglist, a list of (NAME TYPE)");
+        const params = try r.arguments(written, "channel", "would be taken for the :channel of `verify`");
+        const doc = try r.docstring(3);
+        const b: Builder = .{ .a = r.p.allocator, .at = FormParser.headSpan(r.form) };
+        const names = try b.a.alloc(Form, params.len);
+        for (names, params) |*name, param| name.* = b.symbol(param.name);
+        const declared: ?Form = if (params.len == 0) null else try b.list(&.{
+            b.symbol("declare"),
+            try b.list(try std.mem.concat(b.a, Form, &.{ &.{b.symbol("ignorable")}, names })),
+        });
+
+        var at: usize = 4;
+        var state: ?[]const u8 = null;
+        var given: std.ArrayList(Node) = .empty;
+        if (r.items.len > at) if (partsOf(&r.items[at], "given")) |parts| {
+            state = (if (parts.len > 0) FormParser.plainSymbol(&parts[0]) else null) orelse
+                return r.expected(&r.items[at], 1, "the name of a state");
+            for (parts[1..], 2..) |*arg, i| {
+                if (arg.data == .keyword) return r.expected(&r.items[at], i, "an argument of the state");
+                try given.append(b.a, try r.named(try b.a.print("{s}%given-{d}", .{ r.name, i - 2 }), r.items[2], doc, declared, arg.*));
+            }
+            at += 1;
+        };
+        const request = try r.clauseAt(at, "request", "(request FAMILY MESSAGE)");
+        const response = try r.clauseAt(at + 1, "response", "(response FAMILY ENVELOPE TYPE [PREDICATE])");
+        if (r.items.len > at + 2) return r.expected(r.form, at + 2, "the end of the form");
+        const of = try r.familyOf(request);
+        const answered = try r.familyOf(response);
+        if (of != answered) {
+            try r.wrong(FormParser.headSpan(&FormParser.plainList(response).?[1]), "the response is of the family {s}, and the request of {s}: a contract is of one", .{ @tagName(answered), @tagName(of) });
+            return error.Refused;
+        }
+        if (of == .amqp) {
+            try r.wrong(FormParser.headSpan(&FormParser.plainList(request).?[1]), "a contract of the family amqp comes with KWSPEC's phase 2d", .{});
+            return error.Refused;
+        }
+
+        const message, const call = try r.messageOf(b, request, params);
+        const parts = FormParser.plainList(response).?;
+        const envelope = (if (parts.len > 2) FormParser.plainList(&parts[2]) else null) orelse &.{};
+        const accessor = if (envelope.len == 2) FormParser.plainSymbol(&envelope[0]) else null;
+        if (accessor == null or !std.mem.eql(u8, dfl.Resolver.lastComponent(accessor.?), "status")) return r.expected(response, 2, "the envelope, (http:status N)");
+        const status = if (envelope[1].data == .integer) std.fmt.parseInt(u16, envelope[1].data.integer, 10) catch 0 else 0;
+        if (status < 100 or status > 599) return r.expected(&parts[2], 1, "a status, 100 to 599");
+        if (parts.len <= 3) return r.expected(response, 3, "the TYPE of the payload");
+        if (parts.len > 5) return r.expected(response, 5, "the end of the form");
+
+        const it = b.symbol("it");
+        const raw = b.symbol("raw");
+        const pred = if (parts.len > 4) parts[4] else b.boolean(true);
+        const holds = try b.list(&.{
+            b.symbol("with-effects"),
+            try b.list(&.{b.symbol("alloc")}),
+            try b.list(&.{ b.symbol("kwspec:verdict"), pred }),
+        });
+        return .{
+            .name = r.name,
+            .module = r.p.module_name,
+            .file = r.sourcePath(),
+            .function = try r.named(r.name, r.items[2], doc, declared, call),
+            .configure = .{ .nil = .{} },
+            .entry = .{ .nil = .{} },
+            .what = .{ .contract = .{
+                .params = params,
+                .message = message,
+                .status = status,
+                .envelope_loc = r.p.locOf(&parts[2]),
+                .type_text = try printed(b.a, &try canonical(b.a, &parts[3])),
+                .type_loc = r.p.locOf(&parts[3]),
+                .holds = try r.named(
+                    try b.a.print("{s}%holds", .{r.name}),
+                    try b.list(&.{try b.list(&.{ it, parts[3] })}),
+                    doc,
+                    try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignorable"), it }) }),
+                    holds,
+                ),
+                .envelope = try r.named(
+                    try b.a.print("{s}%envelope", .{r.name}),
+                    try b.list(&.{try b.list(&.{ raw, b.symbol("kwspec:record") })}),
+                    doc,
+                    null,
+                    try b.list(&.{ envelope[0], raw }),
+                ),
+                .given = given.items,
+                .state = state,
+                .payload = if (message.parts.get(.body) == .param) try r.named(
+                    try b.a.print("{s}%payload", .{r.name}),
+                    try b.list(&.{written[message.parts.get(.body).param]}),
+                    doc,
+                    try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignorable"), names[message.parts.get(.body).param] }) }),
+                    try b.string(""),
+                ) else null,
+                .hash = try hashOf(b.a, try printed(b.a, &try canonical(b.a, &try r.asWritten()))),
+            } },
+        };
+    }
+
+    /// The form before the macros in it were expanded, as what those give may
+    /// have the place of the call in it. One a macro made is as it is.
+    fn asWritten(r: *Reading) Error!Form {
+        const span = r.form.span;
+        if (span.expansion != 0) return r.form.*;
+        const read = try dfl.Reader.read(r.p.allocator, 0, try r.p.allocator.dupeSentinel(u8, r.p.source[span.start..span.end], 0));
+        return if (read.errors.len == 0 and read.forms.len == 1) read.forms[0] else r.form.*;
+    }
+
+    /// The item `i` of the form, a list that `head` starts; `what` is it.
+    fn clauseAt(r: *Reading, i: usize, head: []const u8, what: []const u8) Error!*const Form {
+        if (i >= r.items.len or partsOf(&r.items[i], head) == null) return r.expected(r.form, i, what);
+        return &r.items[i];
+    }
+
+    /// The FAMILY of `of`, the `request` or the `response` of a contract.
+    fn familyOf(r: *Reading, of: *const Form) Error!Family {
+        const parts = FormParser.plainList(of).?;
+        const written = if (parts.len > 1 and parts[1].data == .symbol) std.meta.stringToEnum(Family, parts[1].data.symbol) else null;
+        return written orelse r.expected(of, 1, family_names);
+    }
+
+    /// The MESSAGE of `request`, of the family `http`: what it makes, and the
+    /// call as the function NAME has it. There a parameter as the body is
+    /// `(NAME%payload PARAM)`, its text.
+    fn messageOf(r: *Reading, b: Builder, request: *const Form, params: []const Arg) Error!struct { Message, Form } {
+        const parts = FormParser.plainList(request).?;
+        const what = "a call of a message builder, http:get, http:post or http:request";
+        const items = (if (parts.len > 2) FormParser.plainList(&parts[2]) else null) orelse return r.expected(request, 2, what);
+        const written = (if (items.len > 0) FormParser.plainSymbol(&items[0]) else null) orelse return r.expected(request, 2, what);
+        const Name = enum { get, post, request };
+        const builder = std.meta.stringToEnum(Name, dfl.Resolver.lastComponent(written)) orelse return r.expected(request, 2, what);
+        if (parts.len > 3) return r.expected(request, 3, "the end of the form");
+
+        // The builder's own values, and what its arguments are, in order
+        // (src/kwspec/http.dfl).
+        const Part = Message.Part;
+        var made: std.EnumArray(Part, Message.Value) = switch (builder) {
+            .get => .init(.{ .method = .{ .text = "GET" }, .target = .wrong, .@"content-type" = .nil, .body = .{ .text = "" } }),
+            .post => .init(.{ .method = .{ .text = "POST" }, .target = .wrong, .@"content-type" = .{ .text = "application/json" }, .body = .{ .text = "" } }),
+            .request => .initFill(.wrong),
+        };
+        const positions: []const Part = switch (builder) {
+            .get, .post => &.{.target},
+            .request => &.{ .method, .target, .@"content-type", .body },
+        };
+        const call = try b.a.dupe(Form, items);
+        var position: usize = 0;
+        var body_at: ?*const Form = null;
+        var whole = true;
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            var part: ?Part = null;
+            if (items[i].data == .keyword) {
+                if (builder == .post and std.mem.eql(u8, items[i].data.keyword, "body")) {
+                    part = .body;
+                    // DFL takes the first, and has no error for the others.
+                    if (body_at) |first| {
+                        whole = false;
+                        try r.wrong(FormParser.headSpan(&items[i]), ":body is given twice, first at line {d}", .{first.span.line});
+                    } else body_at = &items[i];
+                }
+                i += 1;
+            } else {
+                if (position < positions.len) part = positions[position];
+                position += 1;
+            }
+            const value = r.argumentAt(&parts[2], i, params) catch |err| switch (err) {
+                // The others can be read all the same.
+                error.Refused => {
+                    whole = false;
+                    continue;
+                },
+                error.OutOfMemory => |e| return e,
+            };
+            const to = part orelse continue;
+            // To DFL nil is an empty string too. Only a content type may be none.
+            made.set(to, if (to != .@"content-type" and value == .nil) .{ .text = "" } else value);
+            if (to == .body and value == .param) call[i] = try b.list(&.{ b.symbol(try b.a.print("{s}%payload", .{r.name})), items[i] });
+        }
+        if (!whole) return error.Refused;
+        // DFL has no error for it.
+        if (position < positions.len) return r.expected(&parts[2], items.len, switch (positions[position]) {
+            .method => "the method",
+            .target => "the path",
+            .@"content-type" => "the content type",
+            .body => "the body",
+        });
+        var out = parts[2];
+        out.data.list.items = call;
+        return .{ .{
+            .loc = r.p.locOf(&parts[2]),
+            .written = written,
+            .builder = try b.a.print("kwspec:http:{s}", .{@tagName(builder)}),
+            .parts = made,
+        }, out };
+    }
+
+    /// The item `i` of `call`, a MESSAGE: a literal, or one of `params`.
+    fn argumentAt(r: *Reading, call: *const Form, i: usize, params: []const Arg) Error!Message.Value {
+        const items = FormParser.plainList(call).?;
+        if (i < items.len) switch (items[i].data) {
+            .string => |s| return .{ .text = s.value },
+            .nil => return .nil,
+            .integer, .float, .boolean => return .wrong,
+            .symbol => |name| for (params, 0..) |param, k| if (std.mem.eql(u8, param.name, name)) return .{ .param = k },
+            else => {},
+        };
+        return r.expected(call, i, "a literal or a parameter of the contract");
+    }
+
     /// What the registry calls, `names` the ARGs that `params` has:
     /// `(defun NAME%run PARAMS (catch (progn (kwspec::traced) (NAME ex ARG...) #t) (#t (progn (kwspec::raised ex) #f))))`.
     fn runs(r: *Reading, b: Builder, params: Form, names: []const Form, doc: *const Form) Error!Node {
@@ -537,9 +827,10 @@ const Reading = struct {
         return r.named(try b.a.print("{s}%run", .{r.name}), params, doc, null, run);
     }
 
-    /// The arguments of a spec, `written` in its arglist. Every one is
-    /// generated, so none is optional.
-    fn arguments(r: *Reading, written: []const Form) Error![]const Arg {
+    /// The arguments of a spec, or the parameters of a contract, `written` in
+    /// its arglist. Every one is generated, so none is optional. None may be
+    /// named `taken`, which `why` says.
+    fn arguments(r: *Reading, written: []const Form, taken: []const u8, comptime why: []const u8) Error![]const Arg {
         const out = try r.p.allocator.alloc(Arg, written.len);
         var whole = true;
         for (written, out, 0..) |*item, *arg, i| {
@@ -553,9 +844,9 @@ const Reading = struct {
                 if (item.data == .symbol and std.mem.startsWith(u8, item.data.symbol, "&")) return error.Refused;
                 continue;
             }
-            if (std.mem.eql(u8, name.?, "ex")) {
+            if (std.mem.eql(u8, name.?, taken)) {
                 whole = false;
-                try r.wrong(FormParser.headSpan(item), "the argument `ex` has the name of the executor the body forms use", .{});
+                try r.wrong(FormParser.headSpan(item), "the argument `{s}` " ++ why, .{taken});
             }
             for (out[0..i], written[0..i]) |other, *first| {
                 if (!std.mem.eql(u8, other.name, name.?)) continue;
@@ -792,6 +1083,39 @@ const Reading = struct {
         try r.wrong(FormParser.headSpan(option), "`:{s}` is given twice", .{option.data.keyword});
     }
 };
+
+/// `form` as it is printed whatever its file looks like: a string by its bytes
+/// (DFL reads the line ends in one as LF), and `#'NAME` and the like as the
+/// lists they stand for. A number is as the reader has it.
+fn canonical(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}!Form {
+    var out = form.*;
+    switch (out.data) {
+        .string => |*s| s.raw = try dfl.Tokenizer.quoteString(a, s.value),
+        .list => |*l| l.* = .{ .items = try canonicalAll(a, l.items) },
+        .bracket => |*items| items.* = try canonicalAll(a, items.*),
+        else => {},
+    }
+    return out;
+}
+
+fn canonicalAll(a: std.mem.Allocator, items: []const Form) error{OutOfMemory}![]const Form {
+    const out = try a.alloc(Form, items.len);
+    for (items, out) |*item, *to| to.* = try canonical(a, item);
+    return out;
+}
+
+fn printed(a: std.mem.Allocator, form: *const Form) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    form.write(&out.writer) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// The BLAKE3 hash of `bytes`, in hexadecimal.
+fn hashOf(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    return a.print("{x}", .{&digest});
+}
 
 /// The calls in the functions of `spec` that give on its arguments: that of
 /// NAME%settings in `configure`, and that of NAME in `runs`.
