@@ -168,7 +168,10 @@ pub const Forward = struct {
     request: *Record,
     upstream: []const u8,
     arena: std.heap.ArenaAllocator,
+    since_ms: i64,
     task: ?std.Io.Future(void) = null,
+    /// The upstream is connected, with its TLS.
+    reached: std.atomic.Value(bool) = .init(false),
     /// What became of it, under the inbox's mutex; null until then.
     outcome: ?Outcome = null,
     /// The spec's thread has seen the outcome, and answered the SUT with it.
@@ -440,7 +443,7 @@ pub const Process = struct {
         const arena = self.arena.allocator();
         try self.forwards.ensureUnusedCapacity(arena, 1);
         const f = try arena.create(Forward);
-        f.* = .{ .request = r, .upstream = upstream, .arena = .init(self.gpa) };
+        f.* = .{ .request = r, .upstream = upstream, .arena = .init(self.gpa), .since_ms = nowMs(self.io) };
         errdefer f.arena.deinit();
         const request = try forwarding.requestOf(f.arena.allocator(), upstream, r);
         f.task = try self.io.concurrent(runForward, .{ self, f, request });
@@ -449,7 +452,7 @@ pub const Process = struct {
     }
 
     fn runForward(self: *Process, f: *Forward, request: forwarding.Request) void {
-        const got = forwarding.send(self.gpa, self.io, f.arena.allocator(), request, self.inbox.limit);
+        const got = forwarding.send(self.gpa, self.io, f.arena.allocator(), request, self.inbox.limit, &f.reached);
         self.inbox.mutex.lockUncancelable(self.io);
         defer self.inbox.mutex.unlock(self.io);
         if (got) |response| {

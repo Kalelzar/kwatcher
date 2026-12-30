@@ -567,10 +567,20 @@ pub const Run = struct {
         } else false;
     }
 
-    /// Fails the run of a form that gave up after `limit` ms when an upstream
-    /// has not responded by then: what the SUT would have done is not known.
-    fn upstreamsResponded(run: *Run, site: []const u8, limit: i64) Error!void {
-        if (run.awaitsUpstream()) return run.fail(.environment, site, "  after {d} ms an upstream has not responded:\n{s}", .{ limit, try run.waiting(run.seen.items.len) });
+    /// How long an upstream may take to be connected, in ms. A system gives up
+    /// on one that does not answer only after 20 s or more, longer than a form
+    /// waits.
+    const reach_ms = 5000;
+
+    /// Fails the run of a form that gives up when an upstream it waited for
+    /// cannot be reached. That one has yet to respond is no failure of its: how
+    /// long a form waits is the spec's to say.
+    fn upstreamsReached(run: *Run, site: []const u8) Error!void {
+        for (run.proc.forwards.items) |f| {
+            const waited = nowMs(run.proc.io) - f.since_ms;
+            if (f.done or f.reached.load(.acquire) or waited < reach_ms or !run.restarts(f.request)) continue;
+            return run.fail(.environment, site, "  the upstream {s} cannot be reached: it is not connected after {d} ms\n  {f} was forwarded to it\n", .{ f.upstream, waited, f.request });
+        }
     }
 
     // -- The SUT's consumers (§9.1) ---------------------------------------
@@ -635,9 +645,20 @@ pub const Run = struct {
         } else false;
     }
 
-    /// The messages that wait for a consumer, for a report.
-    fn listedUndelivered(run: *Run) error{OutOfMemory}![]const u8 {
+    /// What the window waited for that did not settle, for a report; `more`
+    /// when it was for the records to end.
+    fn heldOpenBy(run: *const Run, more: []const u8) []const u8 {
+        if (run.awaitsUpstream()) return "a request waited for its upstream";
+        return if (run.holdsOpen()) "a message waited for a consumer" else more;
+    }
+
+    /// The requests that wait for their upstream, and the messages that wait
+    /// for a consumer, for a report.
+    fn listedOpen(run: *Run) error{OutOfMemory}![]const u8 {
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
+        for (run.proc.forwards.items) |f| {
+            if (!f.done) out.writer.print("  {f} waited {d} ms for the upstream {s}\n", .{ f.request, nowMs(run.proc.io) - f.since_ms, f.upstream }) catch return error.OutOfMemory;
+        }
         for (run.undelivered.items) |w| {
             out.writer.print("  {f} waited {d} ms with ", .{ w.message, nowMs(run.proc.io) - w.since_ms }) catch return error.OutOfMemory;
             (if (run.inDoubt(w.message)) |consumer|
@@ -806,7 +827,7 @@ pub const Run = struct {
             if (s.request_failed) |err| return run.fail(.transport, site, "  the request failed: {t}\n", .{err});
             if (nowMs(run.proc.io) >= start + run.timeout_ms) {
                 if (s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
-                try run.upstreamsResponded(site, run.timeout_ms);
+                try run.upstreamsReached(site);
                 return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
             }
             run.proc.waitChange(s.version, start + run.timeout_ms);
@@ -954,7 +975,7 @@ pub const Run = struct {
                 });
             },
             .timed_out => {
-                try run.upstreamsResponded(site, limit);
+                try run.upstreamsReached(site);
                 return run.timedOut(site, clause, from, at, limit, &found[0]);
             },
         }
@@ -1012,7 +1033,7 @@ pub const Run = struct {
                 });
             },
             .timed_out => {
-                try run.upstreamsResponded(site, limit);
+                try run.upstreamsReached(site);
                 return run.allTimedOut(site, clauses, from, at, limit, found);
             },
         }
@@ -1030,7 +1051,7 @@ pub const Run = struct {
 
     fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, to: usize, limit: i64, found: *const Found) Error {
         if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but {s} for {d} ms: the window did not settle\n{s}{s}", .{
-            clause.wanted(), if (run.holdsOpen()) "a message waited for a consumer" else "more kept coming", limit, try run.listedUndelivered(), try run.comesLater(to),
+            clause.wanted(), run.heldOpenBy("more kept coming"), limit, try run.listedOpen(), try run.comesLater(to),
         });
         return run.fail(.@"await-timeout", site, "  after {d} ms {s}{s}{s}", .{ limit, try run.counted(clause, from, to, found), try run.waiting(to), try run.comesLater(to) });
     }
@@ -1043,8 +1064,8 @@ pub const Run = struct {
             met += @intFromBool(holds);
             each.writer.print("  {s}: {s}: {s}", .{ if (holds) "met" else "unmet", c.text, try run.counted(c, from, to, f) }) catch return error.OutOfMemory;
         }
-        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}\n{s}{s}{s}", .{
-            limit, met, clauses.len, if (met != clauses.len) "" else if (run.holdsOpen()) ", but a message waited for a consumer: the window did not settle" else ", but more records kept coming: the window did not settle", each.written(), try run.waiting(to), try run.comesLater(to),
+        return run.fail(.@"await-timeout", site, "  after {d} ms {d} of {d} clauses are met{s}{s}{s}\n{s}{s}{s}", .{
+            limit, met, clauses.len, if (met != clauses.len) "" else ", but ", if (met != clauses.len) "" else run.heldOpenBy("more records kept coming"), if (met != clauses.len) "" else ": the window did not settle", each.written(), try run.waiting(to), try run.comesLater(to),
         });
     }
 
@@ -1096,18 +1117,17 @@ pub const Run = struct {
         return out.written();
     }
 
-    /// The SUT's requests no handler has answered (§6.5) and those whose
-    /// upstream has not responded, of the records up to `to`, and the messages
-    /// no consumer has taken, for a report.
+    /// The SUT's requests no handler has answered (§6.5), of the records up to
+    /// `to`, those whose upstream has not responded, and the messages no
+    /// consumer has taken, for a report.
     fn waiting(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         const now = nowMs(run.proc.io);
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
         for (run.seen.items[0..to]) |entry| {
-            if (entry.forward) |f| if (!f.done) out.writer.print("  {f} waited {d} ms for the upstream {s}\n", .{ entry.record, now - entry.at_ms, f.upstream }) catch return error.OutOfMemory;
             if (entry.answered or !entry.record.synchronous()) continue;
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
         }
-        out.writer.writeAll(try run.listedUndelivered()) catch return error.OutOfMemory;
+        out.writer.writeAll(try run.listedOpen()) catch return error.OutOfMemory;
         return out.written();
     }
 
@@ -1208,9 +1228,9 @@ pub const Run = struct {
             .held => run.seen.shrinkRetainingCapacity(at),
             .exceeded => unreachable,
             .timed_out => {
-                try run.upstreamsResponded(site, run.timeout_ms);
+                try run.upstreamsReached(site);
                 return run.fail(.@"await-timeout", site, "  {s} for {d} ms: the spec did not settle\n{s}", .{
-                    if (run.holdsOpen()) "a message waited for a consumer" else "records kept coming", run.timeout_ms, try run.listedUndelivered(),
+                    run.heldOpenBy("records kept coming"), run.timeout_ms, try run.listedOpen(),
                 });
             },
         }
@@ -2447,8 +2467,14 @@ fn setAfter(event: *std.Io.Event, ms: i64) void {
 }
 
 test "a request is passed on, and an await sees it with the upstream's response, which the SUT has by then" {
+    try passesOn("");
+    // The one reply is the final response.
+    try passesOn("HTTP/1.1 103 Early Hints\r\nX-A: hint\r\n\r\n");
+}
+
+fn passesOn(comptime interim: []const u8) !void {
     var p: Passing = undefined;
-    try p.init("HTTP/1.1 503 Busy\r\nX-A: 1\r\nContent-Length: 4\r\n\r\nbusy");
+    try p.init(interim ++ "HTTP/1.1 503 Busy\r\nX-A: 1\r\nContent-Length: 4\r\n\r\nbusy");
     defer p.deinit();
     try p.request("grant");
     var releasing = try testing.io.concurrent(setAfter, .{ &p.up.release, 200 });
@@ -2467,6 +2493,7 @@ test "a request is passed on, and an await sees it with the upstream's response,
     try stream.header("http-client");
     const answer = (try stream.next(arena)).?;
     for ([_][]const u8{ "X-A", "busy" }) |text| try testing.expect(std.mem.find(u8, answer, text) != null);
+    for ([_][]const u8{ "hint", "HTTP/1.1" }) |text| try testing.expectEqual(null, std.mem.find(u8, answer, text));
     try testing.expect(std.mem.find(u8, answer, &.{ 503 & 0xff, 503 >> 8 }) != null);
 }
 
@@ -2478,20 +2505,82 @@ test "while an upstream has yet to respond another request is answered, and noth
     try p.request("mocked");
     var releasing = try testing.io.concurrent(setAfter, .{ &p.up.release, 60_000 });
     defer releasing.cancel(testing.io);
-    // Whether the await is of that channel or of another.
+    // Whether the await is of that channel or of another. The deadline is the
+    // spec's, and no failure of the upstream's.
     try testing.expectError(error.SpecFailed, p.wait(.some, 200, 100));
     try testing.expect(p.f.run.seen.items[1].answered);
     try testing.expectEqual(null, p.f.run.seen.items[1].forward);
-    try p.f.expectFailure(.environment, "  after 100 ms an upstream has not responded:\n  http-client request POST http://idp.test/token?a=1 slow waited ");
-    try p.f.expectFailure(.environment, " ms for the upstream http://127.0.0.1:");
+    try p.f.expectFailure(.@"await-timeout", "  after 100 ms 0 of 1 records match on http-client\n");
+    const waited = "  http-client request POST http://idp.test/token?a=1 slow waited ";
+    try p.f.expectFailure(.@"await-timeout", waited);
+    try p.f.expectFailure(.@"await-timeout", " ms for the upstream http://127.0.0.1:");
 
     p.f.run.failure = null;
     try testing.expectError(error.SpecFailed, p.f.run.awaitRecords("s", "amqp", .none, 0, 100, Any{}, &.{p.handler}, PassesOn{}));
-    try p.f.expectFailure(.environment, "  after 100 ms an upstream has not responded:\n");
+    try p.f.expectFailure(.@"await-timeout", "  0 records match, as many as wanted, but a request waited for its upstream for 100 ms: the window did not settle\n" ++ waited);
+    p.f.run.failure = null;
+    const no_publish = [_]Clause{.{ .text = "a", .channel = "amqp", .quantifier = .none, .n = 0 }};
+    var held: [1]Record = undefined;
+    try testing.expectError(error.SpecFailed, p.f.run.awaitAll("s", &no_publish, 100, Each{ .clauses = &no_publish }, &.{p.handler}, PassesOn{}, &held));
+    try p.f.expectFailure(.@"await-timeout", "  after 100 ms 1 of 1 clauses are met, but a request waited for its upstream: the window did not settle\n");
+    try p.f.expectFailure(.@"await-timeout", waited);
     p.f.run.failure = null;
     p.f.run.timeout_ms = 100;
     try testing.expectError(error.SpecFailed, p.f.run.end(&.{p.handler}, PassesOn{}));
-    try p.f.expectFailure(.environment, "  after 100 ms an upstream has not responded:\n");
+    try p.f.expectFailure(.@"await-timeout", "  a request waited for its upstream for 100 ms: the spec did not settle\n" ++ waited);
+}
+
+test "a slow upstream is a form's timeout when that is short, and none when it is long; one that refuses is environment" {
+    for ([_]struct { u64, bool }{ .{ 100, false }, .{ 5000, true } }) |case| {
+        const timeout, const in_time = case;
+        var p: Passing = undefined;
+        try p.init("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        defer p.deinit();
+        try p.request("x");
+        var releasing = try testing.io.concurrent(setAfter, .{ &p.up.release, 600 });
+        defer releasing.await(testing.io);
+        if (in_time) {
+            _ = try p.wait(.some, 200, timeout);
+        } else {
+            try testing.expectError(error.SpecFailed, p.wait(.some, 200, timeout));
+            try p.f.expectFailure(.@"await-timeout", " ms for the upstream http://127.0.0.1:");
+        }
+    }
+    var p: Passing = undefined;
+    try p.init("");
+    defer p.deinit();
+    const none: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var closed = try none.listen(testing.io, .{});
+    var url: [32]u8 = undefined;
+    p.channels[0].upstream = try std.mem.print(&url, "http://127.0.0.1:{d}", .{closed.socket.address.getPort()});
+    closed.deinit(testing.io);
+    try p.request("x");
+    try testing.expectError(error.SpecFailed, p.wait(.some, 200, 5000));
+    try p.f.expectFailure(.environment, " cannot be reached, or failed: ConnectionRefused\n");
+}
+
+test "an upstream that is not connected for 5 s is environment when a form gives up, and one that is connected is not" {
+    for ([_]struct { i64, bool, ?Kind }{
+        .{ 5000, false, .environment },
+        .{ 0, false, .@"await-timeout" },
+        .{ 5000, true, .@"await-timeout" },
+    }) |case| {
+        const age, const reached, const kind = case;
+        var p: Passing = undefined;
+        try p.init("");
+        defer p.deinit();
+        try p.request("x");
+        _ = try p.f.run.take("s");
+        // One that no task sends: nothing becomes of it.
+        const arena = p.f.run.proc.arena.allocator();
+        const f = try arena.create(process.Forward);
+        f.* = .{ .request = p.f.run.seen.items[0].record, .upstream = "http://far.test", .arena = .init(testing.allocator), .since_ms = nowMs(testing.io) - age, .reached = .init(reached) };
+        try p.f.run.proc.forwards.append(arena, f);
+        p.f.run.seen.items[0].answered = true;
+        p.f.run.seen.items[0].forward = f;
+        try testing.expectError(error.SpecFailed, p.wait(.some, 200, 100));
+        try p.f.expectFailure(kind, if (kind == .environment) "  the upstream http://far.test cannot be reached: it is not connected after 5" else " ms for the upstream http://far.test\n");
+    }
 }
 
 test "an upstream that fails is environment, unless the run has failed, and a request that is none the SUT's fault" {

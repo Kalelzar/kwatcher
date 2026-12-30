@@ -79,8 +79,9 @@ pub fn requestOf(arena: std.mem.Allocator, upstream: []const u8, r: *const Recor
 }
 
 /// What the upstream responds to `request`, a record in `arena` whose body is
-/// at most `limit` bytes long.
-pub fn send(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, request: Request, limit: usize) !*Record {
+/// at most `limit` bytes long. Sets `reached` once it is connected, with its
+/// TLS.
+pub fn send(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, request: Request, limit: usize, reached: *std.atomic.Value(bool)) !*Record {
     var client: std.http.Client = .{ .allocator = gpa, .io = io, .read_buffer_size = head_limit };
     defer client.deinit();
     const authorized = for (request.headers) |h| {
@@ -98,6 +99,7 @@ pub fn send(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, reques
         },
     });
     defer req.deinit();
+    reached.store(true, .release);
     // Whatever the SUT asked for: the body is passed on as it is.
     req.accept_encoding = @splat(true);
     return exchange(&req, arena, request, limit) catch |err| switch (err) {
@@ -114,6 +116,13 @@ fn exchange(req: *std.http.Client.Request, arena: std.mem.Allocator, request: Re
         try req.connection.?.flush();
     }
     var response = try req.receiveHead(&.{});
+    // Of an interim response (RFC 9110, §15.2) the SUT is told nothing: there
+    // is one record for a request. `std.http` skips the 100 alone.
+    while (response.head.status.class() == .informational) {
+        // No `Upgrade` is passed on, and no HTTP follows it.
+        if (response.head.status == .switching_protocols) return error.UnaskedUpgrade;
+        response = try req.receiveHead(&.{});
+    }
 
     var all: std.ArrayList(Pair) = .empty;
     var it = response.head.iterateHeaders();
@@ -217,7 +226,9 @@ fn forwarded(arena: std.mem.Allocator, r: Record, answer: []const u8) !struct { 
     const origin = try up.start(answer);
     defer up.stop();
     up.release.set(testing.io);
-    const got = send(testing.allocator, testing.io, arena, try requestOf(arena, origin, &r), 1000);
+    var reached: std.atomic.Value(bool) = .init(false);
+    const got = send(testing.allocator, testing.io, arena, try requestOf(arena, origin, &r), 1000, &reached);
+    try testing.expect(reached.load(.acquire));
     const port = origin["http://127.0.0.1".len..];
     return .{ try std.mem.replaceOwned(u8, arena, up.received(), port, ":PORT"), got };
 }
@@ -280,6 +291,34 @@ test "a response is passed on as it is: a redirect, a failure, a compressed body
         try testing.expectEqualStrings(case.body, response.body);
         try testing.expectEqual(null, response.header("transfer-encoding"));
         if (case.header) |h| try testing.expectEqualStrings(h.value, response.header(h.name).?);
+    }
+}
+
+test "an interim response is not the response: that is the final one, whole" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nX-A: hint\r\n\r\n";
+    for ([_][]const u8{
+        "HTTP/1.1 503 Service Unavailable\r\nX-A: 1\r\nContent-Length: 4\r\n\r\ndown",
+        "HTTP/1.1 200 OK\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n",
+    }) |final| {
+        var fields: [2]Pair = undefined;
+        _, const alone = try forwarded(arena, testRequest("GET", "http://idp.test/", &.{}, "", &fields), final);
+        for ([_][]const u8{ hints, "HTTP/1.1 100 Continue\r\n\r\n" ++ hints ++ "HTTP/1.1 102 Processing\r\n\r\n" ++ hints }) |interim| {
+            _, const after = try forwarded(arena, testRequest("GET", "http://idp.test/", &.{}, "", &fields), try std.mem.concat(arena, u8, &.{ interim, final }));
+            try testing.expectEqualDeep((try alone).*, (try after).*);
+        }
+    }
+    // One that no final response follows, and one that ends the HTTP.
+    for ([_]struct { []const u8, anyerror }{
+        .{ hints, error.HttpConnectionClosing },
+        .{ "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nx", error.UnaskedUpgrade },
+    }) |case| {
+        var fields: [2]Pair = undefined;
+        _, const got = try forwarded(arena, testRequest("GET", "http://idp.test/", &.{}, "", &fields), case[0]);
+        try testing.expectError(case[1], got);
     }
 }
 

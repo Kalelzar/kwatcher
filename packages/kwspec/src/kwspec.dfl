@@ -58,12 +58,17 @@
 (defalias clause kwspec:host:clause "A clause of an `await-all`.")
 
 ;;; What the extension (ext/kwspec/) lowers a `defsuite` to: a function that
-;;; returns the list of its channels, each made by `make-channel`.
+;;; returns the list of its channels, each made by `make-channel`, or by
+;;; `make-upstream-channel` when it has an `:upstream`.
 
 (defalias channel kwspec:host:channel "A channel of a suite, as its `defsuite` binds it.")
 
-(defun make-channel ((name string) (driver string) (mount string) (upstream string))
-  "The channel NAME of the driver DRIVER, bound to the SUT's MOUNT, with the origin UPSTREAM, \"\" for none."
+(defun make-channel ((name string) (driver string) (mount string))
+  "The channel NAME of the driver DRIVER, bound to the SUT's MOUNT."
+  (kwspec:host:make-channel :name name :driver driver :mount mount))
+
+(defun make-upstream-channel ((name string) (driver string) (mount string) (upstream string))
+  "`make-channel`'s, with the origin UPSTREAM."
   (kwspec:host:make-channel :name name :driver driver :mount mount :upstream upstream))
 
 ;;; The executor. An extern keeps nothing it is given (DFL's spec, §4.9), so

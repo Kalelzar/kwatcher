@@ -20,6 +20,7 @@
 
 (module kwspec-fixtures:names)
 (require kwspec)
+(require kwspec:host)
 (require kwspec-fixtures:made)
 
 (defun defcontract ((a u8)) "Gives A." a)
@@ -54,4 +55,10 @@
   (beside-too ex)
   (made-spec ex))
 
-(export functions-named-as-forms)
+(defspec a-channel-needs-no-upstream () ()
+  "What code from before `:upstream` calls builds as it did, and binds none."
+  (let ((made kwspec:channel (kwspec:make-channel "public" "http" "main"))
+        (named kwspec:channel (kwspec:host:make-channel :name "public" :driver "http" :mount "main")))
+    (kwspec:check (= (.mount made) "main") (= (.upstream made) "") (= (.upstream named) ""))))
+
+(export functions-named-as-forms a-channel-needs-no-upstream)

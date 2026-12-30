@@ -890,9 +890,12 @@ const Reading = struct {
                 error.OutOfMemory => |e| return e,
             };
             try channels.append(b.a, bound);
-            try body.append(b.a, try b.list(&.{ b.symbol("push-back"), out, try b.list(&.{
-                b.symbol("kwspec:make-channel"), try b.string(bound.name), try b.string(@tagName(bound.driver)), try b.string(bound.mount), try b.string(bound.upstream),
-            }) }));
+            const parts = [_]Form{ try b.string(bound.name), try b.string(@tagName(bound.driver)), try b.string(bound.mount), try b.string(bound.upstream) };
+            const made = if (bound.upstream.len == 0)
+                try b.list(&(.{b.symbol("kwspec:make-channel")} ++ parts[0..3].*))
+            else
+                try b.list(&(.{b.symbol("kwspec::make-upstream-channel")} ++ parts));
+            try body.append(b.a, try b.list(&.{ b.symbol("push-back"), out, made }));
         }
         try body.append(b.a, out);
         const doc = try r.docstring(3);

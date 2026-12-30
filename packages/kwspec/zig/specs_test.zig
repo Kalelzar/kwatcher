@@ -721,7 +721,7 @@ const Upstream = struct {
         try writer.interface.writeAll(if (std.mem.startsWith(u8, head.items, "GET /price?item=moved "))
             "HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n"
         else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken "))
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+            "HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
         else
             "HTTP/1.1 200 OK\r\nX-Upstream: real\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"price\":200}\r\n0\r\n\r\n");
     }

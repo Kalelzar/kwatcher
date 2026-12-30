@@ -49,7 +49,7 @@
   (name string "The name in the body forms: `public`.")
   (driver string "`http` (:real), `http-client` or `amqp` (:inverted), `cron` (:injected).")
   (mount string "The mount's key, which names its fds, KW_TEST_CLIENT_<MOUNT>, and the DRIVER of `inject`; for `http`, its config, driver.<MOUNT>.")
-  (upstream string "The origin `(passthrough)` forwards its requests to (design §10.1), `https://auth.example`; \"\" for none."))
+  (upstream string "The origin `(passthrough)` forwards its requests to (design §10.1), `https://auth.example`; \"\" for none." :default ""))
 
 (defstruct setting
   "A (PATH VALUE) of a CONFIG (design §4.2)."

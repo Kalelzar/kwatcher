@@ -211,8 +211,10 @@ sequence. `(http:response raw)` is the upstream's response, for `http:status`,
 `http:header` and `http:body`; of a request that was not passed on it has the
 status 0. An `await` looks at a request that is passed on once the upstream has
 responded; meanwhile the handlers answer the SUT's other requests. An upstream
-that is not reached, breaks off or does not respond in time is `environment`:
-no verdict, exit status 3. The report of a spec that failed names each upstream,
+that is not reached or breaks off is `environment`: no verdict, exit status 3.
+One that is only slower than the form that waits is that form's timeout, whose
+report has the request, `waited 9950 ms for the upstream`: give the `await` a
+longer `:timeout`. The report of a spec that failed names each upstream,
 `passthrough of idp to https://auth.example`.
 
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
@@ -407,7 +409,7 @@ The harness exits with
 | 1 | it failed: `spec NAME: failed: KIND` and a report; `blocked` counts as this | who writes the SUT |
 | 1 | it passed, and `--must-fail` names it | who writes the spec |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
-| 3 | `environment: ...`: PATH is missing or does not start, or an upstream is not reached, fails or does not respond | who runs the harness |
+| 3 | `environment: ...`: PATH is missing or does not start, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`; no spec ran, unless it was at the end that they could not | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
