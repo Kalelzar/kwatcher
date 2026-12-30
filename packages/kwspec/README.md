@@ -108,6 +108,20 @@ the report says that it could not be told.
 Any spec that failed, with arguments or without, then runs again ten times:
 one that does not fail each time is called a likely race.
 
+An `:integration` suite spares the real providers it reaches: it looks for no
+smaller input, so a report has the inputs of the case that failed and says so,
+and a spec that failed runs again twice, not ten times:
+
+```
+  case 2 of 5
+    qty = 4294967295
+  not shrunk (integration suite)
+  failed 2 of 2 re-runs
+```
+
+The ratio is over both re-runs there, also over one that came to no verdict:
+`failed 1 of 2 re-runs, and 1 came to no verdict`.
+
 A spec may use another of the program, whose body then runs in its place:
 
 ```lisp
@@ -249,7 +263,8 @@ on: a dependency's `:lazy` dependencies are not resolved.
   it: that compiles the visible `defsuite` too, and a second suite in a program
   does not compile (`test/ext-fixtures/second-suite/`).
 - `:holdout` changes nothing yet, and `:integration` only the number of cases,
-  and that a channel may have an `:upstream`: every report is in full.
+  the search for smaller inputs and the number of re-runs, and that a channel
+  may have an `:upstream`: every report is in full.
 
 ## Building and running
 
@@ -264,7 +279,7 @@ dfl test                                          # the executor's unit tests
 (cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
 (cd test/sut-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
 (cd test/holdout-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
-(cd test/integration-specs && dfl run -- --spec an-order-of-any-quantity-is-priced --sut ../../../../zig-out/bin/kwspec-sut)   # its others need the upstream of zig/specs_test.zig
+(cd test/integration-specs && dfl run -- --spec an-order-of-any-quantity-is-priced --sut ../../../../zig-out/bin/kwspec-sut)   # but for one that must fail, its others need the upstream of zig/specs_test.zig
 (cd test/discovery-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)    # needs the internet
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```

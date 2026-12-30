@@ -268,10 +268,11 @@ pub fn finish(sut: Sut, ended: bool) Outcome {
     return .{ .failed = failed };
 }
 
-pub fn follow(outcome: anytype) Search {
+pub fn follow(outcome: anytype, integration: bool) Search {
     const failed = failureOf(outcome) orelse return .{ .of = null };
     const s = gpa.create(search.Search) catch @panic("OOM");
     s.* = .init(gpa, failed);
+    s.integration = integration;
     return .{ .of = s };
 }
 

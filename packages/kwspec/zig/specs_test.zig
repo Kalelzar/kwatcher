@@ -44,10 +44,12 @@
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
 //! - the hold-out and integration packages of `beside` build, and `--all` of
-//!   each runs the specs of its own and no other;
+//!   each runs the specs of its own and no other; that of the integration one
+//!   which fails is made no smaller and runs twice more (design §7.4), and its
+//!   report says where requests go;
 //! - a request the SUT makes of the integration suite's upstream, which this
-//!   program is then (`Upstream`), gets there as the SUT made it; a report says
-//!   where requests go; and without an upstream there a spec exits with 3;
+//!   program is then (`Upstream`), gets there as the SUT made it, and without an
+//!   upstream there a spec exits with 3;
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -71,15 +73,23 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
     },
     .{
         .package = "test/integration-specs",
-        .exit = 0,
-        .ran = "an-order-of-any-quantity-is-priced\tpassed\n" ++
+        .exit = 1,
+        .ran = "qty-below-100\tfailed check\n" ++
+            "an-order-of-any-quantity-is-priced\tpassed\n" ++
             "a-real-price-is-taken\tpassed\n" ++
             "a-redirect-is-the-suts\tpassed\n" ++
             "a-real-failure-is-passed-on\tpassed\n" ++
             "one-is-real-and-one-is-not\tpassed\n" ++
             "the-second-is-real\tpassed\n" ++
-            "6 specs: 6 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
-        .says = &.{"spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n"},
+            "7 specs: 6 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+        // `qty-below-100` is that of `package`, which `failing` has shrunk
+        // and run ten times again: here it starts the SUT for its 2 cases,
+        // and twice more.
+        .says = &.{
+            "harness: the spec 'qty-below-100' failed in its case 2 of 5, seed 7: running it again 2 times\n",
+            "\n  seed 7\n  passthrough of http-client to http://127.0.0.1:47193\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
+            "spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n",
+        },
     },
 };
 
@@ -411,8 +421,6 @@ const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fa
 const Runner = struct {
     arena: std.mem.Allocator,
     io: std.Io,
-    /// As a SUT: `dfl`, which does without arguments.
-    exits_at_once: []const u8,
     failures: usize = 0,
 
     fn run(r: *Runner, argv: []const []const u8) !std.process.RunResult {
@@ -699,11 +707,6 @@ fn integration(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
     r.expect("without its upstream", got.stderr, try r.arena.print("environment: the spec '{s}': the upstream http://127.0.0.1:{d} cannot be reached, or failed: ConnectionRefused\n" ++
         "  http-client request GET http://upstream.test/price?item=mug was forwarded to it\nat specs/passthrough.dfl:", .{ spec, Upstream.port }));
     if (std.mem.find(u8, got.stderr, ": failed: ") != null) r.wrong("{s} without its upstream has a verdict:\n{s}", .{ spec, got.stderr });
-
-    // Of a SUT that exits at once every spec fails, and the report says where
-    // the requests of the suite go.
-    const failed = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--sut", r.exits_at_once });
-    r.expect("a report", failed.stderr, try r.arena.print("\n  seed 7\n  passthrough of http-client to http://127.0.0.1:{d}\n  failed ", .{Upstream.port}));
 }
 
 /// Runs test/discovery-specs/, whose upstream is on the internet. That it is
@@ -725,7 +728,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("usage: specs_test DFL SUT\n", .{});
         return 2;
     }
-    var r: Runner = .{ .arena = arena, .io = init.io, .exits_at_once = args[1] };
+    var r: Runner = .{ .arena = arena, .io = init.io };
     const dfl = args[1];
     const sut = args[2];
 
