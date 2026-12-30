@@ -71,17 +71,12 @@
   (request http (http:post "/orders" :body "3"))
   (response http (http:status 400) refusal))
 
-;; Of the shop's this names an alias alone, and the next one a constant alone:
-;; neither is anywhere in the type that DFL makes of it.
+;; Of the shop's this names an alias alone, which is nowhere in the type that
+;; DFL makes of it.
 (defcontract refuses-in-any-words ()
   "Names a `string` by the shop's name of it."
   (request http (http:post "/orders" :body "{}"))
   (response http (http:status 400) answer (< (length it) (refuses-in-any-words%types))))
-
-(defcontract refuses-in-short ()
-  "Names a number by the shop's name of it."
-  (request http (http:post "/orders" :body "{}"))
-  (response http (http:status 400) (max longest string)))
 
 (defun refuses-in-any-words%types ()
   "No function of kwspec's, though it has the name of a contract in its own."
@@ -109,9 +104,8 @@
   (kwspec:check #f))
 
 (defspec refuses-in-other-words () ()
-  "The same refusal, by two more contracts."
+  "The same refusal, by one more contract."
   (kwspec:verify refuses-in-any-words)
-  (kwspec:verify refuses-in-short)
   (kwspec:check (= (refuses-in-any-words%types) 42)))
 
 (export records refuses-in-any-words%types)

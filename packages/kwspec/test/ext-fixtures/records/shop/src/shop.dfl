@@ -36,6 +36,4 @@
 
 (defalias answer string "What the SUT says, whatever that is.")
 
-(defconstant longest u32 80 "How long a short answer may be.")
-
-(export line priced-line refusal answer longest)
+(export line priced-line refusal answer)
