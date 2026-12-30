@@ -407,9 +407,12 @@ pub fn DependantTemplate(
         pub const TemplateType = .dependant;
         revision: ?arc.ArcSwap(DTR, DTCtx) = null,
 
+        /// Its route is the process's, so the next application begins without
+        /// a value of this one.
         pub fn deinit(self: *@This()) void {
             if (self.revision) |*r| {
                 r.deinit();
+                self.revision = null;
             }
         }
 
@@ -472,4 +475,17 @@ comptime {
     metac.refAllDeclsRecursive(LinkedTemplate("k"));
     metac.refAllDeclsRecursive(ComptimeTemplate("k"));
     _ = DTValue;
+}
+
+test "a dependant template has nothing left of an application that is over" {
+    var template: DependantTemplate(struct { x: u8 }, "k", "{d}", &.{"x"}) = .{};
+    template.revision = try .init(std.testing.io, std.testing.allocator, 8);
+    template.revision.?.next(.{
+        .invariant = 0,
+        .value = try std.testing.allocator.dupe(u8, "1"),
+        .alloc = std.testing.allocator,
+    });
+    template.deinit();
+    // That of the next application, which ended before it took a value.
+    template.deinit();
 }
