@@ -208,8 +208,8 @@
 ;;; After a case, the harness (kwspec:main) looks for smaller inputs of one
 ;;; that failed, runs it again, and reports it.
 
-(extern :function follow ((o (or outcome nil))) search
-  "The search that starts from O, a case's; nil of one that did not run."
+(extern :function follow ((o (or outcome nil)) (integration bool)) search
+  "The search that starts from O, a case's; nil of one that did not run. In an INTEGRATION suite it looks for no smaller inputs."
   :effects (alloc))
 
 (extern :function passed-p ((s search)) bool

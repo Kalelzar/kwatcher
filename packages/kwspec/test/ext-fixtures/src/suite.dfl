@@ -50,7 +50,6 @@
      (amqp :inverted)
      (cron :injected))
   "The mounts of examples/kwspec-sut."
-  :integration
   :cases 4
   :config ((driver.upstream.base_uri "http://suite.test")
            (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))

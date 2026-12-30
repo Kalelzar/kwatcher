@@ -19,7 +19,7 @@
 //!
 //! The harness goes through the candidates and runs them (src/kwspec/main.dfl,
 //! `shrunk`), as it has the values and their types; a `Search` says which are
-//! taken, and when to stop.
+//! taken, and when to stop. For an `:integration` suite there is no search.
 
 const std = @import("std");
 const run_ = @import("run.zig");
@@ -125,6 +125,9 @@ pub const Search = struct {
     first: *Failed,
     /// The smallest inputs so far that fail as `first` does.
     best: *Failed,
+    /// Whether the suite is `:integration`: no smaller input is looked for, to
+    /// spare the real providers it reaches (§7.4).
+    integration: bool = false,
     /// How many candidates were run.
     tries: u32 = 0,
     /// Of them, how many failed and were not taken only because nobody can
@@ -141,7 +144,7 @@ pub const Search = struct {
     other: u32 = 0,
     unknown: u32 = 0,
     runs: u32 = 0,
-    /// The re-runs that came to no verdict, which `runs` leaves out.
+    /// The re-runs that came to no verdict, which `runs` leaves out (`ratio`).
     no_verdict: u32 = 0,
 
     /// How many candidates are run at most, as in DFL's own property tests.
@@ -160,9 +163,10 @@ pub const Search = struct {
     /// Whether to go through the candidates once more. After the last round
     /// none of the candidates of `best` is known to fail as the case did,
     /// unless the search was cut short. There is no round when no candidate
-    /// could be told to, nor for a case without a verdict.
+    /// could be told to, nor for a case without a verdict or of an
+    /// `:integration` suite.
     pub fn round(s: *Search) bool {
-        if (!s.first.isVerdict() or !s.taken or s.cut_short or !s.first.placed) return false;
+        if (s.integration or !s.first.isVerdict() or !s.taken or s.cut_short or !s.first.placed) return false;
         s.taken = false;
         return true;
     }
@@ -221,7 +225,9 @@ pub const Search = struct {
             try w.print("{s}{s}", .{ case, f.inputs });
             // Not told by their text: `kwspec:cut` leaves out some of it.
             if (s.best != s.first) try w.print("  shrunk from\n{s}", .{s.first.inputs});
-            if (!s.first.placed)
+            if (s.integration)
+                try w.writeAll("  not shrunk (integration suite)\n")
+            else if (!s.first.placed)
                 try w.writeAll("  not fully minimal: no smaller input was tried, as it is not known where the error was raised\n")
             else if (s.cut_short)
                 try w.print("  not fully minimal: {d} smaller inputs were tried, and there are more\n", .{s.tries})
@@ -236,15 +242,17 @@ pub const Search = struct {
 
     /// How often the case failed when it ran again (§7.4). An error whose
     /// place is not known is said neither to be the case's nor to be another,
-    /// and so makes no race.
+    /// and so makes no race. Nor does a re-run without a verdict; of an
+    /// `:integration` suite it is still one of those the ratio is over.
     fn ratio(s: *const Search, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const over = if (s.integration) s.runs + s.no_verdict else s.runs;
         if (s.first.placed)
-            try w.print("  failed {d} of {d} re-runs", .{ s.same, s.runs })
+            try w.print("  failed {d} of {d} re-runs", .{ s.same, over })
         else
-            try w.print("  raised an error in {d} of {d} re-runs, not known to be the same one", .{ s.unknown, s.runs });
+            try w.print("  raised an error in {d} of {d} re-runs, not known to be the same one", .{ s.unknown, over });
         if (s.other > 0) try w.print(", and {d} another way", .{s.other});
         if (s.first.placed and s.unknown > 0) try w.print(", and {d} by an error not known to be the same one", .{s.unknown});
-        if (s.no_verdict > 0) try w.print(", and {d} more came to no verdict", .{s.no_verdict});
+        if (s.no_verdict > 0) try w.print(", and {d}{s} came to no verdict", .{ s.no_verdict, if (s.integration) "" else " more" });
         try w.writeAll(if (s.same + s.unknown < s.runs) ": likely race\n" else "\n");
         if (!s.first.placed or s.unknown > 0) try w.writeAll("  (a debug build knows where an error was raised, unless it came through thousands of calls)\n");
     }
@@ -459,6 +467,71 @@ test "an error whose place is known is not said to be another than one whose pla
     s.again(try failing("255", .@"error", "the body of the spec\na b "));
     try testing.expectEqual(0, s.other);
     try testing.expectEqual(1, s.unknown);
+}
+
+test "of an integration suite no smaller input is looked for, and the report says so" {
+    // Also of an error whose place is not known: nothing is tried either way.
+    for ([_]bool{ true, false }) |placed| {
+        const failed = try failing("4000", .@"error", "the body of the spec\na b ");
+        failed.placed = placed;
+        var s: Search = .init(testing.allocator, failed);
+        defer s.deinit();
+        s.integration = true;
+        try testing.expect(!s.round());
+        for (0..2) |_| {
+            const again = try failing("4000", .@"error", "the body of the spec\na b ");
+            again.placed = placed;
+            s.again(again);
+        }
+        var buf: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try s.report("  case 2 of 5\n", &w);
+        try testing.expectStringStartsWith(w.buffered(),
+            \\spec a-spec: failed: error
+            \\  A spec.
+            \\  defspec at specs/x.dfl:9
+            \\  seed 7
+            \\  case 2 of 5
+            \\    qty = 4000
+            \\  not shrunk (integration suite)
+            \\
+        );
+        try testing.expect(std.mem.find(u8, w.buffered(), if (placed)
+            "\n  failed 2 of 2 re-runs\n"
+        else
+            "\n  raised an error in 2 of 2 re-runs, not known to be the same one\n") != null);
+    }
+}
+
+test "the ratio of an integration suite is over both re-runs, with a verdict or without" {
+    // What a re-run came to; null is one that passed.
+    for ([_]struct { [2]??run_.Kind, []const u8 }{
+        .{ .{ .check, .environment }, "  failed 1 of 2 re-runs, and 1 came to no verdict\n" },
+        .{ .{ run_.harness_error, .environment }, "  failed 0 of 2 re-runs, and 2 came to no verdict\n" },
+        // One that passed still makes a race.
+        .{ .{ null, .environment }, "  failed 0 of 2 re-runs, and 1 came to no verdict: likely race\n" },
+    }) |case| {
+        const again, const wanted = case;
+        var s: Search = .init(testing.allocator, try failing("5", .check, "s"));
+        defer s.deinit();
+        s.integration = true;
+        for (again) |kind| s.again(if (kind) |k| try failing("5", k, "s") else null);
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try s.ratio(&w);
+        try testing.expectEqualStrings(wanted, w.buffered());
+    }
+
+    // The same of an error whose place is not known.
+    var s: Search = .init(testing.allocator, try raising("5"));
+    defer s.deinit();
+    s.integration = true;
+    s.again(try raising("5"));
+    s.again(try failing("5", .environment, "s"));
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try s.ratio(&w);
+    try testing.expectStringStartsWith(w.buffered(), "  raised an error in 1 of 2 re-runs, not known to be the same one, and 1 came to no verdict\n");
 }
 
 test "a candidate that breaks another invariant is not taken" {
