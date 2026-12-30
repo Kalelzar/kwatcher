@@ -49,6 +49,7 @@
 const std = @import("std");
 const process = @import("process.zig");
 const records = @import("records.zig");
+const redact = @import("redact.zig");
 
 const Inbox = process.Inbox;
 const Process = process.Process;
@@ -449,6 +450,8 @@ pub const Run = struct {
         };
         const kwev = if (run.proc.log.last.items.len > 0) run.proc.log.last.items else "none";
         const kwrc = if (run.lastRecord()) |r| try arena.print("{f}", .{r}) else "none";
+        // Before the trim, which may take the end of a live argument's value.
+        const stderr = try redact.redacted(arena, run.proc.inbox.stderr.items);
         return run.fail(.crash, site,
             \\  the SUT ended while this form ran: {s}
             \\  its last KWEV record: {s}
@@ -456,7 +459,7 @@ pub const Run = struct {
             \\  the end of its standard error:
             \\{s}
             \\
-        , .{ status, kwev, kwrc, std.mem.trimEnd(u8, run.proc.inbox.stderr.items, "\r\n") });
+        , .{ status, kwev, kwrc, std.mem.trimEnd(u8, stderr, "\r\n") });
     }
 
     /// Whether `await` and `closed` see `r` on `channel`.
@@ -2351,6 +2354,30 @@ test "a record cut short, or none of the channel's, is the SUT's fault while it 
         else
             try f.expectFailure(.@"await-timeout", "0 of 1 records match");
     };
+}
+
+test "the end of the standard error in a crash has no value, also one that ends with it" {
+    for ([_]struct { value: []const u8 = "", stderr: []const u8, says: []const u8 }{
+        .{ .value = "t0k.en\r\n", .stderr = "no price for t0k.en\r\n", .says = "no price for <redacted rt>\n" },
+        .{ .value = "t0k.en\n\n", .stderr = "no price for\nt0k.en\n\n\r\n", .says = "no price for\n<redacted rt>\n" },
+        // Without the value, and without any.
+        .{ .value = "t0k.en\r\n", .stderr = "no price for t0k.em\r\n\r\n", .says = "no price for t0k.em\n" },
+        .{ .stderr = "no price for t0k.en\r\n", .says = "no price for t0k.en\n" },
+    }) |case| {
+        defer redact.forget();
+        try redact.add("rt", case.value);
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        try f.run.proc.inbox.stderr.appendSlice(testing.allocator, case.stderr);
+        f.run.proc.inbox.exited = true;
+        f.run.proc.term = .{ .exited = 1 };
+        try testing.expectError(error.SpecFailed, f.wait(.some, 0, "a"));
+        try testing.expectEqual(.crash, f.run.failure.?.kind);
+        const start = "  the end of its standard error:\n";
+        const text = f.run.failure.?.text;
+        try testing.expectEqualStrings(case.says, text[std.mem.find(u8, text, start).? + start.len ..]);
+    }
 }
 
 /// Answers every request.

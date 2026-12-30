@@ -144,101 +144,164 @@ fn find(text: []const u8) Found {
 
 const Match = union(enum) { none, unfinished, len: usize };
 
+/// The most encodings one in another that a value is found in: a URL in JSON
+/// in the string that a log line is, printed by a `check`.
+const max_layers = 4;
+
 /// Whether `text` starts with `value`: as it is, or as a DFL or a JSON string
-/// or a URL has it, also a string in a string. So before each byte there may
-/// be any number of `\`.
+/// or a URL has it, or one of these in another, `max_layers` deep. The longest
+/// that it is.
+///
+/// Each way to read `text` is tried from its start to its end. To choose at
+/// each `\` or `%` whether it is one that `value` has or an escape loses a
+/// value that has what looks like one.
 fn match(text: []const u8, value: []const u8) Match {
-    var i: usize = 0;
-    var j: usize = 0;
-    var escaped = false;
-    while (j < value.len) {
-        const before = i;
-        while (i < text.len and text[i] == '\\') i += 1;
-        if (value[j] == '\\') {
-            while (backslash(text[i..], i > before)) |len| i += len;
-            if (i == before) return if (i == text.len) .unfinished else .none;
-            while (j < value.len and value[j] == '\\') j += 1;
-            escaped = true;
-            continue;
-        }
-        escaped = escaped or i > before;
+    // Up to the first escape all of them read the same.
+    const same = for (value, 0..) |v, i| {
         if (i == text.len) return .unfinished;
-        const rest = text[i..];
-        const c = value[j];
-        // As it is, `%25` starts with a `%` too.
-        if (c == '%' and percent(rest) == '%') switch (match(rest[3..], value[j + 1 ..])) {
-            .len => |len| return .{ .len = i + 3 + len },
-            .none, .unfinished => {},
+        if (text[i] == '\\' or text[i] == '%') break i;
+        if (!is(text[i], v)) return .none;
+    } else return .{ .len = value.len };
+
+    var best: Match = .none;
+    longest(&best, .{ .text = text, .at = same }, value[same..]);
+    return best;
+}
+
+/// Makes `best` what `value` is at the start of `start`, or of that with more
+/// layers, when that is longer.
+fn longest(best: *Match, start: Reader, value: []const u8) void {
+    var r = start;
+    var escapes = false;
+    for (value) |v| {
+        const c = r.next(r.layers) catch {
+            if (best.* == .none) best.* = .unfinished;
+            break;
         };
-        if (rest[0] == c or (c == ' ' and rest[0] == '+')) {
-            i += 1;
-            j += 1;
-        } else if (percent(rest) == c) {
-            i += 3;
-            j += 1;
-        } else if (if (escaped) unescaped(rest) else null) |u| {
-            const bytes = u.bytes[0..u.count];
-            if (!std.mem.startsWith(u8, value[j..], bytes)) return .none;
-            i += u.len;
-            j += bytes.len;
-        } else {
-            // An escape that is cut off: the longest is `\u{10ffff}`.
-            return if ((escaped or rest[0] == '%') and rest.len < "u{10ffff}".len) .unfinished else .none;
-        }
-        escaped = false;
+        escapes = escapes or c == '\\' or c == '%';
+        if (!is(c, v)) break;
+    } else if (best.* != .len or best.len < r.at) best.* = .{ .len = r.at };
+    // One more reads something else only where there are escapes, and with a
+    // layer that has read none it is as without that one.
+    if (r.layers == max_layers or !escapes or !r.decoded) return;
+    for ([_]bool{ false, true }) |url| {
+        var inner = start;
+        inner.urls[inner.layers] = url;
+        inner.layers += 1;
+        inner.decoded = false;
+        longest(best, inner, value);
     }
-    return .{ .len = i };
 }
 
-/// The length of the `\` that `text` starts with. `escaped`: whether one is
-/// before it.
-fn backslash(text: []const u8, escaped: bool) ?usize {
-    if (text.len == 0) return null;
-    if (text[0] == '\\') return 1;
-    if (percent(text) == '\\') return 3;
-    const u = (if (escaped) unescaped(text) else null) orelse return null;
-    return if (u.bytes[0] == '\\') u.len else null;
+/// Whether `c` stands for `v`: a URL may have a `+` for a space.
+fn is(c: u8, v: u8) bool {
+    return c == v or (v == ' ' and c == '+');
 }
 
-/// The byte that the `%XX` at the start of `text` is.
-fn percent(text: []const u8) ?u8 {
-    if (text.len < 3 or text[0] != '%') return null;
-    return std.fmt.parseInt(u8, text[1..3], 16) catch null;
-}
+/// What `text` is without the escapes of its `layers` encodings, the outermost
+/// first, each one of a URL or else of a string. An escape that is none stands
+/// for itself.
+const Reader = struct {
+    text: []const u8,
+    at: usize,
+    layers: usize = 0,
+    urls: [max_layers]bool = undefined,
+    /// Whether the last of them had an escape so far, or there is none.
+    decoded: bool = true,
+    /// Of a character that an escape is, by layer: the bytes to come.
+    held: [max_layers]struct { bytes: [4]u8 = undefined, at: u3 = 0, len: u3 = 0 } = @splat(.{}),
 
-/// What the escape is that `text` has after its `\`, and how long it is there.
-fn unescaped(text: []const u8) ?struct { len: usize, bytes: [4]u8, count: usize } {
-    const c: u8 = switch (text[0]) {
-        'n' => '\n',
-        'r' => '\r',
-        't' => '\t',
-        'b' => 8,
-        'f' => 12,
-        'x' => {
-            if (text.len < 3) return null;
-            const byte = std.fmt.parseInt(u8, text[1..3], 16) catch return null;
-            return .{ .len = 3, .bytes = .{ byte, 0, 0, 0 }, .count = 1 };
-        },
-        'u' => {
-            const digits, const len = if (std.mem.cutPrefix(u8, text, "u{")) |rest| braced: {
-                const digits = (std.mem.cutScalar(u8, rest, '}') orelse return null)[0];
-                break :braced .{ digits, digits.len + 3 };
-            } else if (text.len < 5) return null else .{ text[1..5], 5 };
-            const point = std.fmt.parseInt(u21, digits, 16) catch return null;
-            var bytes: [4]u8 = undefined;
-            const count = std.unicode.utf8Encode(point, &bytes) catch return null;
-            return .{ .len = len, .bytes = bytes, .count = count };
-        },
-        else => return null,
-    };
-    return .{ .len = 1, .bytes = .{ c, 0, 0, 0 }, .count = 1 };
-}
+    /// The next byte with the escapes of the first `layers` read.
+    fn next(r: *Reader, layers: usize) error{End}!u8 {
+        if (layers == 0) {
+            if (r.at == r.text.len) return error.End;
+            defer r.at += 1;
+            return r.text[r.at];
+        }
+        const held = &r.held[layers - 1];
+        if (held.at < held.len) {
+            defer held.at += 1;
+            return held.bytes[held.at];
+        }
+        const c = try r.next(layers - 1);
+        const url = r.urls[layers - 1];
+        if (c != @as(u8, if (url) '%' else '\\')) return c;
+        const after = r.*;
+        if (if (url) try r.hex(layers - 1, 2) else try r.escape(layers - 1)) |point| {
+            // `\xe9` is a byte, and `\u00e9` a character.
+            const len = if (url or point >= byte) one: {
+                held.bytes[0] = @truncate(point);
+                break :one 1;
+            } else std.unicode.utf8Encode(point, &held.bytes) catch 0;
+            if (len > 0) {
+                held.at = 1;
+                held.len = len;
+                r.decoded = r.decoded or layers == r.layers;
+                return held.bytes[0];
+            }
+        }
+        r.* = after;
+        return c;
+    }
+
+    /// Added to the byte that a `\x` is: past every character, and no part of
+    /// the byte.
+    const byte = 0x11_0000;
+
+    /// The character that is escaped after a `\`, or the byte and `byte`.
+    fn escape(r: *Reader, layers: usize) error{End}!?u21 {
+        return switch (try r.next(layers)) {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => 8,
+            'f' => 12,
+            'x' => byte + (try r.hex(layers, 2) orelse return null),
+            'u' => {
+                const point = try r.unit(layers) orelse return null;
+                const high = std.math.cast(u16, point) orelse return point;
+                if (!std.unicode.utf16IsHighSurrogate(high)) return point;
+                // JSON has a character past U+FFFF in two.
+                if (try r.next(layers) != '\\' or try r.next(layers) != 'u') return null;
+                const low = std.math.cast(u16, try r.unit(layers) orelse return null) orelse return null;
+                return std.unicode.utf16DecodeSurrogatePair(&.{ high, low }) catch null;
+            },
+            '"', '\\', '/', '\'' => |c| c,
+            else => null,
+        };
+    }
+
+    /// The number after a `\u`: of four digits, or any in braces.
+    fn unit(r: *Reader, layers: usize) error{End}!?u21 {
+        const after = r.*;
+        if (try r.next(layers) != '{') {
+            r.* = after;
+            return r.hex(layers, 4);
+        }
+        var n: u21 = 0;
+        while (true) {
+            const c = try r.next(layers);
+            if (c == '}') return if (n < byte) n else null;
+            const digit = std.fmt.charToDigit(c, 16) catch return null;
+            n = std.math.mul(u21, n, 16) catch return null;
+            n += digit;
+        }
+    }
+
+    /// The number of `digits` hexadecimal digits.
+    fn hex(r: *Reader, layers: usize, digits: usize) error{End}!?u21 {
+        var n: u21 = 0;
+        for (0..digits) |_| n = n * 16 + (std.fmt.charToDigit(try r.next(layers), 16) catch return null);
+        return n;
+    }
+};
 
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
-fn forget() void {
+/// Of a test, at its end.
+pub fn forget() void {
     for (secrets.items) |secret| {
         gpa.free(secret.name);
         gpa.free(secret.value);
@@ -300,6 +363,45 @@ test "a value is redacted as a string, JSON or a URL has it" {
     // One that is an escape as it is.
     try add("escape", "x%25y\\n");
     for ([_][]const u8{ "x%25y\\n", "x%25y\\\\n", "x%2525y%5Cn" }) |text| try expectRedacted(text, "<redacted escape>");
+}
+
+test "a value with what looks like an escape is redacted too" {
+    defer forget();
+    const arena = std.heap.smp_allocator;
+    for ([_][]const u8{
+        "\\x5c",           "a\\x5cb",      "\\x5c\\x5c\\u005c\\\\x5c", "\\\\", "a\\",     "\\u{5c}n\\n\n", "%5C%255c%",
+        "\\%5cx5c",        "\"\\\"",       "\\ud83d\u{1f600}\\",       "+ +",  "\\u{11005c}", "\\x5",          "\\u12 \\q",
+        "a\"b\\\n é/+ %", "end\r\n",
+    }) |value| {
+        try add("rt", value);
+        defer forget();
+        try expectRedacted(value, "<redacted rt>");
+        // Each encoding of it, and each of that, and so on.
+        var texts: []const []const u8 = &.{value};
+        for (0..max_layers) |_| {
+            var next: std.ArrayList([]const u8) = .empty;
+            for (texts) |text| {
+                const json = try arena.print("{f}", .{std.json.fmt(text, .{})});
+                const ascii = try arena.print("{f}", .{std.json.fmt(text, .{ .escape_unicode = true })});
+                var bytes: std.ArrayList(u8) = .empty;
+                var points: std.ArrayList(u8) = .empty;
+                var url: std.ArrayList(u8) = .empty;
+                for (text) |c| {
+                    try bytes.print(arena, "\\x{x:0>2}", .{c});
+                    if (std.ascii.isAlphanumeric(c)) try url.append(arena, c) else try url.print(arena, "%{X:0>2}", .{c});
+                    if (c == '\\' or c < ' ') try points.print(arena, "\\u{x:0>4}", .{c}) else try points.append(arena, c);
+                }
+                for ([_][]const u8{ json[1 .. json.len - 1], ascii[1 .. ascii.len - 1], bytes.items, points.items, url.items }) |encoded| {
+                    try expectRedacted(encoded, "<redacted rt>");
+                    try next.append(arena, encoded);
+                }
+            }
+            texts = next.items;
+        }
+    }
+    // What is not the value stays, also where an escape is none or is cut off.
+    try add("rt", "a\\x5cb");
+    for ([_][]const u8{ "a\\b", "a\\\\b", "a\\x5c", "a\\x5", "a\\\\x5c", "a%5Cx5", "a\\u{110000}", "a\\u{ffffffff}b", "\\", "%", "%5" }) |text| try expectRedacted(text, text);
 }
 
 test "a text that is cut has no part of a value" {
