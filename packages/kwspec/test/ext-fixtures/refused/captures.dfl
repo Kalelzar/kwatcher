@@ -1,0 +1,87 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What `(passthrough :capture NAME :redact (FIELD...))` may say (design §4.6).
+
+(module kwspec-fixtures:captures)
+(require kwspec)
+
+(defspec captures () ()
+  "Is right, with a fault too."
+  (kwspec:on idp #t (respond 200 "{}") (passthrough :capture "discovery"))
+  (kwspec:on idp #t (passthrough :capture "keycloak/re-fresh.v1" :redact ("access_token" "refresh_token")))
+  (kwspec:on idp #t (passthrough (delay (kwspec:ms 300)) :capture "a/b/c" :redact ())))
+
+(defspec leads-up () ()
+  "Its file would not be under DIR."
+  (kwspec:on idp #t (passthrough :capture "../token"))) ;! :invalid-capture-name
+
+(defspec leads-up-in-the-middle () ()
+  "Nor is this one's name one that only its directory has."
+  (kwspec:on idp #t (passthrough :capture "a/../token"))) ;! :invalid-capture-name
+
+(defspec is-absolute () ()
+  "Its file would be where the name says."
+  (kwspec:on idp #t (passthrough :capture "/tmp/token"))) ;! :invalid-capture-name
+
+(defspec is-absolute-on-windows () ()
+  "The same with a drive."
+  (kwspec:on idp #t (passthrough :capture "C:/token"))) ;! :invalid-capture-name
+
+(defspec has-a-backslash () ()
+  "It is a directory on one system and a name on another."
+  (kwspec:on idp #t (passthrough :capture "..\\token"))) ;! :invalid-capture-name
+
+(defspec has-no-name () ()
+  "Its file would have none."
+  (kwspec:on idp #t (passthrough :capture ""))) ;! :invalid-capture-name
+
+(defspec redacts-nothing-captured () ()
+  "Nothing is written that could have a FIELD."
+  (kwspec:on idp #t (passthrough :redact ("access_token")))) ;! :redact-without-capture
+
+(defspec redacts-nothing-captured-of-a-fault () ()
+  "The same after a fault."
+  (kwspec:on idp #t (passthrough (delay 5) :redact ()))) ;! :redact-without-capture
+
+(defspec names-by-a-form () ()
+  "What `respond-recorded` answers with is known when the spec compiles."
+  (kwspec:on idp #t (passthrough :capture (concat "a" "b")))) ;! :malformed-form
+
+(defspec redacts-no-list () ()
+  "The FIELDs are in a list."
+  (kwspec:on idp #t (passthrough :capture "token" :redact "access_token"))) ;! :malformed-form
+
+(defspec redacts-a-number () ()
+  "A FIELD is a string."
+  (kwspec:on idp #t (passthrough :capture "token" :redact (5)))) ;! :malformed-form
+
+(defspec captures-with-no-name () ()
+  "The NAME is not there."
+  (kwspec:on idp #t (passthrough :capture))) ;! :malformed-form
+
+(defspec has-another-option () ()
+  "There are two options."
+  (kwspec:on idp #t (passthrough :record "token"))) ;! :malformed-form
+
+(defsuite suite
+    ((idp :inverted :driver http-client :upstream "http://a.test"))
+  "Its channel has an upstream."
+  :integration)
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

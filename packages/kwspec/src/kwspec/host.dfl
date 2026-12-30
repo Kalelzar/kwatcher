@@ -83,7 +83,10 @@
   (headers (list header) "The headers.")
   (body string "The body.")
   (passthrough bool "Whether the channel's upstream is to answer in its place: then the rest but `delay` says nothing." :default #f)
-  (delay u64 "Of a `passthrough`, for how many milliseconds what the upstream responds is held before the SUT has it (design §8.5); 0 for none." :default 0))
+  (delay u64 "Of a `passthrough`, for how many milliseconds what the upstream responds is held before the SUT has it (design §8.5); 0 for none." :default 0)
+  (capture string "Of a `passthrough`, what the exchange is named for `--capture` (design §10.4); \"\" for nothing." :default "")
+  (redacts bool "Whether it has a `:redact`, one without a FIELD too." :default #f)
+  (redact (list string) "The FIELDs of its `:redact`." :default nil))
 
 (defenum quantifier u8
   "How many matching records an `await` wants (design §4.5)."
@@ -277,6 +280,12 @@
   "Writes GATE to gate.txt and IMPLEMENTER to implementer.txt in the directory DIR, which it makes when there is none, in place of what they had. Nil, or why it cannot."
   :effects (io fs-read fs-write fs-create))
 
+;;; The exchanges that `--capture` writes (design §10.4).
+
+(extern :function write-captures ((dir string)) (or string nil)
+  "Writes the exchanges that were named since it was first called, which makes the runs from then on keep them, to the directory DIR, which it makes when there is none, and then the index of all that is there. Nil, or why it cannot."
+  :effects (io fs-read fs-write fs-create mutable))
+
 ;;; What the driver modules read a record with.
 
 (extern :function field ((r record) (name string)) (or string nil)
@@ -300,5 +309,5 @@
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports
+        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures
         field record-header op status body upstream-response)

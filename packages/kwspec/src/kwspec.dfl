@@ -45,7 +45,8 @@
 
 (deferrors form-error
   "A body form that is written wrong."
-  :malformed-form :unknown-quantifier :unknown-response :comes-with-phase-2d :unassigned-fault)
+  :malformed-form :unknown-quantifier :unknown-response :comes-with-phase-2d :unassigned-fault
+  :invalid-capture-name :redact-without-capture)
 
 (defun ms ((n u64))
   "N milliseconds."
@@ -248,6 +249,22 @@
 (defun passed-on ((delay u64))
   "What `(passthrough)` answers: what the channel's upstream does, DELAY milliseconds after it does; 0 for `(passthrough)` alone."
   (kwspec:host:make-response :status 0 :headers nil :body "" :passthrough #t :delay delay))
+
+(defun captured ((r kwspec:host:response) (name string) (redacts bool))
+  "R, what a `(passthrough :capture NAME)` answers; REDACTS when it has a `:redact`. The extension knows it by its name (ext/kwspec/channels.zig)."
+  (let ((out kwspec:host:response r))
+    (setf (.capture out) name)
+    (setf (.redacts out) redacts)
+    out))
+
+(defun redacting ((r kwspec:host:response) (field string))
+  "R, with FIELD after the others of its `:redact`."
+  (let ((out kwspec:host:response r)
+        (fields (list string) nil))
+    (foreach (.redact r) (push-back fields it))
+    (push-back fields field)
+    (setf (.redact out) fields)
+    out))
 
 (defun decode-body [[t type]] ((r record))
   "What the body of R, as JSON, makes of a T."
@@ -614,24 +631,81 @@ top-level form has, as those one macro call makes have one column."
   "Whether NAME is a response of the design's phase 2d."
   (or (= name "contract") (= name "respond-recorded")))
 
-(defun delay-of ((passthrough (list dfull:form)))
-  "The D of `(passthrough (delay D))`, from the items of the response PASSTHROUGH; 0 when it has none. `delay` is the one fault there is (design §8.5)."
-  (declare (raises :malformed-form :comes-with-phase-2d :unassigned-fault))
+;;; `(passthrough [FAULT] [:capture NAME [:redact (FIELD...)]])`, from its items.
+
+(defun faulty-p ((passthrough (list dfull:form)))
+  "Whether PASSTHROUGH has a FAULT: what is no keyword."
   (if (= (length passthrough) 1)
+      #f
+      (typecase (item passthrough 1) (dfull:form:keyword #f) (#t))))
+
+(defun delay-of ((passthrough (list dfull:form)))
+  "The D of the `(delay D)` of PASSTHROUGH, 0 when it has no fault. `delay` is the one there is (design §8.5)."
+  (declare (raises :malformed-form :unassigned-fault))
+  (if (not (faulty-p passthrough))
       (dfull:form:literal (dfull:literal:integer "0"))
-      (let ((fault dfull:form (item passthrough 1)))
-        ;; What a capture is named.
-        (typecase fault (dfull:form:keyword (raise :comes-with-phase-2d)) (nil))
+      (let ((fault dfull:form (item passthrough 1))
+            (parts (list dfull:form) (dfull:items fault)))
         (when (= (head-of fault) "") (raise :malformed-form))
         (unless (= (head-of fault) "delay") (raise :unassigned-fault))
-        (let ((parts (list dfull:form) (dfull:items fault)))
-          (unless (= (length parts) 2) (raise :malformed-form))
-          (when (> (length passthrough) 2)
-            (typecase (item passthrough 2) (dfull:form:keyword (raise :comes-with-phase-2d)) ((raise :malformed-form))))
-          (item parts 1)))))
+        (unless (= (length parts) 2) (raise :malformed-form))
+        (item parts 1))))
+
+(defun literal-string ((l dfull:literal))
+  "The string L is; :malformed-form for another literal."
+  (declare (raises :malformed-form))
+  (typecase l (dfull:literal:string l) ((raise :malformed-form))))
+
+(defun written-string ((f dfull:form))
+  "The string that F is written as; :malformed-form for any other form."
+  (declare (raises :malformed-form))
+  (typecase f (dfull:form:literal (literal-string f)) ((raise :malformed-form))))
+
+(defun file-name-p ((name string))
+  "Whether NAME, a part of a capture's, has only what Windows too has in a file's name. None may be `.` or `..`, or end as these do."
+  (let ((ok bool (not (= name "")))
+        (last u8 0))
+    (foreach name
+      (when (or (< it 32) (= it 127) (= it 34) (= it 42) (= it 58) (= it 60) (= it 62) (= it 63) (= it 92) (= it 124))
+        (setf ok #f))
+      (setf last it))
+    (and ok (not (= last 46)) (not (= last 32)))))
+
+(defun capture-name-p ((name string))
+  "Whether NAME says where under a directory a file is: parts with a `/` between two, none of which leads out of it."
+  (let ((ok bool #t))
+    (foreach (split "/" name) (unless (file-name-p it) (setf ok #f)))
+    ok))
+
+(defun capture-of ((passthrough (list dfull:form)))
+  "The NAME of the `:capture` of PASSTHROUGH, \"\" when it has none."
+  (declare (raises :malformed-form :invalid-capture-name :redact-without-capture))
+  (let ((options (list dfull:form) (from passthrough (if (faulty-p passthrough) 2 1)))
+        (count u64 (length options)))
+    (if (= count 0)
+        ""
+        (progn
+          (when (keyword-p (item options 0) "redact") (raise :redact-without-capture))
+          (unless (and (keyword-p (item options 0) "capture") (or (= count 2) (= count 4))) (raise :malformed-form))
+          (when (= count 4)
+            (unless (and (keyword-p (item options 2) "redact") (dfull:listp (item options 3))) (raise :malformed-form)))
+          (let ((name string (written-string (item options 1))))
+            (unless (capture-name-p name) (raise :invalid-capture-name))
+            name)))))
+
+(defun redact-of ((passthrough (list dfull:form)))
+  "The FIELDs of the `:redact` of PASSTHROUGH, whose `:capture` was read; nil when it has none."
+  (declare (raises :malformed-form))
+  (let ((out (list string) nil)
+        (count u64 (length passthrough)))
+    (if (< count 5)
+        nil
+        (progn
+          (foreach (dfull:items (item passthrough (-| u64 count 1))) (push-back out (written-string it)))
+          out))))
 
 (defmacro on (&whole form &rest forms)
-  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, or (passthrough), what the channel's upstream responds to it, which (passthrough (delay D)) holds for D milliseconds; and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish."
+  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, or (passthrough), what the channel's upstream responds to it, which (passthrough (delay D)) holds for D milliseconds; and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish. (passthrough :capture NAME) names the exchange for the harness's `--capture DIR`, which writes it to DIR/NAME.kwrc; :redact (FIELD...) after it says which fields of the response's body are credentials, and it has to be there when the request carries one."
   (declare (transparent))
   (let ((site dfull:form (site-of "on" form forms))
         (channel dfull:form (string-form (name-of (item forms 0))))
@@ -658,6 +732,14 @@ top-level form has, as those one macro call makes have one column."
                                      (replies `(kwspec:amqp:reply ,(item parts 1)))
                                      (#t `(answer ,(item parts 1) ,(item parts 2)))))
             (number dfull:form (dfull:form:literal (dfull:literal:integer (format "~D" at)))))
+        (when passes
+          (let ((name string (capture-of parts))
+                (fields (or (list string) nil) (redact-of parts)))
+            (unless (= name "")
+              (setf answer `(kwspec::captured ,answer ,(string-form name) ,(typecase fields (nil '#f) ('#t))))
+              (typecase fields
+                (nil nil)
+                ((foreach fields (setf answer `(kwspec::redacting ,answer ,(string-form it)))))))))
         ;; No channel takes a reply and another response.
         (unless (or (= answers "") (= replies (= answers "reply"))) (raise :malformed-form))
         ;; One `passthrough` is enough for the channel to need an upstream.

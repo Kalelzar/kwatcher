@@ -33,9 +33,16 @@ pub fn redacted(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemor
     var pieces: Pieces = .{ .text = text };
     while (pieces.next()) |piece| switch (piece) {
         .text => |t| try out.appendSlice(allocator, t),
-        .secret => |name| try out.print(allocator, marker, .{name}),
+        .secret => |secret| try out.print(allocator, marker, .{secret.name}),
     };
     return out.toOwnedSlice(allocator);
+}
+
+/// The argument whose value is the first in `text`, null when there is none.
+pub fn nameIn(text: []const u8) ?[]const u8 {
+    var pieces: Pieces = .{ .text = text };
+    while (pieces.next()) |piece| if (piece == .secret) return piece.secret.name;
+    return null;
 }
 
 const marker = "<redacted {s}>";
@@ -56,10 +63,10 @@ pub const Start = struct {
                 if (t.len > left) return w.writeAll(s.more);
                 left -= t.len;
             },
-            .secret => |name| {
+            .secret => |secret| {
                 if (left == 0) return w.writeAll(s.more);
-                try w.print(marker, .{name});
-                left -|= marker.len - "{s}".len + name.len;
+                try w.print(marker, .{secret.name});
+                left -|= marker.len - "{s}".len + secret.name.len;
             },
         };
     }
@@ -80,12 +87,12 @@ pub fn cutBefore(text: []const u8, at: usize) usize {
     return at;
 }
 
-/// `text` in order: what it says, and the names of the values in it.
-const Pieces = struct {
+/// `text` in order: what it says, and the values in it.
+pub const Pieces = struct {
     text: []const u8,
     at: usize = 0,
 
-    fn next(p: *Pieces) ?union(enum) { text: []const u8, secret: []const u8 } {
+    pub fn next(p: *Pieces) ?union(enum) { text: []const u8, secret: Secret } {
         const from = p.at;
         if (secrets.items.len == 0) p.at = p.text.len;
         while (p.at < p.text.len) {
@@ -100,7 +107,7 @@ const Pieces = struct {
                     // First what is before it, and then this again.
                     if (p.at > from) break;
                     p.at += f.len;
-                    return .{ .secret = f.name };
+                    return .{ .secret = f.secret };
                 },
             }
         }
@@ -119,7 +126,7 @@ fn marked(text: []const u8) ?usize {
     return null;
 }
 
-const Found = union(enum) { none, unfinished, found: struct { len: usize, name: []const u8 } };
+const Found = union(enum) { none, unfinished, found: struct { len: usize, secret: Secret } };
 
 /// The longest value that `text` starts with. `unfinished`: it may start with
 /// one that goes on after its end.
@@ -135,7 +142,7 @@ fn find(text: []const u8) Found {
                 best = .unfinished;
             },
             .len => |len| if (best != .found or best.found.len < len) {
-                best = .{ .found = .{ .len = len, .name = secret.name } };
+                best = .{ .found = .{ .len = len, .secret = secret } };
             },
         }
     }
