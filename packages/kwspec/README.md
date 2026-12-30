@@ -259,6 +259,20 @@ wait's timeout. `delay` is the one fault there is: every other, and `(fault ...)
 as a response, is the compile error `:unassigned-fault`. The report of a spec
 that failed names each delay it injected, `fault on idp: delay 300 ms`.
 
+`(passthrough :capture "idp/discovery")`, after a `(delay D)` if there is one,
+names the exchange. A harness that is given `--capture DIR` writes it to
+`DIR/idp/discovery.kwrc` ([below](#captures)); without the option the name does
+nothing. When the request carries a credential the response may have others, so
+the author says which of its fields are:
+
+```lisp
+  (on idp (http-client:post-p raw "/token")
+    (passthrough :capture "idp/token" :redact ("access_token" "refresh_token")))
+```
+
+A FIELD is a top-level member of a JSON body or a field of a form; `:redact ()`
+says that no field is one.
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
@@ -290,6 +304,7 @@ spec of `test/sut-specs/` that shows it:
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
 | `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
+| `test/capture-specs/` | one more, whose specs name exchanges for `--capture`; `zig/specs_test.zig` is its SUT and its upstream |
 | `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
 | `test/spec-library/` | what the three suites share: structs, a trait and predicates |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
@@ -353,7 +368,7 @@ On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
 harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
-        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--secret-config FILE]
+        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -422,9 +437,9 @@ files pass too. There `dfl build` and `dfl run` need the step named, `dfl build
 harness` and `dfl run --step harness -- ...`: alone they are refused, as pkgdfl
 lets only `dfl test` run a test.
 
-`test/passthrough-specs/` and `test/discovery-specs/` run no test, as their
-specs need an upstream that `dfl test` does not give them. `zig build test` in
-`zig/` runs them.
+`test/passthrough-specs/`, `test/capture-specs/` and `test/discovery-specs/` run
+no test, as their specs need an upstream that `dfl test` does not give them. `zig
+build test` in `zig/` runs them.
 
 - **The SUT is not built.** Build it first, with `zig build install -Dkwspec-sut
   -Dtest-client` at the top of the repo. The step takes `zig-out/bin/kwspec-sut.exe`
@@ -477,6 +492,34 @@ those of a run that was cut short are empty. After the exit status 2 they are as
 they were: nothing ran. Give each of two runs at the same time a DIR of its own.
 What a spec's own code writes, with `std:io` for example, is in neither.
 
+### Captures
+
+`--capture DIR`, for an `:integration` suite, writes each exchange that a
+`(passthrough :capture NAME)` names, the last one of a NAME, to `DIR/NAME.kwrc`:
+a KWRC v4 recording of the driver `http-client` (kw-core's `KWRC.md`) with the
+`request` and the `response`. Then it writes `DIR/kwspec.fixtures`, a line
+`NAME<TAB>BLAKE3` for every `.kwrc` file under DIR, sorted. The same exchange
+makes the same file, whenever it is captured: the time and the correlation id
+are not those of the run, and the response's `Date` is left out.
+
+The files are made to be committed, so a credential is there only as KWRC's
+fingerprint, its length and BLAKE3:
+
+- the secret headers of the request (`Header.secret` of kw-http-client), and
+  `Authorization`, `Cookie` and `Set-Cookie` of both;
+- in the request, the user in its URL and the fields `password`, `refresh_token`,
+  `client_secret` and `access_token` of its URL, form or JSON body;
+- each FIELD of a `:redact`, in the request too;
+- each value of a `kwspec:live` argument, wherever it is.
+
+A request with one of these carried a credential. Its exchange is refused when
+the `passthrough` has no `:redact`, and one with a `:redact` when the body of the
+response is neither JSON nor a form: no file is written, the SUT has its response,
+and the run is a `harness error` that names the exchange and the header or the
+field, never its value. **No other credential is noticed**: one in a field of
+another name is captured as it is. Read what a new capture has before you commit
+it ([docs/delta/2D-F1.md](docs/delta/2D-F1.md)).
+
 ### Exit status
 
 The harness exits with
@@ -487,9 +530,10 @@ The harness exits with
 | 1 | it failed: `spec NAME: failed: KIND` and a report; `blocked` counts as this | who writes the SUT |
 | 1 | it passed, and `--must-fail` names it | who writes the spec |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
-| 2 | `--secret-config` is given to a suite with no `kwspec:live` argument | who runs the harness |
+| 2 | `--secret-config` is given to a suite with no `kwspec:live` argument, or `--capture` to one that is not `:integration` | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start, a `kwspec:live` argument has no value, or an upstream is not reached or breaks off | who runs the harness |
-| 3 | `harness error: the reports cannot be written to DIR: ...`; no spec ran, unless it was at the end that they could not | who runs the harness |
+| 3 | `harness error: the reports cannot be written to DIR: ...`, or the captures; no spec ran, unless it was at the end that they could not | who runs the harness |
+| 3 | `harness error: ...`: an exchange that `--capture` is to write is refused | who writes the spec |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
 Of several specs it is the greatest of what each alone would give. With 3 there

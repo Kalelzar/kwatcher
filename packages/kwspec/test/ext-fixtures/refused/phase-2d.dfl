@@ -57,10 +57,6 @@
   "Has a matcher alone."
   (kwspec:on amqp #t)) ;! :malformed-form
 
-(defspec later-capture () ()
-  "Asks the upstream, and keeps what it says."
-  (kwspec:on http-client #t (respond 200 "{}") (passthrough :capture "token"))) ;! :comes-with-phase-2d
-
 (defspec later-recording () ()
   "Answers with a recording."
   (kwspec:on http-client #t (respond-recorded "token"))) ;! :comes-with-phase-2d

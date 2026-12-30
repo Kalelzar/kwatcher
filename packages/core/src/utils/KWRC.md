@@ -217,7 +217,7 @@ replays these recordings yet.
 | # | Op | Fields |
 |---|---|---|
 | 0 | `unknown` | never written; readers refuse it |
-| 1 | `request` | method `str` (`GET`, `POST`, ...), URL `str` (query included), headers, body `str?` (null: no body), route `str` (its `@name`, or its declaration) |
+| 1 | `request` | method `str` (`GET`, `POST`, ...), URL `str` (query included), headers, body `str?` (null: no body), route `str` (its `@name`, or its declaration); the test client's adds secrets `str` (a byte for each header: 1 for one the route marks secret, else 0) |
 | 2 | `response` | answering span `u64`, status `u16`, headers, body `str` |
 | 3 | `error` | answering span `u64`, kind `u8` (0 refused, 1 timeout, 2 other) |
 
@@ -242,7 +242,9 @@ record to the harness, which answers it with a `response` or `error` record:
 
 - The `request` carries the headers as they go on the wire, secret ones
   unredacted (the harness plays the upstream), plus the body's
-  `content-type`; a streamed body is read whole first.
+  `content-type`; a streamed body is read whole first. Its secrets field
+  says which of them the route marks secret (`Header.secret`): a harness
+  that writes the request to a file writes their fingerprints there.
 - A call takes the first answer with its correlation id and span (spans of
   different traces can be equal; calls of one event share its id and are
   answered in order). An answer for no waiting call is logged and dropped.

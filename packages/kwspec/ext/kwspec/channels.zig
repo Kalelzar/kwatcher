@@ -22,6 +22,7 @@
 //!   `on` by a driver that takes what it answers with, and with an upstream
 //!   when that is a `(passthrough)`. This holds for an invariant's forms too,
 //!   as invariant.zig writes them.
+//! - A `(passthrough :capture NAME)` is for an `:integration` suite.
 //! - Each `send`, `await` and `await-all` is given the `on`s that come after
 //!   it in its body or in one around it, for the report of a request that
 //!   waits. A body is what binds `ex`, which is what ends a handler (§6.4;
@@ -47,6 +48,7 @@ const Waiting = struct { call: *Parser.FunctionCallNode, later: std.ArrayList(u8
 const unknown_channel: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "unknown_channel", .description = "the suite has no channel" } };
 const no_answer: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_answer", .description = "no `on` may answer the channel" } };
 const no_upstream: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_upstream", .description = "a `(passthrough)` has no upstream on the channel" } };
+const no_capture: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_capture", .description = "a `:capture` is only for an `:integration` suite" } };
 
 const Walk = struct {
     a: std.mem.Allocator,
@@ -131,6 +133,8 @@ const Walk = struct {
     fn read(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
         const name = functionOf(w.module, call) orelse return;
         for (waiting_calls) |waits| if (std.mem.eql(u8, name, waits)) try w.waiting.append(w.a, .{ .call = call });
+        if (std.mem.eql(u8, name, "captured") and !w.suite.what.suite.integration and call.params.len > 1 and call.params[1] == .string)
+            return w.refuse(call.loc, no_capture, call.params[1].string.value, try w.a.print("the suite '{s}' is none", .{w.suite.name}));
         const at: usize = if (std.mem.eql(u8, name, "with-handler") or std.mem.eql(u8, name, "closed-channel") or std.mem.eql(u8, name, "matching"))
             2
         else if (std.mem.eql(u8, name, "send-message") or std.mem.eql(u8, name, "await-records"))

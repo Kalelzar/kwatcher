@@ -1,0 +1,36 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `:capture` outside an `:integration` suite (design §4.6).
+
+(module kwspec-fixtures:capture-in-a-component-suite)
+(require kwspec)
+
+(defspec captures () ()
+  "No upstream answers a component suite."
+  (kwspec:on idp #t (passthrough :capture "keycloak/token" :redact ()))) ;! a `:capture` is only for an `:integration` suite 'keycloak/token' — the suite 'suite' is none ;! a `(passthrough)` has no upstream on the channel 'idp'
+
+(defspec captures-second () ()
+  "Nor in a sequence."
+  (kwspec:on idp #t (respond 200 "{}") (passthrough :capture "a"))) ;! a `:capture` is only for an `:integration` suite 'a' — the suite 'suite' is none ;! a `(passthrough)` has no upstream on the channel 'idp'
+
+(defsuite suite
+    ((idp :inverted :driver http-client))
+  "A component suite.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

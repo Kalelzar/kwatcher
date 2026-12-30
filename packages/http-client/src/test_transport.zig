@@ -49,7 +49,8 @@
 //!   call, carrying the correlation id of the event behind the call (a call
 //!   made outside any event gets a new trace rooted at the route). Headers
 //!   are sent as they go on the wire, secret ones too (the harness plays the
-//!   upstream), plus the body's `content-type`.
+//!   upstream), plus the body's `content-type`. After the route comes which
+//!   of them are secret, for what the harness writes to a file.
 //! - Harness to SUT: a `response` (status, headers, body) or an `error`
 //!   (refused, timeout, other) naming the span of the request it answers and
 //!   carrying the request's correlation id. A call takes the first answer
@@ -335,7 +336,13 @@ const Peer = struct {
             .stream => |s| .{ try s.reader.allocRemaining(allocator, .unlimited), s.content_type },
         };
         var headers: std.ArrayList(recording.Header) = try .initCapacity(allocator, wire.headers.len + 1);
-        for (wire.headers) |h| headers.appendAssumeCapacity(.{ .name = h.name, .value = h.value });
+        // One more for the body's `content-type`, which is none.
+        const secrets = try allocator.alloc(u8, wire.headers.len + 1);
+        @memset(secrets, 0);
+        for (wire.headers, secrets[0..wire.headers.len]) |h, *secret| {
+            headers.appendAssumeCapacity(.{ .name = h.name, .value = h.value });
+            secret.* = @intFromBool(h.secret);
+        }
         if (content_type) |ct| {
             for (wire.headers) |h| {
                 if (std.ascii.eqlIgnoreCase(h.name, "content-type")) break;
@@ -363,6 +370,7 @@ const Peer = struct {
             .headers = headers.items,
             .body = body,
             .route = wire.route,
+            .secrets = secrets[0..headers.items.len],
         } });
 
         try peer.mutex.lock(io);
@@ -668,6 +676,8 @@ test "a call goes to the harness as a request record; the harness's response is 
     // the body's content type.
     try testing.expectEqualStrings("Bearer token", findHeader(r.headers, "authorization") orelse return error.HeaderMissing);
     try testing.expectEqualStrings("application/json", findHeader(r.headers, "content-type") orelse return error.HeaderMissing);
+    // Which of the three is secret.
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, r.secrets orelse return error.SecretsMissing);
 
     try h.answer(req, .{ .response = .{
         .span = try TestHarness.spanOf(req),
