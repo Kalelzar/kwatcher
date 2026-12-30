@@ -21,6 +21,7 @@
 
 (module kwspec-sut-specs:package)
 (require pkgdfl)
+(require std:fs)
 
 (defpackage kwspec-sut-specs "kwspec-sut's specs"
   "The suite of examples/kwspec-sut."
@@ -36,6 +37,11 @@
 (defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
 (defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
 
+;; kwspec-sut's executable, which no step builds: from the top of the repo,
+;; `zig build install -Dkwspec-sut -Dtest-client`. Declared only so that
+;; run-specs may look there; nothing of it is compiled.
+(defdependency kwspec-sut-bin local "../../../../zig-out/bin" :lazy)
+
 (defartifact specs "specs" "The suite of examples/kwspec-sut and its specs.")
 
 (defstep harness ()
@@ -47,4 +53,50 @@
                      :main "kwspec-sut-specs:main"
                      :name "harness"))
 
-(export kwspec-sut-specs harness)
+(defstep run-specs ()
+  "Runs the suite against kwspec-sut: dfl test --step run-specs. Each spec that --must-fail names fails on purpose, and every other has to pass."
+  (pkgdfl:test-binary (harness)
+                      "--all"
+                      "--sut" (if (std:fs:exists-p "../../../../zig-out/bin/kwspec-sut.exe")
+                                  "../../../../zig-out/bin/kwspec-sut.exe"
+                                  "../../../../zig-out/bin/kwspec-sut")
+                      "--report" ".dfl-cache/report"
+                      "--must-fail" "qty-below-100"
+                      "--must-fail" "none-of-0"
+                      "--must-fail" "checks-of-a-line"
+                      "--must-fail" "undecodable"
+                      "--must-fail" "refused-as-decoded"
+                      "--must-fail" "wrong-total"
+                      "--must-fail" "wrong-item"
+                      "--must-fail" "wrong-order"
+                      "--must-fail" "wrong-status"
+                      "--must-fail" "unmatched-request"
+                      "--must-fail" "blocked"
+                      "--must-fail" "late-handler"
+                      "--must-fail" "late-handler-await"
+                      "--must-fail" "late-handler-await-all"
+                      "--must-fail" "other-branch-handler"
+                      "--must-fail" "never-published"
+                      "--must-fail" "undelivered"
+                      "--must-fail" "replied-to-nowhere"
+                      "--must-fail" "published-after-all"
+                      "--must-fail" "one-clause-unmet"
+                      "--must-fail" "one-clause-violated"
+                      "--must-fail" "breaks-an-invariant"
+                      "--must-fail" "below-20"
+                      "--must-fail" "precondition-fails"
+                      "--must-fail" "precondition-of-a-generated"
+                      "--must-fail" "uses-below-20"
+                      "--must-fail" "precondition-in-a-used"
+                      "--must-fail" "configures-for-any"
+                      "--must-fail" "configures-by-a-quotient"
+                      "--must-fail" "awaits-an-order"
+                      "--must-fail" "precondition-times-out"
+                      "--must-fail" "closed-by-a-used"
+                      "--must-fail" "fails-after-a-use"
+                      "--must-fail" "fails-in-what-it-gives"
+                      "--must-fail" "crash"
+                      "--must-fail" "crash-at-startup"
+                      "--must-fail" "undelivered-to-its-own-exchange"))
+
+(export kwspec-sut-specs harness run-specs)

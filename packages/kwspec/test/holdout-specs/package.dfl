@@ -21,6 +21,7 @@
 
 (module kwspec-sut-holdout:package)
 (require pkgdfl)
+(require std:fs)
 
 (defpackage kwspec-sut-holdout "kwspec-sut's hold-out specs"
   "The hold-out suite of examples/kwspec-sut."
@@ -36,6 +37,11 @@
 (defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
 (defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
 
+;; kwspec-sut's executable, which no step builds: from the top of the repo,
+;; `zig build install -Dkwspec-sut -Dtest-client`. Declared only so that
+;; run-specs may look there; nothing of it is compiled.
+(defdependency kwspec-sut-bin local "../../../../zig-out/bin" :lazy)
+
 (defartifact specs "specs" "The hold-out suite of examples/kwspec-sut and its specs.")
 
 (defstep harness ()
@@ -47,4 +53,14 @@
                      :main "kwspec-sut-holdout:main"
                      :name "harness"))
 
-(export kwspec-sut-holdout harness)
+(defstep run-specs ()
+  "Runs the suite against kwspec-sut: dfl test --step run-specs. Each spec that --must-fail names fails on purpose, and every other has to pass."
+  (pkgdfl:test-binary (harness)
+                      "--all"
+                      "--sut" (if (std:fs:exists-p "../../../../zig-out/bin/kwspec-sut.exe")
+                                  "../../../../zig-out/bin/kwspec-sut.exe"
+                                  "../../../../zig-out/bin/kwspec-sut")
+                      "--report" ".dfl-cache/report"
+                      "--must-fail" "the-first-beat-is-numbered-0"))
+
+(export kwspec-sut-holdout harness run-specs)

@@ -43,6 +43,8 @@
 //!   is not delivered, as a fanout exchange would give it to both;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
+//! - the step `run-specs` of each spec package names with `--must-fail` the
+//!   specs that fail here, and no other (`mustFail`);
 //! - the hold-out and integration packages of `beside` build, and `--all` of
 //!   each runs the specs of its own and no other; that of the integration one
 //!   which fails is made no smaller and runs twice more (design §7.4);
@@ -680,6 +682,15 @@ fn bind(w: *std.Io.Writer, key: []const u8) !void {
     try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(w.buffer[start..w.end]), .little);
 }
 
+/// The step `run-specs` of the package in `dir`, which `dfl test` runs, gives
+/// `--must-fail` for each of `named` and for no other spec.
+fn mustFail(r: *Runner, dir: []const u8, named: []const []const u8) !void {
+    const file = try std.Io.Dir.cwd().readFileAlloc(r.io, try r.arena.print("{s}/package.dfl", .{dir}), r.arena, .unlimited);
+    const times = std.mem.count(u8, file, "\"--must-fail\" \"");
+    if (times != named.len) r.wrong("{s}/package.dfl: {d} --must-fail, not {d}", .{ dir, times, named.len });
+    for (named) |spec| r.expect(dir, file, try r.arena.print("\"--must-fail\" \"{s}\"", .{spec}));
+}
+
 pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds, init.environ_map.get("KW_TEST_CLIENT_AMQP").?);
     const arena = init.arena.allocator();
@@ -691,6 +702,21 @@ pub fn main(init: std.process.Init) !u8 {
     var r: Runner = .{ .arena = arena, .io = init.io };
     const dfl = args[1];
     const sut = args[2];
+
+    var fails: std.ArrayList([]const u8) = .empty;
+    for (failing) |f| try fails.append(arena, f.spec);
+    for (used) |u| if (!std.mem.eql(u8, u.summary, "passed")) try fails.append(arena, u.spec);
+    try mustFail(&r, package, fails.items);
+    for (beside) |b| {
+        var named: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, b.ran, '\n');
+        while (lines.next()) |line| {
+            // The line of the totals has no tab.
+            const name, const summary = std.mem.cutScalar(u8, line, '\t') orelse continue;
+            if (!std.mem.eql(u8, summary, "passed")) try named.append(arena, name);
+        }
+        try mustFail(&r, b.package, named.items);
+    }
 
     const harness = try build(&r, dfl, package) orelse return 1;
     for (beside) |b| try suiteBeside(&r, try build(&r, dfl, b.package) orelse return 1, sut, b);
