@@ -25,6 +25,7 @@ const records = @import("records.zig");
 const redact = @import("redact.zig");
 const run_ = @import("run.zig");
 const search = @import("search.zig");
+const verified = @import("verified.zig");
 
 const Run = run_.Run;
 
@@ -152,11 +153,13 @@ pub fn await_(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, chann
     return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate(@TypeOf(predicate)){ .of = predicate }, ids, dispatch);
 }
 
-pub fn verify(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, contract: []const u8, response: []const u8, m: anytype, check: anytype, ids: []const u32, dispatch: anytype) !void {
+pub fn verify(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, contract: []const u8, response: []const u8, path: []const u8, form: []const u8, types: []const u8, m: anytype, check: anytype, ids: []const u32, dispatch: anytype) !void {
     sut.run.contract = .{ .name = contract, .response = response };
     defer sut.run.contract = null;
+    const at = try verifications.sending(path, form, types);
     const got = try send(ctx, sut, site, later, channel, m, ids, dispatch);
-    return sut.run.checkContract(site, got, try (Predicate(@TypeOf(check)){ .of = check }).call(got));
+    try sut.run.checkContract(site, got, try (Predicate(@TypeOf(check)){ .of = check }).call(got));
+    verifications.held(at);
 }
 
 /// The predicate of an `await`.
@@ -368,6 +371,25 @@ fn writeBoth(path: []const u8, gate: []const u8, implementer: []const u8) !void 
     // is no more that of an earlier run.
     try dir.writeFile(io, .{ .sub_path = "implementer.txt", .data = implementer });
     try dir.writeFile(io, .{ .sub_path = "gate.txt", .data = gate });
+}
+
+/// What `--record` writes: the harness runs one spec at a time.
+var verifications: verified.Records = .{ .gpa = gpa };
+
+pub fn specEnded(passed: bool) void {
+    verifications.ended(passed);
+}
+
+pub fn verifiedCount() u64 {
+    return verifications.count();
+}
+
+pub fn beginRecords(ctx: anytype, path: []const u8, module: []const u8) !?[]const u8 {
+    return verifications.begin(ctx.allocator, std.Io.Threaded.global_single_threaded.io(), std.Io.Dir.cwd(), path, module);
+}
+
+pub fn writeRecords(ctx: anytype, path: []const u8) !?[]const u8 {
+    return verifications.write(ctx.allocator, std.Io.Threaded.global_single_threaded.io(), std.Io.Dir.cwd(), path);
 }
 
 pub fn field(r: Record, name: []const u8) ?[]const u8 {

@@ -1,0 +1,95 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts that the run verifies, and contracts that it does not.
+
+(module kwspec-records)
+(require kwspec)
+(require kwspec:http :as http)
+(require kwspec:http-client)
+(require kwspec-shop :use)
+
+(defstruct credentials
+  "How the SUT's AMQP driver logs in."
+  (username string "The user.")
+  (password string "The password."))
+
+(defsuite records
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :cases 2
+  :config ((driver.upstream.base_uri "http://upstream.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(defstate (upstream-asks (price u32))
+  "The upstream asks PRICE for whatever it is asked."
+  (kwspec:on http-client #t (respond 200 (format "{\"price\":~D}" price))))
+
+(defcontract prices-a-line ((l line))
+  "A line is answered with what it costs."
+  (given upstream-asks 7)
+  (request http (http:post "/orders" :body l))
+  (response http (http:status 201) priced-line (= (.total it) (* 7 (wrap u64 (.qty it))))))
+
+(defcontract refuses-what-is-no-line ()
+  "What is no line is refused."
+  (request http (http:post "/orders" :body "{}"))
+  (response http (http:status 400) refusal (= (.error it) "body")))
+
+(defstruct own-refusal
+  "A `refusal`, of no other package."
+  (error string "What was wrong."))
+
+(defcontract refuses-in-its-own-words ()
+  "Names no type of the shop's."
+  (request http (http:post "/orders" :body "[]"))
+  (response http (http:status 400) own-refusal))
+
+(defcontract refuses-any-text ((text string))
+  "Holds for some texts, and not for that of a line."
+  (request http (http:post "/orders" :body text))
+  (response http (http:status 400) refusal))
+
+(defcontract refuses-a-number ()
+  "Is verified by a spec that fails."
+  (request http (http:post "/orders" :body "3"))
+  (response http (http:status 400) refusal))
+
+(defspec prices-lines () ()
+  "Any line is priced."
+  (kwspec:verify prices-a-line))
+
+(defspec refuses-others () ()
+  "What is no line is refused, twice."
+  (kwspec:verify refuses-what-is-no-line)
+  (kwspec:verify refuses-in-its-own-words)
+  (kwspec:verify refuses-what-is-no-line)
+  (kwspec:verify refuses-any-text :text "{}"))
+
+(defspec breaks-its-contract () ()
+  "Fails, as the SUT takes this text."
+  (kwspec:on http-client #t (respond 200 "{\"price\":7}"))
+  (kwspec:verify refuses-any-text :text "{\"item\":\"mug\",\"qty\":3}"))
+
+(defspec fails-after-it () ()
+  "Fails once the SUT was held to the contract."
+  (kwspec:verify refuses-a-number)
+  (kwspec:check #f))
+
+(export records)

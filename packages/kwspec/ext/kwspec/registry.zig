@@ -34,7 +34,7 @@
 //!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES CASES
 //!                    INTEGRATION INVARIANTS
 //!                    (kwspec:main:audience-of HOLDOUT "REPORT-HOLDOUT"
-//!                    INTEGRATION "REPORT-INTEGRATION"))
+//!                    INTEGRATION "REPORT-INTEGRATION") "MODULE")
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
 //! "FILE:LINE" GENERATED LIVE USES #'NAME%case)` over
@@ -44,9 +44,9 @@
 //! specs it has a `use` of (use.zig). `NAME%case` is gen.zig's.
 //! INTEGRATION is whether the suite is `:integration`.
 //! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
-//! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`. The last
-//! argument is what the suite's options say of its reports (§2.3), those that
-//! are not given as their defaults.
+//! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`. Then comes
+//! what the suite's options say of its reports (§2.3), those that are not given
+//! as their defaults, and the module the suite is in, which tells its package.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -221,6 +221,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             boolean(kind.integration),
             Code.string(loc, @tagName(kind.report_integration orelse .full)),
         }),
+        Code.string(loc, suite.module),
     })});
     return out;
 }

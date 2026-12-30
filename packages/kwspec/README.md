@@ -237,6 +237,8 @@ response an `await-timeout`.
 A `defstate` has the body of a spec, runs only in a `verify`, and is one of the
 program that has the `verify`; the contract may be in a library that both sides
 depend on. What fails in it is a precondition of the spec, as in a used spec.
+With `--record` a run that passes writes down which contracts it verified, for
+the side that asks ([below](#verification-records)).
 Contracts over `amqp`, a provider that is not the SUT and
 `(on CHANNEL (contract NAME))` come with later cards of phase 2d
 ([docs/delta/2D-K2.md](docs/delta/2D-K2.md)).
@@ -315,18 +317,18 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/check.dfl` | `check`, whose report has the values of the subexpressions |
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
-| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, and what no output may have (`redact.zig`) |
+| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, what no output may have (`redact.zig`) and the verification records (`verified.zig`) |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `src/kwspec/contract.dfl` | what the functions of a `defcontract` are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, what a `check` shows of a value, and what a contract's types are (`identity.zig`) |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
 | `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
 | `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
 | `test/spec-library/` | what the three suites share: structs, a trait, predicates and contracts |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one that records them, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 
@@ -387,7 +389,8 @@ On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
 harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
-        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--secret-config FILE]
+        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--record]
+        [--secret-config FILE]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -511,6 +514,43 @@ those of a run that was cut short are empty. After the exit status 2 they are as
 they were: nothing ran. Give each of two runs at the same time a DIR of its own.
 What a spec's own code writes, with `std:io` for example, is in neither.
 
+### Verification records
+
+`--record` writes a line for each contract that the run verified to the file
+`kwspec.verified` in the directory of the spec package, which is to be checked
+in:
+
+```
+orders-specs:contracts:prices-an-order<TAB>CONTRACT-ID<TAB>PROVIDER-ID<TAB>passed<TAB>2026-12-30
+```
+
+It does so only at the end of a run that exits with 0, of `--spec`, `--all` or
+`--must-fail`; any other leaves the file as it is. Run the harness in the
+directory of its package, as `dfl run` and `dfl test` do: it reads the
+`pkgdfl.lock` there, and refuses that of another package.
+
+- **A contract is verified** when a spec that passed held the SUT to it with a
+  `verify`, its own or one of a state or a used spec, and no `verify` of it failed
+  in the run, in a spec that `--must-fail` names either.
+- **CONTRACT-ID** is a hash of the contract's form; of the definitions of the
+  types and functions it names, and of those that they name; and of the tree
+  hash that `pkgdfl.lock` has of each package these are in. A package at a path
+  has none there, so of it the definitions alone count. Spaces, comments and
+  line ends count nowhere, docstrings do.
+- **PROVIDER-ID** is a hash of the SUT's executable, of the spec package's name and
+  of its `pkgdfl.lock`. So each build of the SUT that is recorded has lines of its
+  own; delete those of the builds that are gone.
+- **A line stays** as long as both are the same, with the day (UTC) it was new. A
+  line of the same contract by the same provider with another CONTRACT-ID is
+  replaced. The lines are sorted.
+
+The harness exits with 3 and records nothing when the SUT or `pkgdfl.lock` is
+changed while the specs run, and when the file has a line that is no record, as
+that of a merge conflict. Two runs that record at the same time may lose a line of
+one of them: run it again. `host/kwspec/verified.zig` says what exactly is hashed.
+Nothing reads the file yet: that a consumer's build does comes with a later card
+([docs/delta/2D-V1.md](docs/delta/2D-V1.md)).
+
 ### Exit status
 
 The harness exits with
@@ -524,6 +564,7 @@ The harness exits with
 | 2 | `--secret-config` is given to a suite with no `kwspec:live` argument | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start, a `kwspec:live` argument has no value, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`; no spec ran, unless it was at the end that they could not | who runs the harness |
+| 3 | `harness error: --record: ...`: no record can be written; no spec ran, unless it was at the end that it could not | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
 Of several specs it is the greatest of what each alone would give. With 3 there
