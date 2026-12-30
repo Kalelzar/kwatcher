@@ -48,7 +48,8 @@
   "A channel of the suite (design §4.3): the name the body forms write, bound to a mount of the SUT."
   (name string "The name in the body forms: `public`.")
   (driver string "`http` (:real), `http-client` or `amqp` (:inverted), `cron` (:injected).")
-  (mount string "The mount's key, which names its fds, KW_TEST_CLIENT_<MOUNT>, and the DRIVER of `inject`; for `http`, its config, driver.<MOUNT>."))
+  (mount string "The mount's key, which names its fds, KW_TEST_CLIENT_<MOUNT>, and the DRIVER of `inject`; for `http`, its config, driver.<MOUNT>.")
+  (upstream string "The origin `(passthrough)` forwards its requests to (design §10.1), `https://auth.example`; \"\" for none." :default ""))
 
 (defstruct setting
   "A (PATH VALUE) of a CONFIG (design §4.2)."
@@ -80,7 +81,8 @@
   "What an `on` handler answers a request with, or a publish: then it has a body alone."
   (status u16 "The status.")
   (headers (list header) "The headers.")
-  (body string "The body."))
+  (body string "The body.")
+  (passthrough bool "Whether the channel's upstream is to answer in its place: then the rest says nothing." :default #f))
 
 (defenum quantifier u8
   "How many matching records an `await` wants (design §4.5)."
@@ -111,7 +113,7 @@
   :effects (alloc io fs-read fs-write fs-create net proc random time))
 
 (extern :function install ((s sut) (site string) (channel string) (answers string)) u32
-  "The number of a new handler on CHANNEL, which ANSWERS (`respond` or `reply`) the records of the window now and those that follow."
+  "The number of a new handler on CHANNEL, which ANSWERS (`respond`, `reply`, or `passthrough` when one of its responses is one) the records of the window now and those that follow."
   :effects (io) :raises (:spec-failed))
 
 (extern :function send ((s sut) (site string) (later string) (channel string) (m message) (ids (list u32))
@@ -285,8 +287,11 @@
 (extern :function body ((r record)) string
   "The body of R.")
 
+(extern :function upstream-response ((r record)) record
+  "What the upstream responded to R, a request that was forwarded. An empty record, of the status 0, for any other, and for one whose upstream has not responded.")
+
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
         follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports
-        field record-header op status body)
+        field record-header op status body upstream-response)

@@ -33,6 +33,8 @@ pub const Failed = struct {
     /// The `FILE:LINE` of the spec's defspec.
     defspec: []const u8,
     seed: u64,
+    /// A line of the report for each channel with an upstream.
+    upstreams: []const u8,
     /// A line of the report for each generated argument.
     inputs: []const u8,
     /// Or `run_.harness_error`.
@@ -55,6 +57,8 @@ pub const Failed = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        var upstreams: std.ArrayList(u8) = .empty;
+        for (run.channels) |c| if (c.upstream.len > 0) try upstreams.print(a, "  passthrough of {s} to {s}\n", .{ c.name, c.upstream });
         const f = try a.create(Failed);
         f.* = .{
             .arena = undefined,
@@ -62,6 +66,7 @@ pub const Failed = struct {
             .doc = try a.dupe(u8, run.doc),
             .defspec = try a.dupe(u8, run.site),
             .seed = run.seed,
+            .upstreams = upstreams.items,
             .inputs = try a.dupe(u8, run.inputs),
             .kind = failure.kind,
             .site = try a.dupe(u8, failure.site),
@@ -220,7 +225,7 @@ pub const Search = struct {
     pub fn report(s: *const Search, case: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const f = s.best;
         if (!f.isVerdict()) return f.reportNoVerdict(case, w);
-        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\n", .{ f.name, f.kind.?, f.doc, f.defspec, f.seed });
+        try w.print("spec {s}: failed: {t}\n  {s}\n  defspec at {s}\n  seed {d}\n{s}", .{ f.name, f.kind.?, f.doc, f.defspec, f.seed, f.upstreams });
         if (case.len > 0) {
             try w.print("{s}{s}", .{ case, f.inputs });
             // Not told by their text: `kwspec:cut` leaves out some of it.
@@ -317,6 +322,37 @@ test "a candidate is taken when it fails with the kind and at the site the case 
         \\  fully minimal
         \\  failed 10 of 10 re-runs
         \\at x.dfl:3: (check (< qty 100))
+        \\  what
+        \\
+    );
+}
+
+test "a report names what passes on and to where, after the seed" {
+    const run: run_.Run = .{
+        .gpa = testing.allocator,
+        .proc = undefined,
+        .name = "a-spec",
+        .doc = "A spec.",
+        .site = "specs/x.dfl:9",
+        .seed = 7,
+        .channels = &.{
+            .{ .name = "idp", .driver = .http_client, .mount = "idp", .upstream = "https://auth.example" },
+            .{ .name = "amqp", .driver = .amqp, .mount = "amqp" },
+            .{ .name = "prices", .driver = .http_client, .mount = "prices", .upstream = "http://127.0.0.1:1" },
+        },
+        .failure = .{ .kind = .check, .site = "x.dfl:3: (check #f)", .text = "  what\n" },
+    };
+    var s: Search = .init(testing.allocator, (try Failed.of(testing.allocator, &run)).?);
+    defer s.deinit();
+    try expectReport(&s, "",
+        \\spec a-spec: failed: check
+        \\  A spec.
+        \\  defspec at specs/x.dfl:9
+        \\  seed 7
+        \\  passthrough of idp to https://auth.example
+        \\  passthrough of prices to http://127.0.0.1:1
+        \\  failed 0 of 0 re-runs
+        \\at x.dfl:3: (check #f)
         \\  what
         \\
     );

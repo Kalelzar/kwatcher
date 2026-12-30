@@ -50,7 +50,7 @@
 
 (defsuite) ;! in defsuite: expected the suite's name, a symbol without a module's path, found the end of the form
 
-(defsuite no-bindings "Has no bindings.") ;! in defsuite no-bindings: expected the bindings, a list of (CHANNEL :real | :inverted | :injected [:driver D] [:mount "M"]), found the string
+(defsuite no-bindings "Has no bindings.") ;! in defsuite no-bindings: expected the bindings, a list of (CHANNEL :real | :inverted | :injected [:driver D] [:mount "M"] [:upstream URL]), found the string
 
 (defsuite bad-suite-config ()
   "Has settings that are none."

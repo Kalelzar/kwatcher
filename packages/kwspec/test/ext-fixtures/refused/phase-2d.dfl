@@ -28,10 +28,10 @@
 (defstate (a-device-exists name) ;! `defstate` comes with KWSPEC's phase 2d
   "A state.")
 
-(defsuite passthrough
-    ((idp :real :driver http :upstream "http://idp.test") ;! in defsuite passthrough: `:upstream` comes with KWSPEC's phase 2d
+(defsuite suite
+    ((http-client :inverted)
      (amqp :inverted))
-  "Has an upstream.")
+  "Binds two channels that take answers.")
 
 (defspec later-forms () ()
   "Verifies a contract."
@@ -57,9 +57,13 @@
   "Has a matcher alone."
   (kwspec:on amqp #t)) ;! :malformed-form
 
-(defspec later-passthrough () ()
-  "Asks the upstream."
-  (kwspec:on http-client #t (passthrough))) ;! :comes-with-phase-2d
+(defspec later-delay () ()
+  "Asks the upstream, and answers after it."
+  (kwspec:on http-client #t (passthrough (delay 200)))) ;! :comes-with-phase-2d
+
+(defspec later-capture () ()
+  "Asks the upstream, and keeps what it says."
+  (kwspec:on http-client #t (respond 200 "{}") (passthrough :capture "token"))) ;! :comes-with-phase-2d
 
 (defspec later-recording () ()
   "Answers with a recording."

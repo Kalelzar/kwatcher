@@ -14,8 +14,9 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; The integration suite of examples/kwspec-sut. No channel of it has an
-;;; upstream yet: the harness plays it, as in the other suites.
+;;; The integration suite of examples/kwspec-sut. Its upstream is a server that
+;;; zig/specs_test.zig starts, `Upstream` there, on this port; without it the
+;;; specs that pass a request on come to no verdict.
 
 (module kwspec-sut-integration)
 (require kwspec)
@@ -23,7 +24,7 @@
 
 (defsuite kwspec-sut-integration
     ((public :real :driver http)
-     (http-client :inverted :mount "upstream")
+     (http-client :inverted :mount "upstream" :upstream "http://127.0.0.1:47193")
      (amqp :inverted)
      (cron :injected))
   "The mounts of examples/kwspec-sut, for its integration specs."

@@ -1,0 +1,43 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The discovery document of the realm `local`, asked for through the harness.
+
+(module kwspec-sut-discovery:discovery)
+(require kwspec :use)
+(require kwspec:http :as http)
+(require kwspec:http-client :as http-client)
+(require kwspec-spec-library:orders :use)
+
+(defstruct discovery
+  "What of a discovery document the spec reads."
+  (issuer string "Who issues the tokens."))
+
+(defun discovery-p ((r record))
+  "Whether R asks for the discovery document."
+  (http-client:get-p r "/realms/local/.well-known/openid-configuration"))
+
+(defspec the-discovery-document-is-real () ()
+  "The identity provider answers over TLS, and says who it is by its own name. The SUT finds no price in that."
+  (on idp (discovery-p raw) (passthrough))
+  (send public (order "mug" 1)
+    (check (= (http:status raw) 502)))
+  (await (exactly-once idp (discovery-p raw))
+    (check (= (http:status (http:response raw)) 200))
+    (let ((document (or discovery nil) (json-or-nil [discovery] (http:response raw))))
+      (check (= (typecase document (nil "") ((.issuer document))) "https://auth.kalelzar.xyz/realms/local")))))
+
+(export the-discovery-document-is-real)
