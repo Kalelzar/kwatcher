@@ -119,6 +119,9 @@ and a spec that failed runs again twice, not ten times:
   failed 2 of 2 re-runs
 ```
 
+The ratio is over both re-runs there, also over one that came to no verdict:
+`failed 1 of 2 re-runs, and 1 came to no verdict`.
+
 A spec may use another of the program, whose body then runs in its place:
 
 ```lisp

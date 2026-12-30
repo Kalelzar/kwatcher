@@ -144,7 +144,7 @@ pub const Search = struct {
     other: u32 = 0,
     unknown: u32 = 0,
     runs: u32 = 0,
-    /// The re-runs that came to no verdict, which `runs` leaves out.
+    /// The re-runs that came to no verdict, which `runs` leaves out (`ratio`).
     no_verdict: u32 = 0,
 
     /// How many candidates are run at most, as in DFL's own property tests.
@@ -242,15 +242,17 @@ pub const Search = struct {
 
     /// How often the case failed when it ran again (§7.4). An error whose
     /// place is not known is said neither to be the case's nor to be another,
-    /// and so makes no race.
+    /// and so makes no race. Nor does a re-run without a verdict; of an
+    /// `:integration` suite it is still one of those the ratio is over.
     fn ratio(s: *const Search, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const over = if (s.integration) s.runs + s.no_verdict else s.runs;
         if (s.first.placed)
-            try w.print("  failed {d} of {d} re-runs", .{ s.same, s.runs })
+            try w.print("  failed {d} of {d} re-runs", .{ s.same, over })
         else
-            try w.print("  raised an error in {d} of {d} re-runs, not known to be the same one", .{ s.unknown, s.runs });
+            try w.print("  raised an error in {d} of {d} re-runs, not known to be the same one", .{ s.unknown, over });
         if (s.other > 0) try w.print(", and {d} another way", .{s.other});
         if (s.first.placed and s.unknown > 0) try w.print(", and {d} by an error not known to be the same one", .{s.unknown});
-        if (s.no_verdict > 0) try w.print(", and {d} more came to no verdict", .{s.no_verdict});
+        if (s.no_verdict > 0) try w.print(", and {d}{s} came to no verdict", .{ s.no_verdict, if (s.integration) "" else " more" });
         try w.writeAll(if (s.same + s.unknown < s.runs) ": likely race\n" else "\n");
         if (!s.first.placed or s.unknown > 0) try w.writeAll("  (a debug build knows where an error was raised, unless it came through thousands of calls)\n");
     }
@@ -498,6 +500,26 @@ test "of an integration suite no smaller input is looked for, and the report say
             "\n  failed 2 of 2 re-runs\n"
         else
             "\n  raised an error in 2 of 2 re-runs, not known to be the same one\n") != null);
+    }
+}
+
+test "the ratio of an integration suite is over both re-runs, with a verdict or without" {
+    // What a re-run came to; null is one that passed.
+    for ([_]struct { [2]??run_.Kind, []const u8 }{
+        .{ .{ .check, .environment }, "  failed 1 of 2 re-runs, and 1 came to no verdict\n" },
+        .{ .{ run_.harness_error, .environment }, "  failed 0 of 2 re-runs, and 2 came to no verdict\n" },
+        // One that passed still makes a race.
+        .{ .{ null, .environment }, "  failed 0 of 2 re-runs, and 1 came to no verdict: likely race\n" },
+    }) |case| {
+        const again, const wanted = case;
+        var s: Search = .init(testing.allocator, try failing("5", .check, "s"));
+        defer s.deinit();
+        s.integration = true;
+        for (again) |kind| s.again(if (kind) |k| try failing("5", k, "s") else null);
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try s.ratio(&w);
+        try testing.expectEqualStrings(wanted, w.buffered());
     }
 }
 
