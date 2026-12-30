@@ -45,6 +45,11 @@
   :holdout
   :report-holdout all) ;! in defsuite report-all: expected what is reported of a hold-out suite, count or none, found the symbol `all`
 
+(defsuite suite-upstream ((idp :inverted :driver http-client))
+  "Has the upstream of no channel."
+  :integration
+  :upstream "http://idp.test") ;! in defsuite suite-upstream: expected an option, :holdout, :integration, :cases, :report-holdout, :config, found the keyword `:upstream`
+
 (defun nothing () "A module exports something." nil)
 
 (export nothing)

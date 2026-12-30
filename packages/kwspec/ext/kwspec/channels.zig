@@ -19,8 +19,9 @@
 //! (src/kwspec.dfl), which is a contract between the two.
 //!
 //! - Each channel a form names must be bound by the suite, and that of an
-//!   `on` by a driver that takes what it answers with. This holds for an
-//!   invariant's forms too, as invariant.zig writes them.
+//!   `on` by a driver that takes what it answers with, and with an upstream
+//!   when that is a `(passthrough)`. This holds for an invariant's forms too,
+//!   as invariant.zig writes them.
 //! - Each `send`, `await` and `await-all` is given the `on`s that come after
 //!   it in its body or in one around it, for the report of a request that
 //!   waits. A body is what binds `ex`, which is what ends a handler (§6.4;
@@ -45,6 +46,7 @@ const Waiting = struct { call: *Parser.FunctionCallNode, later: std.ArrayList(u8
 
 const unknown_channel: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "unknown_channel", .description = "the suite has no channel" } };
 const no_answer: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_answer", .description = "no `on` may answer the channel" } };
+const no_upstream: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_upstream", .description = "a `(passthrough)` has no upstream on the channel" } };
 
 const Walk = struct {
     a: std.mem.Allocator,
@@ -146,12 +148,15 @@ const Walk = struct {
         if (!std.mem.eql(u8, name, "with-handler")) return;
         if (call.params[3] != .string) return;
         const answers = call.params[3].string.value;
+        const passes = std.mem.eql(u8, answers, "passthrough");
         const takes, const written = switch (bound.driver) {
-            .@"http-client" => .{ "respond", "`(respond STATUS BODY)`" },
+            .@"http-client" => .{ if (passes) answers else "respond", "`(respond STATUS BODY)`" },
             .amqp => .{ "reply", "`(reply PAYLOAD)`" },
             .http, .cron => return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {s}, which takes no answer: an `on` is for a channel of the driver http-client or amqp", .{@tagName(bound.driver)})),
         };
         if (!std.mem.eql(u8, takes, answers)) return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {s}, which takes {s} and no `{s}`", .{ @tagName(bound.driver), written, answers }));
+
+        if (passes and bound.upstream.len == 0) return w.refuse(call.loc, no_upstream, channel, try w.a.print("the suite '{s}' binds it without an `:upstream`", .{w.suite.name}));
 
         // The place of the `on`, as its site has it: `FILE:LINE: (on ...)`.
         if (call.params[1] != .string) return;

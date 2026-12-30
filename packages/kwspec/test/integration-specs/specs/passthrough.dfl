@@ -1,0 +1,76 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs whose upstream is a real one (KWSPEC design §10): the SUT's requests
+;;; for a price reach the suite's `:upstream`, and its responses the SUT. That
+;;; server's price is 200, `moved` it answers with a redirect to a price, and
+;;; `broken` with a 503.
+
+(module kwspec-sut-integration:passthrough)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:http :as http)
+(require kwspec-spec-library:orders :use)
+
+(defspec a-real-price-is-taken () ()
+  "An order costs what the real upstream quotes, and its response is in the record of the request."
+  (on http-client (price-p raw) (passthrough))
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once http-client (price-p raw))
+    (check (= (http:status (http:response raw)) 200))
+    (check (= (http:header "x-upstream" (http:response raw)) "real"))
+    (check (= (http:body (http:response raw)) "{\"price\":200}")))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 600))))
+
+(defspec a-redirect-is-the-suts () ()
+  "A redirect goes back to the SUT, which follows none: the harness does not either."
+  (on http-client (price-p raw) (passthrough))
+  (send public (order "moved" 1)
+    (check (= (http:status raw) 502)))
+  (await (exactly-once http-client (= (http:status (http:response raw)) 302))
+    (check (= (http:header "location" (http:response raw)) "/price?item=mug"))))
+
+(defspec a-real-failure-is-passed-on () ()
+  "The upstream's own 503 is an answer as any other."
+  (on http-client #t (passthrough))
+  (send public (order "broken" 1)
+    (check (= (http:status raw) 502)))
+  (await (some http-client (price-p raw))
+    (check (= (http:status (http:response raw)) 503)))
+  (await (none amqp (priced-p raw))))
+
+(defspec one-is-real-and-one-is-not () ()
+  "A handler passes one request on beside another that answers the rest."
+  (on http-client (asks-p raw "mug") (passthrough))
+  (on http-client #t (respond 200 "{\"price\":7}"))
+  (send public (order "cup" 1)
+    (check (= (http:body raw) "{\"item\":\"cup\",\"qty\":1,\"total\":7}")))
+  (await (exactly-once http-client (price-p raw))
+    (check (= (http:status (http:response raw)) 0)))
+  (send public (order "mug" 1)
+    (check (= (http:body raw) "{\"item\":\"mug\",\"qty\":1,\"total\":200}"))))
+
+(defspec the-second-is-real () ()
+  "Responses in a sequence: the first is the spec's, those after it the upstream's."
+  (on http-client #t (respond 200 "{\"price\":7}") (passthrough))
+  (send public (order "mug" 1)
+    (check (= (http:body raw) "{\"item\":\"mug\",\"qty\":1,\"total\":7}")))
+  (send public (order "mug" 1)
+    (check (= (http:body raw) "{\"item\":\"mug\",\"qty\":1,\"total\":200}"))))
+
+(export a-real-price-is-taken a-redirect-is-the-suts a-real-failure-is-passed-on one-is-real-and-one-is-not the-second-is-real)

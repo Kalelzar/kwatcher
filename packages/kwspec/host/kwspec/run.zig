@@ -40,6 +40,11 @@
 //! - An invariant sees what `await` does, of the whole run, once the end has
 //!   settled. It takes no record and moves no window, and what it matches is
 //!   not matched for `closed`, which is checked after it.
+//! - A forwarded request (§10.1) is a record from the time the SUT made it, and
+//!   a form looks at it once the upstream has responded. Until then nothing
+//!   settles, and the response, which the SUT has yet to act on, restarts the
+//!   settle period. While a form waits for one, its handlers take what came
+//!   after it.
 
 const std = @import("std");
 const process = @import("process.zig");
@@ -178,7 +183,10 @@ const Entry = struct {
     at_ms: i64,
     /// An `await` or an `on` matched it (`closed`).
     matched: bool = false,
+    /// A handler took it.
     answered: bool = false,
+    /// With `(passthrough)`.
+    forward: ?*process.Forward = null,
 };
 
 /// A `definvariant` of the suite.
@@ -375,6 +383,7 @@ pub const Run = struct {
         while (i < run.undelivered.items.len) {
             if (try run.delivered(site, run.undelivered.items[i].message)) _ = run.undelivered.orderedRemove(i) else i += 1;
         }
+        try run.passBack(site);
         return s;
     }
 
@@ -463,16 +472,19 @@ pub const Run = struct {
 
     // -- Handlers (§6.4) --------------------------------------------------
 
-    /// `answers` is how the handler does: with `respond` or with `reply`.
+    /// `answers` is how the handler does: with `respond`, with `reply`, or with
+    /// `passthrough` when one of its responses is one.
     pub fn install(run: *Run, site: []const u8, channel: []const u8, answers: []const u8) Error!u32 {
         try run.begin();
         const c = try run.known(site, channel);
         // The extension refuses this in a defspec; a defun is not checked.
+        const passes = std.mem.eql(u8, answers, "passthrough");
         const taken = switch (c.driver) {
-            .http_client => "respond",
+            .http_client => if (passes) answers else "respond",
             .amqp => "reply",
             .http, .cron, .control => "",
         };
+        if (passes and c.driver == .http_client and c.upstream.len == 0) return run.fail(harness_error, site, "  channel {s} has no upstream, and so takes no `passthrough`\n", .{channel});
         if (!std.mem.eql(u8, answers, taken)) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no `{s}`\n", .{ channel, c.driver.wireName(), answers });
         try run.handlers.append(run.gpa, .{ .channel = c.name, .from = run.reach });
         return @intCast(run.handlers.items.len - 1);
@@ -493,7 +505,7 @@ pub const Run = struct {
                 handler.used += 1;
                 entry.answered = true;
                 entry.matched = true;
-                try run.answer(site, entry.record, response);
+                if (response.passthrough) entry.forward = try run.passOn(site, entry.record) else try run.answer(site, entry.record, response);
                 break;
             }
         }
@@ -501,14 +513,64 @@ pub const Run = struct {
 
     fn answer(run: *Run, site: []const u8, r: *const records.Record, response: anytype) Error!void {
         if (r.driver == .amqp) return run.deliver(site, try records.replyTo(run.proc.arena.allocator(), r, response.body));
-        const channel = run.proc.channel(r.driver, r.channel).?;
         const headers = try run.gpa.alloc(records.Pair, response.headers.len);
         defer run.gpa.free(headers);
         for (headers, response.headers) |*to, from| to.* = .{ .name = from.name, .value = from.value };
-        records.respond(&channel.out.upstream, r, response.status, headers, response.body) catch |err| switch (err) {
+        return run.respond(site, r, response.status, headers, response.body);
+    }
+
+    fn respond(run: *Run, site: []const u8, r: *const records.Record, status: u16, headers: []const records.Pair, body: []const u8) Error!void {
+        const channel = run.proc.channel(r.driver, r.channel).?;
+        records.respond(&channel.out.upstream, r, status, headers, body) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return run.cutOff(site, "  {f} cannot be answered: {t}\n", .{ r, err }),
         };
+    }
+
+    // -- Passthrough (§10) ------------------------------------------------
+
+    /// Forwards the request `r` to the upstream of its channel. `passBack`
+    /// answers it.
+    fn passOn(run: *Run, site: []const u8, r: *records.Record) Error!*process.Forward {
+        const channel = try run.known(site, r.channel);
+        return run.proc.forward(r, channel.upstream) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            // What the SUT asks for is no request.
+            error.UnknownMethod, error.InvalidHeader => return run.fail(.transport, site, "  {f} cannot be forwarded: {t}\n", .{ r, err }),
+            else => return run.fail(harness_error, site, "  {f} cannot be forwarded to {s}: {t}\n", .{ r, channel.upstream, err }),
+        };
+    }
+
+    /// Answers the SUT's requests with what their upstreams have responded. The
+    /// SUT gets a response whole or not at all, so it has acted on nothing of
+    /// one that failed, and neither who writes it nor who writes the spec can
+    /// mend that.
+    fn passBack(run: *Run, site: []const u8) Error!void {
+        for (run.proc.forwards.items) |f| {
+            if (f.done) continue;
+            const response = switch (run.proc.outcomeOf(f) orelse continue) {
+                .response => |response| response,
+                .failed => |err| return run.fail(.environment, site, "  the upstream {s} cannot be reached, or failed: {t}\n  {f} was forwarded to it\n", .{ f.upstream, err, f.request }),
+            };
+            f.done = true;
+            f.request.response = response;
+            try run.respond(site, f.request, response.status, response.headers, response.body);
+            if (run.restarts(f.request)) run.delivered_ms = nowMs(run.proc.io);
+        }
+    }
+
+    /// Whether an upstream has yet to respond to a request that nothing
+    /// settles without.
+    fn awaitsUpstream(run: *const Run) bool {
+        return for (run.proc.forwards.items) |f| {
+            if (!f.done and run.restarts(f.request)) break true;
+        } else false;
+    }
+
+    /// Fails the run of a form that gave up after `limit` ms when an upstream
+    /// has not responded by then: what the SUT would have done is not known.
+    fn upstreamsResponded(run: *Run, site: []const u8, limit: i64) Error!void {
+        if (run.awaitsUpstream()) return run.fail(.environment, site, "  after {d} ms an upstream has not responded:\n{s}", .{ limit, try run.waiting(run.seen.items.len) });
     }
 
     // -- The SUT's consumers (§9.1) ---------------------------------------
@@ -564,8 +626,10 @@ pub const Run = struct {
         return Inbox.restarts(run.proc.inbox.roots.items, .{ .event = m.correlation });
     }
 
-    /// Whether a message waits for a consumer that nothing settles without.
+    /// Whether a message waits for a consumer, or a request for its upstream,
+    /// that nothing settles without.
     fn holdsOpen(run: *const Run) bool {
+        if (run.awaitsUpstream()) return true;
         return for (run.undelivered.items) |w| {
             if (run.restarts(w.message)) break true;
         } else false;
@@ -740,10 +804,11 @@ pub const Run = struct {
                 return .{ .r = entry.record };
             }
             if (s.request_failed) |err| return run.fail(.transport, site, "  the request failed: {t}\n", .{err});
-            if (nowMs(run.proc.io) >= start + run.timeout_ms) return if (s.refused)
-                run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port })
-            else
-                run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
+            if (nowMs(run.proc.io) >= start + run.timeout_ms) {
+                if (s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
+                try run.upstreamsResponded(site, run.timeout_ms);
+                return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
+            }
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
     }
@@ -833,6 +898,15 @@ pub const Run = struct {
                     break;
                 };
                 try run.handle(site, at.*, at.* + 1, ids, dispatch);
+                const looked_at = for (clauses) |c| {
+                    if (run.visible(entry.record, c.channel)) break true;
+                } else false;
+                if (looked_at) if (run.seen.items[at.*].forward) |f| if (!f.done) {
+                    try run.handle(site, at.* + 1, run.seen.items.len, ids, dispatch);
+                    if (now > deadline) return .timed_out;
+                    run.proc.waitChange(s.version, 1 + deadline);
+                    break;
+                };
                 if (Inbox.restarts(run.proc.inbox.roots.items, .{ .record = entry.record })) last = @max(last, time);
                 for (clauses, found, 0..) |c, *f, i| {
                     if (!run.visible(entry.record, c.channel)) continue;
@@ -879,7 +953,10 @@ pub const Run = struct {
                     matches.items.len, clause.wanted(), try run.listed(matches.items), try run.waiting(at + 1),
                 });
             },
-            .timed_out => return run.timedOut(site, clause, from, at, limit, &found[0]),
+            .timed_out => {
+                try run.upstreamsResponded(site, limit);
+                return run.timedOut(site, clause, from, at, limit, &found[0]);
+            },
         }
         // `some` holds at its first match: what matched after it is the
         // next `await`'s.
@@ -934,7 +1011,10 @@ pub const Run = struct {
                     clauses[i].text, matches.len, clauses[i].wanted(), try run.listed(matches), try run.waiting(at + 1),
                 });
             },
-            .timed_out => return run.allTimedOut(site, clauses, from, at, limit, found),
+            .timed_out => {
+                try run.upstreamsResponded(site, limit);
+                return run.allTimedOut(site, clauses, from, at, limit, found);
+            },
         }
         run.window = at;
         run.reach = at;
@@ -946,7 +1026,7 @@ pub const Run = struct {
         }
     }
 
-    const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
+    pub const nothing: records.Record = .{ .channel = "", .driver = .control, .op = "", .correlation = null };
 
     fn timedOut(run: *Run, site: []const u8, clause: Clause, from: usize, to: usize, limit: i64, found: *const Found) Error {
         if (found.matches.items.len == clause.wanted()) return run.fail(.@"await-timeout", site, "  {d} records match, as many as wanted, but {s} for {d} ms: the window did not settle\n{s}{s}", .{
@@ -1016,12 +1096,14 @@ pub const Run = struct {
         return out.written();
     }
 
-    /// The SUT's requests no handler has answered (§6.5), of the records up to
-    /// `to`, and the messages no consumer has taken, for a report.
+    /// The SUT's requests no handler has answered (§6.5) and those whose
+    /// upstream has not responded, of the records up to `to`, and the messages
+    /// no consumer has taken, for a report.
     fn waiting(run: *Run, to: usize) error{OutOfMemory}![]const u8 {
         const now = nowMs(run.proc.io);
         var out: std.Io.Writer.Allocating = .init(run.proc.arena.allocator());
         for (run.seen.items[0..to]) |entry| {
+            if (entry.forward) |f| if (!f.done) out.writer.print("  {f} waited {d} ms for the upstream {s}\n", .{ entry.record, now - entry.at_ms, f.upstream }) catch return error.OutOfMemory;
             if (entry.answered or !entry.record.synchronous()) continue;
             out.writer.print("  {f} waited {d} ms with no handler\n", .{ entry.record, now - entry.at_ms }) catch return error.OutOfMemory;
         }
@@ -1125,9 +1207,12 @@ pub const Run = struct {
         switch (try run.settle(site, &.{}, run.timeout_ms, &.{}, &at, Nothing{}, ids, dispatch)) {
             .held => run.seen.shrinkRetainingCapacity(at),
             .exceeded => unreachable,
-            .timed_out => return run.fail(.@"await-timeout", site, "  {s} for {d} ms: the spec did not settle\n{s}", .{
-                if (run.holdsOpen()) "a message waited for a consumer" else "records kept coming", run.timeout_ms, try run.listedUndelivered(),
-            }),
+            .timed_out => {
+                try run.upstreamsResponded(site, run.timeout_ms);
+                return run.fail(.@"await-timeout", site, "  {s} for {d} ms: the spec did not settle\n{s}", .{
+                    if (run.holdsOpen()) "a message waited for a consumer" else "records kept coming", run.timeout_ms, try run.listedUndelivered(),
+                });
+            },
         }
     }
 
@@ -1190,6 +1275,7 @@ pub const Run = struct {
 
 const testing = std.testing;
 const core = @import("kw-core");
+const forward = @import("forward.zig");
 const CorrelationID = core.correlation.CorrelationID;
 
 /// A run with no SUT, whose records the test puts in the inbox itself.
@@ -1300,7 +1386,7 @@ fn onAmqp(quantifier: Quantifier, n: u32, body: []const u8) Clause {
     return .{ .text = body, .channel = "amqp", .quantifier = quantifier, .n = n };
 }
 
-const Response = struct { status: u16, headers: []const records.Pair, body: []const u8 };
+const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false };
 
 const None = struct {
     fn call(_: None, _: u32, _: u32, _: Record) error{}!?Response {
@@ -2293,6 +2379,168 @@ test "an answer or a tick the SUT does not take is its fault while it runs, and 
         else
             try f.expectFailure(.transport, if (driver == .http_client) "  http-client request cannot be answered: WriteFailed\n" else "  the tick cannot be injected: WriteFailed\n");
     };
+}
+
+/// Passes on every request but that whose body is `mocked`.
+const PassesOn = struct {
+    mocked: []const u8 = "-",
+    fn call(p: PassesOn, _: u32, _: u32, r: Record) error{}!?Response {
+        return .{ .status = 200, .headers = &.{}, .body = "mock", .passthrough = !std.mem.eql(u8, r.r.body, p.mocked) };
+    }
+};
+
+/// Matches a request by the status its upstream responded with.
+const Responded = struct {
+    status: u16,
+    fn call(p: Responded, r: Record) error{}!Verdict {
+        const response = r.r.response orelse return error_no_response;
+        return if (response.status == p.status) .match else .other;
+    }
+    const error_no_response: Verdict = .{ .undecodable = .{ .expected = "response", .kind = "none", .path = "$" } };
+};
+
+/// A run whose http-client channel has the upstream `up`.
+const Passing = struct {
+    f: Fixture,
+    w: Wire,
+    up: forward.TestUpstream,
+    channels: [2]process.ChannelSpec,
+    handler: u32,
+
+    fn init(p: *Passing, answer: []const u8) !void {
+        p.f.init();
+        try p.w.init(&p.f, .http_client);
+        const origin = try p.up.start(answer);
+        p.channels = .{
+            .{ .name = "http-client", .driver = .http_client, .mount = "upstream", .upstream = origin },
+            .{ .name = "amqp", .driver = .amqp, .mount = "amqp" },
+        };
+        p.f.run.channels = &p.channels;
+        p.f.run.timeout_ms = 5000;
+        p.handler = try p.f.run.install("s", "http-client", "passthrough");
+    }
+
+    fn deinit(p: *Passing) void {
+        p.f.run.proc.inbox.exited = false;
+        p.up.stop();
+        p.w.ch.sut_input.close(testing.io);
+        p.w.ch.sut_output.close(testing.io);
+        p.w.deinit();
+        p.f.deinit();
+    }
+
+    fn request(p: *Passing, body: []const u8) !void {
+        try p.f.put(.http_client, "request", body, .newSyntheticRoot(testing.io, 0, 1));
+        const seen = p.f.run.proc.inbox.arrivals.items;
+        seen[seen.len - 1].record.fields = &.{ .{ .name = "method", .value = "POST" }, .{ .name = "url", .value = "http://idp.test/token?a=1" } };
+    }
+
+    fn wait(p: *Passing, quantifier: Quantifier, status: u16, timeout: ?u64) !Record {
+        return p.f.run.awaitRecords("s", "http-client", quantifier, 0, timeout, Responded{ .status = status }, &.{p.handler}, PassesOn{ .mocked = "mocked" });
+    }
+};
+
+/// Sets `event` after `ms`.
+fn setAfter(event: *std.Io.Event, ms: i64) void {
+    testing.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+    event.set(testing.io);
+}
+
+test "a request is passed on, and an await sees it with the upstream's response, which the SUT has by then" {
+    var p: Passing = undefined;
+    try p.init("HTTP/1.1 503 Busy\r\nX-A: 1\r\nContent-Length: 4\r\n\r\nbusy");
+    defer p.deinit();
+    try p.request("grant");
+    var releasing = try testing.io.concurrent(setAfter, .{ &p.up.release, 200 });
+    defer releasing.await(testing.io);
+    // It settles 40 ms after the response, and not before it.
+    const r = try p.wait(.exactly_once, 503, null);
+    try testing.expectEqualStrings("grant", r.r.body);
+    try testing.expectEqualStrings("busy", r.r.response.?.body);
+    try testing.expectEqualStrings("1", r.r.response.?.header("x-a").?);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stream: core.test_client.FrameStream = undefined;
+    stream.init(testing.io, p.w.ch.sut_input);
+    try stream.header("http-client");
+    const answer = (try stream.next(arena)).?;
+    for ([_][]const u8{ "X-A", "busy" }) |text| try testing.expect(std.mem.find(u8, answer, text) != null);
+    try testing.expect(std.mem.find(u8, answer, &.{ 503 & 0xff, 503 >> 8 }) != null);
+}
+
+test "while an upstream has yet to respond another request is answered, and nothing settles" {
+    var p: Passing = undefined;
+    try p.init("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    defer p.deinit();
+    try p.request("slow");
+    try p.request("mocked");
+    var releasing = try testing.io.concurrent(setAfter, .{ &p.up.release, 60_000 });
+    defer releasing.cancel(testing.io);
+    // Whether the await is of that channel or of another.
+    try testing.expectError(error.SpecFailed, p.wait(.some, 200, 100));
+    try testing.expect(p.f.run.seen.items[1].answered);
+    try testing.expectEqual(null, p.f.run.seen.items[1].forward);
+    try p.f.expectFailure(.environment, "  after 100 ms an upstream has not responded:\n  http-client request POST http://idp.test/token?a=1 slow waited ");
+    try p.f.expectFailure(.environment, " ms for the upstream http://127.0.0.1:");
+
+    p.f.run.failure = null;
+    try testing.expectError(error.SpecFailed, p.f.run.awaitRecords("s", "amqp", .none, 0, 100, Any{}, &.{p.handler}, PassesOn{}));
+    try p.f.expectFailure(.environment, "  after 100 ms an upstream has not responded:\n");
+    p.f.run.failure = null;
+    p.f.run.timeout_ms = 100;
+    try testing.expectError(error.SpecFailed, p.f.run.end(&.{p.handler}, PassesOn{}));
+    try p.f.expectFailure(.environment, "  after 100 ms an upstream has not responded:\n");
+}
+
+test "an upstream that fails is environment, unless the run has failed, and a request that is none the SUT's fault" {
+    {
+        var p: Passing = undefined;
+        try p.init("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort");
+        defer p.deinit();
+        p.up.release.set(testing.io);
+        try p.request("x");
+        try testing.expectError(error.SpecFailed, p.wait(.some, 200, null));
+        try p.f.expectFailure(.environment, "  the upstream http://127.0.0.1:");
+        try p.f.expectFailure(.environment, "\n  http-client request POST http://idp.test/token?a=1 x was forwarded to it\n");
+    }
+    {
+        var p: Passing = undefined;
+        try p.init("");
+        defer p.deinit();
+        p.up.release.set(testing.io);
+        try p.request("x");
+        _ = try p.f.run.take("s");
+        try p.f.run.handle("s", 0, 1, &.{p.handler}, PassesOn{});
+        // The SUT gave up on it, and the spec is told so.
+        try testing.expectError(error.SpecFailed, p.f.run.checkFailed(null, "s", "#f", &.{}, &.{}));
+        try p.f.expectFailure(.check, " x waited ");
+        try testing.expectError(error.SpecFailed, p.wait(.some, 200, null));
+        try p.f.expectFailure(.check, " ms for the upstream http://127.0.0.1:");
+    }
+    {
+        var p: Passing = undefined;
+        try p.init("");
+        defer p.deinit();
+        try p.request("x");
+        p.f.run.proc.inbox.arrivals.items[0].record.headers = &.{.{ .name = "a", .value = "1\r\nb: 2" }};
+        try testing.expectError(error.SpecFailed, p.wait(.some, 200, null));
+        try p.f.expectFailure(.transport, " cannot be forwarded: InvalidHeader\n");
+    }
+}
+
+test "a channel without an upstream takes no passthrough, and one with none of the driver either" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "http-client", "  channel http-client has no upstream, and so takes no `passthrough`\n" },
+        .{ "amqp", "  channel amqp is amqp, which takes no `passthrough`\n" },
+    }) |case| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        try testing.expectError(error.SpecFailed, f.run.install("s", case[0], "passthrough"));
+        try f.expectFailure(harness_error, case[1]);
+    }
 }
 
 test "a publish the SUT takes no confirmation of is its fault" {

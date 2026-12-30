@@ -1,0 +1,42 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What an `:upstream` may not be, and which channel has none (design §4.3,
+;;; §10.2).
+
+(module kwspec-fixtures:upstreams)
+(require kwspec)
+
+(defsuite upstreams
+    ((public :real :driver http :upstream "http://a.test") ;! in defsuite upstreams: `:upstream` is for a channel of the driver http-client, and that of `public` is http
+     (amqp :inverted :upstream "http://a.test")            ;! in defsuite upstreams: `:upstream` is for a channel of the driver http-client, and that of `amqp` is amqp
+     (idp :real :driver http-client :upstream "http://a.test") ;! in defsuite upstreams: the driver http-client takes :inverted, not :real
+     (none :inverted :driver http-client :upstream)        ;! in defsuite upstreams: expected the upstream's origin, a string "http://HOST[:PORT]" or "https://HOST[:PORT]", found the end of the form
+     (name :inverted :driver http-client :upstream idp)    ;! in defsuite upstreams: expected the upstream's origin, a string "http://HOST[:PORT]" or "https://HOST[:PORT]", found the symbol `idp`
+     (bare :inverted :driver http-client :upstream "a.test:80")        ;! expected the upstream's origin,
+     (ftp :inverted :driver http-client :upstream "ftp://a.test")      ;! expected the upstream's origin,
+     (hostless :inverted :driver http-client :upstream "http://")      ;! expected the upstream's origin,
+     (path :inverted :driver http-client :upstream "http://a.test/b")  ;! expected the upstream's origin,
+     (query :inverted :driver http-client :upstream "http://a.test?b") ;! expected the upstream's origin,
+     (user :inverted :driver http-client :upstream "http://u@a.test")  ;! expected the upstream's origin,
+     (port :inverted :driver http-client :upstream "http://a.test:x")  ;! expected the upstream's origin,
+     (twice :inverted :driver http-client :upstream "http://a.test" :upstream "http://b.test")) ;! in defsuite upstreams: `:upstream` is given twice
+  "Has upstreams where there are none, and what is no origin."
+  :integration)
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

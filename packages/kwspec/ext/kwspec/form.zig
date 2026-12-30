@@ -18,7 +18,7 @@
 //! §4.8), and the functions each stands for:
 //!
 //!   (defspec NAME ((ARG TYPE)...) ((PATH VALUE)...) "DOC" FORM...)
-//!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"])...) "DOC" OPTION...)
+//!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"] [:upstream URL])...) "DOC" OPTION...)
 //!   (definvariant NAME "DOC" FORM)
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
@@ -145,7 +145,15 @@ pub const Setting = struct {
 pub const Taken = struct { given: u64, arg: []const u8, loc: dfl.Parser.SrcLoc, detail: []const u8 };
 
 /// A channel a suite binds (§4.3).
-pub const Channel = struct { name: []const u8, driver: Driver, mount: []const u8 };
+pub const Channel = struct {
+    name: []const u8,
+    driver: Driver,
+    mount: []const u8,
+    /// The origin of its upstream (§10.1), "" for none, and where its
+    /// `:upstream` is.
+    upstream: []const u8 = "",
+    upstream_at: ?Span = null,
+};
 
 const Binding = enum { real, inverted, injected };
 
@@ -588,13 +596,16 @@ const Reading = struct {
             };
             try channels.append(b.a, bound);
             try body.append(b.a, try b.list(&.{ b.symbol("push-back"), out, try b.list(&.{
-                b.symbol("kwspec:make-channel"), try b.string(bound.name), try b.string(@tagName(bound.driver)), try b.string(bound.mount),
+                b.symbol("kwspec:make-channel"), try b.string(bound.name), try b.string(@tagName(bound.driver)), try b.string(bound.mount), try b.string(bound.upstream),
             }) }));
         }
         try body.append(b.a, out);
         const doc = try r.docstring(3);
         var chosen = try r.options();
         chosen.channels = channels.items;
+        if (!chosen.integration) for (channels.items) |c| {
+            if (c.upstream_at) |at| try r.wrong(at, "the channel `{s}` has an `:upstream`, which only an `:integration` suite may have", .{c.name});
+        };
         const args = b.symbol("args");
         const params = try b.list(&.{try b.list(&.{ args, try b.list(&.{ b.symbol("list"), b.symbol("string") }) })});
         return .{
@@ -659,7 +670,7 @@ const Reading = struct {
         return out;
     }
 
-    const binding_text = "(CHANNEL :real | :inverted | :injected [:driver D] [:mount \"M\"])";
+    const binding_text = "(CHANNEL :real | :inverted | :injected [:driver D] [:mount \"M\"] [:upstream URL])";
 
     /// The channel `binding` binds (§4.3); `before`, the bindings before it.
     fn channel(r: *Reading, binding: *const Form, before: []const Form) Error!Channel {
@@ -680,11 +691,17 @@ const Reading = struct {
 
         var driver: ?Driver = null;
         var mount: ?[]const u8 = null;
+        var upstream: []const u8 = "";
+        var upstream_at: ?Span = null;
         var i: usize = 2;
         while (i < parts.len) : (i += 2) {
             const option = if (parts[i].data == .keyword) parts[i].data.keyword else "";
             if (std.mem.eql(u8, option, "upstream")) {
-                try r.later(&parts[i]);
+                if (upstream_at != null) try r.twice(&parts[i]);
+                upstream_at = FormParser.headSpan(&parts[i]);
+                if (i + 1 >= parts.len or parts[i + 1].data != .string or !isOrigin(parts[i + 1].data.string.value))
+                    return r.expected(binding, i + 1, "the upstream's origin, a string \"http://HOST[:PORT]\" or \"https://HOST[:PORT]\"");
+                upstream = parts[i + 1].data.string.value;
             } else if (std.mem.eql(u8, option, "driver")) {
                 if (driver != null) try r.twice(&parts[i]);
                 driver = (if (i + 1 < parts.len and parts[i + 1].data == .symbol) std.meta.stringToEnum(Driver, parts[i + 1].data.symbol) else null) orelse
@@ -693,19 +710,34 @@ const Reading = struct {
                 if (mount != null) try r.twice(&parts[i]);
                 if (i + 1 >= parts.len or parts[i + 1].data != .string or parts[i + 1].data.string.value.len == 0) return r.expected(binding, i + 1, "the mount's name, a string");
                 mount = parts[i + 1].data.string.value;
-            } else return r.expected(binding, i, ":driver, :mount or the end of the binding");
+            } else return r.expected(binding, i, ":driver, :mount, :upstream or the end of the binding");
         }
         const taken = driver orelse std.meta.stringToEnum(Driver, channel_name) orelse {
             try r.wrong(FormParser.headSpan(&parts[0]), "the channel `{s}` is named after no driver: give it one, :driver " ++ driver_names, .{channel_name});
             return error.Refused;
         };
         if (bound != taken.binding()) try r.wrong(FormParser.headSpan(&parts[1]), "the driver {s} takes :{s}, not :{s}", .{ @tagName(taken), @tagName(taken.binding()), @tagName(bound) });
-        return .{ .name = channel_name, .driver = taken, .mount = mount orelse channel_name };
+        if (upstream_at) |at| if (taken != .@"http-client") try r.wrong(at, "`:upstream` is for a channel of the driver http-client, and that of `{s}` is {s}", .{ channel_name, @tagName(taken) });
+        return .{ .name = channel_name, .driver = taken, .mount = mount orelse channel_name, .upstream = upstream, .upstream_at = upstream_at };
+    }
+
+    /// Whether `url` says where an upstream is and nothing else, as what a
+    /// request is for stays the SUT's (§10.1).
+    fn isOrigin(url: []const u8) bool {
+        const uri = std.Uri.parse(url) catch return false;
+        if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) return false;
+        if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return false;
+        const path = switch (uri.path) {
+            .raw, .percent_encoded => |text| text,
+        };
+        var host: [std.Io.net.HostName.max_len]u8 = undefined;
+        _ = std.Io.net.HostName.fromUri(uri, &host) catch return false;
+        return uri.port != 0 and (path.len == 0 or std.mem.eql(u8, path, "/"));
     }
 
     /// The options of a `defsuite`, its items after the docstring.
     fn options(r: *Reading) Error!Suite {
-        const Option = enum { holdout, integration, cases, @"report-holdout", config, upstream };
+        const Option = enum { holdout, integration, cases, @"report-holdout", config };
         const all = ":holdout, :integration, :cases, :report-holdout, :config";
         var out: Suite = .{};
         var given: std.EnumSet(Option) = .empty;
@@ -735,10 +767,6 @@ const Reading = struct {
                     if (i >= r.items.len) return r.expected(r.form, i, "a CONFIG, a list of (PATH VALUE)");
                     out.config = try r.config(r.form, i);
                 },
-                .upstream => {
-                    try r.later(item);
-                    i += 1;
-                },
             }
         }
         return out;
@@ -746,10 +774,6 @@ const Reading = struct {
 
     fn twice(r: *Reading, option: *const Form) !void {
         try r.wrong(FormParser.headSpan(option), "`:{s}` is given twice", .{option.data.keyword});
-    }
-
-    fn later(r: *Reading, option: *const Form) !void {
-        try r.wrong(FormParser.headSpan(option), "`:{s}` comes with KWSPEC's phase 2d", .{option.data.keyword});
     }
 };
 

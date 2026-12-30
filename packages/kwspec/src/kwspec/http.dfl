@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; The driver module of inbound HTTP (KWSPEC design §9.2), bound `:real`: the
-;;; harness is a client of the SUT's own listener, over loopback.
+;;; harness is a client of the SUT's own listener, over loopback. What reads a
+;;; response here reads that of an upstream too, `(http:response raw)`.
 
 (module kwspec:http)
 (require kwspec:host)
@@ -62,4 +63,8 @@
   "The body of R."
   (kwspec:host:body r))
 
-(export request get post answers-p get-p post-p status header body)
+(defun response ((r kwspec:host:record))
+  "What the upstream responded to R, a request of the SUT's that `(passthrough)` forwarded. A response of the status 0, without headers and body, for any other record."
+  (kwspec:host:upstream-response r))
+
+(export request get post answers-p get-p post-p status header body response)
