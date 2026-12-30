@@ -101,16 +101,40 @@
  (definvariant beside "Calls a macro in its form." (kwspec-fixtures:macros:macros:refused)))
 
 ;; A form of a later phase is refused before anything in it expands.
-(kwspec-fixtures:macros:macros:forms ;! `defcontract` comes with KWSPEC's phase 2d ;! `defstate` comes with KWSPEC's phase 2d
- (defcontract announce ()
-   "Is a contract."
-   (request amqp (kwspec-fixtures:macros:macros:refused)))
+(kwspec-fixtures:macros:macros:forms ;! `defstate` comes with KWSPEC's phase 2d
  (defstate (a-device-exists name)
    "Is a state."
    (kwspec-fixtures:macros:macros:refused name)))
-(defcontract written () ;! `defcontract` comes with KWSPEC's phase 2d
-  "Is a contract no macro made."
-  (request amqp (kwspec-fixtures:macros:macros:refused)))
+
+;; A contract's MESSAGE is no code: a macro in it is no builder, and is not
+;; expanded. Its PREDICATE is, and the ARGs of its state are.
+(kwspec-fixtures:macros:macros:forms ;! in defcontract made: expected a call of a message builder, http:get, http:post or http:request, found the list
+ (defcontract made ()
+   "Is a contract a macro made."
+   (request http (kwspec-fixtures:macros:macros:refused))
+   (response http (kwspec:http:status 200) u8)))
+(defcontract message ()
+  "Has a macro for a MESSAGE."
+  (request http (kwspec-fixtures:macros:macros:refused)) ;! in defcontract message: expected a call of a message builder, http:get, http:post or http:request, found the list
+  (response http (kwspec:http:status 200) u8))
+(defcontract argument ()
+  "Has a macro in its MESSAGE."
+  (request http (kwspec:http:get (kwspec-fixtures:macros:macros:refused))) ;! in defcontract argument: expected a literal or a parameter of the contract, found the list
+  (response http (kwspec:http:status 200) u8))
+(defcontract predicate ()
+  "Has one in its PREDICATE."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) u8 (kwspec-fixtures:macros:macros:refused))) ;! its body raises :expanded
+(defcontract state ()
+  "Has one in the ARG of its state."
+  (given stocked (kwspec-fixtures:macros:macros:refused)) ;! its body raises :expanded
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) u8))
+(kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
+ (defcontract made-predicate ()
+   "Is a contract a macro made, with one in its PREDICATE."
+   (request http (kwspec:http:get "/"))
+   (response http (kwspec:http:status 200) u8 (kwspec-fixtures:macros:macros:refused))))
 
 (defun nothing () "A module exports something." nil)
 

@@ -33,12 +33,12 @@
 
 (defcontract computed ((x u32))
   "An argument is computed."
-  (request http (http:post "/price" :body (+ x 1))) ;! expected a literal or a parameter of the contract, found a list
+  (request http (http:post "/price" :body (+ x 1))) ;! expected a literal or a parameter of the contract, found the list `(+ x 1)`
   (response http (http:status 200) string))
 
 (defcontract unknown-argument ()
   "An argument names no parameter, and two are wrong."
-  (request http (http:post path :body (list 1))) ;! expected a literal or a parameter of the contract, found the symbol `path` ;! expected a literal or a parameter of the contract, found a list
+  (request http (http:post path :body (list 1))) ;! expected a literal or a parameter of the contract, found the symbol `path` ;! expected a literal or a parameter of the contract, found the list `(list 1)`
   (response http (http:status 200) string))
 
 (defcontract missing-argument ()
