@@ -49,6 +49,7 @@
 
 const std = @import("std");
 const capturing = @import("capture.zig");
+const fixtures = @import("fixtures.zig");
 const process = @import("process.zig");
 const records = @import("records.zig");
 const redact = @import("redact.zig");
@@ -496,15 +497,15 @@ pub const Run = struct {
 
     // -- Handlers (§6.4) --------------------------------------------------
 
-    /// `answers` is how the handler does: with `respond`, with `reply`, or with
-    /// `passthrough` when one of its responses is one.
+    /// `answers` is how the handler does: with `respond`, `respond-recorded` or
+    /// `reply`, or with `passthrough` when one of its responses is one.
     pub fn install(run: *Run, site: []const u8, channel: []const u8, answers: []const u8) Error!u32 {
         try run.begin();
         const c = try run.known(site, channel);
         // The extension refuses this in a defspec; a defun is not checked.
         const passes = std.mem.eql(u8, answers, "passthrough");
         const taken = switch (c.driver) {
-            .http_client => if (passes) answers else "respond",
+            .http_client => if (passes or std.mem.eql(u8, answers, "respond-recorded")) answers else "respond",
             .amqp => "reply",
             .http, .cron, .control => "",
         };
@@ -533,6 +534,11 @@ pub const Run = struct {
                     const f = try run.passOn(site, entry.record, response.delay);
                     entry.forward = f;
                     if (capturing.asked and response.capture.len > 0) f.captured_as = try run.wantedOf(response, handler.site);
+                } else if (response.recorded.len > 0) {
+                    // `main` read each that the program names before any spec ran.
+                    const f = fixtures.responseOf(response.recorded) orelse
+                        return run.fail(harness_error, handler.site, "  the fixture {s} was not read when the harness started\n", .{response.recorded});
+                    try run.respond(site, entry.record, f.status, f.headers, f.body);
                 } else try run.answer(site, entry.record, response);
                 break;
             }
@@ -1488,7 +1494,7 @@ fn onAmqp(quantifier: Quantifier, n: u32, body: []const u8) Clause {
     return .{ .text = body, .channel = "amqp", .quantifier = quantifier, .n = n };
 }
 
-const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0, capture: []const u8 = "", redacts: bool = false, redact: []const []const u8 = &.{} };
+const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0, capture: []const u8 = "", redacts: bool = false, redact: []const []const u8 = &.{}, recorded: []const u8 = "" };
 
 const None = struct {
     fn call(_: None, _: u32, _: u32, _: Record) error{}!?Response {
@@ -2851,6 +2857,67 @@ test "a channel without an upstream takes no passthrough, and one with none of t
         try testing.expectError(error.SpecFailed, f.run.install("s", case[0], "passthrough"));
         try f.expectFailure(harness_error, case[1]);
     }
+}
+
+/// Answers the first request with the fixture `name`, and the next as
+/// `response` says.
+const Replays = struct {
+    name: []const u8,
+    response: Response,
+    fn call(p: Replays, _: u32, n: u32, _: Record) error{}!?Response {
+        return if (n == 0) .{ .status = 0, .headers = &.{}, .body = "", .recorded = p.name } else p.response;
+    }
+};
+
+test "a request that is answered with a fixture has the bytes that a `respond` of the same makes" {
+    defer fixtures.forget();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const response: Response = .{ .status = 503, .headers = &.{.{ .name = "Retry-After", .value = "7" }}, .body = "busy" };
+    const request: records.Record = .{ .channel = "idp", .driver = .http_client, .op = "request", .correlation = null, .fields = &.{ .{ .name = "method", .value = "GET" }, .{ .name = "url", .value = "http://idp.test/" } } };
+    const upstream: records.Record = .{ .channel = "", .driver = .http, .op = "response", .correlation = null, .status = 503, .headers = response.headers, .body = "busy" };
+    const file = (try capturing.fileOf(arena, testing.io, .{ .name = "idp/busy" }, &request, &upstream)).file;
+    try tmp.dir.createDirPath(testing.io, "fixtures/idp");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/idp/busy.kwrc", .data = file });
+    try fixtures.add("idp/busy", &capturing.hashOf(file));
+    try testing.expectEqual(null, try fixtures.read(testing.io, tmp.dir));
+
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .http_client);
+    defer w.deinit();
+    defer w.ch.sut_input.close(testing.io);
+    defer w.ch.sut_output.close(testing.io);
+    const handler = try f.run.install("s", "http-client", "respond-recorded");
+    const id: CorrelationID = .newSyntheticRoot(testing.io, 0, 1);
+    for (0..2) |_| try f.put(.http_client, "request", "x", id);
+    _ = try f.run.awaitRecords("s", "http-client", .count, 2, null, Is{ .body = "x" }, &.{handler}, Replays{ .name = "idp/busy", .response = response });
+    var stream: core.test_client.FrameStream = undefined;
+    stream.init(testing.io, w.ch.sut_input);
+    try stream.header("http-client");
+    const replayed = (try stream.next(arena)).?;
+    try testing.expectEqualSlices(u8, (try stream.next(arena)).?, replayed);
+    try testing.expect(std.mem.find(u8, replayed, "Retry-After") != null);
+
+    // One that no `main` has told of, which a `defun` without the extension may
+    // name.
+    const other = try f.run.install("x.dfl:3: (on ...)", "http-client", "respond-recorded");
+    try f.put(.http_client, "request", "y", id);
+    try testing.expectError(error.SpecFailed, f.run.awaitRecords("s", "http-client", .some, 0, null, Is{ .body = "y" }, &.{other}, Replays{ .name = "nope", .response = response }));
+    try f.expectFailure(harness_error, "  the fixture nope was not read when the harness started\n");
+}
+
+test "a publish is answered with no fixture" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expectError(error.SpecFailed, f.run.install("s", "amqp", "respond-recorded"));
+    try f.expectFailure(harness_error, "  channel amqp is amqp, which takes no `respond-recorded`\n");
 }
 
 test "a publish the SUT takes no confirmation of is its fault" {

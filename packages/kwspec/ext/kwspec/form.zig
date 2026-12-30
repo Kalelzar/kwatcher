@@ -83,6 +83,9 @@ pub const Payload = struct {
     uses: []const *Payload = &.{},
     /// The contracts its `verify`s name, and their states (use.zig).
     verifies: []const *Payload = &.{},
+    /// Of a suite, what the `respond-recorded`s of the program name
+    /// (fixtures.zig).
+    fixtures: []const Fixture = &.{},
     defined: bool = false,
 
     /// What it has of a spec, when it has a body of body forms.
@@ -100,6 +103,9 @@ pub const Payload = struct {
         };
     }
 };
+
+/// A fixture, and the BLAKE3 hash that the package's index has of its file.
+pub const Fixture = struct { name: []const u8, blake3: []const u8 };
 
 pub const Problem = struct {
     kind: dfl.Resolver.Diagnostic.Kind,

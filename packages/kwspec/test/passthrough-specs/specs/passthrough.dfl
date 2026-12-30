@@ -37,7 +37,7 @@
 
 (defspec a-real-price-is-taken () ()
   "An order costs what the real upstream quotes, and its response is in the record of the request."
-  (on http-client (price-p raw) (passthrough :capture "price"))
+  (on http-client (price-p raw) (passthrough :capture "prices/mug"))
   (send public (order "mug" 3)
     (check (= (http:status raw) 201)))
   (await (exactly-once http-client (price-p raw))

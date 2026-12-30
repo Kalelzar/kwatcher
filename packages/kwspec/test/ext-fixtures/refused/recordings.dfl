@@ -1,0 +1,57 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What `(respond-recorded NAME)` may say (design §4.6).
+
+(module kwspec-fixtures:recordings)
+(require kwspec)
+
+(defspec has-no-name () ()
+  "Which one is not said."
+  (kwspec:on idp #t (respond-recorded))) ;! :malformed-form
+
+(defspec has-two-names () ()
+  "It answers with one."
+  (kwspec:on idp #t (respond-recorded "a" "b"))) ;! :malformed-form
+
+(defspec names-by-a-form () ()
+  "The index is looked up when the spec compiles."
+  (kwspec:on idp #t (respond-recorded (concat "a" "b")))) ;! :malformed-form
+
+(defspec names-by-a-symbol () ()
+  "Nor is it a symbol."
+  (kwspec:on idp #t (respond 200 "{}") (respond-recorded token))) ;! :malformed-form
+
+(defspec leads-up () ()
+  "Its file would not be in fixtures/."
+  (kwspec:on idp #t (respond-recorded "../token"))) ;! :invalid-capture-name
+
+(defspec has-an-extension-and-a-backslash () ()
+  "The NAME is the one of the `:capture`, on every system."
+  (kwspec:on idp #t (respond-recorded "keycloak\\token"))) ;! :invalid-capture-name
+
+(defspec replies-too () ()
+  "No channel takes both."
+  (kwspec:on amqp #t (reply "{}") (respond-recorded "token"))) ;! :malformed-form
+
+(defsuite suite
+    ((idp :inverted :driver http-client)
+     (amqp :inverted))
+  "Binds two channels that take answers.")
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

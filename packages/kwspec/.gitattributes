@@ -2,6 +2,8 @@ test/ext-fixtures/diff/expected.txt text eol=lf
 test/ext-fixtures/generated.txt text eol=lf
 test/ext-fixtures/shrunk.txt text eol=lf
 test/schema-fixtures/generated.txt text eol=lf
+test/replay-specs/fixtures/kwspec.fixtures text eol=lf
+test/replay-specs/fixtures/**/*.kwrc binary
 
 # The extension kwspec (package.dfl): a pkgdfl.lock records the hash of its
 # files as they are, so no checkout may convert their line ends.

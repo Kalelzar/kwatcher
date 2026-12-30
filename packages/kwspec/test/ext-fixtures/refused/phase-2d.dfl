@@ -50,10 +50,6 @@
   "Has a matcher alone."
   (kwspec:on amqp #t)) ;! :malformed-form
 
-(defspec later-recording () ()
-  "Answers with a recording."
-  (kwspec:on http-client #t (respond-recorded "token"))) ;! :comes-with-phase-2d
-
 (defun nothing () "A module exports something." nil)
 
 (export nothing)

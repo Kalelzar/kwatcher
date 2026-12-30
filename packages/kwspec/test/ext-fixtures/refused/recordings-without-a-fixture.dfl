@@ -1,0 +1,75 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `(respond-recorded NAME)` whose NAME the index of the root package has no
+;;; line for (design §10.4): here, where ext_test.zig compiles it, there is no
+;;; index. The error is at the response, wherever that is in the program.
+;;; zig/specs_test.zig has the case of an index without the line.
+
+(module kwspec-fixtures:recordings-without-a-fixture)
+(require kwspec)
+(require kwspec:http)
+
+(defspec answers-with-it () ()
+  "Names the file, and how it is made."
+  (kwspec:on idp #t (respond-recorded "keycloak/discovery"))) ;! there is no fixture 'fixtures/keycloak/discovery.kwrc' — the package has no fixtures/kwspec.fixtures: a `(passthrough :capture "keycloak/discovery")` in an `:integration` suite captures it, when the DIR of its harness's `--capture` is this package's fixtures/
+
+(defspec answers-with-several () ()
+  "Each is told of at its own place, not at that of the `on`."
+  (kwspec:on idp #t
+    (respond 200 "{}")
+    (respond-recorded "a") ;! there is no fixture 'fixtures/a.kwrc'
+    (respond-recorded ;! there is no fixture 'fixtures/b.kwrc'
+      "b")
+    (respond-recorded "a"))) ;! there is no fixture 'fixtures/a.kwrc'
+
+(defspec answers-in-a-branch ((n u8)) ()
+  "Whatever is around it."
+  (when (> n 5)
+    (let ((x u8 n))
+      (kwspec:send public (kwspec:http:get "/")
+        (kwspec:on idp (= x 6) (respond-recorded "c")))))) ;! there is no fixture 'fixtures/c.kwrc'
+
+(defun answers ((ex kwspec:executor))
+  "A function is of the program too."
+  (let ((ex kwspec:executor ex))
+    (kwspec:on idp #t (respond-recorded "d")) ;! there is no fixture 'fixtures/d.kwrc'
+    (kwspec:closed idp)))
+
+(defgeneric answers-as [[t type]] ((ex kwspec:executor) (how t)) :returns nil
+  "Has a method, which is one too.")
+
+(defmethod answers-as [[b bool]] ((ex kwspec:executor) (how b))
+  "By a condition."
+  (let ((ex kwspec:executor ex))
+    (kwspec:on idp how (respond-recorded "g")) ;! there is no fixture 'fixtures/g.kwrc'
+    (kwspec:closed idp)))
+
+(defstate (upstream-is-real)
+  "And a state."
+  (kwspec:on idp #t (respond-recorded "e"))) ;! there is no fixture 'fixtures/e.kwrc'
+
+(defspec replies-with-it () ()
+  "Only a request is answered with a response."
+  (kwspec:on amqp #t (respond-recorded "f"))) ;! there is no fixture 'fixtures/f.kwrc' ;! no `on` may answer the channel 'amqp' — its driver is amqp, which takes `(reply PAYLOAD)` and no `respond-recorded`
+
+(defsuite suite
+    ((public :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted))
+  "Binds two channels that take answers.")
+
+(export answers answers-as)

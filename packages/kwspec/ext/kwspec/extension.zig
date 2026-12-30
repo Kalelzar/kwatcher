@@ -34,6 +34,8 @@
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
 //!   the one a `verify` sends on, and the `on`s that come after each form that
 //!   waits.
+//! - `fixtures.zig` looks up what each `respond-recorded` names in the index of
+//!   the package's fixtures (§10.4).
 //! - `invariant.zig` gives the body forms their meaning in a `definvariant`
 //!   (§6.9).
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
@@ -60,6 +62,7 @@ const channels = @import("channels.zig");
 const check = @import("check.zig");
 const contract = @import("contract.zig");
 const diff = @import("diff.zig");
+const fixtures = @import("fixtures.zig");
 const form = @import("form.zig");
 const handlers = @import("handlers.zig");
 const gen = @import("gen.zig");
@@ -234,13 +237,17 @@ const kinds = struct {
 /// End the handlers of each spec and state where they are to end (design
 /// §6.4), write out its `use`s (§14) and `verify`s (§13.3), and hold its body
 /// forms and those of each invariant to the channels of the suite (§4.3): the
-/// first, as a second is refused. Without one, `judge` says so.
+/// first, as a second is refused. Without one, `judge` says so. The suite has
+/// the fixtures of the program too, as it has its `main`.
 fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
+    var all_forms: std.ArrayList(*form.Payload) = .empty;
+    for (module.extension_forms) |node| if (payloadOf(node)) |p| try all_forms.append(a, p);
+    // After an error too, or DFL would report each `respond-recorded` besides.
+    const recorded = try fixtures.read(a, module, all_forms.items);
     var forms: std.ArrayList(*form.Payload) = .empty;
-    for (module.extension_forms) |node| {
-        const p = payloadOf(node) orelse continue;
+    for (all_forms.items) |p| {
         if (p.body() == null and p.what != .contract) continue;
         if (p.body() != null and pipeline.errors == 0) try handlers.scope(a, module, p);
         try forms.append(a, p);
@@ -260,6 +267,9 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         const p = payloadOf(node) orelse continue;
         if (p.what == .suite) break p;
     } else return;
+    const found = try fixtures.check(a, pipeline.io, recorded);
+    suite.fixtures = found.fixtures;
+    suite.refused = found.refused;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         if (p.body() != null or p.what == .invariant) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });

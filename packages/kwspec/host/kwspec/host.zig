@@ -21,6 +21,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const capturing = @import("capture.zig");
+const fixtures = @import("fixtures.zig");
 const process = @import("process.zig");
 const records = @import("records.zig");
 const redact = @import("redact.zig");
@@ -376,6 +377,14 @@ pub fn writeCaptures(path: []const u8) ?[]const u8 {
     capturing.asked = true;
     capturing.write(std.Io.Threaded.global_single_threaded.io(), path) catch |err| return @errorName(err);
     return null;
+}
+
+pub fn fixture(name: []const u8, blake3: []const u8) void {
+    fixtures.add(name, blake3) catch @panic("OOM");
+}
+
+pub fn readFixtures() ?[]const u8 {
+    return fixtures.read(std.Io.Threaded.global_single_threaded.io(), .cwd()) catch @panic("OOM");
 }
 
 pub fn field(r: Record, name: []const u8) ?[]const u8 {

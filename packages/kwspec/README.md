@@ -307,6 +307,19 @@ the author says which of its fields are:
 A FIELD is a top-level member of a JSON body or a field of a form; `:redact ()`
 says that no field is one.
 
+A suite without an upstream answers with what was captured, in place of a
+document written by hand:
+
+```lisp
+  (on idp (http-client:get-p raw "/.well-known/openid-configuration")
+    (respond-recorded "idp/discovery"))
+```
+
+`(respond-recorded NAME)` gives the SUT the status, the headers and the body of
+`fixtures/NAME.kwrc` in the spec package ([below](#fixtures)). It may stand among
+`respond`s in a sequence, on a channel of the driver http-client. A NAME that is
+not captured there does not compile.
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
@@ -329,16 +342,17 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/check.dfl` | `check`, whose report has the values of the subexpressions |
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
-| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, and what no output may have (`redact.zig`) |
+| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, what no output may have (`redact.zig`), what `--capture` writes (`capture.zig`) and what a `respond-recorded` answers with (`fixtures.zig`) |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `src/kwspec/contract.dfl` | what the functions of a `defcontract` are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the fixtures that a `respond-recorded` names, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
 | `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
 | `test/capture-specs/` | one more, whose specs name exchanges for `--capture`; `zig/specs_test.zig` is its SUT and its upstream |
+| `test/replay-specs/` | a suite of `examples/kwspec-sut` whose upstream answers with what `--capture` wrote of the one of `test/passthrough-specs/` |
 | `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
 | `test/spec-library/` | what the three suites share: structs, a trait, predicates and contracts |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
@@ -456,14 +470,15 @@ caller to know: those that `--list` has and did not have before, for example.
 
 ### Running a suite with `dfl test`
 
-In the package of each of these three suites, `dfl test` runs the whole suite as
-a test:
+In the package of each of these suites, `dfl test` runs the whole suite as a
+test:
 
 ```sh
 cd packages/kwspec
 (cd test/sut-specs && dfl test)
 (cd test/holdout-specs && dfl test)
 (cd test/integration-specs && dfl test)
+(cd test/replay-specs && dfl test)
 ```
 
 It passes only when the harness exits with 0, and then the Zig tests of the host
@@ -557,6 +572,40 @@ credential is noticed**: one in a field of another name is captured as it is.
 Read what a new capture has before you commit it
 ([docs/delta/2D-F1.md](docs/delta/2D-F1.md)).
 
+### Fixtures
+
+The fixtures of a spec package are in its `fixtures/`, as `--capture` writes
+them: `fixtures/NAME.kwrc` and the index `fixtures/kwspec.fixtures`. Commit both.
+To capture for a component suite, give its `fixtures/` to the harness of the
+integration suite whose `passthrough` has the NAME:
+
+```sh
+(cd login-integration-specs && dfl run -- --all --sut ../zig-out/bin/login --capture ../login-specs/fixtures)
+```
+
+A `(respond-recorded NAME)` with no line in the index is a compile error at the
+response, in a spec, a state or a function:
+
+```
+login.dfl:12: error: there is no fixture 'fixtures/idp/discovery.kwrc' — fixtures/kwspec.fixtures has no line for it: ...
+```
+
+The index is that of the package that `dfl` builds, whichever package the
+response is written in. The harness has the hashes that were in it when it was
+built, and a changed index makes `dfl build` build it again. Before it starts a
+SUT it reads every fixture of the program, also those of specs that it is not to
+run. One that is not there, or is not the file of its line, is a harness error,
+exit status 3, and no spec runs: capture it again, or put the file back. So is one
+that is no recording of the driver http-client as `--capture` writes it.
+
+**Run the harness in the spec package's directory**, as `dfl run` and `dfl test`
+do: that is where it looks for `fixtures/`.
+
+What was a credential is a fingerprint in the file. A header that is one is left
+out of the response, and a FIELD of a `:redact` has the fingerprint in place of
+its value, so a SUT that reads the token gets a string that is none
+([docs/delta/2D-F2.md](docs/delta/2D-F2.md)).
+
 ### Exit status
 
 The harness exits with
@@ -570,6 +619,7 @@ The harness exits with
 | 2 | `--secret-config` is given to a suite with no `kwspec:live` argument, or `--capture` to one that is not `:integration` | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start, a `kwspec:live` argument has no value, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`, or the captures; no spec ran, unless it was at the end that they could not | who runs the harness |
+| 3 | `harness error: the fixture fixtures/NAME.kwrc ...`: it is gone, is not the one of the index, or is none that a `respond-recorded` can answer with; no spec ran | who writes the spec |
 | 3 | `harness error: ...`: an exchange that `--capture` is to write is refused | who writes the spec |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
