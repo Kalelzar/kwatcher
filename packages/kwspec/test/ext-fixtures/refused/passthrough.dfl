@@ -1,0 +1,48 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Where a `(passthrough)` may not be (design §4.3, §10.2).
+
+(module kwspec-fixtures:passthrough)
+(require kwspec)
+
+(defspec passes-on () ()
+  "Is right: the channel has an upstream."
+  (kwspec:on idp #t (respond 200 "{}") (passthrough)))
+
+(defspec passes-on-to-nothing () ()
+  "Its channel has no upstream."
+  (kwspec:on mocked #t (passthrough))) ;! a `(passthrough)` has no upstream on the channel 'mocked' — the suite 'suite' binds it without an `:upstream`
+
+(defspec passes-on-in-a-sequence () ()
+  "Nor has it for one response of several, first or last."
+  (kwspec:on mocked #t (passthrough) (respond 200 "{}")) ;! a `(passthrough)` has no upstream on the channel 'mocked'
+  (kwspec:on mocked #t (respond 200 "{}") (passthrough))) ;! a `(passthrough)` has no upstream on the channel 'mocked'
+
+(defspec passes-on-a-publish () ()
+  "No broker is behind the harness."
+  (kwspec:on amqp #t (passthrough))) ;! no `on` may answer the channel 'amqp' — its driver is amqp, which takes `(reply PAYLOAD)` and no `passthrough`
+
+(defsuite suite
+    ((idp :inverted :driver http-client :upstream "http://a.test")
+     (mocked :inverted :driver http-client)
+     (amqp :inverted))
+  "One channel has an upstream."
+  :integration)
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

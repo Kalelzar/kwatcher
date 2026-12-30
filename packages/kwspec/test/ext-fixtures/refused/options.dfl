@@ -45,6 +45,11 @@
   :holdout
   :report-holdout all) ;! in defsuite report-all: expected what is reported of a hold-out suite, count or none, found the symbol `all`
 
+(defsuite suite-upstream ((idp :inverted :driver http-client))
+  "Has the upstream of no channel."
+  :integration
+  :upstream "http://idp.test") ;! in defsuite suite-upstream: expected an option, :holdout, :integration, :cases, :report-holdout, :report-integration, :config, found the keyword `:upstream`
+
 (defsuite report-some ()
   "Reports what it may not."
   :integration

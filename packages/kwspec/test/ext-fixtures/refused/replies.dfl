@@ -40,6 +40,18 @@
   "The same, the other way round."
   (kwspec:on idp #t (respond 200 "{}") (reply "{}"))) ;! :malformed-form
 
+(defspec replies-or-passes-on () ()
+  "Has a reply and a passthrough: no channel takes both."
+  (kwspec:on amqp #t (reply "{}") (passthrough))) ;! :malformed-form
+
+(defspec passes-on-or-replies () ()
+  "The same, the other way round."
+  (kwspec:on idp #t (passthrough) (reply "{}"))) ;! :malformed-form
+
+(defspec passes-on-whatever () ()
+  "Has no matcher."
+  (kwspec:on idp (passthrough))) ;! :malformed-form
+
 (defspec acks () ()
   "Every publish is confirmed."
   (kwspec:on amqp #t (acked))) ;! :unknown-response

@@ -80,6 +80,7 @@ fn startRun(run: *Run, path: []const u8, channels: anytype, config: anytype) !vo
         .name = try arena.dupe(u8, from.name),
         .driver = records.Driver.parse(from.driver) orelse return error.UnknownDriver,
         .mount = try arena.dupe(u8, from.mount),
+        .upstream = try arena.dupe(u8, from.upstream),
     };
     run.channels = specs;
     const settings = try arena.alloc(process.Setting, config.len);
@@ -372,6 +373,10 @@ pub fn body(r: Record) []const u8 {
     return r.r.body;
 }
 
+pub fn upstreamResponse(r: Record) Record {
+    return .{ .r = r.r.response orelse &Run.nothing };
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -380,7 +385,7 @@ test "a SUT that does not start is environment, and what else keeps it from runn
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "no executable\n" });
-    const Channel = struct { name: []const u8, driver: []const u8, mount: []const u8 };
+    const Channel = struct { name: []const u8, driver: []const u8, mount: []const u8, upstream: []const u8 = "" };
     const Setting = struct { path: []const u8, json: []const u8 };
     const amqp: Channel = .{ .name = "amqp", .driver = "amqp", .mount = "amqp" };
     const text = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/notes.txt", .{&tmp.sub_path});

@@ -182,6 +182,41 @@ written with `net`, even if the value only waits, unless it is a `let`'s and the
 program shows which function it is
 ([docs/delta/2D-N1.md](docs/delta/2D-N1.md)).
 
+In an integration suite an http-client channel may have an upstream, and a spec
+then passes requests on to it:
+
+```lisp
+(defsuite kw-login
+    ((public :real :driver http)
+     (idp :inverted :driver http-client :upstream "https://auth.example"))
+  "The app against a real identity provider."
+  :integration
+  :config ((driver.idp.base_uri "http://idp.test")))
+
+(defspec asks-the-provider () ()
+  "Discovery is the provider's own; the token is not."
+  (on idp (http-client:get-p raw "/.well-known/openid-configuration") (passthrough))
+  (on idp #t (respond 200 "{}"))
+  ...
+  (await (some idp (http-client:get-p raw "/.well-known/openid-configuration"))
+    (check (= (http:status (http:response raw)) 200))))
+```
+
+`(passthrough)` sends the SUT's request to that origin as the SUT made it, with
+only the scheme, the host, the port and the `Host` header changed, and gives the
+SUT what comes back, a redirect or a 503 too. Headers that are of one connection
+(`Connection`, `Transfer-Encoding`, ...) are not passed on, and nothing is added:
+no `User-Agent`, no `Accept-Encoding`. It may stand among `respond`s in a
+sequence. `(http:response raw)` is the upstream's response, for `http:status`,
+`http:header` and `http:body`; of a request that was not passed on it has the
+status 0. An `await` looks at a request that is passed on once the upstream has
+responded; meanwhile the handlers answer the SUT's other requests. An upstream
+that is not reached or breaks off is `environment`: no verdict, exit status 3.
+One that is only slower than the form that waits is that form's timeout, whose
+report has the request, `waited 9950 ms for the upstream`: give the `await` a
+longer `:timeout`. The report of a spec that failed names each upstream,
+`passthrough of idp to https://auth.example`.
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
@@ -211,7 +246,9 @@ spec of `test/sut-specs/` that shows it:
 | `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
-| `test/integration-specs/` | its integration suite, a package of its own; no channel of it has an upstream yet |
+| `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
+| `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
+| `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
 | `test/spec-library/` | what the three suites share: structs, a trait and predicates |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
@@ -249,7 +286,8 @@ on: a dependency's `:lazy` dependencies are not resolved.
   does not compile (`test/ext-fixtures/second-suite/`).
 - `:holdout` and `:integration` say what the implementer is shown of the suite's
   reports ([below](#reports)). `:integration` also changes the number of cases,
-  the search for smaller inputs and the number of re-runs.
+  the search for smaller inputs and the number of re-runs, and lets a channel
+  have an `:upstream`.
 
 ## Building and running
 
@@ -265,6 +303,7 @@ dfl test                                          # the executor's unit tests
 (cd test/sut-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
 (cd test/holdout-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
 (cd test/integration-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # one of it must fail
+(cd test/discovery-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)    # needs the internet
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
@@ -326,7 +365,8 @@ caller to know: those that `--list` has and did not have before, for example.
 
 ### Running a suite with `dfl test`
 
-In the package of each suite, `dfl test` runs the whole suite as a test:
+In the package of each of these three suites, `dfl test` runs the whole suite as
+a test:
 
 ```sh
 cd packages/kwspec
@@ -339,6 +379,10 @@ It passes only when the harness exits with 0, and then the Zig tests of the host
 files pass too. There `dfl build` and `dfl run` need the step named, `dfl build
 harness` and `dfl run --step harness -- ...`: alone they are refused, as pkgdfl
 lets only `dfl test` run a test.
+
+`test/passthrough-specs/` and `test/discovery-specs/` run no test, as their
+specs need an upstream that `dfl test` does not give them. `zig build test` in
+`zig/` runs them.
 
 - **The SUT is not built.** Build it first, with `zig build install -Dkwspec-sut
   -Dtest-client` at the top of the repo. The step takes `zig-out/bin/kwspec-sut.exe`
@@ -401,7 +445,7 @@ The harness exits with
 | 1 | it failed: `spec NAME: failed: KIND` and a report; `blocked` counts as this | who writes the SUT |
 | 1 | it passed, and `--must-fail` names it | who writes the spec |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
-| 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
+| 3 | `environment: ...`: PATH is missing or does not start, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`; no spec ran, unless it was at the end that they could not | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 

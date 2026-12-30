@@ -28,7 +28,7 @@
      (mail :inverted :driver smtp)         ;! in defsuite bindings: expected a driver, http, http-client, amqp or cron, found the symbol `smtp`
      (queue :inverted :driver)             ;! in defsuite bindings: expected a driver, http, http-client, amqp or cron, found the end of the form
      (http :real :mount upstream)          ;! in defsuite bindings: expected the mount's name, a string, found the symbol `upstream`
-     (jobs :injected :driver cron :to "x") ;! in defsuite bindings: expected :driver, :mount or the end of the binding, found the keyword `:to`
+     (jobs :injected :driver cron :to "x") ;! in defsuite bindings: expected :driver, :mount, :upstream or the end of the binding, found the keyword `:to`
      (calls :inverted :driver http-client :driver amqp) ;! in defsuite bindings: `:driver` is given twice
      ("amqp" :inverted)                    ;! in defsuite bindings: expected the channel's name, found the string "amqp"
      http-client)                          ;! in defsuite bindings: expected a binding,

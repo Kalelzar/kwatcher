@@ -48,9 +48,15 @@
 //! - `dfl test` alone in each package of `beside` runs its suite (`dflTest`);
 //! - the hold-out and integration packages of `beside` build, and `--all` of
 //!   each runs the specs of its own and no other; that of the integration one
-//!   which fails is made no smaller and runs twice more (design §7.4);
-//!   `--report` writes for the implementer what such a suite lets him see, and
-//!   of the visible suite all that it writes for the gate.
+//!   which fails is made no smaller and runs twice more (design §7.4), and its
+//!   report says where requests go; `--report` writes for the implementer what
+//!   such a suite lets him see, and of the visible suite all that it writes for
+//!   the gate;
+//! - `--all` of the package `passed_on` passes, and a request the SUT makes of
+//!   its upstream, which this program is then (`Upstream`), gets there as the
+//!   SUT made it, and without an upstream there a spec exits with 3;
+//! - the discovery package gets a document of the internet over TLS, or says
+//!   that it is not reached (`discovery`).
 
 const std = @import("std");
 
@@ -87,7 +93,7 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
         // and twice more.
         .says = &.{
             "harness: the spec 'qty-below-100' failed in its case 2 of 5, seed 7: running it again 2 times\n",
-            "\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
+            "\n  seed 7\n  passthrough of http-client to http://127.0.0.1:47193\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
             "spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n",
         },
         // The report and no more: neither the progress nor the summary.
@@ -95,6 +101,7 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "  Says that a u32 is below 100.\n" ++
             "  defspec at specs/failing.dfl:24\n" ++
             "  seed 7\n" ++
+            "  passthrough of http-client to http://127.0.0.1:47193\n" ++
             "  case 2 of 5\n" ++
             "    qty = 4294967295\n" ++
             "  not shrunk (integration suite)\n" ++
@@ -712,6 +719,125 @@ fn mustFail(r: *Runner, dir: []const u8, named: []const []const u8) !void {
     for (named) |spec| r.expect(dir, file, try r.arena.print("\"--must-fail\" \"{s}\"", .{spec}));
 }
 
+/// The spec package of those that pass a request on. Not one of `beside`: its
+/// upstream is this program (`Upstream`), so its `contents` runs no test.
+const passed_on: @TypeOf(beside[0]) = .{
+    .package = "test/passthrough-specs",
+    .exit = 0,
+    .ran = "a-real-price-is-taken\tpassed\n" ++
+        "a-redirect-is-the-suts\tpassed\n" ++
+        "a-real-failure-is-passed-on\tpassed\n" ++
+        "one-is-real-and-one-is-not\tpassed\n" ++
+        "the-second-is-real\tpassed\n" ++
+        "5 specs: 5 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+    .says = &.{},
+    .implementer = "",
+};
+
+/// The upstream of `passed_on`, whose suite has its port.
+const Upstream = struct {
+    const port = 47193;
+
+    arena: std.mem.Allocator,
+    io: std.Io,
+    listener: std.Io.net.Server,
+    /// The heads of the requests, in the order they came.
+    got: std.ArrayList([]const u8) = .empty,
+
+    fn serve(up: *Upstream) void {
+        while (true) {
+            const conn = up.listener.accept(up.io) catch return;
+            defer conn.close(up.io);
+            up.answer(conn) catch |err| std.debug.print("specs_test: the upstream: {t}\n", .{err});
+        }
+    }
+
+    /// No request the SUT makes has a body.
+    fn answer(up: *Upstream, conn: std.Io.net.Stream) !void {
+        var buffer: [4096]u8 = undefined;
+        var reader = conn.reader(up.io, &buffer);
+        var head: std.ArrayList(u8) = .empty;
+        while (!std.mem.endsWith(u8, head.items, "\r\n\r\n")) try head.appendSlice(up.arena, try reader.interface.takeDelimiterInclusive('\n'));
+        try up.got.append(up.arena, head.items);
+        var writer = conn.writer(up.io, &.{});
+        try writer.interface.writeAll(if (std.mem.startsWith(u8, head.items, "GET /price?item=moved "))
+            "HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n"
+        else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken "))
+            "HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+        else
+            "HTTP/1.1 200 OK\r\nX-Upstream: real\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"price\":200}\r\n0\r\n\r\n");
+    }
+};
+
+/// Runs the suite of `passed_on` with its upstream, and then a spec without
+/// one.
+fn passthrough(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(Upstream.port) };
+    {
+        var up: Upstream = .{ .arena = r.arena, .io = r.io, .listener = try address.listen(r.io, .{ .reuse_address = true }) };
+        defer up.listener.deinit(r.io);
+        var serving = try r.io.concurrent(Upstream.serve, .{&up});
+        defer serving.cancel(r.io);
+        try suiteBeside(r, harness, sut, passed_on);
+
+        // One for each `(passthrough)` that ran, and none for the redirect.
+        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug" };
+        if (up.got.items.len != wanted.len) r.wrong("the upstream got {d} requests, not {d}", .{ up.got.items.len, wanted.len });
+        for (up.got.items[0..@min(up.got.items.len, wanted.len)], wanted) |head, item| {
+            const start = try r.arena.print("GET /price?item={s} HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\nconnection: close\r\n", .{ item, Upstream.port });
+            if (!std.mem.startsWith(u8, head, start)) r.wrong("the upstream got not \"{s}\" but\n{s}", .{ start, head });
+            r.expect("the upstream", head, "x-correlation-id: ");
+            for ([_][]const u8{ "accept-encoding", "user-agent", "upstream.test" }) |other| {
+                if (std.ascii.findIgnoreCase(head, other) != null) r.wrong("the upstream got a \"{s}\" in\n{s}", .{ other, head });
+            }
+        }
+    }
+    const spec = "a-real-price-is-taken";
+    const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--sut", sut });
+    if (!std.meta.eql(got.term, .{ .exited = 3 })) r.wrong("{s} without its upstream: {f}\n{s}", .{ spec, got.term, got.stderr });
+    r.expect("without its upstream", got.stderr, try r.arena.print("environment: the spec '{s}': the upstream http://127.0.0.1:{d} cannot be reached, or failed: ConnectionRefused\n" ++
+        "  http-client request GET http://upstream.test/price?item=mug was forwarded to it\nat specs/passthrough.dfl:", .{ spec, Upstream.port }));
+    if (std.mem.find(u8, got.stderr, ": failed: ") != null) r.wrong("{s} without its upstream has a verdict:\n{s}", .{ spec, got.stderr });
+}
+
+/// The spec of test/discovery-specs/.
+const discovery_spec = "the-discovery-document-is-real";
+
+/// Runs test/discovery-specs/, whose upstream is on the internet. That it is
+/// not reached from here is no failure: the harness has to say so. So only the
+/// harness itself shows that the document is had over TLS, not this program.
+fn discovery(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    const got = try r.run(&.{ harness, "--spec", discovery_spec, "--seed", "7", "--sut", sut });
+    if (std.meta.eql(got.term, .{ .exited = 0 })) return;
+    std.debug.print("specs_test: {s}: {f}\n{s}", .{ discovery_spec, got.term, got.stderr });
+    if (!discoveryUnreached(got.term, got.stderr)) r.wrong("{s} neither passes nor says that its upstream is not reached", .{discovery_spec});
+}
+
+/// Whether the harness of `discovery` says that the upstream is not reached: it
+/// failed, or was not connected when a form gave up (`passBack` and
+/// `upstreamsReached` in host/kwspec/run.zig).
+fn discoveryUnreached(term: std.process.Child.Term, stderr: []const u8) bool {
+    return std.meta.eql(term, .{ .exited = 3 }) and
+        std.mem.startsWith(u8, stderr, "environment: the spec '" ++ discovery_spec ++ "': the upstream https://auth.kalelzar.xyz cannot be reached");
+}
+
+test discoveryUnreached {
+    const the_spec = "the spec '" ++ discovery_spec ++ "': ";
+    const upstream = the_spec ++ "the upstream https://auth.kalelzar.xyz ";
+    for ([_]struct { bool, u8, []const u8 }{
+        .{ true, 3, "environment: " ++ upstream ++ "cannot be reached, or failed: ConnectionRefused\n" },
+        .{ true, 3, "environment: " ++ upstream ++ "cannot be reached: it is not connected after 9500 ms\n" },
+        .{ false, 3, "environment: " ++ the_spec ++ "the SUT no-such-sut cannot be started: FileNotFound\n" },
+        .{ false, 3, "harness error: " ++ upstream ++ "cannot be reached\n" },
+        .{ false, 3, "" },
+        .{ false, 1, "spec " ++ discovery_spec ++ ": failed: blocked-send\n" },
+        .{ false, 1, "environment: " ++ upstream ++ "cannot be reached, or failed: ConnectionRefused\n" },
+    }) |case| {
+        const wanted, const status, const stderr = case;
+        try std.testing.expectEqual(wanted, discoveryUnreached(.{ .exited = status }, stderr));
+    }
+}
+
 pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds, init.environ_map.get("KW_TEST_CLIENT_AMQP").?);
     const arena = init.arena.allocator();
@@ -744,6 +870,8 @@ pub fn main(init: std.process.Init) !u8 {
         try suiteBeside(&r, try build(&r, dfl, b.package) orelse return 1, sut, b);
         try dflTest(&r, dfl, b);
     }
+    try passthrough(&r, try build(&r, dfl, passed_on.package) orelse return 1, sut);
+    try discovery(&r, try build(&r, dfl, "test/discovery-specs") orelse return 1, sut);
 
     const specs = try listed(&r, harness);
     const together = try suite(&r, harness, sut, specs);

@@ -27,6 +27,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("kw-core");
 const kwev = @import("kw-kwev");
+const forwarding = @import("forward.zig");
 const records = @import("records.zig");
 
 const CorrelationID = core.correlation.CorrelationID;
@@ -43,6 +44,9 @@ pub const ChannelSpec = struct {
     name: []const u8,
     driver: records.Driver,
     mount: []const u8,
+    /// The origin `(passthrough)` forwards its requests to (§10.1), "" for
+    /// none.
+    upstream: []const u8 = "",
 };
 
 pub const Setting = struct { path: []const u8, json: []const u8 };
@@ -158,6 +162,24 @@ pub const Channel = struct {
     reading: ?std.Io.Future(void) = null,
 };
 
+/// A request of the SUT's that a task of its own forwards to the upstream of
+/// its channel.
+pub const Forward = struct {
+    request: *Record,
+    upstream: []const u8,
+    arena: std.heap.ArenaAllocator,
+    since_ms: i64,
+    task: ?std.Io.Future(void) = null,
+    /// The upstream is connected, with its TLS.
+    reached: std.atomic.Value(bool) = .init(false),
+    /// What became of it, under the inbox's mutex; null until then.
+    outcome: ?Outcome = null,
+    /// The spec's thread has seen the outcome, and answered the SUT with it.
+    done: bool = false,
+
+    pub const Outcome = union(enum) { response: *Record, failed: anyerror };
+};
+
 pub const Process = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -182,6 +204,8 @@ pub const Process = struct {
     port: u16 = 0,
     http_arena: std.heap.ArenaAllocator,
     requesting: ?std.Io.Future(void) = null,
+    /// Every request that was forwarded. The list is the spec's thread's.
+    forwards: std.ArrayList(*Forward) = .empty,
 
     /// Starts the SUT. On an error what was made so far is there for `stop`.
     pub fn start(self: *Process, options: Options) !void {
@@ -283,6 +307,7 @@ pub const Process = struct {
         const io = self.io;
         if (self.requesting) |*task| task.cancel(io);
         self.requesting = null;
+        self.endForwards();
         self.endTail();
         if (self.term == null) self.crash();
         // The pipes end with it, so these return; `reap` closes the one of
@@ -318,6 +343,8 @@ pub const Process = struct {
     }
 
     pub fn deinit(self: *Process) void {
+        self.endForwards();
+        for (self.forwards.items) |f| f.arena.deinit();
         for (self.channels) |ch| ch.arena.deinit();
         self.log.deinit();
         self.inbox.arrivals.deinit(self.gpa);
@@ -407,6 +434,48 @@ pub const Process = struct {
     pub fn endRequest(self: *Process) void {
         if (self.requesting) |*task| task.cancel(self.io);
         self.requesting = null;
+    }
+
+    /// Sends the request `r` of the SUT's to the origin `upstream` on a task of
+    /// its own, which sets `outcome` and wakes who waits for the inbox. On an
+    /// error nothing is sent.
+    pub fn forward(self: *Process, r: *Record, upstream: []const u8) !*Forward {
+        const arena = self.arena.allocator();
+        try self.forwards.ensureUnusedCapacity(arena, 1);
+        const f = try arena.create(Forward);
+        f.* = .{ .request = r, .upstream = upstream, .arena = .init(self.gpa), .since_ms = nowMs(self.io) };
+        errdefer f.arena.deinit();
+        const request = try forwarding.requestOf(f.arena.allocator(), upstream, r);
+        f.task = try self.io.concurrent(runForward, .{ self, f, request });
+        self.forwards.appendAssumeCapacity(f);
+        return f;
+    }
+
+    fn runForward(self: *Process, f: *Forward, request: forwarding.Request) void {
+        const got = forwarding.send(self.gpa, self.io, f.arena.allocator(), request, self.inbox.limit, &f.reached);
+        self.inbox.mutex.lockUncancelable(self.io);
+        defer self.inbox.mutex.unlock(self.io);
+        if (got) |response| {
+            self.inbox.held += response.size;
+            f.outcome = .{ .response = response };
+        } else |err| f.outcome = .{ .failed = err };
+        // The harness holds it, as it does what the SUT sends (§8.4).
+        if (self.inbox.held > self.inbox.limit or got == error.StreamTooLong) self.inbox.overflowed = true;
+        self.inbox.change(self.io);
+    }
+
+    /// What became of `f`, null while the upstream has not responded.
+    pub fn outcomeOf(self: *Process, f: *const Forward) ?Forward.Outcome {
+        self.inbox.mutex.lockUncancelable(self.io);
+        defer self.inbox.mutex.unlock(self.io);
+        return f.outcome;
+    }
+
+    fn endForwards(self: *Process) void {
+        for (self.forwards.items) |f| {
+            if (f.task) |*task| task.cancel(self.io);
+            f.task = null;
+        }
     }
 
     fn runRequest(self: *Process, request: Request, method: std.http.Method, url: []const u8) void {

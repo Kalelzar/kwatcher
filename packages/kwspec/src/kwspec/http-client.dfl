@@ -16,7 +16,8 @@
 
 ;;; The driver module of outgoing HTTP (KWSPEC design §9.2), bound
 ;;; `:inverted`: the harness is the upstream, over KWRC v4. Its records are
-;;; the SUT's requests; a handler answers one with `(respond STATUS BODY)`.
+;;; the SUT's requests; a handler answers one with `(respond STATUS BODY)`, or
+;;; has the channel's `:upstream` answer it, with `(passthrough)`.
 
 (module kwspec:http-client)
 (require kwspec:host)
