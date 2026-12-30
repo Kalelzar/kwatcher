@@ -544,6 +544,11 @@ fn audiences(r: *Runner, sut: []const u8) !void {
         if (mistake != passed.len or progress <= mistake or failure <= progress or failure == all.stderr.len) return r.wrong("{s}: not what each spec says:\n{s}", .{ name, all.stderr });
         r.expect(name, all.stderr[mistake..progress], "    secret = ");
         const failed = all.stderr[failure..];
+        // How often it ran again goes by `:integration`, whoever is shown what.
+        r.expect(name, failed, if (std.mem.find(u8, case.options, option) != null)
+            "\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\n"
+        else
+            "\n  fully minimal\n  failed 10 of 10 re-runs\n");
 
         const gate, const implementer = try reports(r, dir);
         if (!std.mem.eql(u8, gate, try std.mem.concat(r.arena, u8, &.{
