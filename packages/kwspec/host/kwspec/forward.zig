@@ -67,8 +67,11 @@ pub fn requestOf(arena: std.mem.Allocator, upstream: []const u8, r: *const Recor
         if (std.ascii.eqlIgnoreCase(h.name, "host") or std.ascii.eqlIgnoreCase(h.name, "content-length") or ofConnection(h.name, r.headers)) continue;
         try headers.append(arena, .{ .name = h.name, .value = h.value });
     }
+    const method = std.meta.stringToEnum(std.http.Method, r.field("method") orelse "") orelse return error.UnknownMethod;
+    // `std.http.Client` gives the length of the others.
+    if (!method.requestHasBody() and r.body.len > 0) try headers.append(arena, .{ .name = "content-length", .value = try arena.print("{d}", .{r.body.len}) });
     return .{
-        .method = std.meta.stringToEnum(std.http.Method, r.field("method") orelse "") orelse return error.UnknownMethod,
+        .method = method,
         .uri = uri,
         .headers = headers.items,
         .body = try arena.dupe(u8, r.body),
@@ -104,10 +107,12 @@ pub fn send(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, reques
 }
 
 fn exchange(req: *std.http.Client.Request, arena: std.mem.Allocator, request: Request, limit: usize) !*Record {
-    if (request.body.len > 0 or request.method.requestHasBody())
-        try req.sendBodyComplete(request.body)
-    else
-        try req.sendBodiless();
+    if (request.method.requestHasBody()) try req.sendBodyComplete(request.body) else {
+        // Zig 0.17.0 asserts that a DELETE, say, has no body.
+        try req.sendBodilessUnflushed();
+        try req.connection.?.writer().writeAll(request.body);
+        try req.connection.?.flush();
+    }
     var response = try req.receiveHead(&.{});
 
     var all: std.ArrayList(Pair) = .empty;
