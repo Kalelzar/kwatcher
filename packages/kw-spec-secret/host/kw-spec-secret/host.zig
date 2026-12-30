@@ -419,4 +419,9 @@ test "what is wrong before the store is asked is said" {
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "kwspec.ed25519", .data = "" });
     try testing.expectEqual(null, try f.run());
     try testing.expectStringEndsWith(f.out.written(), "kwspec.ed25519 cannot be read or made: InvalidKeyFile\n");
+    // A directory for temporary files whose name the framework has no room for.
+    try f.tmp.dir.deleteFile(testing.io, "kwspec.ed25519");
+    try f.environ.put("TMPDIR", try f.path(&@as([100]u8, @splat('d'))));
+    try testing.expectEqual(null, try f.run());
+    try testing.expectStringEndsWith(f.out.written(), "kw-spec-secret: the client of the secret store failed: TemporaryDirectoryNameTooLong\n");
 }

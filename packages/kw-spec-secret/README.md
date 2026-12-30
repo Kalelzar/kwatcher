@@ -56,12 +56,12 @@ and its harness then has no broker client in it.
 
 | Field | |
 |---|---|
-| `driver.amqp` | The broker, as in the config of any kwatcher application |
+| `driver.amqp` | The broker, as in the config of any kwatcher application, but for `config.timeout`, in whose place is `timeout_ms` |
 | `protocols.client_registration`, `protocols.secret` | As there. `protocols.secret.key_path` is from the directory of the config; without it the key is beside the config, `kwspec.ed25519` for `kwspec.json` |
 | `keycloak.upstream` | An origin, `http://HOST[:PORT]` or `https://HOST[:PORT]` |
 | `keycloak.realm` | `local` without it |
 | `keycloak.client_id`, `keycloak.client_secret` | The test client; a public one has no secret |
-| `timeout_ms` | How long to wait for the store, and then for Keycloak; 30000 without it. A call to the broker has at most a tenth of it, whatever `driver.amqp.config.timeout` says |
+| `timeout_ms` | How long to wait for the store, and then for Keycloak; 30000 without it. The connections to the broker end with it, whatever the broker does |
 
 A field that is not one of these is an error. The key is a file of 32 bytes that only
 its owner can read; on Windows it has the permissions of its directory.
@@ -84,8 +84,9 @@ Without a token the spec ends in `environment`, exit status 3, and no SUT starts
 line before says why: a field of the config, a key that cannot be read, a secret that did
 not come, or what Keycloak answered. A store says nothing to a client it does not know,
 so "did not come" is one of three: no broker, no store, or a kid that is not allow-listed.
-A broker that takes connections and then says nothing is given up only after some 30
-calls, which is minutes.
+The harness talks to the broker through a port of its own on 127.0.0.1, so in the
+framework's logs a broker that is not reached looks like one that ends the connection
+or refuses the login; a warning beside them says why it was not reached.
 
 No password or token is in what the harness writes, also not one that Keycloak gave
 beside the refresh token.
@@ -101,4 +102,5 @@ root's dependencies are resolved: see
 - `dfl test`, here: the tests of the host files. The client talks to the test clients of
   kw-amqp and kw-cron, behind which the test plays the broker, the store and the timers.
 - `zig build test`, in `zig`: builds the harness of `test/live-specs` and runs it with no
-  config, with one that is wrong, and where no broker listens.
+  config, with one that is wrong, where no broker listens, and with brokers that fall
+  silent before and after the login. Each run has to end soon after `timeout_ms`.

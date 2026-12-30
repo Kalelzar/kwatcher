@@ -26,6 +26,7 @@ const amqp = @import("kw-amqp");
 const cron = @import("kw-cron");
 const protocol = @import("kw-protocol");
 const Config = @import("config.zig").Config;
+const Relay = @import("relay.zig").Relay;
 
 const client_info: core.schema.Client.V1 = .{ .name = "kw-spec-secret", .version = "0.1.0" };
 
@@ -124,9 +125,13 @@ pub const Key = struct {
 };
 
 /// The secret `identifier` of the store that `config` leads to, in `gpa`; null
-/// when none came within `config.timeout_ms`. What the framework records of
-/// its run, no secret among it, is in a directory that is removed after it.
+/// when none came within `config.timeout_ms`, which is also when the client's
+/// connections to the broker end, whatever it does then. What the framework
+/// records of its run, no secret among it, is in a directory that is removed
+/// after it. `gpa` is as `Relay` needs it.
 pub fn fetch(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, config: Config, identifier: []const u8) !?[]const u8 {
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(config.timeout_ms), .clock = .awake } };
+    const deadline = limit.toDeadline(io);
     // The framework does not free all that it takes.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -136,6 +141,8 @@ pub fn fetch(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     var nonce: u64 = undefined;
     io.random(std.mem.asBytes(&nonce));
     const dir = try std.fs.path.join(arena, &.{ tmp, try arena.print("kw-spec-secret-{x:0>16}", .{nonce}) });
+    // The framework's recorder has room for no more, and does not look.
+    if (dir.len > 128) return error.TemporaryDirectoryNameTooLong;
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch |err| std.log.warn("kw-spec-secret: could not remove {s}: {t}", .{ dir, err });
 
     var app: App = .{
@@ -144,10 +151,13 @@ pub fn fetch(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         .protocols = .{ .client_registration = config.protocols.client_registration, .secret = config.protocols.secret },
     };
     app.driver.amqp.config.recording_dir = dir;
-    // The application ends once it has tried all calls to the broker that are
-    // left, some 30 where that one hangs.
-    const seconds = &app.driver.amqp.config.timeout.seconds;
-    seconds.* = std.math.clamp(seconds.*, 1, std.math.lossyCast(i32, config.timeout_ms / 10 / std.time.ms_per_s + 1));
+    var relay: Relay = undefined;
+    try relay.start(gpa, io, config.driver.amqp.server.host, config.driver.amqp.server.port);
+    defer relay.stop();
+    app.driver.amqp.server.host = "127.0.0.1";
+    app.driver.amqp.server.port = relay.localPort();
+    // Of connecting to the relay, which is always there.
+    app.driver.amqp.config.timeout = .{};
 
     var persistent = core.mem.PersistentAllocator.init(io, arena);
     defer persistent.deinit();
@@ -188,14 +198,19 @@ pub fn fetch(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     };
     defer server.deinit();
     const Serving = struct {
-        fn run(s: *@TypeOf(server), done: *std.Io.Event) anyerror!void {
+        fn run(s: *@TypeOf(server), done: *std.Io.Event, ended: *std.Io.Event) anyerror!void {
             defer done.set(s.io);
+            defer ended.set(s.io);
             try s.start();
         }
     };
-    var serving = try io.concurrent(Serving.run, .{ &server, &wanted.done });
-    const waited = wanted.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(config.timeout_ms), .clock = .awake } });
+    var ended: std.Io.Event = .unset;
+    var serving = try io.concurrent(Serving.run, .{ &server, &wanted.done, &ended });
+    const waited = wanted.done.waitTimeout(io, deadline);
     server.stop();
+    // What time is left is for it to take its leave of the broker.
+    ended.waitTimeout(io, deadline) catch {};
+    relay.cut();
     try serving.await(io);
     waited catch |err| switch (err) {
         error.Timeout => {},
