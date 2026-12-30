@@ -81,6 +81,9 @@ const Int = dfl.Builtins.PrimitiveType.Int;
 /// The modules whose functions the code made here calls.
 pub const needed = [_][]const u8{ "kwspec", "kwspec:gen", "kwspec:host", "std:random" };
 /// The externs it calls.
+/// What there are generators for, in the words of a refusal.
+pub const generated = "integers, floats, bools, strings, enums, structs, unions, lists, and each of these or nil";
+
 pub const externs = [_][]const u8{ "std:random:make", "kwspec:host:round-p" };
 
 /// The function the DFL text `text` defines, of the module `home`, each form
@@ -173,8 +176,7 @@ pub const Generators = struct {
                 },
                 else => |e| return e,
             };
-            const at = try g.a.print("(kwspec:main:argument c {d})", .{i});
-            const start = if (try g.mayHold(param.arg_type, .any_union)) try g.a.print("(kwspec:gen:trial {s})", .{at}) else at;
+            const start = try g.startOf(param.arg_type, try g.a.print("(kwspec:main:argument c {d})", .{i}));
             try bindings.print(g.a, " (a{d} {s} ({s} r {s}))", .{ i, try g.typeText(param.arg_type), generator, start });
             try params.print(g.a, " (a{d} {s})", .{ i, try g.typeText(param.arg_type) });
             try names.print(g.a, " a{d}", .{i});
@@ -212,9 +214,15 @@ pub const Generators = struct {
         , .{ payload.case, payload.name, bindings.items, run, names.items, inputs, round.items }), g.loc);
     }
 
+    /// Where the generator of `t`, an argument, starts, which is `at` for one
+    /// that can hold no union.
+    pub fn startOf(g: *Generators, t: *EnvType, at: []const u8) Error![]const u8 {
+        return if (try g.mayHold(t, .any_union)) try g.a.print("(kwspec:gen:trial {s})", .{at}) else at;
+    }
+
     /// The name of the generator of `t`, made when there is none yet; of its
     /// numbers in `within` alone, when that is given.
-    fn of(g: *Generators, t: *EnvType, within: ?IntervalSet) Error![]const u8 {
+    pub fn of(g: *Generators, t: *EnvType, within: ?IntervalSet) Error![]const u8 {
         if (g.madeOf(t, within)) |made| return made.name;
         const name = try g.freeName(g.prefix, "generator");
         // Before its body: a struct may hold a list of itself.
@@ -1596,7 +1604,7 @@ pub const Generators = struct {
     /// `t` as DFL writes it, with the names the merged program has: what
     /// `Environment.typeText` writes, for the types `layers` and `bodyOf`
     /// take.
-    fn typeText(g: *Generators, t: *const EnvType) Error![]const u8 {
+    pub fn typeText(g: *Generators, t: *const EnvType) Error![]const u8 {
         const symbols = &g.module.symbol_table;
         switch (t.*) {
             .trait => |tr| if (tr.instance) |instance| {

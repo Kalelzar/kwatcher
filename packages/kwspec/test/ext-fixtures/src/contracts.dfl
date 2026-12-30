@@ -1,0 +1,207 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts over the routes of examples/kwspec-sut, and what the functions
+;;; they stand for make of requests and responses. No spec here sends any:
+;;; the forms that use a contract come later.
+
+(module kwspec-fixtures:contracts)
+(require kwspec)
+(require kwspec:contract)
+(require kwspec:host)
+(require kwspec:http :as http)
+
+(deftrait small-qty (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+
+(deftrait media (it string) "A media type." (or (= it "text/plain") (= it "text/csv")))
+
+(defstruct order
+  "What the SUT takes."
+  (item string "The item.")
+  (qty small-qty "How many."))
+
+(defstruct priced-order
+  "What the SUT answers an order with."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents."))
+
+(defstruct price
+  "What the upstream answers with."
+  (price u32 "In cents."))
+
+(defcontract prices-an-order ((o order))
+  "An order is answered with what it costs."
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order (> (.qty it) 0)))
+
+(defcontract has-a-price ()
+  "The upstream has the price of a mug."
+  (request http (http:get "/price?item=mug&in=cents"))
+  (response http (http:status 200) price))
+
+;; As `has-a-price`, of another name.
+(defcontract has-the-price ()
+  "The upstream has the price of a mug."
+  (request http (http:get "/price?item=mug&in=cents"))
+  (response http (http:status 200) price))
+
+(defcontract starts ()
+  "A POST whose body is left to its default."
+  (request http (http:post "/start"))
+  (response http (http:status 204) string (= it "")))
+
+(defcontract stores ((path string) (type media) (note (or small-qty nil)))
+  "Every part of the message but its method is a parameter, and so are the state's arguments."
+  (given stocked path 3)
+  (request http (http:request "PUT" path type note))
+  (response http (http:status 200) (list small-qty)))
+
+(defcontract echoes ((text string))
+  "One parameter is two parts of the message."
+  (request http (http:request "POST" text "text/plain" text))
+  (response http (http:status 200) string))
+
+(defun posted ((content-type (or string nil)) (body string))
+  "A POST of BODY to /orders."
+  (kwspec:contract:make-request :method "POST" :target "/orders" :content-type content-type :body body))
+
+(defun got ((target string))
+  "A GET of TARGET."
+  (kwspec:contract:make-request :method "GET" :target target :content-type nil :body ""))
+
+(defun as-request ((m kwspec:host:message))
+  "M, as the SUT would have sent it."
+  (let ((content-type (or string nil) nil))
+    (foreach (.headers m) (when (= (.name it) "content-type") (setf content-type (.value it))))
+    (kwspec:contract:make-request :method (.method m) :target (.target m) :content-type content-type :body (or (.body m) ""))))
+
+(defun checked ((c kwspec:contract:contract) (status u16) (body string))
+  "What C makes of a response of STATUS and BODY."
+  (funcall (.check c) status body))
+
+(defun takes ((c kwspec:contract:contract) (status u16) (body string))
+  "Whether a response of STATUS and BODY is C's."
+  (let ((verdict kwspec:host:verdict (checked c status body)))
+    (.matches verdict)))
+
+(defspec contract-binds-a-body () ()
+  "The body of a request is read as the parameter's type."
+  (let ((c kwspec:contract:contract (prices-an-order%contract))
+        (matches (fn (kwspec:contract:request) bool) (.matches c)))
+    (kwspec:check (= (.name c) "prices-an-order"))
+    (kwspec:check (funcall matches (posted "application/json" "{\"item\":\"mug\",\"qty\":3}")))
+    (kwspec:check (funcall matches (posted "Application/JSON; charset=utf-8" "{\"qty\":3,\"item\":\"mug\"}")))
+    (kwspec:check (not (funcall matches (posted "application/json" "{\"item\":\"mug\",\"qty\":51}"))))
+    (kwspec:check (not (funcall matches (posted "application/json" "{\"item\":\"mug\"}"))))
+    (kwspec:check (not (funcall matches (posted "application/json" ""))))
+    (kwspec:check (not (funcall matches (posted "text/plain" "{\"item\":\"mug\",\"qty\":3}"))))
+    (kwspec:check (not (funcall matches (posted nil "{\"item\":\"mug\",\"qty\":3}"))))
+    (kwspec:check (not (funcall matches (got "/orders"))))))
+
+(defspec contract-matches-a-query () ()
+  "The order of a query's fields says nothing, unless they are of one name."
+  (let ((matches (fn (kwspec:contract:request) bool) (.matches (has-a-price%contract))))
+    (kwspec:check (funcall matches (got "/price?item=mug&in=cents")))
+    (kwspec:check (funcall matches (got "/price?in=cents&item=mug")))
+    (kwspec:check (not (funcall matches (got "/price?item=mug"))))
+    (kwspec:check (not (funcall matches (got "/price?item=mug&in=cents&in=cents"))))
+    (kwspec:check (not (funcall matches (got "/price?item=cup&in=cents"))))
+    (kwspec:check (not (funcall matches (got "/prices?item=mug&in=cents"))))
+    (kwspec:check (not (funcall matches (got "/price"))))
+    (kwspec:check (kwspec:contract:same-target-p "/a?x=1&y=3&x=2" "/a?y=3&x=1&x=2"))
+    (kwspec:check (not (kwspec:contract:same-target-p "/a?x=1&x=2" "/a?x=2&x=1")))
+    (kwspec:check (not (kwspec:contract:same-target-p "/a?x=1&x=1&y=2" "/a?x=1&y=2&y=2")))
+    (kwspec:check (not (kwspec:contract:same-target-p "/a?" "/a")))))
+
+(defspec contract-holds-to-defaults () ()
+  "What the MESSAGE leaves to the builder is what the builder makes, and not anything."
+  (let ((start (fn (kwspec:contract:request) bool) (.matches (starts%contract)))
+        (price (fn (kwspec:contract:request) bool) (.matches (has-a-price%contract)))
+        (r kwspec:contract:request (kwspec:contract:make-request :method "POST" :target "/start" :content-type "application/json" :body "")))
+    (kwspec:check (funcall start r))
+    (setf (.body r) "{}")
+    (kwspec:check (not (funcall start r)))
+    (setf (.body r) "")
+    (setf (.content-type r) nil)
+    (kwspec:check (not (funcall start r)))
+    (setf r (got "/price?item=mug&in=cents"))
+    (setf (.body r) "x")
+    (kwspec:check (not (funcall price r)))
+    (setf (.body r) "")
+    (setf (.content-type r) "text/plain")
+    (kwspec:check (not (funcall price r)))))
+
+(defspec contract-binds-each-part () ()
+  "A path, a content type and an optional body are parameters."
+  (let ((matches (fn (kwspec:contract:request) bool) (.matches (stores%contract)))
+        (r kwspec:contract:request (kwspec:contract:make-request :method "PUT" :target "/a?b" :content-type "text/csv" :body "7")))
+    (kwspec:check (funcall matches r))
+    (setf (.body r) "null")
+    (kwspec:check (funcall matches r))
+    (setf (.body r) "0")
+    (kwspec:check (not (funcall matches r)))
+    (setf (.body r) "7")
+    (setf (.content-type r) "text/html")
+    (kwspec:check (not (funcall matches r)))
+    (setf (.content-type r) nil)
+    (kwspec:check (not (funcall matches r)))
+    (setf r (kwspec:contract:make-request :method "POST" :target "/x" :content-type "text/plain" :body "/x"))
+    (kwspec:check (funcall (.matches (echoes%contract)) r))
+    (setf (.body r) "/y")
+    (kwspec:check (not (funcall (.matches (echoes%contract)) r)))))
+
+(defspec contract-checks-a-response () ()
+  "A response is of the status, the TYPE and what the PREDICATE says."
+  (let ((c kwspec:contract:contract (prices-an-order%contract))
+        (short kwspec:host:verdict (checked c 201 "{\"item\":\"mug\"}")))
+    (kwspec:check (takes c 201 "{\"item\":\"mug\",\"qty\":3,\"total\":750}"))
+    (kwspec:check (not (takes c 200 "{\"item\":\"mug\",\"qty\":3,\"total\":750}")))
+    (kwspec:check (not (takes c 201 "{\"item\":\"mug\",\"qty\":0,\"total\":750}")))
+    (kwspec:check (not (.matches short)))
+    (kwspec:check (= (.expected short) "priced-order"))
+    (kwspec:check (not (= (.undecodable short) nil)))
+    (kwspec:check (takes (starts%contract) 204 ""))
+    (kwspec:check (not (takes (starts%contract) 204 "x")))))
+
+(defspec contract-generates-its-messages ((seed u64)) ()
+  "What a contract generates is what it takes, and the same for the same seed."
+  (let ((contracts (list kwspec:contract:contract) nil))
+    (push-back contracts (prices-an-order%contract))
+    (push-back contracts (has-a-price%contract))
+    (push-back contracts (starts%contract))
+    (push-back contracts (stores%contract))
+    (push-back contracts (echoes%contract))
+    (foreach contracts
+      (let ((c kwspec:contract:contract it))
+        (foreach (range 0 20)
+          (let ((m kwspec:host:message (funcall (.request c) seed it))
+                (again kwspec:host:message (funcall (.request c) seed it))
+                (answer kwspec:host:response (funcall (.answer c) seed it))
+                (verdict kwspec:host:verdict (checked c (.status answer) (.body answer))))
+            (kwspec:check (= (.target m) (.target again)))
+            (kwspec:check (= (.body m) (.body again)))
+            (kwspec:check (funcall (.matches c) (as-request m)))
+            (kwspec:check (= (.undecodable verdict) nil))))))))
+
+(defspec contract-has-an-identity () ()
+  "Its hash is of the form as printed, so it is this one on every platform; `identity/` has what it is of."
+  (kwspec:check (= (.form (has-a-price%contract)) "ff70fbe09ad86c8d3735e5d14d61a94a4928826efba4340106074b6e50ef8e9c"))
+  (kwspec:check (not (= (.form (has-a-price%contract)) (.form (has-the-price%contract))))))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

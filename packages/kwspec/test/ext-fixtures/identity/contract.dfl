@@ -1,0 +1,46 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A contract whose identity is the BLAKE3 hash of what expected.txt has: the
+;;; form printed on one line. zig/ext_test.zig compiles this with line ends of
+;;; both kinds.
+
+(module kwspec-fixtures:identity)
+(require kwspec)
+(require kwspec:contract)
+(require kwspec:http :as http)
+(require kwspec-fixtures:identity-macros :use)
+
+(defcontract   counts-items
+    ((note  string)) ; a comment
+  "Says how many there are.
+
+Two lines later, the \"rest\"."
+  (given stocked
+         note   #t)
+  (request http
+           ;; Another.
+           (http:post "/items?all=1\tx"   :body note))
+  (response http (http:status 200)
+            u32
+            (at-least 0)))
+
+(defun identity-of ()
+  "Its identity."
+  (let ((c kwspec:contract:contract (counts-items%contract)))
+    (.form c)))
+
+(export identity-of)

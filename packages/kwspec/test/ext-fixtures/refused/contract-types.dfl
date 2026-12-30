@@ -1,0 +1,41 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts of types no value is generated for (design §7.1): neither side
+;;; could make the other's messages.
+
+(module kwspec-fixtures:contract-types)
+(require kwspec)
+(require kwspec:http :as http)
+
+(defstruct reply
+  "What answers."
+  (id u32 "One that has a generator.")
+  (run (fn (u32) u32) "One that has none."))
+
+(defcontract ungenerable-response ()
+  "Its response has a slot without a generator."
+  (request http (http:get "/"))
+  (response http (http:status 200) reply)) ;! no value is generated for the response, a 'reply' — in the slot `run` of reply, (fn (u32) u32) is a function's type; what a contract generates is integers, floats
+
+(defcontract ungenerable-parameter ((f (fn (u32) u32)) (n u32)) ;! no value is generated for the parameter 'f' — (fn (u32) u32) is a function's type
+  "So has its parameter."
+  (request http (http:post "/" :body n))
+  (response http (http:status 200) string))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

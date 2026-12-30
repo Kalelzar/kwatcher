@@ -33,6 +33,8 @@
 //!   take the versions of schemas;
 //! - `lowering/`: a defspec and the defun it stands for are the same Zig;
 //! - `later/`: each form that waits is given the `on`s that come after it;
+//! - `identity/`: the hash of a contract is that of its form as printed,
+//!   with line ends of both kinds;
 //! - `diff/`: a program that prints values as a report does and compares them
 //!   with `kwspec:diff` writes what its expected.txt has; `names/`, whose
 //!   types it compares too, compiles without it;
@@ -110,6 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
     try lowering(&r);
     try once(&r);
     try laterOns(&r);
+    try identity(&r);
     try differences(&r);
     const refusals = try refused(&r);
 
@@ -143,7 +146,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []c
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there", "contract-binds-a-body", "contract-matches-a-query", "contract-holds-to-defaults", "contract-binds-each-part", "contract-checks-a-response", "contract-generates-its-messages", "contract-has-an-identity" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -747,6 +750,28 @@ fn differences(r: *Runner) !void {
         if (line == null and want == null) return;
         if (line == null or want == null or !std.mem.eql(u8, line.?, want.?))
             return r.wrong("{s}: line {d} is\n{s}\nnot, as expected.txt has it,\n{s}", .{ dir, number, line orelse "missing", want orelse "missing" });
+    }
+}
+
+/// The identity of the contract of identity/ is the BLAKE3 hash of
+/// expected.txt, whether its lines end in LF or in CR LF.
+fn identity(r: *Runner) !void {
+    const dir = fixtures ++ "/identity";
+    const printed = std.mem.trimEnd(u8, try r.read(dir ++ "/expected.txt"), "\r\n");
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    std.crypto.hash.Blake3.hash(printed, &digest, .{});
+    const wanted = try r.arena.print("\"{x}\"", .{&digest});
+    const source = try std.mem.replaceOwned(u8, r.arena, try r.read(dir ++ "/contract.dfl"), "\r\n", "\n");
+    for ([_][]const u8{ "\n", "\r\n" }, [_][]const u8{ "lf", "crlf" }) |end, name| {
+        const file = try r.arena.print("{s}/identity-{s}.dfl", .{ work, name });
+        const out = try r.arena.print("{s}/identity-{s}.zig", .{ work, name });
+        try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = file, .data = try std.mem.replaceOwned(u8, r.arena, source, "\n", end) });
+        const got = try r.compile(&.{ "-o", out, dir ++ "/macros.dfl" }, file);
+        if (!got.term.success()) {
+            r.wrong("{s}: {f}\n{s}", .{ file, got.term, got.stderr });
+            continue;
+        }
+        if (std.mem.find(u8, try r.read(out), wanted) == null) r.wrong("{s}: its contract's identity is not {s}, the hash of {s}/expected.txt", .{ file, wanted, dir });
     }
 }
 

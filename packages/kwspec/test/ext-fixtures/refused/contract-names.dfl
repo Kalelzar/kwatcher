@@ -1,0 +1,59 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts that are well formed, but name what is not a builder of kwspec's,
+;;; or what no one defines.
+
+(module kwspec-fixtures:contract-names)
+(require kwspec)
+(require kwspec:http :as http)
+
+(defun post ((path string) &keyword (body string))
+  "A builder of its own."
+  (http:post path :body body))
+
+(defun status ((r kwspec:record))
+  "An envelope of its own."
+  (http:status r))
+
+(defcontract own-builder ()
+  "Its message calls a function named as a builder."
+  (request http (post "/orders")) ;! the MESSAGE of a contract calls what is no message builder: 'post'
+  (response http (http:status 200) string))
+
+(defcontract own-builder () ;! a second contract of the module named 'own-builder' — the first is at contract-names.dfl:32
+  "It has the name of the one above."
+  (request http (http:get "/orders"))
+  (response http (http:status 200) string))
+
+(defcontract own-envelope ()
+  "Its envelope calls a function named as the right one."
+  (request http (http:get "/orders"))
+  (response http (status 200) string)) ;! the ENVELOPE of a contract names what is none:
+
+(defcontract sees-no-record ()
+  "Its predicate asks for the record."
+  (request http (http:get "/orders"))
+  (response http (http:status 200) string (= (http:status raw) 200))) ;! unresolved symbol 'kwspec-fixtures:contract-names:raw'
+
+(defcontract no-such-type ((x missing)) ;! unresolved type 'kwspec-fixtures:contract-names:missing'
+  "Its parameter has a type no one defines, which is said once."
+  (request http (http:post "/orders" :body x))
+  (response http (http:status 200) string))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)
