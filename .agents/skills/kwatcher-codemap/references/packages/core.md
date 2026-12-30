@@ -13,7 +13,7 @@ Foundation layer of the framework (DI, driver registry, event/tracing model, all
 
 ## Top-Level Exports (`src/root.zig`)
 
-`schema`, `event`, `correlation`, `deps`, `driver`, `DriverRegistry` (`driver.Drivers`), `scheduler`, `lifecycle`, `mem`, `config`, `route_metrics`, `metric_identity`, `metric_sources`, `InternFmtCache`, `recorder`, `reader`, `test_client`, `json`, `meta`, `shared`, `queue`, `sync`, `IoCtx`, `EnvCtx`, `resolver`, `arc`, `pool`, `redact`, `Redacted` (`redact.Redacted`), `owned`, `genAccepts` (`event.genAccepts`).
+`schema`, `event`, `correlation`, `deps`, `driver`, `DriverRegistry` (`driver.Drivers`), `scheduler`, `lifecycle`, `mem`, `config`, `route_metrics`, `metric_identity`, `Origin`, `metric_sources`, `InternFmtCache`, `recorder`, `reader`, `test_client`, `json`, `meta`, `shared`, `queue`, `sync`, `IoCtx`, `EnvCtx`, `resolver`, `arc`, `pool`, `redact`, `Redacted` (`redact.Redacted`), `owned`, `genAccepts` (`event.genAccepts`).
 
 ---
 

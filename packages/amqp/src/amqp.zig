@@ -388,8 +388,8 @@ pub fn DriverBuilder(
                 pub const UnroutedRouteKeys = MessageRouteKeys(UnroutedRoutes);
                 /// The call context for the `unrouted` routes.
                 pub const UnroutedCallContext = shared.UniteCallContext(UnroutedRoutes);
-                /// The routes for all consuming routes. This unites `.consume`, `.reply` and `.provide` routes.
-                pub const ConsRoutes = FilterRoutes(Routes, .consume) ++ FilterRoutes(Routes, .reply) ++ FilterRoutes(Routes, .provide);
+                /// The routes for all consuming routes. This unites `.consume`, `.reply`, `.provide` and `.rejected` routes.
+                pub const ConsRoutes = FilterRoutes(Routes, .consume) ++ FilterRoutes(Routes, .reply) ++ FilterRoutes(Routes, .provide) ++ FilterRoutes(Routes, .rejected);
                 /// The routes for just the `provide` method.
                 pub const ProviderRoutes = FilterRoutes(Routes, .provide);
                 /// The route keys for all consuming routes.
@@ -1143,6 +1143,9 @@ pub fn DriverBuilder(
                                     client.disconnect() catch {};
                                     settlements.deinit(self.io, alloc);
                                 }
+                                // Every consumer gets its own copy of a dead
+                                // letter, and one of them has to do.
+                                const reads_rejected = jobs > 0 and settlements == &self.settlements[0];
                                 inline for (ConsRoutes, 0..) |CR, i| {
                                     const r = CR.routing_key.get(inj, template_alloc) catch unreachable;
                                     const rstr = if (@TypeOf(r) == *shared.DTValue) blk: {
@@ -1164,23 +1167,26 @@ pub fn DriverBuilder(
                                     const tag: ConsRouteKeys = comptime @fromBackingInt(@intCast(i));
                                     const static = comptime @tagName(tag);
                                     const dyn = static;
-                                    std.log.info("[{d},{d}] Binding {s}({s}): {s},{s}", .{
-                                        i,
-                                        std.Thread.getCurrentId(),
-                                        static,
-                                        dyn,
-                                        rstr,
-                                        estr,
-                                    });
-                                    _ = client.bind(
-                                        if (CR.meta.queue == null) null else qstr,
-                                        rstr,
-                                        estr,
-                                        .{
-                                            .channel_name = null,
-                                            .consumer_tag = dyn,
-                                        },
-                                    ) catch continue :outer;
+                                    if (CR.method != .rejected or reads_rejected) {
+                                        std.log.info("[{d},{d}] Binding {s}({s}): {s},{s}", .{
+                                            i,
+                                            std.Thread.getCurrentId(),
+                                            static,
+                                            dyn,
+                                            rstr,
+                                            estr,
+                                        });
+                                        _ = client.bind(
+                                            if (CR.meta.queue == null) null else qstr,
+                                            rstr,
+                                            estr,
+                                            .{
+                                                .channel_name = null,
+                                                .consumer_tag = dyn,
+                                                .own = CR.method == .rejected,
+                                            },
+                                        ) catch continue :outer;
+                                    }
                                 }
                                 // The breaker hides a lost connection, and
                                 // the client makes a new one by itself; the
@@ -1284,7 +1290,7 @@ pub fn DriverBuilder(
                                             // Owned until handed off to the queue: every path that doesn't push must deinit.
                                             var returned = ret;
                                             const headers = returned.message.basic_properties.headers;
-                                            const pub_key = headers.get("x-publisher-key") orelse {
+                                            const pub_key = headers.get(Client.publisher_header) orelse {
                                                 std.log.warn("Dropping returned message without a publisher key.", .{});
                                                 returned.deinit();
                                                 continue :inner;
@@ -1562,7 +1568,7 @@ pub fn DriverBuilder(
                             var returned = ret.?;
 
                             const headers = returned.message.basic_properties.headers;
-                            const pub_key = headers.get("x-publisher-key") orelse {
+                            const pub_key = headers.get(Client.publisher_header) orelse {
                                 std.log.warn("Dropping returned message without a publisher key.", .{});
                                 returned.deinit();
                                 return;
@@ -1731,7 +1737,7 @@ pub const Meta = struct {
     queue: ?[]const u8 = null,
     /// The template of `queue`.
     Queue: type = shared.ComptimeTemplate(""),
-    /// Incoming payload (consume/provide/unrouted/reply).
+    /// Incoming payload (consume/provide/unrouted/rejected/reply).
     PayloadIn: ?type = null,
     /// Outgoing payload (publish/reply).
     PayloadOut: ?type = null,
@@ -2110,6 +2116,37 @@ pub fn RouteParser(comptime Context: type) type {
             comptime f: anytype,
             comptime fnname: []const u8,
         ) @This() {
+            return self.withConsumer(.consume, consexpr, consexpr.event.raw, consexpr.route.raw, f, fnname);
+        }
+
+        /// A consumer of the grave that only gets the dead letters of its own
+        /// mount's `expr.event` publishes: the binding key is their publisher
+        /// key, which `BindOpts.own` matches. It has an id of its own, as the
+        /// publish route has the event's name for one, and its meta has no
+        /// routing key, as the message could have had any.
+        fn withRejected(
+            comptime self: @This(),
+            comptime expr: AmqpTemplate.RejectedExpr,
+            comptime f: anytype,
+            comptime fnname: []const u8,
+        ) @This() {
+            return self.withConsumer(.rejected, .{
+                .event = expr.event,
+                .exchange = .{ .raw = Client.grave, .fmt = Client.grave, .params = &.{} },
+                .route = .{ .raw = expr.event.raw, .fmt = expr.event.raw, .params = &.{} },
+                .queue = null,
+            }, expr.event.raw ++ ".rejected", "", f, fnname);
+        }
+
+        fn withConsumer(
+            comptime self: @This(),
+            comptime method: Method,
+            comptime consexpr: AmqpTemplate.ConsumeExpr,
+            comptime id: []const u8,
+            comptime meta_routing_key: []const u8,
+            comptime f: anytype,
+            comptime fnname: []const u8,
+        ) @This() {
             const exch = consexpr.exchange;
             const exch_is_dynamically_bound = exch.params.len != 0;
             const ExType = if (exch_is_dynamically_bound)
@@ -2198,17 +2235,17 @@ pub fn RouteParser(comptime Context: type) type {
             };
 
             const RB = RouteBase(
-                .consume,
+                method,
                 ex_value,
                 rt_value,
                 H.make,
-                consexpr.event.raw,
+                id,
                 .recv,
                 .{
                     .raw = fnname,
                     .event = consexpr.event.raw,
                     .exchange = consexpr.exchange.raw,
-                    .routing_key = consexpr.route.raw,
+                    .routing_key = meta_routing_key,
                     .queue = if (consexpr.queue) |q| q.raw else null,
                     .Queue = QueueTemplate(Context, consexpr.queue),
                     .PayloadIn = __CallContext,
@@ -2618,9 +2655,7 @@ pub fn RouteParser(comptime Context: type) type {
                         return self.withReply(expression, f, template);
                     },
                     .rejected => {
-                        // FIXME: Implement this method
-                        //return self.withRejected(expression, f);
-                        unreachable;
+                        return self.withRejected(expression, f, template);
                     },
                     .unrouted => {
                         return self.withUnrouted(expression, f, template);
@@ -2731,6 +2766,9 @@ comptime {
             return msg.value;
         }
         pub fn @"unrouted:refother"(msg: Schema) void {
+            _ = msg;
+        }
+        pub fn @"rejected:refpub"(msg: Schema, _: Delivery) void {
             _ = msg;
         }
     };
@@ -3915,6 +3953,200 @@ test "a consumer acks after its handler, binds again after a lost connection, an
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, broker.acked.items);
     try std.testing.expectEqual(null, broker.connected);
     try std.testing.expectEqual(0, broker.ready.items.len);
+}
+
+const rejected_fixture = struct {
+    const Beat = schema.Schema(1, "beat", struct { value: i64 });
+    const Routes = struct {
+        pub fn @"publish:beat amq.direct/client.beat"(_: struct { i64 }) Beat {
+            return .{ .value = 1 };
+        }
+        pub fn @"unrouted:beat"(_: Beat) void {}
+        pub fn @"consume:job amq.direct/job"(_: Beat) void {}
+        pub fn @"rejected:beat"(beat: Beat) !void {
+            if (beat.value == 7) return error.BeatCameBack;
+        }
+    };
+    const Rts = From(Routes, struct {});
+    const Drv = Driver.new(.amqp).config("amqp").listen(true).jobs(2).routes(Rts).build();
+    const ds = core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(Drv);
+    const ET = ds.EventList();
+    const EV = ds.EventValues();
+    const E = Event(ET, EV);
+    const H = ds.Handlers(ET, EV)[1];
+    const Queue = MPMCQueue(E);
+
+    /// A client that only remembers what was bound.
+    const Binds = struct {
+        const Bind = struct { tag: []const u8, queue: ?[]const u8, route: []const u8, exchange: []const u8, own: bool };
+
+        mutex: std.Io.Mutex = .init,
+        seen: [8]Bind = undefined,
+        len: usize = 0,
+        polled: bool = false,
+
+        fn client(self: *Binds, vtable: *Client.VTable) Client {
+            var sink = std.Io.Writer.failing;
+            var logging = Client.Logging.init(std.testing.io, &sink);
+            vtable.* = logging.client().vtable.*;
+            vtable.disconnect = disconnect;
+            vtable.bind = bind;
+            vtable.consume = consume;
+            return .{ .ptr = self, .vtable = vtable };
+        }
+
+        fn disconnect(_: *anyopaque) anyerror!void {}
+
+        fn bind(ptr: *anyopaque, queue: ?[]const u8, route: []const u8, exchange: []const u8, opts: Client.BindOpts) anyerror![]const u8 {
+            const self: *Binds = @ptrCast(@alignCast(ptr));
+            self.mutex.lockUncancelable(std.testing.io);
+            defer self.mutex.unlock(std.testing.io);
+            self.seen[self.len] = .{ .tag = opts.consumer_tag.?, .queue = queue, .route = route, .exchange = exchange, .own = opts.own };
+            self.len += 1;
+            return opts.consumer_tag.?;
+        }
+
+        fn consume(ptr: *anyopaque, _: i64) anyerror!?Client.Response {
+            const self: *Binds = @ptrCast(@alignCast(ptr));
+            @atomicStore(bool, &self.polled, true, .release);
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            return null;
+        }
+    };
+};
+
+test "a rejected route has an id of its own, next to the publish and unrouted routes it shares its event with" {
+    const F = rejected_fixture;
+    const R = F.Rts[3];
+    try std.testing.expectEqual(.rejected, R.method);
+    try std.testing.expectEqualStrings("beat.rejected", R.id);
+    try std.testing.expectEqualStrings("beat", R.meta.event);
+    try std.testing.expectEqualStrings("kw.grave", R.meta.exchange);
+    try std.testing.expectEqualStrings("", R.meta.routing_key);
+    try std.testing.expectEqual(F.Beat, R.meta.PayloadIn.?);
+    _ = @field(F.Drv(100).RouteKeys, "beat");
+    _ = @field(F.Drv(100).RouteKeys, "beat.rejected");
+}
+
+test "one consumer of a mount binds its rejected routes, to its own dead letters" {
+    const F = rejected_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var persistent = PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const allocator = try persistent.suballocator("test:di");
+    var h = F.H.init(io);
+
+    for (0..2) |job| {
+        var binds: F.Binds = .{};
+        var vtable: Client.VTable = undefined;
+        const config: struct {} = .{};
+        var common = struct { client: Client, persistent: *PersistentAllocator }{ .client = binds.client(&vtable), .persistent = &persistent };
+        var hub = dep.DependencyContainer(@TypeOf(config)).new(io, F.ds, allocator)
+            .static(.all, &common);
+        defer hub.deinit(allocator);
+        const Loop = struct {
+            fn run(hd: *F.H, d: @TypeOf(&hub), t: mem.TaggedAllocator, j: usize) void {
+                hd.watch_inner(d, t, &hd.settlements[j]);
+            }
+        };
+        @atomicStore(bool, &h.should_run, true, .release);
+        var loop = try io.concurrent(Loop.run, .{ &h, &hub, allocator, job });
+        for (0..5000) |_| {
+            if (@atomicLoad(bool, &binds.polled, .acquire)) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        h.stop();
+        loop.await(io);
+
+        const expected = [_]F.Binds.Bind{
+            .{ .tag = "job", .queue = null, .route = "job", .exchange = "amq.direct", .own = false },
+            .{ .tag = "beat.rejected", .queue = null, .route = "beat", .exchange = "kw.grave", .own = true },
+        };
+        try std.testing.expectEqualDeep(@as([]const F.Binds.Bind, expected[0 .. 2 - job]), binds.seen[0..binds.len]);
+    }
+}
+
+test "a dead letter reaches the rejected route of the publish it was, and is settled by how that goes" {
+    const F = rejected_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var inj: owned_fixture.Injector = .{};
+    try inj.init();
+    defer inj.deinit();
+    var buf: [1]F.E = undefined;
+    var occ: [1]F.Queue.Occupancy = undefined;
+    var queue = F.Queue.init(&buf, &occ);
+    var h = F.H.init(io);
+    h.bind(&queue);
+    var log_writer = std.Io.Writer.failing;
+    var logging = Client.Logging.init(io, &log_writer);
+    const client = logging.client();
+    const settlements = &h.settlements[0];
+    defer settlements.deinit(io, a);
+    const ep: EventPropertiesEx = .{ .type = "amqp_recv", .driver = "amqp" };
+
+    for ([_]u8{ 7, 8 }, 1..) |value, tag| {
+        const body = try a.print("{{\"schema_name\":\"beat\",\"schema_version\":1,\"value\":{d}}}", .{value});
+        try h.acceptDelivery(a, client, settlements, .{
+            .allocator = a,
+            .consumer_tag = try a.dupe(u8, "beat.rejected"),
+            .delivery_tag = tag,
+            .redelivered = false,
+            .routing_key = try a.dupe(u8, "client.beat"),
+            .exchange = try a.dupe(u8, "kw.grave"),
+            .connection = 1,
+            .message = .{ .basic_properties = .{}, .body = body },
+        });
+        const event = try queue.pop(io);
+        defer event.event_data.amqp.recv.release();
+        const result = h.consume(event.event_data.amqp.recv, ep, &inj.ctx, client);
+        if (value == 7) {
+            try std.testing.expectError(error.BeatCameBack, result);
+            // Its queue has no dead-letter exchange: this drops it.
+            try std.testing.expectEqualDeep(@as(?@import("settlement.zig").Action, .{ .reject = .{ .tag = 1, .requeue = false } }), settlements.next(io));
+        } else {
+            try result;
+            try std.testing.expect(settlements.next(io).? == .ack);
+        }
+    }
+}
+
+test "the default pool's clients have the application's origin, if it has one" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const Config = struct { left: conftype };
+    const L = comptime Driver.new(.left).config("left").listen(false).jobs(0).build();
+    const ds = comptime core.driver.Drivers.new().client(.{ .name = "test" }).registerHandler(L);
+    var persistent = PersistentAllocator.init(io, a);
+    defer persistent.deinit();
+    const allocator = try persistent.suballocator("test:di");
+    var config: Config = .{ .left = .{ .credentials = .{ .username = "", .password = "" }, .config = .{} } };
+    var common = struct { config: *Config, persistent: *PersistentAllocator, origin: core.Origin }{
+        .config = &config,
+        .persistent = &persistent,
+        .origin = .{ .id = "anon_app_1" },
+    };
+    var io_ctx: core.IoCtx = .{ .io = io };
+    var environ: std.process.Environ.Map = .init(a);
+    defer environ.deinit();
+    var env_ctx: core.EnvCtx = .{ .environ = &environ };
+    var hub = dep.DependencyContainer(Config).new(io, ds, allocator)
+        .static(.all, &common)
+        .static(.all, &io_ctx)
+        .static(.all, &env_ctx)
+        .with(.left, defaultFor(ds, struct {}), allocator);
+    defer hub.deinit(allocator);
+    var left = try hub.compile(.left, .static, a);
+    defer left.cache.deinit(a);
+    const pool = left.require(*Pool) catch |e| {
+        // A test-client build's pool needs the harness's fds.
+        return std.testing.expectEqual(error.TestClientFdsMissing, e);
+    };
+    for (pool.members) |m| {
+        const made: *Client.Amqp = @ptrCast(@alignCast(m.client.ptr));
+        try std.testing.expectEqualStrings("anon_app_1", made.origin);
+    }
 }
 
 test "default metrics factory binds independent states for named mounts" {

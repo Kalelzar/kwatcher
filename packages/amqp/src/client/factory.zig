@@ -79,6 +79,11 @@ pub const Mount = struct {
     configuration: *BaseConfig,
     /// The process environment (the test client finds its fds there).
     environ: *const std.process.Environ.Map,
+    /// Stamped on every message (`Client.origin_header`), so that its dead
+    /// letters find their way back to this mount and to no other process.
+    /// Must be unique to the process; borrowed for the call. Null: the
+    /// factory makes one up.
+    origin: ?[]const u8 = null,
     /// The mount's metrics, which the real client counts into.
     metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 };

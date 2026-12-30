@@ -35,6 +35,18 @@ const core = @import("kw-core");
 /// Header carried by replayed publishes (see `schema.MessageOptions.replay`).
 pub const replay_header = "x-kw-replay";
 
+/// Header with the event name of the route that published the message.
+pub const publisher_header = "x-publisher-key";
+
+/// Header with the origin of the mount that published the message
+/// (`factory.Mount.origin`).
+pub const origin_header = "x-origin";
+
+/// Where every rejected or expired message of an ephemeral queue goes. A
+/// headers exchange: a queue bound without arguments gets all of them,
+/// whatever its routing key says.
+pub const grave = "kw.grave";
+
 /// The client interface
 const Client = @This();
 
@@ -68,6 +80,10 @@ pub const BindOpts = struct {
     consumer_tag: ?[]const u8 = null,
     /// As `ChannelOpts.correlation`.
     correlation: []const u8 = "",
+    /// Take only the messages which this client's mount published under the
+    /// publisher key `route`, instead of all that the exchange has. Only for
+    /// `grave`, whose dead letters are everyone's otherwise.
+    own: bool = false,
 };
 
 /// Represents a consumed message.

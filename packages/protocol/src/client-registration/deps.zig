@@ -28,6 +28,7 @@ const amqp = @import("kw-amqp");
 
 const base_schema = @import("kw-core").schema;
 const MetricClientId = @import("kw-core").metric_identity.ClientIdSource;
+const Origin = @import("kw-core").Origin;
 
 pub fn ClientInfoCtx(comptime Context: type) type {
     const ContextResolver = resolver.Resolver(Context);
@@ -35,6 +36,14 @@ pub fn ClientInfoCtx(comptime Context: type) type {
         pub fn metricsClientIdFac(inj: *DepCtx, context: *Context) !MetricClientId {
             const reg = try ContextResolver.resolveRef(inj, "client", context);
             return .{ .live = .{ .owner = reg, .copy = Registry.copyMetricsId } };
+        }
+
+        /// What our messages are recognized by when they come back. It's
+        /// the placeholder even after the ack: that one never changes, so
+        /// neither do the bindings to our dead letters.
+        pub fn originFac(inj: *DepCtx, context: *Context, base: base_schema.Client.V1, io: std.Io) !Origin {
+            const reg = try ContextResolver.resolveRef(inj, "client", context);
+            return .{ .id = reg.placeholder(io, base.name) };
         }
 
         /// ClientInfo that respects the registry-assigned id. Pre-ack it

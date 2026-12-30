@@ -141,7 +141,7 @@ replays into (the client's other calls take no id).
 | 2 | `close_channel` | name `str` |
 | 3 | `declare_ephemeral_queue` | anchor `str` (a placeholder for the broker-assigned name; the test client's: the name it gives the queue) |
 | 4 | `declare_durable_queue` | queue `str` |
-| 5 | `bind` | queue `str?` (an anchor or a name), routing key `str`, exchange `str`, channel `str?`, consumer tag anchor `str` (the test client's: the consumer tag) |
+| 5 | `bind` | queue `str?` (an anchor or a name), routing key `str`, exchange `str`, channel `str?`, consumer tag anchor `str` (the test client's: the consumer tag). A `rejected` route's, to `kw.grave` with its publisher key for the routing key, is only in the test client's: the broker matches it by headers that the record doesn't have |
 | 6 | `unbind` | consumer tag `str` (an anchor), channel `str?` |
 | 7 | `publish` | channel `str?`, body `str`, routing key `str`, exchange `str`, reply-to `str?`, correlation-id property `str?`, expiration `u64?`, publisher key `str`, content type `str`; the test client's adds replay `u8` (0/1: the `x-kw-replay` mark) |
 | 8 | `ack` | tag `u64`, channel `str?` (test client only; see below) |

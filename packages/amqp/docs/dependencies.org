@@ -54,6 +54,7 @@ implicit dependencies:
 | =consume=  | —                      | =std.mem.Allocator=, =Context=           |
 | =provide=  | =cache.Cache(Provided(CallContext))=, =*mem.PoolAllocator= | =std.mem.Allocator=, =Context= |
 | =unrouted= | —                      | (n/a — no templates)                     |
+| =rejected= | —                      | (n/a — no parameters)                    |
 
 Notes:
 
@@ -212,7 +213,8 @@ This is the part with user-visible consequences:
 - =ack= and =reject= are no-ops.
 - =bind=, =unbind=, =declareEphemeralQueue= and =declareDurableQueue= are
   recorded and return synthetic /anchor/ strings; the real names are resolved
-  when the recording is replayed.
+  when the recording is replayed. The bindings of =rejected:= routes are not
+  recorded: the driver makes them again when the broker is back.
 
 Recordings land in =config.recording_dir= as =<unix_ts>_<client_id>.rcd=,
 rotating once they pass =config.recording_max_bytes=. Replay is at-least-once:
@@ -242,6 +244,10 @@ to assert on what a handler would have published without touching a broker.
 - It declares a durable headers exchange named =kw.grave= on connect, and
   every ephemeral queue is declared with =x-dead-letter-exchange: kw.grave=,
   except the ones bound to =kw.grave= itself.
+- Every publish carries the headers =x-publisher-key= and =x-origin=. A bind
+  with =BindOpts.own= matches both, so it takes only what the mount itself
+  published under that key; RabbitMQ does this with =x-match: all-with-x=,
+  from 3.10 on.
 - Of a received message's headers it keeps the text ones. The rest, such as the
   =x-death= list on a dead letter, are left out.
 - Prefetch is =config.prefetch= (default 200) per channel.

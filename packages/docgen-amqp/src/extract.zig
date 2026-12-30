@@ -195,10 +195,12 @@ fn channelExchange(comptime meta: anytype) ?[]const u8 {
 /// A receive route uses the event as its operation id; a reply also publishes, so
 /// its send half is suffixed to stay unique. An unrouted handler is address-less
 /// (no exchange) and shares its event with the publish it shadows, so its receive
-/// half is suffixed too — otherwise the two operations collide on one id.
+/// half is suffixed too — otherwise the two operations collide on one id. So does
+/// a rejected handler, which has an exchange (the grave) but no routing key.
 fn operationId(comptime meta: anytype, comptime action: model.Action) []const u8 {
     if (action == .send and meta.PayloadIn != null) return meta.event ++ ".reply";
     if (action == .receive and meta.exchange.len == 0) return meta.event ++ ".unrouted";
+    if (action == .receive and meta.routing_key.len == 0) return meta.event ++ ".rejected";
     return meta.event;
 }
 
@@ -359,7 +361,7 @@ test "reply yields a receive and a suffixed send on one channel" {
     try std.testing.expectEqual(@as(usize, 2), ch.messages.len);
 }
 
-test "an unrouted handler sharing a publish's event gets a distinct operation id" {
+test "unrouted and rejected handlers sharing a publish's event get distinct operation ids" {
     const Driver = struct {
         pub const Routes = &[_]type{
             TestRoute(.{
@@ -376,6 +378,13 @@ test "an unrouted handler sharing a publish's event gets a distinct operation id
                 .routing_key = "",
                 .PayloadIn = Ack,
             }),
+            TestRoute(.{
+                .raw = "rejected:client-heartbeat",
+                .event = "client-heartbeat",
+                .exchange = "kw.grave",
+                .routing_key = "",
+                .PayloadIn = Ack,
+            }),
         };
     };
     const r = try buildTestDoc(Driver, null);
@@ -386,6 +395,7 @@ test "an unrouted handler sharing a publish's event gets a distinct operation id
 
     try std.testing.expectEqual(model.Action.send, findOp(r.doc, "client-heartbeat").?.action);
     try std.testing.expectEqual(model.Action.receive, findOp(r.doc, "client-heartbeat.unrouted").?.action);
+    try std.testing.expectEqual(model.Action.receive, findOp(r.doc, "client-heartbeat.rejected").?.action);
 
     // Operation ids must be unique across the whole document.
     for (r.doc.operations, 0..) |a, i| {

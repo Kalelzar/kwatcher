@@ -302,6 +302,9 @@ fn bind(
     const rec = self.recording orelse return error.InvalidState;
     const consumer_tag = try rec.recorder.anchor();
     errdefer self.allocator.free(consumer_tag);
+    // Not for a replay: a record can't say `own`, so the replaying client
+    // would take everybody's dead letters. The driver binds again itself.
+    if (opts.own) return consumer_tag;
     var id: RootIdBytes = undefined;
     try rec.recorder.begin(.bind, self.recordCause(opts.correlation, .bind, &id));
     try rec.recorder.strOpt(queue);
@@ -468,6 +471,36 @@ test "the durable client accounts for flushed operations and active bytes" {
     }
     try c.disconnect();
     if (metric.enabled) try std.testing.expectEqual(0, mount.snapshot().?.active_recording_bytes);
+}
+
+test "a binding to the client's own dead letters is not recorded: a replay would take everyone's" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var storage = try DurableCacheClient.init(io, a, .{
+        .credentials = .{ .username = "", .password = "" },
+        .config = .{ .recording_dir = path },
+    });
+    defer storage.deinit();
+    const c = storage.client();
+    try c.connect();
+    a.free(try c.bind(null, "beat", Client.grave, .{ .own = true }));
+    a.free(try c.bind(null, "beat", "amq.direct", .{}));
+    try c.disconnect();
+
+    var r = try readOnlyRecording(tmp.dir, path);
+    defer r.deinit();
+    _ = try r.header();
+    try std.testing.expectEqual(Ops.bind, (try r.next()).?.op);
+    _ = try r.strOpt(); // queue
+    _ = try r.str(); // routing key
+    try std.testing.expectEqualStrings("amq.direct", try r.str());
+    _ = try r.strOpt(); // channel
+    _ = try r.str(); // consumer tag
+    try std.testing.expectEqual(null, try r.next());
 }
 
 test "rotation preserves both flushed publishes for replay" {

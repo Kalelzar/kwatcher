@@ -27,6 +27,7 @@ const BreakerRegistry = @import("../client/breaker_registry.zig");
 const BaseConfig = @import("kw-core").config.BaseConfig;
 const Resolver = @import("kw-core").resolver.Resolver;
 const InternFmtCache = @import("kw-core").InternFmtCache;
+const Origin = @import("kw-core").Origin;
 
 const Pool = @import("pool.zig").ClientPool;
 const ReplayShimCtx = @import("../replay/shim.zig").ReplayShimCtx;
@@ -65,9 +66,10 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
         /// build's client factory (`base_client.zig`): the real client, or
         /// with `-Dtest-client` KWSPEC's test client, which finds its fds in
         /// `environ`. Either way they sit below the breaker and the durable
-        /// fallback (`Scoped`).
+        /// fallback (`Scoped`). They stamp the application's `core.Origin` on
+        /// what they send, if it has one.
         /// @lifetime static
-        pub fn clientPool(self: *@This(), io: std.Io, persistent_owner: *PersistentAllocator, config: *OurConfig, environ: *const std.process.Environ.Map) !*Pool {
+        pub fn clientPool(self: *@This(), inj: *dep.DepCtx, io: std.Io, persistent_owner: *PersistentAllocator, config: *OurConfig, environ: *const std.process.Environ.Map) !*Pool {
             try self.lock.mutex.lock(io);
             defer self.lock.mutex.unlock(io);
 
@@ -82,6 +84,7 @@ pub fn Static(comptime Context: type, comptime Config: type, comptime subpath: [
                 .key = key_name,
                 .configuration = config,
                 .environ = environ,
+                .origin = if (inj.contains(Origin)) (try inj.require(Origin)).id else null,
                 .metrics = if (metric.enabled) self.driverMetrics() else {},
             });
             const pool = try Pool.init(

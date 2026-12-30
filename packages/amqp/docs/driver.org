@@ -91,7 +91,8 @@ Each job thread runs the same loop independently:
 1. Open a fresh dependency scope. On failure, log and retry after 500 ms.
 2. Take the injected =Client= (a breaker-wrapped pool lease).
 3. Bind *every* consuming route, using the route's event name as the
-   =consumer_tag=, to the queue it names or an ephemeral one of its own.
+   =consumer_tag=, to the queue it names or an ephemeral one of its own. The
+   =rejected:= routes only on the first job (=<event>.rejected=).
 4. Poll =consume= in a loop (1 s, or 10 ms while handlers run); on each
    iteration, first settle what handlers have finished, bind everything again
    if the connection was lost, and rebind any dynamic routing key, exchange or
@@ -215,7 +216,8 @@ pub fn publishRaw(
   without being copied. It is also what returned messages are matched on — a
   key equal to an =unrouted:<id>= route's event name dispatches the return to
   that route, which decodes it as its schema; any other key is logged and
-  dropped (see [[file:routes.org::#unrouted][unrouted]]).
+  dropped (see [[file:routes.org::#unrouted][unrouted]]). Its dead letters go to
+  the =rejected:<id>= route the same way.
 - Raw publishes are stamped under the pseudo-route =raw=, so they show up in
   kwev traces with their own operation id. The record carries the exchange,
   routing key, publisher key and body *length*, never the body.

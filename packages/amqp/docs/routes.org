@@ -78,7 +78,7 @@ decorative — it is used for four distinct things:
    delivery is matched back to its handler.
 3. The value of the =x-publisher-key= header stamped on every published
    message, which is how a returned (unroutable) message finds its
-   =unrouted:= handler.
+   =unrouted:= handler, and a dead-lettered one its =rejected:= handler.
 4. The key used when scheduling a publish (=scheduler.publish(.\{ .tick = ... \})=).
 
 Event names must be unique per driver and must be comptime-known — they may
@@ -249,13 +249,41 @@ Returns are picked up in two places: immediately after each publish
 only publishes and never listens will still see returns from the first path,
 but only if =listen= is enabled so the handler can run.
 
-** =rejected= — not implemented
+** =rejected= — handle a message of ours that died in a queue
+:PROPERTIES:
+:CUSTOM_ID: rejected
+:END:
 
-=rejected:= scans and parses, and =Method.rejected= exists, but
-=RouteParser.parse= hits =unreachable= for it. *Declaring a =rejected:= route
-will crash the compiler or produce undefined behaviour.* Do not use it.
+#+begin_src zig
+pub fn @"rejected:client-heartbeat"(msg: HeartbeatV1) void { ... }
+#+end_src
 
-In the future, messages sent by us that expire, or are otherwise dead-lettered will be accepted here.
+A message that expires in an ephemeral queue, or whose consumer's handler
+fails, goes to the =kw.grave= exchange. A =rejected:= route gets the ones that
+this mount published under its event name, and nobody else's.
+
+- The linkage is the one of =unrouted:=: the event name must match the
+  *publishing* route's, a =reply:= route's too, or the =publisher_key= of a
+  =Scheduler.publishRaw=. The first parameter is the payload, subject to the
+  same schema rule; a =Delivery= parameter works as in =consume=.
+- The broker does the matching, on two headers of every publish:
+  =x-publisher-key= and =x-origin=. The origin is the application's
+  =core.Origin= if it has one, which =kw-protocol='s client registration
+  provides (the client's temporary id, before and after a registry assigned
+  another), and a random id of the mount otherwise.
+- The origin belongs to the process. A dead letter that outlives its publisher
+  reaches no =rejected:= route, not even of the same service started again. A
+  replayed message has the origin of whoever replays it.
+- Mounts of one process share the application's origin. If two of them use the
+  same broker, their event names must differ, or each gets the other's too.
+- With several =jobs= only the first consumer binds these routes, so a dead
+  letter is handled once.
+- Only consuming mounts (=listen=) get them, and only queues with a dead-letter
+  exchange send them: the ephemeral ones. What expires in a queue that a route
+  names is gone, unless a broker policy gives that queue one.
+- A dead letter that the handler fails on is dropped.
+- The route's id, which is its =consumer_tag= and its operation in kwev, is
+  =<event>.rejected=, as the publish route has the event name.
 
 * Dynamic parameters
 :PROPERTIES:
@@ -291,6 +319,7 @@ difference is observable:
 |-------------------------------+--------------------+-----------------------|
 | =publish=                     | =ComptimeTemplate= | =FreeTemplate=        |
 | =consume=, =reply=, =provide= | =ComptimeTemplate= | =DependantTemplate=   |
+| =rejected=                    | =ComptimeTemplate= | (n/a)                 |
 | =unrouted=                    | =LinkedTemplate=   | (n/a)                 |
 
 - =ComptimeTemplate= returns the literal string. Free.
@@ -334,10 +363,12 @@ pub fn @"consume:job amq.direct/job/work"(job: Job) !void { ... }
   with =x-dead-letter-exchange: kw.grave=. Every consumer receives its own copy,
   and messages published while the service is down are not held.
 
-A route that consumes from =kw.grave= receives *every* dead letter, whatever its
-routing key says, because it is a headers exchange. Its own queue has no
-dead-letter exchange, so a dead letter that the handler fails on is dropped
-instead of going back to every consumer.
+A route that consumes from =kw.grave= receives *every* dead letter of every
+application, whatever its routing key says, because it is a headers exchange.
+Most of them are not of the schema it expects; for a service's own there is
+[[#rejected][=rejected:=]]. The queue of either has no dead-letter exchange, so
+a dead letter that the handler fails on is dropped instead of going back to
+every consumer.
 
 The name may contain ={parameters}=. When their value changes the consumer binds
 the new queue; the old one stays behind.

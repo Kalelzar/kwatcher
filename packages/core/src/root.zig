@@ -26,6 +26,7 @@ pub const deps = @import("dep.zig");
 pub const driver = @import("driver.zig");
 pub const route_metrics = @import("route_metric_bindings.zig");
 pub const metric_identity = @import("metric_identity.zig");
+pub const Origin = @import("origin.zig").Origin;
 pub const metric_sources = @import("metric_sources.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const lifecycle = @import("lifecycle.zig");

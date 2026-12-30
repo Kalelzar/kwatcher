@@ -150,13 +150,9 @@ pub fn @"publish!:client-heartbeat amq.direct/client.heartbeat"(
     };
 }
 
-// pub fn @"rejected:client-heartbeat"(body: schema.Client.Heartbeat.V1) !void {
-//     _ = body;
-// }
-
-/// Reads a heartbeat that expired and was dead-lettered.
+/// Reads a heartbeat of ours that expired or was rejected.
 /// Publishes a new annoucement in case we aren't known to any living registry.
-pub fn @"consume:client-heartbeat-dead kw.grave/client.heartbeat"(
+pub fn @"rejected:client-heartbeat"(
     _: schema.Client.Heartbeat.V1,
     inj: *dep.DepCtx,
 ) !void {

@@ -67,13 +67,14 @@ const RouteContext = struct {
   - `consume:client-ack amq.direct/client.ack.{client.id}` — receives `schema.Client.Ack.V1`, replaces the assigned ID through `ClientRegistry.assignId` and sets `reg.state = .registered`.
   - `reply:client-reannounce amq.topic/client.requests.reannounce` — handles `schema.Client.Reannounce.Request.V1`, sets `reg.state = .announcing`, replies with `schema.Client.Announce.V1` (`reply_to = "client.ack.{client_info.id}"`).
   - `publish!:client-heartbeat amq.direct/client.heartbeat` — if `reg.state != .registered`, publishes `client-announce` and returns `null`; else publishes `schema.Client.Heartbeat.V1` (15s TTL).
-  - `consume:client-heartbeat-dead kw.grave/client.heartbeat` — consumes dead-lettered heartbeat and re-publishes `client-announce`.
+  - `rejected:client-heartbeat` — consumes this client's own dead-lettered heartbeat and re-publishes `client-announce`.
   - `unrouted:client-heartbeat` — logs unroutable heartbeat.
 - **Cron (`timers.zig`)**: `client_live */30 * * * * *` — publishes `client-heartbeat` every 30s.
 - **Lifecycle (`lifecycle.zig`)**: `START @client-announce` — publishes `client-announce` immediately on startup.
 
 ### Registry & DI (`registry.zig`, `deps.zig`)
 
+- The registration DI provider exposes `core.Origin`, always the registry's placeholder ID (never the assigned one), which kw-amqp stamps as `x-origin`.
 - The registration DI provider also exposes a `core.metric_identity.ClientIdSource`, which the server resolves when metrics are enabled. It copies the current assigned or temporary ID for each [server capture](./runtime.md#metrics-capture); ID replacement and metrics reads synchronize on the registry.
 
 - **State machine**: `RegistrationState = enum(u8) { unregistered, announcing, registered }`.

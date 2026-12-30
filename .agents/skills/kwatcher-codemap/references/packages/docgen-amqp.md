@@ -54,6 +54,7 @@ Build-time AsyncAPI docgen backend for AMQP drivers. Mines comptime route metada
   - **Operation ID**:
     - `action == .send` and `meta.PayloadIn != null` -> `<event>.reply`
     - `action == .receive` and `meta.exchange.len == 0` -> `<event>.unrouted`
+    - `action == .receive` and `meta.routing_key.len == 0` (`rejected:`) -> `<event>.rejected`
     - otherwise -> `<event>`
 - **Messages & Schema Reflection (`addMessage`)**:
   - Reflects `Payload` via `kw-docschema.reflect.schemaFor(Payload, &ctx)`, writing named struct schemas into `components.schemas`.

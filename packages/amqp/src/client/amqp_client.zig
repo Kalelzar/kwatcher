@@ -29,10 +29,7 @@ const factory = @import("factory.zig");
 const AmqpClient = @This();
 const metric = @import("../driver_metrics.zig");
 
-/// Where every rejected or expired message of an ephemeral queue goes. A
-/// headers exchange: a queue bound without arguments gets all of them,
-/// whatever its routing key says.
-const grave = "kw.grave";
+const grave = Client.grave;
 
 /// Errors related to state.
 pub const StateError = error{ InvalidState, StateCorrupted };
@@ -58,15 +55,17 @@ const Channel = struct {
         queue: []const u8,
         route: []const u8,
         exchange: []const u8,
+        /// See `Client.BindOpts.own`.
+        own: bool,
 
         /// Copies: a queue name the broker made up is in a buffer that
         /// `reset` recycles, and a route may be a template's old value.
-        fn init(allocator: std.mem.Allocator, queue: []const u8, route: []const u8, exchange: []const u8) MemError!Binding {
+        fn init(allocator: std.mem.Allocator, queue: []const u8, route: []const u8, exchange: []const u8, own: bool) MemError!Binding {
             const own_queue = try allocator.dupe(u8, queue);
             errdefer allocator.free(own_queue);
             const own_route = try allocator.dupe(u8, route);
             errdefer allocator.free(own_route);
-            return .{ .queue = own_queue, .route = own_route, .exchange = try allocator.dupe(u8, exchange) };
+            return .{ .queue = own_queue, .route = own_route, .exchange = try allocator.dupe(u8, exchange), .own = own };
         }
 
         fn deinit(self: Binding, allocator: std.mem.Allocator) void {
@@ -109,6 +108,8 @@ const Connection = struct {
     socket: amqp.TcpSocket,
     channels: std.StringHashMapUnmanaged(Channel),
     counter: u16 = 1,
+    /// The client's; outlives the connection.
+    origin: []const u8 = "",
     metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null else {},
 
     /// While the underlying AMQP library is not thread-safe
@@ -323,12 +324,13 @@ const Connection = struct {
         const queue_bytes = amqp.bytes_t.init(queue);
         const route_bytes = amqp.bytes_t.init(route);
         const exchange_bytes = amqp.bytes_t.init(exchange);
+        var table_buf: [3]amqp.table_entry_t = undefined;
 
         try rpc_channel.this.queue_bind(
             queue_bytes,
             exchange_bytes,
             route_bytes,
-            amqp.table_t.empty(),
+            bindArguments(&table_buf, self.origin, route, opts.own),
         );
 
         _ = try rpc_channel.this.basic_consume(queue_bytes, .{
@@ -338,7 +340,7 @@ const Connection = struct {
             .consumer_tag = amqp.bytes_t.init(consumer_tag),
         });
 
-        const binding: Channel.Binding = try .init(allocator, queue, route, exchange);
+        const binding: Channel.Binding = try .init(allocator, queue, route, exchange, opts.own);
         errdefer binding.deinit(allocator);
         try rpc_channel.bindings.put(allocator, consumer_tag, binding);
     }
@@ -358,12 +360,14 @@ const Connection = struct {
         const queue_bytes = amqp.bytes_t.init(binding.queue);
         const route_bytes = amqp.bytes_t.init(binding.route);
         const exchange_bytes = amqp.bytes_t.init(binding.exchange);
+        var table_buf: [3]amqp.table_entry_t = undefined;
 
+        // The arguments are part of a binding's identity.
         try rpc_channel.this.queue_unbind(
             queue_bytes,
             exchange_bytes,
             route_bytes,
-            amqp.table_t.empty(),
+            bindArguments(&table_buf, self.origin, binding.route, binding.own),
         );
 
         const consumer_bytes = amqp.bytes_t.init(consumer_tag);
@@ -641,6 +645,12 @@ metrics: if (metric.enabled) ?*metric.State else void = if (metric.enabled) null
 /// a client registry.
 id: []const u8,
 
+/// Stamped on every message (`Client.origin_header`). A client on its own
+/// has its id for one; the factory gives all of a mount's the same, as the
+/// one that publishes isn't the one that consumes.
+/// @borrow
+origin: []const u8,
+
 /// Returned messages `service` came across, for the next `getReturns`.
 returns: std.ArrayList(Client.ReturnedMessage) = .empty,
 
@@ -677,6 +687,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, configuration: *config.Bas
         .name = own_name,
         .state = .disconnected,
         .id = id,
+        .origin = id,
     };
 }
 
@@ -762,6 +773,7 @@ pub fn connect(ptr: *anyopaque) !void {
         return recategorizeError(e);
     };
 
+    cptr.origin = self.origin;
     if (metric.enabled) cptr.metrics = self.metrics;
     self.connection = cptr;
     self.state = .connected;
@@ -846,6 +858,27 @@ fn ephemeralArguments(buf: *[1]amqp.table_entry_t, exchange: ?[]const u8) amqp.t
         .value = .{
             .kind = amqp.AMQP_FIELD_KIND_UTF8,
             .value = .{ .bytes = amqp.bytes_t.init(grave) },
+        },
+    };
+    return .{ .entries = buf, .num_entries = buf.len };
+}
+
+/// The arguments of a binding. None takes everything, on a headers exchange;
+/// `own` takes what this origin published under `publisher_key`. The broker
+/// passes over arguments that begin with `x-`, as both of these do, unless
+/// it's told `all-with-x`.
+fn bindArguments(buf: *[3]amqp.table_entry_t, origin: []const u8, publisher_key: []const u8, own: bool) amqp.table_t {
+    if (!own) return .empty();
+    const arguments = [_][2][]const u8{
+        .{ "x-match", "all-with-x" },
+        .{ Client.origin_header, origin },
+        .{ Client.publisher_header, publisher_key },
+    };
+    for (buf, arguments) |*entry, argument| entry.* = .{
+        .key = amqp.bytes_t.init(argument[0]),
+        .value = .{
+            .kind = amqp.AMQP_FIELD_KIND_UTF8,
+            .value = .{ .bytes = amqp.bytes_t.init(argument[1]) },
         },
     };
     return .{ .entries = buf, .num_entries = buf.len };
@@ -1039,9 +1072,8 @@ pub fn publish(
         props.set(.expiration, amqp.bytes_t.init(buf[0..size]));
     }
 
-    const table_size_max = 2;
-    var table_buf: [table_size_max]amqp.table_entry_t = undefined;
-    const table = publishHeaders(&table_buf, message.options);
+    var table_buf: [3]amqp.table_entry_t = undefined;
+    const table = publishHeaders(&table_buf, self.origin, message.options);
 
     props.set(.headers, table);
 
@@ -1081,15 +1113,25 @@ pub fn publish(
     }
 }
 
-/// The AMQP headers of an outgoing message: always the publisher key, plus
-/// the replay marker for replayed publishes. `buf` backs the returned table.
-fn publishHeaders(buf: *[2]amqp.table_entry_t, options: schema.MessageOptions) amqp.table_t {
+/// The AMQP headers of an outgoing message: always the publisher key and the
+/// origin, plus the replay marker for replayed publishes. A replay's origin
+/// is whoever replays it: the process that recorded it may be gone, and
+/// nobody would get its dead letter. `buf` backs the returned table.
+fn publishHeaders(buf: *[3]amqp.table_entry_t, origin: []const u8, options: schema.MessageOptions) amqp.table_t {
     var n: usize = 0;
     buf[n] = .{
-        .key = amqp.bytes_t.init("x-publisher-key"),
+        .key = amqp.bytes_t.init(Client.publisher_header),
         .value = .{
             .kind = amqp.AMQP_FIELD_KIND_BYTES,
             .value = .{ .bytes = amqp.bytes_t.init(options.publisher_key) },
+        },
+    };
+    n += 1;
+    buf[n] = .{
+        .key = amqp.bytes_t.init(Client.origin_header),
+        .value = .{
+            .kind = amqp.AMQP_FIELD_KIND_UTF8,
+            .value = .{ .bytes = amqp.bytes_t.init(origin) },
         },
     };
     n += 1;
@@ -1206,8 +1248,14 @@ fn getSelf(ptr: *anyopaque) *AmqpClient {
 /// client's `forMount` has the same type). The mount's environment is not
 /// used.
 pub fn forMount(io: std.Io, allocator: std.mem.Allocator, mount: factory.Mount) anyerror!factory.Factory {
+    const origin = if (mount.origin) |o| try allocator.dupe(u8, o) else origin: {
+        var nonce: u128 = undefined;
+        io.random(std.mem.asBytes(&nonce));
+        break :origin try allocator.print("anon_{s}_{x:0>32}", .{ mount.key, nonce });
+    };
+    errdefer allocator.free(origin);
     const f = try allocator.create(Factory);
-    f.* = .{ .io = io, .allocator = allocator, .configuration = mount.configuration, .metrics = mount.metrics };
+    f.* = .{ .io = io, .allocator = allocator, .configuration = mount.configuration, .origin = origin, .metrics = mount.metrics };
     return .{ .ptr = f, .vtable = &.{ .make = Factory.make, .deinit = Factory.deinit } };
 }
 
@@ -1216,6 +1264,8 @@ const Factory = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     configuration: *config.BaseConfig,
+    /// Owned; the clients borrow it.
+    origin: []const u8,
     metrics: if (metric.enabled) ?*metric.State else void,
 
     fn make(ptr: *anyopaque, name: []const u8) anyerror!factory.Member {
@@ -1223,12 +1273,14 @@ const Factory = struct {
         const c = try self.allocator.create(AmqpClient);
         errdefer self.allocator.destroy(c);
         c.* = try init(self.io, self.allocator, self.configuration, name);
+        c.origin = self.origin;
         if (metric.enabled) c.metrics = self.metrics;
         return .{ .client = c.client(), .connected = isConnected, .destroy = destroy, .service = service };
     }
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Factory = @ptrCast(@alignCast(ptr));
+        self.allocator.free(self.origin);
         self.allocator.destroy(self);
     }
 
@@ -1268,20 +1320,43 @@ pub fn client(self: *AmqpClient) Client {
     };
 }
 
-test "publishHeaders adds the replay marker only to replays" {
-    var buf: [2]amqp.table_entry_t = undefined;
+test "publishHeaders names the publisher and the origin, and marks only replays" {
+    var buf: [3]amqp.table_entry_t = undefined;
     const base: schema.MessageOptions = .{ .exchange = "e", .routing_key = "r", .publisher_key = "pk", .norecord = false };
 
-    const live = publishHeaders(&buf, base);
-    try std.testing.expectEqual(@as(usize, 1), @as(usize, @intCast(live.num_entries)));
+    const live = publishHeaders(&buf, "me", base);
+    try std.testing.expectEqual(@as(usize, 2), @as(usize, @intCast(live.num_entries)));
     try std.testing.expectEqualStrings("x-publisher-key", live.entries.?[0].key.slice().?);
+    try std.testing.expectEqualStrings("x-origin", live.entries.?[1].key.slice().?);
+    try std.testing.expectEqualStrings("me", live.entries.?[1].value.value.bytes.slice().?);
 
     var replayed_options = base;
     replayed_options.replay = true;
-    const replayed = publishHeaders(&buf, replayed_options);
-    try std.testing.expectEqual(@as(usize, 2), @as(usize, @intCast(replayed.num_entries)));
+    const replayed = publishHeaders(&buf, "me", replayed_options);
+    try std.testing.expectEqual(@as(usize, 3), @as(usize, @intCast(replayed.num_entries)));
     try std.testing.expectEqualStrings("pk", replayed.entries.?[0].value.value.bytes.slice().?);
-    try std.testing.expectEqualStrings(Client.replay_header, replayed.entries.?[1].key.slice().?);
+    try std.testing.expectEqualStrings("me", replayed.entries.?[1].value.value.bytes.slice().?);
+    try std.testing.expectEqualStrings(Client.replay_header, replayed.entries.?[2].key.slice().?);
+}
+
+test "a binding takes everything, or only its own origin's messages of one publisher" {
+    var buf: [3]amqp.table_entry_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), bindArguments(&buf, "me", "heartbeat", false).num_entries);
+
+    const own = bindArguments(&buf, "me", "heartbeat", true);
+    try std.testing.expectEqual(@as(c_int, 3), own.num_entries);
+    for ([_][2][]const u8{
+        // Anything else and the broker ignores the other two, silently.
+        .{ "x-match", "all-with-x" },
+        .{ "x-origin", "me" },
+        .{ "x-publisher-key", "heartbeat" },
+    }, 0..) |expected, i| {
+        const entry = own.entries.?[i];
+        try std.testing.expectEqualStrings(expected[0], entry.key.slice().?);
+        // The broker refuses an x-match of any other type.
+        try std.testing.expectEqual(amqp.AMQP_FIELD_KIND_UTF8, entry.value.kind);
+        try std.testing.expectEqualStrings(expected[1], entry.value.value.bytes.slice().?);
+    }
 }
 
 /// A header as the broker client hands it over.
@@ -1355,4 +1430,40 @@ test "the real factory makes disconnected clients that count into the mount's me
     const made = getSelf(member.client.ptr);
     try std.testing.expectEqual(&conf, made.configuration);
     if (metric.enabled) try std.testing.expectEqual(&state, made.metrics.?);
+}
+
+fn makeFactory(a: std.mem.Allocator, mount: factory.Mount) !void {
+    (try forMount(std.testing.io, a, mount)).deinit();
+}
+
+test "a mount's clients share one origin, which no other mount has unless it is given" {
+    const a = std.testing.allocator;
+    var conf: config.BaseConfig = .{ .credentials = .{ .username = "", .password = "" } };
+    var environ: std.process.Environ.Map = .init(a);
+    defer environ.deinit();
+    var mount: factory.Mount = .{ .key = "amqp", .configuration = &conf, .environ = &environ };
+
+    const f = try forMount(std.testing.io, a, mount);
+    defer f.deinit();
+    const other = try forMount(std.testing.io, a, mount);
+    defer other.deinit();
+    const publisher = try f.make("amqp-0");
+    defer publisher.deinit();
+    const consumer = try f.make("amqp-1");
+    defer consumer.deinit();
+    const stranger = try other.make("amqp-0");
+    defer stranger.deinit();
+    const origin = getSelf(publisher.client.ptr).origin;
+    try std.testing.expect(std.mem.startsWith(u8, origin, "anon_amqp_"));
+    try std.testing.expectEqualStrings(origin, getSelf(consumer.client.ptr).origin);
+    try std.testing.expect(!std.mem.eql(u8, origin, getSelf(stranger.client.ptr).origin));
+
+    mount.origin = "anon_app_1";
+    const named = try forMount(std.testing.io, a, mount);
+    defer named.deinit();
+    const member = try named.make("amqp-0");
+    defer member.deinit();
+    try std.testing.expectEqualStrings("anon_app_1", getSelf(member.client.ptr).origin);
+
+    try std.testing.checkAllAllocationFailures(a, makeFactory, .{mount});
 }
