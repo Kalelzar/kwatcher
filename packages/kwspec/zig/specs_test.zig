@@ -51,10 +51,15 @@
 //!   which fails is made no smaller and runs twice more (design §7.4), and its
 //!   report says where requests go; `--report` writes for the implementer what
 //!   such a suite lets him see, and of the visible suite all that it writes for
-//!   the gate;
-//! - `--all` of the package `passed_on` passes, and a request the SUT makes of
-//!   its upstream, which this program is then (`Upstream`), gets there as the
-//!   SUT made it, and without an upstream there a spec exits with 3;
+//!   the gate. Those of the integration one with a live argument never have its
+//!   value in what they say, and without one come to no verdict (`live`);
+//! - `--all` of the package `passed_on` passes but for the spec that says a
+//!   delayed price is free, whose report names the fault; a request the SUT
+//!   makes of its upstream, which this program is then (`Upstream`), gets there
+//!   as the SUT made it, and without an upstream there a spec exits with 3;
+//! - what `--capture` writes of test/capture-specs, whose SUT is this program
+//!   too (`asksIdp`), has no credential in it and is the same each time, and
+//!   an exchange that may have one is refused (`captures`);
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -65,8 +70,9 @@ const package = "test/sut-specs";
 
 /// The spec packages beside `package`, a suite each: what `--all --seed 7`
 /// writes, whose specs are all that `--list` names, and what its standard
-/// error has. `implementer` is all that `--report` writes for him.
-const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says: []const []const u8, implementer: []const u8 }{
+/// error has. `implementer` is what `--report` writes for him: all of it, but
+/// for `more`, where a report follows with what no two runs have the same.
+const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says: []const []const u8, implementer: []const u8, more: bool = false }{
     .{
         .package = "test/holdout-specs",
         .exit = 1,
@@ -86,8 +92,14 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
         .package = "test/integration-specs",
         .exit = 1,
         .ran = "qty-below-100\tfailed check\n" ++
+            "a-live-argument-reaches-the-sut\tpassed\n" ++
+            "a-live-argument-is-not-shown\tfailed await-violation\n" ++
+            "a-live-argument-in-a-crash\tfailed crash\n" ++
+            "a-live-argument-with-no-price\tfailed blocked-send\n" ++
+            "a-live-argument-in-a-check\tfailed check\n" ++
+            "uses-a-live-argument\tblocked by a-live-argument-in-a-check\n" ++
             "an-order-of-any-quantity-is-priced\tpassed\n" ++
-            "2 specs: 1 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+            "8 specs: 2 passed, 5 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n",
         // `qty-below-100` is that of `package`, which `failing` has shrunk
         // and run ten times again: here it starts the SUT for its 2 cases,
         // and twice more.
@@ -95,6 +107,18 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "harness: the spec 'qty-below-100' failed in its case 2 of 5, seed 7: running it again 2 times\n",
             "\n  seed 7\n  passthrough of http-client to http://127.0.0.1:47193\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
             "spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n",
+            // A live argument: beside a generated one, which is as without it.
+            "spec a-live-argument-reaches-the-sut: passed\n  cases 5, seed 7\n",
+            "\n  case 1 of 5\n    qty = 1\n    rt = <redacted rt>\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/live.dfl:",
+            // In a record, as JSON, longer than a report shows a body.
+            " may:\n    amqp publish amq.direct/orders.priced {\"item\":\"<redacted rt>\",\"qty\":1,\"total\":1250}\n",
+            // In what the SUT logs, and in a URL.
+            "\nwarning(kwspec_sut): no price for '<redacted rt>': UnexpectedStatus\n",
+            "\n  http-client request GET http://upstream.test/price?item=<redacted rt> waited ",
+            // In the values of a check, and where they differ.
+            "  #S(kwspec-spec-library:orders:priced-order :item \"item=<redacted rt>\" :qty 1 :total 2)\n",
+            "    .item: \"<redacted rt>\" ≠ \"item=<redacted rt>\"\n",
+            "\n    a-live-argument-in-a-check.rt = <redacted a-live-argument-in-a-check.rt>\n",
         },
         // The report and no more: neither the progress nor the summary.
         .implementer = "spec qty-below-100: failed: check\n" ++
@@ -109,7 +133,9 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "at specs/failing.dfl:26: (check (< qty 100))\n" ++
             "  (< qty 100)\n" ++
             "     |\n" ++
-            "     4294967295\n",
+            "     4294967295\n" ++
+            "spec a-live-argument-is-not-shown: failed: await-violation\n",
+        .more = true,
     },
 };
 
@@ -162,6 +188,9 @@ const passing = [_][]const u8{
     "gives-its-own-it",
     "gives-what-it-narrows",
     "gives-in-a-clause",
+    "keeps-the-price-contract",
+    "keeps-the-price-contract-for-an-order",
+    "keeps-the-refusal-contract",
 };
 /// Those that are there for others to use. Only the suite run runs them by
 /// themselves, and `summary` is what it says of each.
@@ -180,7 +209,8 @@ const used = [_]struct { spec: []const u8, summary: []const u8 }{
     .{ .spec = "awaits-an-order", .summary = "failed await-timeout" },
     .{ .spec = "closes-amqp", .summary = "passed" },
 };
-/// Those of `passing` that have inputs, their own or a used spec's.
+/// Those of `passing` that have inputs, their own, a used spec's or a
+/// contract's.
 const generated = [_][]const u8{
     "any-order-is-priced",
     "any-quote-is-answered",
@@ -194,6 +224,9 @@ const generated = [_][]const u8{
     "gives-its-own-it",
     "gives-what-it-narrows",
     "gives-in-a-clause",
+    "keeps-the-price-contract",
+    "keeps-the-price-contract-for-an-order",
+    "keeps-the-refusal-contract",
 };
 const rounds = 3;
 
@@ -207,8 +240,8 @@ const Failing = struct {
     /// The channel of the `on` after `form`, which the report names with its
     /// place; no report names another `on`.
     later: ?[]const u8 = null,
-    /// The used spec that `form` is in, not the spec that runs, and how its
-    /// `use` starts there, the first of that text.
+    /// The used spec or the state that `form` is in, not the spec that runs,
+    /// and how its `use` or `verify` starts there, the first of that text.
     in: ?[]const u8 = null,
     use: ?[]const u8 = null,
     /// The spec it uses, directly or not, that fails by itself: what a suite
@@ -387,6 +420,39 @@ const failing = [_]Failing{
     // run says `blocked` of any that uses a spec that failed.
     .{ .spec = "fails-after-a-use", .kind = "check", .form = "(check ", .blocked_by = "below-20", .says = &.{} },
     .{ .spec = "fails-in-what-it-gives", .kind = "check", .form = "(check ", .blocked_by = "below-20", .says = &.{} },
+    // A `verify` (§13.3) shows the contract's response, as written, and the
+    // SUT's.
+    .{ .spec = "breaks-a-contract", .kind = "check", .form = "(verify ", .says = &.{
+        "\n    gives-a-discount.o = #S(kwspec-spec-library:contracts:order-request :item \"\" :qty 1)\n  shrunk from\n",
+        "\n  the response is not that of the contract `gives-a-discount`:\n" ++
+            "    (response http (http:status 201) priced-order (< (.total it) 1250))\n" ++
+            "  it is\n" ++
+            "    public response 201 {\"item\":\"\",\"qty\":1,\"total\":1250}\n",
+    } },
+    .{ .spec = "breaks-a-contract-by-its-type", .kind = "check", .form = "(verify ", .says = &.{
+        "\n  the response is not that of the contract `says-who-ships`:\n" ++
+            "    (response http (http:status 201) shipped-order)\n" ++
+            "  it is\n" ++
+            "    public response 201 {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" ++
+            "      it did not decode as shipped-order: missing-slot at $.carrier\n",
+    } },
+    .{ .spec = "breaks-a-contract-by-its-status", .kind = "check", .form = "(verify ", .says = &.{
+        "\n  the response is not that of the contract `takes-an-order`:\n" ++
+            "    (response http (http:status 202) string)\n" ++
+            "  it is\n" ++
+            "    public response 502 {\"error\":\"upstream\"}\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+    } },
+    .{ .spec = "leaves-a-contract-unanswered", .kind = "await-timeout", .form = "(verify ", .later = "http-client", .says = &.{
+        "\n  no response in 10000 ms, and the contract `takes-an-order` has one:\n" ++
+            "    (response http (http:status 202) string)\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+    } },
+    // A state's failure is that of a used spec, and no contract is named.
+    .{ .spec = "is-not-in-the-state", .kind = "precondition", .form = "(await ", .in = "upstream-was-asked", .use = "(verify asks-first)", .says = &.{
+        "\n  precondition failed: `upstream-was-asked`: await-timeout\n",
+        "\n  after 300 ms 0 of 1 records match on http-client\n",
+    } },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",
         "its last KWEV record: event ",
@@ -436,7 +502,7 @@ const fixtures = [_]Fixture{
     } },
 };
 
-const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR]\n";
+const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]\n";
 
 const Runner = struct {
     arena: std.mem.Allocator,
@@ -584,7 +650,50 @@ fn suiteBeside(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
         r.wrong("{s} --all: {f}\n{s}{s}", .{ b.package, got.term, got.stdout, got.stderr });
     for (b.says) |text| r.expect(b.package, got.stderr, text);
     const written = try reports(r, b.package, got);
-    if (!std.mem.eql(u8, written.implementer, b.implementer)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ b.package, written.implementer, b.implementer });
+    if (!std.mem.startsWith(u8, written.implementer, b.implementer) or (!b.more and written.implementer.len > b.implementer.len)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ b.package, written.implementer, b.implementer });
+    noSecret(r, b.package, got, written.gate, written.implementer);
+    if (std.mem.find(u8, got.stderr, "shrunk from") != null and std.mem.find(u8, got.stderr, "(integration suite)") != null) r.wrong("{s}: made something smaller:\n{s}", .{ b.package, got.stderr });
+}
+
+/// What each value of test/integration-specs/specs/live.dfl has, several times.
+const secret = "s3cr3t";
+
+/// The live arguments of the integration suite (design §10.3), whose harness
+/// is `harness`: their values are in nothing that it writes, and it asks for
+/// them before it starts a SUT.
+fn live(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    const reaches = "a-live-argument-reaches-the-sut";
+    const no_value = "environment: the spec '" ++ reaches ++ "': token made no value for the live argument rt of its case 1 of 5, seed 7\n";
+    for ([_]struct { argv: []const []const u8, exit: u8, out: []const u8 = "", err: []const u8, implementer: bool = false }{
+        .{ .argv = &.{ "--spec", reaches, "--sut", sut }, .exit = 0, .err = "spec " ++ reaches ++ ": passed\n  cases 5, seed 7\n" },
+        .{ .argv = &.{ "--spec", reaches, "--sut", sut, "--secret-config", "store.json" }, .exit = 0, .err = "spec " ++ reaches ++ ": passed\n  cases 5, seed 7\n" },
+        // The FILE is what the function goes by, and the SUT is not started.
+        .{ .argv = &.{ "--spec", reaches, "--sut", sut, "--secret-config", "down" }, .exit = 3, .err = no_value },
+        .{ .argv = &.{ "--spec", reaches, "--sut", "no-such-sut", "--secret-config", "down" }, .exit = 3, .err = no_value },
+        .{
+            .argv = &.{ "--must-fail", reaches, "--sut", sut, "--secret-config", "down" },
+            .exit = 3,
+            .out = reaches ++ "\tenvironment\nmust-fail " ++ reaches ++ ": does not fail on the unmodified app (environment)\n" ++
+                "1 specs: 0 passed, 0 failed, 0 blocked, 0 harness error, 1 environment; seed 7\n",
+            .err = no_value,
+        },
+        .{ .argv = &.{ "--spec", "a-live-argument-in-a-crash", "--sut", sut }, .exit = 1, .err = "", .implementer = true },
+    }) |case| {
+        const got = try r.run(try std.mem.concat(r.arena, []const u8, &.{ &.{ harness, "--seed", "7", "--report", work }, case.argv }));
+        if (!std.meta.eql(got.term, .{ .exited = case.exit }) or !std.mem.eql(u8, got.stdout, case.out) or (case.err.len > 0 and !std.mem.eql(u8, got.stderr, case.err)))
+            r.wrong("{s} {s}: {f}\n{s}{s}", .{ case.argv[1], case.argv[case.argv.len - 1], got.term, got.stdout, got.stderr });
+        const written = try reports(r, case.argv[1], got);
+        if (case.implementer != (std.mem.count(u8, written.implementer, "<redacted rt>") == 2)) r.wrong("{s}: implementer.txt is\n{s}", .{ case.argv[1], written.implementer });
+        noSecret(r, case.argv[1], got, written.gate, written.implementer);
+    }
+    const empty = try r.run(&.{ harness, "--spec", reaches, "--sut", sut, "--secret-config", "" });
+    if (!std.meta.eql(empty.term, .{ .exited = 2 }) or !std.mem.eql(u8, empty.stderr, usage)) r.wrong("an empty --secret-config: {f}\n{s}", .{ empty.term, empty.stderr });
+}
+
+fn noSecret(r: *Runner, name: []const u8, got: std.process.RunResult, gate_txt: []const u8, implementer: []const u8) void {
+    for ([_][]const u8{ got.stdout, got.stderr, gate_txt, implementer }) |text| {
+        if (std.mem.find(u8, text, secret) != null) r.wrong("{s}: there is a secret in\n{s}", .{ name, text });
+    }
 }
 
 /// `dfl test` alone, in the package of `b`, runs its suite. The package takes
@@ -597,7 +706,7 @@ fn dflTest(r: *Runner, dfl: []const u8, b: @TypeOf(beside[0])) !void {
     } else false;
     const specs = std.mem.count(u8, b.ran, "\t");
     const totals = if (sut)
-        try r.arena.print("{d} specs: {d} passed, {d} failed, 0 blocked, 0 harness error, 0 environment", .{ specs, std.mem.count(u8, b.ran, "\tpassed\n"), std.mem.count(u8, b.ran, "\tfailed ") })
+        try r.arena.print("{d} specs: {d} passed, {d} failed, {d} blocked, 0 harness error, 0 environment", .{ specs, std.mem.count(u8, b.ran, "\tpassed\n"), std.mem.count(u8, b.ran, "\tfailed "), std.mem.count(u8, b.ran, "\tblocked ") })
     else
         try r.arena.print("{0d} specs: 0 passed, 0 failed, 0 blocked, 0 harness error, {0d} environment", .{specs});
     const got = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "test" }, .cwd = .{ .path = b.package } });
@@ -723,18 +832,32 @@ fn mustFail(r: *Runner, dir: []const u8, named: []const []const u8) !void {
 /// upstream is this program (`Upstream`), so its `contents` runs no test.
 const passed_on: @TypeOf(beside[0]) = .{
     .package = "test/passthrough-specs",
-    .exit = 0,
+    .exit = 1,
     .ran = "a-real-price-is-taken\tpassed\n" ++
         "a-redirect-is-the-suts\tpassed\n" ++
         "a-real-failure-is-passed-on\tpassed\n" ++
         "one-is-real-and-one-is-not\tpassed\n" ++
         "the-second-is-real\tpassed\n" ++
-        "5 specs: 5 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+        "a-slow-price-is-taken\tpassed\n" ++
+        "a-price-too-late-is-502\tpassed\n" ++
+        "a-delayed-price-is-not-free\tfailed check\n" ++
+        "8 specs: 7 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
     .says = &.{},
-    .implementer = "",
+    .implementer = "spec a-delayed-price-is-not-free: failed: check\n" ++
+        "  Says that a slow price costs nothing, which it does not.\n" ++
+        "  defspec at specs/passthrough.dfl:115\n" ++
+        "  seed 7\n" ++
+        "  passthrough of http-client to http://127.0.0.1:47193\n" ++
+        "  fault on http-client: delay 300 ms\n" ++
+        "  failed 2 of 2 re-runs\n" ++
+        "at specs/passthrough.dfl:119: (check (= (kwspec:http:status raw) 200))\n" ++
+        "  (= (kwspec:http:status raw) 200)\n" ++
+        "     |\n" ++
+        "     201\n",
 };
 
-/// The upstream of `passed_on`, whose suite has its port.
+/// The upstream of `passed_on` and of test/capture-specs/, whose suites have
+/// its port.
 const Upstream = struct {
     const port = 47193;
 
@@ -752,7 +875,7 @@ const Upstream = struct {
         }
     }
 
-    /// No request the SUT makes has a body.
+    /// Only a request for a token has a body, which is not looked at.
     fn answer(up: *Upstream, conn: std.Io.net.Stream) !void {
         var buffer: [4096]u8 = undefined;
         var reader = conn.reader(up.io, &buffer);
@@ -760,14 +883,221 @@ const Upstream = struct {
         while (!std.mem.endsWith(u8, head.items, "\r\n\r\n")) try head.appendSlice(up.arena, try reader.interface.takeDelimiterInclusive('\n'));
         try up.got.append(up.arena, head.items);
         var writer = conn.writer(up.io, &.{});
-        try writer.interface.writeAll(if (std.mem.startsWith(u8, head.items, "GET /price?item=moved "))
-            "HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n"
-        else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken "))
-            "HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
-        else
-            "HTTP/1.1 200 OK\r\nX-Upstream: real\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"price\":200}\r\n0\r\n\r\n");
+        if (std.mem.startsWith(u8, head.items, "GET /price?item=moved ")) {
+            try writer.interface.writeAll("HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n");
+        } else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken ")) {
+            try writer.interface.writeAll("HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        } else if (for (idp) |page| {
+            if (std.mem.startsWith(u8, head.items, page.request)) break page;
+        } else null) |page| {
+            const length = "content-length: ";
+            if (std.ascii.findIgnoreCase(head.items, length)) |at| {
+                const end = std.mem.findScalarPos(u8, head.items, at, '\r').?;
+                try reader.interface.discardAll(try std.fmt.parseInt(usize, head.items[at + length.len .. end], 10));
+            }
+            // No two responses have the same date.
+            try writer.interface.print("HTTP/1.1 200 OK\r\nDate: {d}\r\nSet-Cookie: sid=" ++ secret ++ "\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ up.got.items.len, page.type, page.body.len, page.body });
+        } else {
+            // When it answers, on the clock of the specs' `std:time:now`.
+            try writer.interface.print("HTTP/1.1 200 OK\r\nX-Upstream: real\r\nX-Answered-At: {d}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{{\"price\":200}}\r\n0\r\n\r\n", .{std.Io.Timestamp.now(up.io, .real).toMilliseconds()});
+        }
     }
 };
+
+/// What the upstream of test/capture-specs/ answers.
+const idp = [_]struct { request: []const u8, type: []const u8 = "application/json", body: []const u8 }{
+    .{ .request = "GET /.well-known/openid-configuration ", .body = "{\"issuer\": \"http://idp.test\"}\n" },
+    .{ .request = "POST /token ", .body = "{\"access_token\":\"" ++ secret ++ "-at\",\"token_type\":\"Bearer\",\"expires_in\":300,\"refresh_token\":\"" ++ secret ++ "-rt\"}" },
+    .{ .request = "GET /me ", .body = "{\"name\":\"ann\"}" },
+    .{ .request = "GET /userinfo?access_token=" ++ secret ++ "-", .body = "{\"name\":\"" ++ secret ++ "\"}" },
+    .{ .request = "GET /page ", .type = "text/html", .body = "<p>" ++ secret ++ "</p>" },
+};
+
+/// As the SUT of test/capture-specs/, whose http-client has the channel `fds`:
+/// sends the request that its config has, and one for /answered once there is a
+/// response to it.
+fn asksIdp(io: std.Io, arena: std.mem.Allocator, fds: []const u8) !u8 {
+    const Config = struct { method: []const u8, url: []const u8, body: []const u8, authorization: []const u8, @"api-key": []const u8 };
+    // The harness names it after the executable, which zig/build.zig names.
+    const config = try std.json.parseFromSliceLeaky(Config, arena, try std.Io.Dir.cwd().readFileAlloc(io, "specs_test.json", arena, .unlimited), .{ .ignore_unknown_fields = true });
+    const to = try writesTo(fds);
+    var from = to;
+    const fd = try std.fmt.parseInt(usize, fds[0..std.mem.findScalar(u8, fds, ',').?], 10);
+    from.handle = if (@import("builtin").target.os.tag == .windows) @ptrFromInt(fd) else @intCast(fd);
+
+    var buffer: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try w.writeAll("KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 11, 0 } ++ "http-client");
+    try ask(&w, config.method, config.url, config.body, &.{ .{ "authorization", config.authorization, 0 }, .{ "x-api-key", config.@"api-key", 1 } });
+    try to.writeStreamingAll(io, w.buffered());
+
+    var reading: [4096]u8 = undefined;
+    var reader = from.readerStreaming(io, &reading);
+    const r = &reader.interface;
+    // The recording's header, then the response and its CRC.
+    try r.discardAll(4 + 1 + 8);
+    try r.discardAll(try r.takeInt(u16, .little));
+    try r.discardAll(try r.takeInt(u32, .little) + 4);
+    w = .fixed(&buffer);
+    try ask(&w, "GET", "http://idp.test/answered", "", &.{});
+    try to.writeStreamingAll(io, w.buffered());
+    try io.sleep(.fromSeconds(30), .awake);
+    return 0;
+}
+
+/// Writes a `request` of the driver http-client, with those of `headers` that
+/// have a value: a name, that, and 1 for one that is secret.
+fn ask(w: *std.Io.Writer, method: []const u8, url: []const u8, body: []const u8, headers: []const struct { []const u8, []const u8, u8 }) !void {
+    const start = w.end;
+    try w.writeInt(u32, 0, .little);
+    try w.writeAll(&(.{ 1, 0, 32 } ++ @as([32]u8, @splat(1))));
+    try string(w, method);
+    try string(w, url);
+    var count: u32 = @intFromBool(body.len > 0);
+    for (headers) |h| count += @intFromBool(h[1].len > 0);
+    try w.writeInt(u32, count, .little);
+    var secrets: std.ArrayList(u8) = .empty;
+    var marks: [8]u8 = undefined;
+    secrets = .initBuffer(&marks);
+    for (headers) |h| if (h[1].len > 0) {
+        try string(w, h[0]);
+        try w.writeByte(0);
+        try string(w, h[1]);
+        secrets.appendAssumeCapacity(h[2]);
+    };
+    if (body.len > 0) {
+        try string(w, "content-type");
+        try w.writeByte(0);
+        try string(w, "application/x-www-form-urlencoded");
+        secrets.appendAssumeCapacity(0);
+        try w.writeByte(1);
+        try string(w, body);
+    } else try w.writeByte(0);
+    try string(w, "route");
+    try string(w, secrets.items);
+    std.mem.writeInt(u32, w.buffer[start..][0..4], @intCast(w.end - start - 4), .little);
+    try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(w.buffer[start..w.end]), .little);
+}
+
+fn string(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeInt(u32, @intCast(text.len), .little);
+    try w.writeAll(text);
+}
+
+/// Every file under `path` with what it has, by name.
+fn filesUnder(r: *Runner, path: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(r.io, path, .{ .iterate = true });
+    defer dir.close(r.io);
+    var files: std.ArrayList([]const u8) = .empty;
+    var walker = try dir.walk(r.arena);
+    while (try walker.next(r.io)) |entry| if (entry.kind != .directory) {
+        const name = try r.arena.dupe(u8, entry.path);
+        std.mem.replaceScalar(u8, name, '\\', '/');
+        try files.append(r.arena, try r.arena.print("{s}: {s}\n", .{ name, try entry.dir.readFileAlloc(r.io, entry.basename, r.arena, .unlimited) }));
+    };
+    std.mem.sortUnstable([]const u8, files.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    return std.mem.concat(r.arena, u8, files.items);
+}
+
+/// KWRC's fingerprint of `value`; in JSON its quotes are escaped.
+fn fingerprint(r: *Runner, value: []const u8, quote: []const u8) ![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(value, &digest, .{});
+    return r.arena.print(".{{.len={d},.blake3={s}{x}{s}}}", .{ value.len, quote, &digest, quote });
+}
+
+/// The number of the line of `text` that has the first `part`.
+fn lineOf(text: []const u8, part: []const u8) usize {
+    return std.mem.countScalar(u8, text[0..std.mem.find(u8, text, part).?], '\n') + 1;
+}
+
+/// Runs test/capture-specs/, whose SUT is this program (`asksIdp`), and its
+/// upstream too: what `--capture` writes, and that no credential is in it.
+fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const dir = work ++ "/captures";
+    try cwd.deleteTree(r.io, dir);
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(Upstream.port) };
+    var up: Upstream = .{ .arena = r.arena, .io = r.io, .listener = try address.listen(r.io, .{ .reuse_address = true }) };
+    defer up.listener.deinit(r.io);
+    var serving = try r.io.concurrent(Upstream.serve, .{&up});
+    defer serving.cancel(r.io);
+    const self = try std.process.executablePathAlloc(r.io, r.arena);
+
+    // Without the option nothing is refused, and nothing written.
+    const without = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self });
+    if (!std.meta.eql(without.term, .{ .exited = 0 })) r.wrong("--all without --capture: {f}\n{s}{s}", .{ without.term, without.stdout, without.stderr });
+    if (cwd.access(r.io, dir, .{})) r.wrong("without --capture there is {s}", .{dir}) else |_| {}
+
+    const ran = "the-discovery-document-is-captured\tpassed\n" ++
+        "a-refresh-is-captured\tpassed\n" ++
+        "the-user-is-captured\tpassed\n" ++
+        "a-refresh-without-redact\tharness error\n" ++
+        "a-page-with-redact\tharness error\n" ++
+        "a-query-without-redact\tharness error\n" ++
+        "6 specs: 3 passed, 0 failed, 0 blocked, 3 harness error, 0 environment; seed 7\n";
+    const specs = try cwd.readFileAlloc(r.io, "test/capture-specs/specs/captures.dfl", r.arena, .unlimited);
+    var first: []const u8 = "";
+    for ([_][]const u8{ dir ++ "/1", dir ++ "/2", dir ++ "/1" }) |to| {
+        const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self, "--report", work, "--capture", to });
+        if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stdout, ran)) r.wrong("--capture: {f}\n{s}{s}", .{ got.term, got.stdout, got.stderr });
+        r.expect("--capture", got.stderr, "harness error: the spec 'a-refresh-without-redact': the exchange 'idp/refused' is not captured: its request carries a credential, the field refresh_token of its body, and the `passthrough` has no `:redact`\nat specs/captures.dfl:");
+        r.expect("--capture", got.stderr, "harness error: the spec 'a-page-with-redact': the exchange 'page' is not captured: its request carries a credential, the header x-api-key, and the body of its response is neither JSON nor a form, in which `:redact` finds no field\nat specs/captures.dfl:");
+        // Neither the text of a form nor the inputs, which have the credential.
+        r.expect("--capture", got.stderr, try r.arena.print(
+            \\harness error: the spec 'a-query-without-redact': the exchange 'userinfo' is not captured: its request carries a credential, the field access_token of its URL, and the `passthrough` has no `:redact`
+            \\  case 1 of 5
+            \\  seed 7
+            \\at specs/captures.dfl:{d}
+            \\
+        , .{lineOf(specs, "(on idp (and ")}));
+        const written = try reports(r, "--capture", got);
+        noSecret(r, "--capture", got, written.gate, written.implementer);
+        const files = try filesUnder(r, to);
+        if (first.len == 0) first = files;
+        if (!std.mem.eql(u8, files, first)) r.wrong("--capture writes to {s}\n{f}\nand did write\n{f}", .{ to, std.ascii.hexEscape(files, .lower), std.ascii.hexEscape(first, .lower) });
+    }
+    if (std.mem.find(u8, first, secret) != null) r.wrong("there is a secret in the captures\n{f}", .{std.ascii.hexEscape(first, .lower)});
+    if (std.mem.count(u8, first, "KWRC" ++ .{4}) != 3) r.wrong("there are not 3 captures but\n{f}", .{std.ascii.hexEscape(first, .lower)});
+
+    var index: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ "idp/discovery", "idp/token", "me" }) |name| {
+        const bytes = try cwd.readFileAlloc(r.io, try r.arena.print("{s}/1/{s}.kwrc", .{ dir, name }), r.arena, .unlimited);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        try index.print(r.arena, "{s}\t{x}\n", .{ name, &digest });
+    }
+    const written = try cwd.readFileAlloc(r.io, dir ++ "/1/kwspec.fixtures", r.arena, .unlimited);
+    if (!std.mem.eql(u8, written, index.items)) r.wrong("kwspec.fixtures is\n{s}not\n{s}", .{ written, index.items });
+
+    for ([_][]const u8{
+        idp[0].body,
+        try r.arena.print("{{\"access_token\":\"{s}\",\"token_type\":\"Bearer\",\"expires_in\":300,\"refresh_token\":\"{s}\"}}", .{ try fingerprint(r, secret ++ "-at", "\\\""), try fingerprint(r, secret ++ "-rt", "\\\"") }),
+        try fingerprint(r, "Bearer " ++ secret, "\""),
+        try fingerprint(r, secret ++ "-key", "\""),
+        try fingerprint(r, "sid=" ++ secret, "\""),
+        idp[2].body,
+        "grant_type=refresh_token&refresh_token=.",
+    }) |text| r.expect("the captures", first, text);
+
+    // The real http-client's request, in the same way.
+    const priced = try r.run(&.{ real_harness, "--spec", "a-real-price-is-taken", "--seed", "7", "--sut", sut, "--capture", dir ++ "/real" });
+    if (!std.meta.eql(priced.term, .{ .exited = 0 })) r.wrong("--capture of a price: {f}\n{s}", .{ priced.term, priced.stderr });
+    const price = try cwd.readFileAlloc(r.io, dir ++ "/real/price.kwrc", r.arena, .unlimited);
+    for ([_][]const u8{ "http://upstream.test/price?item=mug", "x-correlation-id", "{\"price\":200}" }) |text| r.expect("price.kwrc", price, text);
+
+    // Where nothing can be written no spec runs.
+    const before = up.got.items.len;
+    const nowhere = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self, "--capture", dir ++ "/1/me.kwrc" });
+    if (!std.meta.eql(nowhere.term, .{ .exited = 3 }) or nowhere.stdout.len > 0 or up.got.items.len != before) r.wrong("--capture to a file: {f}\n{s}{s}", .{ nowhere.term, nowhere.stdout, nowhere.stderr });
+    r.expect("--capture to a file", nowhere.stderr, "harness error: the captures cannot be written to " ++ dir ++ "/1/me.kwrc: ");
+    const empty = try r.run(&.{ harness, "--all", "--sut", self, "--capture", "" });
+    if (!std.meta.eql(empty.term, .{ .exited = 2 }) or !std.mem.eql(u8, empty.stderr, usage)) r.wrong("an empty --capture: {f}\n{s}", .{ empty.term, empty.stderr });
+}
 
 /// Runs the suite of `passed_on` with its upstream, and then a spec without
 /// one.
@@ -780,8 +1110,9 @@ fn passthrough(r: *Runner, harness: []const u8, sut: []const u8) !void {
         defer serving.cancel(r.io);
         try suiteBeside(r, harness, sut, passed_on);
 
-        // One for each `(passthrough)` that ran, and none for the redirect.
-        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug" };
+        // One for each request passed on, and none for the redirect.
+        // The last three are those of the spec that fails and runs twice more.
+        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug", "mug", "mug", "mug", "mug", "mug", "mug" };
         if (up.got.items.len != wanted.len) r.wrong("the upstream got {d} requests, not {d}", .{ up.got.items.len, wanted.len });
         for (up.got.items[0..@min(up.got.items.len, wanted.len)], wanted) |head, item| {
             const start = try r.arena.print("GET /price?item={s} HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\nconnection: close\r\n", .{ item, Upstream.port });
@@ -839,6 +1170,7 @@ test discoveryUnreached {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    if (init.environ_map.get("KW_TEST_CLIENT_IDP")) |fds| return asksIdp(init.io, init.arena.allocator(), fds);
     if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds, init.environ_map.get("KW_TEST_CLIENT_AMQP").?);
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -867,10 +1199,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     const harness = try build(&r, dfl, package) orelse return 1;
     for (beside) |b| {
-        try suiteBeside(&r, try build(&r, dfl, b.package) orelse return 1, sut, b);
+        const built = try build(&r, dfl, b.package) orelse return 1;
+        try suiteBeside(&r, built, sut, b);
+        if (std.mem.eql(u8, b.package, "test/integration-specs")) try live(&r, built, sut);
         try dflTest(&r, dfl, b);
     }
-    try passthrough(&r, try build(&r, dfl, passed_on.package) orelse return 1, sut);
+    const passing_on = try build(&r, dfl, passed_on.package) orelse return 1;
+    try passthrough(&r, passing_on, sut);
+    try captures(&r, try build(&r, dfl, "test/capture-specs") orelse return 1, passing_on, sut);
     try discovery(&r, try build(&r, dfl, "test/discovery-specs") orelse return 1, sut);
 
     const specs = try listed(&r, harness);
@@ -893,7 +1229,7 @@ pub fn main(init: std.process.Init) !u8 {
     r.expect("--cases 1", one.stderr, "spec qty-below-100: passed\n  cases 1, seed 7\n");
 
     const source = try std.Io.Dir.cwd().readFileAlloc(init.io, package ++ "/specs/failing.dfl", arena, .unlimited);
-    // One after the other, though each runs eleven times and two wait 10
+    // One after the other, though each runs eleven times and three wait 10
     // seconds each time: harnesses side by side may pick the same free port.
     for (failing) |f| {
         const got = try r.run(&.{ harness, "--spec", f.spec, "--seed", "7", "--sut", sut });
@@ -906,7 +1242,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (alone.len == 0 or !std.mem.eql(u8, alone, with_others)) r.wrong("{s}: alone it says\n{s}\nand of --all\n{s}", .{ f.spec, alone, with_others });
         const defspec = std.mem.find(u8, source, try arena.print("(defspec {s} ", .{f.spec})).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  defspec at specs/failing.dfl:{d}\n", .{Runner.lineOf(source, defspec)}));
-        const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})).? else defspec;
+        const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})) orelse std.mem.find(u8, source, try arena.print("(defstate ({s}", .{in})).? else defspec;
         const form = std.mem.findPos(u8, source, around, f.form).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
         for (f.says) |text| r.expect(f.spec, got.stderr, text);
@@ -954,6 +1290,11 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .argv = &.{ harness, "--must-fail=", "--must-fail", "wrong-total", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--spec", "order-is-priced", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--list" }, .says = usage },
+        // It has no live argument.
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut", sut, "--secret-config", "x" }, .says = "harness: --secret-config is for a suite with a kwspec:live argument, and this one has none\n" },
+        .{ .argv = &.{ harness, "--all", "--sut", sut, "--secret-config", "" }, .says = usage },
+        // It has no upstream.
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut", sut, "--capture", work }, .says = "harness: --capture is for an :integration suite, and this one is none\n" },
         // What follows another option is its value.
         .{ .argv = &.{ harness, "--sut", "--must-fail" }, .says = usage },
     }) |case| {
@@ -1055,9 +1396,9 @@ pub fn main(init: std.process.Init) !u8 {
     for (fixtures) |f| {
         const path = try arena.print("test/ext-fixtures/refused/{s}.dfl", .{f.name});
         const got = try r.run(&.{
-            dfl,                          "--check",             "--library",           "src/kwspec.dfl",
-            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl", "src/kwspec/host.dfl", "src/kwspec/http.dfl",
-            "src/kwspec/http-client.dfl", path,
+            dfl,                          "--check",                 "--library",           "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl",     "src/kwspec/host.dfl", "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", "src/kwspec/contract.dfl", path,
         });
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.name, got.term, got.stderr });
         const output = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });

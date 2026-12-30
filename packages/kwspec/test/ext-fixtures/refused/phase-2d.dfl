@@ -25,17 +25,10 @@
   (request http (kwspec:http:get "/device"))
   (response http (kwspec:http:status 200) string))
 
-(defstate (a-device-exists name) ;! `defstate` comes with KWSPEC's phase 2d
-  "A state.")
-
 (defsuite suite
     ((http-client :inverted)
      (amqp :inverted))
   "Binds two channels that take answers.")
-
-(defspec later-forms () ()
-  "Verifies a contract."
-  (kwspec:verify device-announce)) ;! :comes-with-phase-2d
 
 (defspec later-contract () ()
   "Answers as a contract says."
@@ -56,14 +49,6 @@
 (defspec no-response () ()
   "Has a matcher alone."
   (kwspec:on amqp #t)) ;! :malformed-form
-
-(defspec later-delay () ()
-  "Asks the upstream, and answers after it."
-  (kwspec:on http-client #t (passthrough (delay 200)))) ;! :comes-with-phase-2d
-
-(defspec later-capture () ()
-  "Asks the upstream, and keeps what it says."
-  (kwspec:on http-client #t (respond 200 "{}") (passthrough :capture "token"))) ;! :comes-with-phase-2d
 
 (defspec later-recording () ()
   "Answers with a recording."

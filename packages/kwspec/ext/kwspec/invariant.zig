@@ -22,8 +22,8 @@
 //! - an `await` waits for nothing, and its BODY runs for every record that
 //!   matches (`eachMatch`);
 //! - a `check` fails as the invariant's, of the record it is about;
-//! - `send`, `on`, `closed`, `use` and `await-all` are refused, and an `await`'s
-//!   `:timeout`.
+//! - `send`, `on`, `closed`, `use`, `verify` and `await-all` are refused, and an
+//!   `await`'s `:timeout`.
 //!
 //! None of the calls written here has an effect but `alloc`, and those they
 //! replace have `io`: the effects of an invariant (extension.zig) so refuse
@@ -47,6 +47,7 @@ const refusals = [_]Refusal{
     .{ .call = "with-handler", .why = "it has no `on`" },
     .{ .call = "closed-channel", .why = "it has no `closed`" },
     .{ .call = "%use", .why = "it has no `use`" },
+    .{ .call = "%verify", .why = "it has no `verify`" },
     .{ .call = "await-all-records", .why = "it has no `await-all`; write an `await` for each clause" },
 };
 
@@ -96,7 +97,7 @@ pub const Rewriter = struct {
         }
     }
 
-    fn mentions(form: *const Form, name: []const u8) bool {
+    pub fn mentions(form: *const Form, name: []const u8) bool {
         const items = switch (form.data) {
             .symbol => |s| return std.mem.eql(u8, s, name),
             .list => |l| l.items,

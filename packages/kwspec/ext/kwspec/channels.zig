@@ -22,7 +22,11 @@
 //!   `on` by a driver that takes what it answers with, and with an upstream
 //!   when that is a `(passthrough)`. This holds for an invariant's forms too,
 //!   as invariant.zig writes them.
-//! - Each `send`, `await` and `await-all` is given the `on`s that come after
+//! - A `(passthrough :capture NAME)` is for an `:integration` suite.
+//! - A `verify` (use.zig) sends on the channel it gives, or on the only one of
+//!   the suite that takes the contract's request (§13.3), which is written in
+//!   here.
+//! - Each `send`, `await`, `await-all` and `verify` is given the `on`s that come after
 //!   it in its body or in one around it, for the report of a request that
 //!   waits. A body is what binds `ex`, which is what ends a handler (§6.4;
 //!   handlers.zig, which comes first, gives each form that ends one its own).
@@ -37,8 +41,9 @@ const Node = Parser.Node;
 const Module = dfl.Resolver.PreparedModule;
 
 /// The calls that wait, and where each takes the `on`s after it.
-const waiting_calls = [_][]const u8{ "send-message", "await-records", "await-all-records" };
+const waiting_calls = [_][]const u8{ "send-message", "await-records", "await-all-records", "verify-contract" };
 const later_param = 2;
+const verify_channel = 3;
 
 /// A form that waits, and the `on`s found after it, a line each:
 /// `CHANNEL FILE:LINE`.
@@ -47,6 +52,8 @@ const Waiting = struct { call: *Parser.FunctionCallNode, later: std.ArrayList(u8
 const unknown_channel: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "unknown_channel", .description = "the suite has no channel" } };
 const no_answer: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_answer", .description = "no `on` may answer the channel" } };
 const no_upstream: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_upstream", .description = "a `(passthrough)` has no upstream on the channel" } };
+const no_capture: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_capture", .description = "a `:capture` is only for an `:integration` suite" } };
+const no_channel: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no_channel", .description = "a `verify` with no channel to send on, of the contract" } };
 
 const Walk = struct {
     a: std.mem.Allocator,
@@ -131,6 +138,9 @@ const Walk = struct {
     fn read(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
         const name = functionOf(w.module, call) orelse return;
         for (waiting_calls) |waits| if (std.mem.eql(u8, name, waits)) try w.waiting.append(w.a, .{ .call = call });
+        if (std.mem.eql(u8, name, "captured") and !w.suite.what.suite.integration and call.params.len > 1 and call.params[1] == .string)
+            return w.refuse(call.loc, no_capture, call.params[1].string.value, try w.a.print("the suite '{s}' is none", .{w.suite.name}));
+        if (std.mem.eql(u8, name, "verify-contract")) return w.chooseChannel(call);
         const at: usize = if (std.mem.eql(u8, name, "with-handler") or std.mem.eql(u8, name, "closed-channel") or std.mem.eql(u8, name, "matching"))
             2
         else if (std.mem.eql(u8, name, "send-message") or std.mem.eql(u8, name, "await-records"))
@@ -165,18 +175,61 @@ const Walk = struct {
         for (w.waiting.items[w.body_start..]) |*waits| try waits.later.print(w.a, "{s} {s}\n", .{ channel, place });
     }
 
+    /// Give `call`, what a `verify` comes to, the channel it sends on: one of
+    /// the driver http, as each contract is of that family. Of the family's
+    /// other driver a channel is one the SUT asks on.
+    fn chooseChannel(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
+        const given = call.params[verify_channel].string.value;
+        var able: std.ArrayList([]const u8) = .empty;
+        var others: std.ArrayList([]const u8) = .empty;
+        for (w.suite.what.suite.channels) |c| switch (c.driver) {
+            .http => {
+                if (std.mem.eql(u8, c.name, given)) return;
+                try able.append(w.a, c.name);
+            },
+            .@"http-client" => try others.append(w.a, c.name),
+            .amqp, .cron => {},
+        };
+        const suite = w.suite.name;
+        const takes = switch (able.items.len) {
+            0 => try w.a.print("the suite '{s}' binds none of the family http that it can send on, a :real one of the driver http{s}", .{
+                suite, if (others.items.len == 0) "" else try w.a.print("; of the family it binds {s}, on which the SUT is the client", .{try w.listed(others.items)}),
+            }),
+            1 => try w.a.print("of the family http the suite '{s}' binds {s} that it can send on", .{ suite, able.items[0] }),
+            else => try w.a.print("of the family http the suite '{s}' binds {s} that it can send on", .{ suite, try w.listed(able.items) }),
+        };
+        const contract = dfl.Resolver.lastComponent(w.module.function_table.get(call.params[verify_channel + 2].function_call.name));
+        const detail = if (given.len > 0)
+            try w.a.print("`{s}` is none it can send on: {s}", .{ given, takes })
+        else switch (able.items.len) {
+            0 => takes,
+            1 => {
+                call.params[verify_channel].string.value = able.items[0];
+                return;
+            },
+            else => try w.a.print("{s}: name one, as in `(verify {s} :channel {s})`", .{ takes, contract, able.items[0] }),
+        };
+        return w.refuse(call.loc, no_channel, contract, detail);
+    }
+
     fn refuse(w: *Walk, loc: Parser.SrcLoc, kind: dfl.Resolver.Diagnostic.Kind, channel: []const u8, detail: []const u8) Error!void {
         try w.refused.append(w.a, .{ .loc = loc, .problem = .{ .kind = kind, .name = channel, .detail = detail } });
     }
 
-    /// "public, http-client and amqp".
     fn channelNames(w: *Walk) Error![]const u8 {
         const channels = w.suite.what.suite.channels;
         if (channels.len == 0) return "no channel";
+        const names = try w.a.alloc([]const u8, channels.len);
+        for (names, channels) |*name, c| name.* = c.name;
+        return w.listed(names);
+    }
+
+    /// "public, http-client and amqp".
+    fn listed(w: *Walk, names: []const []const u8) Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        for (channels, 0..) |c, i| {
-            if (i > 0) try out.appendSlice(w.a, if (i + 1 == channels.len) " and " else ", ");
-            try out.appendSlice(w.a, c.name);
+        for (names, 0..) |name, i| {
+            if (i > 0) try out.appendSlice(w.a, if (i + 1 == names.len) " and " else ", ");
+            try out.appendSlice(w.a, name);
         }
         return out.items;
     }

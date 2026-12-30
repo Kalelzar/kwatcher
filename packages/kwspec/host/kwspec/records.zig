@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const core = @import("kw-core");
+const redact = @import("redact.zig");
 
 const CorrelationID = core.correlation.CorrelationID;
 
@@ -57,7 +58,12 @@ pub const Driver = enum {
     }
 };
 
-pub const Pair = struct { name: []const u8, value: []const u8 };
+pub const Pair = struct {
+    name: []const u8,
+    value: []const u8,
+    /// Of a header of the SUT's request: its route marks it secret.
+    secret: bool = false,
+};
 
 /// Something a channel carried. Everything it points to lives as long as
 /// the run.
@@ -73,6 +79,8 @@ pub const Record = struct {
     correlation_bytes: []const u8 = &.{},
     fields: []const Pair = &.{},
     headers: []const Pair = &.{},
+    /// Whether the SUT says which of its request's headers are secret.
+    secrets_told: bool = false,
     status: u16 = 0,
     body: []const u8 = "",
     /// Of a request that was forwarded, what the upstream responded, once the
@@ -123,14 +131,11 @@ pub const Record = struct {
             },
             .cron, .control => for (r.fields) |f| try w.print(" {s}={s}", .{ f.name, f.value }),
         }
-        if (r.body.len > 0) {
-            const shown = r.body[0..@min(r.body.len, 512)];
-            try w.print(" {s}{s}", .{ shown, if (shown.len < r.body.len) "..." else "" });
-        }
+        if (r.body.len > 0) try w.print(" {f}", .{redact.Start{ .text = r.body, .most = 512, .more = "..." }});
     }
 };
 
-const HttpClientOps = enum(u16) { unknown, request, response, @"error" };
+pub const HttpClientOps = enum(u16) { unknown, request, response, @"error" };
 pub const AmqpOps = enum(u16) {
     unknown,
     open_channel,
@@ -227,6 +232,11 @@ fn httpClientFields(r: anytype, op: HttpClientOps, out: *Record, fields: *Fields
     out.headers = headers.items;
     out.body = try r.strOpt() orelse "";
     try fields.add("route", try r.str());
+    if (r.point == r.record_end.?) return; // an older kw-http-client
+    const secrets = try r.str();
+    if (secrets.len != count) return error.InvalidRecording;
+    for (headers.items, secrets) |*h, secret| h.secret = secret != 0;
+    out.secrets_told = true;
 }
 
 fn amqpFields(r: anytype, op: AmqpOps, out: *Record, fields: *Fields) !void {

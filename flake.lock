@@ -22,11 +22,11 @@
     "httpz": {
       "flake": false,
       "locked": {
-        "lastModified": 1794994457,
-        "narHash": "sha256-dzkGPLpzKFn8B/iITIBOi/nRF50IIi0pBq+7pw2Nqpk=",
+        "lastModified": 1798648722,
+        "narHash": "sha256-EjTnEsWPlrzncREz0Tor9RYRARv83hme/M1di71Bmuw=",
         "ref": "kw-deferred",
-        "rev": "c7e677495ef43bad5ca82d0fc8951b7eb9c5d90d",
-        "revCount": 631,
+        "rev": "2a6b71a13e5104d3b434398b7ac3cc9b3aa6fb6a",
+        "revCount": 632,
         "type": "git",
         "url": "ssh://git@git.kalelzar.xyz/forks/http.zig.git"
       },

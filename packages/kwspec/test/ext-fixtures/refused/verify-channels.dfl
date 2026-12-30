@@ -1,0 +1,59 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The channel of a `verify`, in a suite with two it can send on.
+
+(module kwspec-fixtures:verify-channels)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite two-ways-in
+    ((public :real :driver http)
+     (admin :real :driver http)
+     (idp :inverted :driver http-client)
+     (amqp :inverted)
+     (cron :injected))
+  "Has two.")
+
+(defcontract answers ()
+  "Is of the family http."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec names-none () ()
+  "Does not say which."
+  (kwspec:verify answers)) ;! a `verify` with no channel to send on, of the contract 'answers' — of the family http the suite 'two-ways-in' binds public and admin that it can send on: name one, as in `(verify answers :channel public)`
+
+(defspec names-one-of-another-kind () ()
+  "Names one of another family, one the SUT asks on, and one the suite has not."
+  (kwspec:verify answers :channel amqp) ;! of the contract 'answers' — `amqp` is none it can send on: of the family http the suite 'two-ways-in' binds public and admin that it can send on
+  (kwspec:verify answers :channel idp) ;! of the contract 'answers' — `idp` is none it can send on: of the family http the suite 'two-ways-in' binds public and admin
+  (kwspec:verify answers :channel cron) ;! of the contract 'answers' — `cron` is none it can send on
+  (kwspec:verify answers :channel nowhere)) ;! of the contract 'answers' — `nowhere` is none it can send on
+
+(defstate (answered)
+  "A state is held to the same."
+  (kwspec:send nowhere (kwspec:http:get "/")) ;! the suite has no channel 'nowhere' — the suite 'two-ways-in' binds public, admin, idp, amqp and cron
+  (kwspec:verify answers)) ;! a `verify` with no channel to send on, of the contract 'answers'
+
+(defspec names-each () ()
+  "Is right."
+  (kwspec:verify answers :channel public)
+  (kwspec:verify answers :channel admin))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

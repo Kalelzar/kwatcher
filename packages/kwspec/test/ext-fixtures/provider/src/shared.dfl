@@ -1,0 +1,84 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts that know nothing of the suite, nor of its states.
+
+(module kwspec-provider:shared)
+(require kwspec)
+(require kwspec:http :as http)
+
+(deftrait few (it u32) "1 to 50." (and (>= it 1) (<= it 50)))
+
+(defstruct order
+  "What the SUT takes."
+  (item string "The item.")
+  (qty few "How many."))
+
+(defstruct priced-order
+  "What the SUT answers an order with."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total u64 "What they cost, in cents."))
+
+(defstruct refusal
+  "What the SUT answers what it does not take."
+  (error string "What was wrong."))
+
+(defcontract refuses-what-is-no-order ()
+  "What is no order is refused."
+  (request http (http:post "/orders" :body "{}"))
+  (response http (http:status 400) refusal (= (.error it) "body")))
+
+(defcontract prices-an-order ((o order) (price few))
+  "An order is answered with what it costs, whatever the upstream wants for it."
+  (given upstream-asks (+| u32 price 0) "/price")
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order (> (.total it) 0)))
+
+(defcontract gives-up ((o order))
+  "An order is refused when the upstream takes too long."
+  (given upstream-is-slow 300)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 502) refusal))
+
+;; Not exported.
+(defcontract hidden ()
+  "As `refuses-what-is-no-order`."
+  (request http (http:post "/orders" :body "[]"))
+  (response http (http:status 400) refusal))
+
+(defcontract prices-after-a-refusal ((o order))
+  "Is given a state that holds the SUT to another contract."
+  (given has-refused)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order))
+
+(deftrait wait (it u32) "1 to 1500." (and (>= it 1) (<= it 1500)))
+
+(defcontract gives-up-after ((o order) (after wait))
+  "Gives its state a parameter that the SUT starts with."
+  (given upstream-is-slow after)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 502) refusal))
+
+(defcontract refuses-while-slow ((after wait))
+  "Its state gives the parameter to another contract."
+  (given gave-up-once after)
+  (request http (http:post "/orders" :body "{}"))
+  (response http (http:status 400) refusal))
+
+(export few order priced-order refusal wait refuses-what-is-no-order prices-an-order gives-up gives-up-after prices-after-a-refusal
+        refuses-while-slow)

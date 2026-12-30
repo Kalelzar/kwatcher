@@ -1,0 +1,83 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs with a live argument, whose value no output of the harness may have:
+;;; zig/specs_test.zig looks for `s3cr3t` in all of it. No secret store is asked:
+;;; `token` stands for a function that would.
+
+(module kwspec-sut-integration:live)
+(require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:host :as host)
+(require kwspec:http :as http)
+(require kwspec-spec-library:orders :use)
+(require std:json)
+
+(deferrors store-error
+  "What a secret store may say."
+  :store-unreachable)
+
+(defun token ((context live-context) (user string) (parts u8))
+  "The token of USER, of PARTS parts: longer than a report shows a string, and with what JSON, a URL and `~S` write another way. :store-unreachable when the store's config is named `down`."
+  (let ((out string (format "s3cr3t \"~A\"" user))
+        (config (or string nil) (.secret-config context)))
+    (typecase config
+      (nil nil)
+      ((when (= config "down") (raise :store-unreachable))))
+    (foreach (range 0 parts) (setf out (format "~A\\s3cr3t/~D+é" out it)))
+    out))
+
+(defun order-with ((item string) (qty u32))
+  "The request that orders QTY of ITEM, whatever is in it."
+  (http:post "/orders" :body (format "{\"item\":~A,\"qty\":~D}" (std:json:encode item) qty)))
+
+(defspec a-live-argument-reaches-the-sut ((rt (kwspec:live token "ann" 12)) (qty small-qty)) ()
+  "The SUT publishes the token it was given."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order-with rt qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.item it) rt) (= (length rt) 158) (= (.qty it) qty))))
+
+(defspec a-live-argument-is-not-shown ((qty small-qty) (rt (kwspec:live token "ann" 60))) ()
+  "Expects no order of the token, whose record is then in the report."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}"))
+  (send public (order-with rt qty))
+  (await (none amqp priced-order (priced-p raw))))
+
+(defspec a-live-argument-in-a-crash ((rt (kwspec:live token "ann" 12))) ()
+  "The SUT logs the token, as it has no price for it, and ends."
+  (on http-client (price-p raw)
+    (respond 500 "{}"))
+  (send public (order-with rt 1))
+  (host:kill (.sut ex))
+  (await (some amqp (priced-p raw))))
+
+(defspec a-live-argument-with-no-price ((rt (kwspec:live token "ann" 12))) ()
+  "Nothing answers the request with the token in its URL."
+  (send public (order-with rt 1)))
+
+(defspec a-live-argument-in-a-check ((rt (kwspec:live token "bob" 12))) ()
+  "Compares the token and what is made of it."
+  (check (= (make-priced-order :item rt :qty 1 :total 2) (make-priced-order :item (concat "item=" rt) :qty 1 :total 2))))
+
+(defspec uses-a-live-argument () ()
+  "Uses a spec with a live argument, which it does not give."
+  (use a-live-argument-in-a-check))
+
+(export token)

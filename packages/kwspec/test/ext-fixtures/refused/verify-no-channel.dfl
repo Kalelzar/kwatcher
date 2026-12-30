@@ -1,0 +1,41 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A suite in which a `verify` has nothing to send on: the SUT asks on the one
+;;; channel of the family.
+
+(module kwspec-fixtures:verify-no-channel)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite no-way-in
+    ((idp :inverted :driver http-client)
+     (amqp :inverted))
+  "Has none.")
+
+(defcontract answers ()
+  "Is of the family http."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec has-none () ()
+  "There is none, named or not."
+  (kwspec:verify answers) ;! a `verify` with no channel to send on, of the contract 'answers' — the suite 'no-way-in' binds none of the family http that it can send on, a :real one of the driver http; of the family it binds idp, on which the SUT is the client
+  (kwspec:verify answers :channel idp)) ;! `idp` is none it can send on: the suite 'no-way-in' binds none of the family http that it can send on
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

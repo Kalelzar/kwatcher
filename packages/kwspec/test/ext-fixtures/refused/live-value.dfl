@@ -1,0 +1,46 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What makes a live argument returns a string: anything else does not fit the
+;;; function type kwspec calls it by.
+
+(module kwspec-fixtures:live-value)
+(require kwspec)
+
+(defun number ((context kwspec:live-context))
+  "Makes no string."
+  (declare (ignore context))
+  (kwspec:ms 5))
+
+(defun maybe ((context kwspec:live-context))
+  "Makes a string, or none, which is right."
+  (.secret-config context))
+
+(defspec by-a-number ((rt (kwspec:live number))) () ;! it returns values of (or u64 nil), where the type returns (or string nil)
+  "Names one that makes a number."
+  (kwspec:closed amqp))
+
+(defspec by-one-that-may-make-none ((rt (kwspec:live maybe))) ()
+  "Names one that may make nothing."
+  (kwspec:closed amqp))
+
+(defsuite suite ((amqp :inverted))
+  "Is of real providers."
+  :integration)
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

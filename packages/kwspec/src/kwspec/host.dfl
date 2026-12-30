@@ -19,7 +19,7 @@
 ;;; SUT, its records, the window and the failure; the module kwspec, whose
 ;;; body forms call these, keeps the handlers. A spec calls nothing here.
 ;;;
-;;; Those that wait (`send`, `await`, `await-all` and `end`) have `net`: a
+;;; Those that wait (`send`, `await`, `await-all`, `verify` and `end`) have `net`: a
 ;;; handler may ask an upstream while they do (design §10). A spec has it
 ;;; through them alone, and ext/kwspec/net.zig knows them by their names.
 
@@ -82,7 +82,11 @@
   (status u16 "The status.")
   (headers (list header) "The headers.")
   (body string "The body.")
-  (passthrough bool "Whether the channel's upstream is to answer in its place: then the rest says nothing." :default #f))
+  (passthrough bool "Whether the channel's upstream is to answer in its place: then the rest but `delay` says nothing." :default #f)
+  (delay u64 "Of a `passthrough`, for how many milliseconds what the upstream responds is held before the SUT has it (design §8.5); 0 for none." :default 0)
+  (capture string "Of a `passthrough`, what the exchange is named for `--capture` (design §10.4); \"\" for nothing." :default "")
+  (redacts bool "Whether it has a `:redact`, one without a FIELD too." :default #f)
+  (redact (list string) "The FIELDs of its `:redact`." :default nil))
 
 (defenum quantifier u8
   "How many matching records an `await` wants (design §4.5)."
@@ -136,6 +140,12 @@
 (extern :function check-failed ((s sut) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
   "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
   :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function verify ((s sut) (site string) (later string) (channel string) (contract string) (response string) (m message)
+                          (check (fn (record) verdict)) (ids (list u32))
+                          (dispatch (fn (u32 u32 record) (or response nil)))) nil
+  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
+  :effects (alloc io net time) :context :raises (:spec-failed))
 
 ;;; What stands around the call of a used spec's function (design §14), which
 ;;; the extension writes for a `use` (ext/kwspec/use.zig).
@@ -246,6 +256,16 @@
   "The report of S, whose case did not pass, which it prints too; CASE is its line that says which case it is, \"\" for a spec without arguments. S is no more."
   :effects (alloc io) :context)
 
+;;; The values of the `kwspec:live` arguments (design §10.3).
+
+(extern :function conceal ((name string) (value string)) nil
+  "Keeps VALUE, of the argument NAME, out of all that the harness writes from here on: it is `<redacted NAME>` there. Called before a SUT starts."
+  :effects (alloc mutable))
+
+(extern :function redacted ((text string)) string
+  "TEXT without the values `conceal` was given, also as they are in a string, in JSON or in a URL. What the harness writes goes through it, and so does what is cut short, before it is."
+  :effects (alloc) :context)
+
 ;;; What the harness wrote, for the two files of `--report` (design §2.3).
 
 (extern :function note ((text string)) nil
@@ -259,6 +279,12 @@
 (extern :function write-reports ((dir string) (gate string) (implementer string)) (or string nil)
   "Writes GATE to gate.txt and IMPLEMENTER to implementer.txt in the directory DIR, which it makes when there is none, in place of what they had. Nil, or why it cannot."
   :effects (io fs-read fs-write fs-create))
+
+;;; The exchanges that `--capture` writes (design §10.4).
+
+(extern :function write-captures ((dir string)) (or string nil)
+  "Writes the exchanges that were named since it was first called, which makes the runs from then on keep them, to the directory DIR, which it makes when there is none, and then the index of all that is there. Nil, or why it cannot."
+  :effects (io fs-read fs-write fs-create mutable))
 
 ;;; What the driver modules read a record with.
 
@@ -281,7 +307,7 @@
   "What the upstream responded to R, a request that was forwarded. An empty record, of the status 0, for any other, and for one whose upstream has not responded.")
 
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
-        start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
+        start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again summary exit-status report note noted write-reports
+        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures
         field record-header op status body upstream-response)

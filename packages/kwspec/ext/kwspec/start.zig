@@ -148,13 +148,13 @@ const Value = struct {
     a: std.mem.Allocator,
     resolver: *Resolver,
     checker: *Checker,
-    p: *const form.Payload,
+    p: *form.Payload,
     function: *EnvObject,
 
     fn judge(v: *const Value, takes: []const form.Taken) !void {
         const refused = try v.a.alloc(bool, takes.len);
         @memset(refused, false);
-        for (v.p.what.spec.args, v.p.configure.function_definition.arglist.arg) |arg, param| {
+        for (v.p.body().?.args, v.p.configure.function_definition.arglist.arg) |arg, param| {
             // One that a `use` does not give is as the used spec has it.
             if (arg.of_use) continue;
             const object = for (v.function.function.env.objects.items) |object| {

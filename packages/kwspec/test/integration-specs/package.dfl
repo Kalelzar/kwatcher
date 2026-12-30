@@ -63,6 +63,11 @@
                                   "../../../../zig-out/bin/kwspec-sut.exe"
                                   "../../../../zig-out/bin/kwspec-sut")
                       "--report" ".dfl-cache/report"
-                      "--must-fail" "qty-below-100"))
+                      "--must-fail" "qty-below-100"
+                      "--must-fail" "a-live-argument-is-not-shown"
+                      "--must-fail" "a-live-argument-in-a-crash"
+                      "--must-fail" "a-live-argument-with-no-price"
+                      "--must-fail" "a-live-argument-in-a-check"
+                      "--must-fail" "uses-a-live-argument"))
 
 (export kwspec-sut-integration harness)

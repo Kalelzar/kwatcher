@@ -1,0 +1,57 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The SUT as the provider of the contracts it shares with others (KWSPEC
+;;; design §13.3), and the states they are given.
+
+(module kwspec-sut-specs:contracts)
+(require kwspec :use)
+(require kwspec:http :as http)
+(require kwspec-spec-library:contracts :use)
+(require kwspec-spec-library:orders :use)
+
+(defstate (upstream-has-a-price (price u32))
+  "The upstream asks PRICE for whatever it is asked."
+  (on http-client (price-p raw)
+    (respond 200 (format "{\"price\":~D}" price))))
+
+(defstate (upstream-has-no-price)
+  "The upstream knows no item."
+  (on http-client (price-p raw)
+    (respond 404 "{}")))
+
+(defspec keeps-the-price-contract () ()
+  "Any order is priced at any price, and published once: the contract's request is the first step of the window."
+  (verify prices-an-order)
+  (await (exactly-once amqp priced-order (priced-p raw))))
+
+(defspec keeps-the-price-contract-for-an-order ((price small-price)) ()
+  "What the verify gives is what the contract sends and what its state has, whose handler answers to the end of the spec."
+  (let ((o order-request (make-order-request :item "mug" :qty 3)))
+    (verify prices-an-order :o o :price price)
+    (await (exactly-once amqp priced-order (priced-p raw))
+      (check (= (.item it) "mug") (= (.total it) (* 3 (wrap u64 price))))))
+  (send public (order "cup" 1)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.item it) "cup") (= (.total it) price))))
+
+(defspec keeps-the-refusal-contract () ()
+  "Any order is refused without a price, and none published."
+  (verify refuses-without-a-price)
+  (await (none amqp (priced-p raw))))
+
+(export upstream-has-a-price)
