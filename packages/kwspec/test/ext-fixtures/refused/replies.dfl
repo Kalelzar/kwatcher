@@ -62,11 +62,11 @@
 
 (defspec faults () ()
   "Says the broker fails."
-  (kwspec:on amqp #t (fault :closed))) ;! :unknown-response
+  (kwspec:on amqp #t (fault :closed))) ;! :unassigned-fault
 
 (defspec faults-after-a-reply () ()
   "The same, after an answer."
-  (kwspec:on amqp #t (reply "{}") (fault :closed))) ;! :unknown-response
+  (kwspec:on amqp #t (reply "{}") (fault :closed))) ;! :unassigned-fault
 
 (defun nothing () "A module exports something." nil)
 

@@ -33,7 +33,8 @@ pub const Failed = struct {
     /// The `FILE:LINE` of the spec's defspec.
     defspec: []const u8,
     seed: u64,
-    /// A line of the report for each channel with an upstream.
+    /// A line of the report for each channel with an upstream, and for each
+    /// fault injected.
     upstreams: []const u8,
     /// A line of the report for each generated argument.
     inputs: []const u8,
@@ -59,6 +60,12 @@ pub const Failed = struct {
         const a = arena.allocator();
         var upstreams: std.ArrayList(u8) = .empty;
         for (run.channels) |c| if (c.upstream.len > 0) try upstreams.print(a, "  passthrough of {s} to {s}\n", .{ c.name, c.upstream });
+        // The faults the run injected, each once.
+        for (run.proc.forwards.items) |forward| {
+            if (forward.delay_ms == 0) continue;
+            const line = try a.print("  fault on {s}: delay {d} ms\n", .{ forward.request.channel, forward.delay_ms });
+            if (std.mem.find(u8, upstreams.items, line) == null) try upstreams.appendSlice(a, line);
+        }
         const f = try a.create(Failed);
         f.* = .{
             .arena = undefined,
@@ -266,6 +273,15 @@ pub const Search = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+const process = @import("process.zig");
+const records = @import("records.zig");
+
+/// A process of which `Failed.of` reads the forwards, these, and no more.
+fn withForwards(forwards: []*process.Forward) process.Process {
+    var proc: process.Process = undefined;
+    proc.forwards = .fromOwnedSlice(forwards);
+    return proc;
+}
 
 /// The failure of a run of a spec with the argument `qty`.
 fn failing(qty: []const u8, kind: ?run_.Kind, site: []const u8) !*Failed {
@@ -277,7 +293,7 @@ fn breaking(qty: []const u8, kind: ?run_.Kind, site: []const u8, invariant: []co
     var inputs_buf: [64]u8 = undefined;
     const run: run_.Run = .{
         .gpa = testing.allocator,
-        .proc = undefined,
+        .proc = withForwards(&.{}),
         .name = "a-spec",
         .doc = "A spec.",
         .site = "specs/x.dfl:9",
@@ -327,10 +343,20 @@ test "a candidate is taken when it fails with the kind and at the site the case 
     );
 }
 
-test "a report names what passes on and to where, after the seed" {
+test "a report names what passes on and to where, and each fault once, after the seed" {
+    var requests = [_]records.Record{
+        .{ .channel = "idp", .driver = .http_client, .op = "request", .correlation = null },
+        .{ .channel = "prices", .driver = .http_client, .op = "request", .correlation = null },
+    };
+    var forwards: [5]process.Forward = undefined;
+    var listed: [5]*process.Forward = undefined;
+    for (&forwards, &listed, [_]struct { usize, u64 }{ .{ 0, 300 }, .{ 1, 0 }, .{ 0, 300 }, .{ 1, 300 }, .{ 0, 20 } }) |*f, *l, of| {
+        f.* = .{ .request = &requests[of[0]], .upstream = "", .arena = undefined, .since_ms = 0, .delay_ms = of[1] };
+        l.* = f;
+    }
     const run: run_.Run = .{
         .gpa = testing.allocator,
-        .proc = undefined,
+        .proc = withForwards(&listed),
         .name = "a-spec",
         .doc = "A spec.",
         .site = "specs/x.dfl:9",
@@ -351,6 +377,9 @@ test "a report names what passes on and to where, after the seed" {
         \\  seed 7
         \\  passthrough of idp to https://auth.example
         \\  passthrough of prices to http://127.0.0.1:1
+        \\  fault on idp: delay 300 ms
+        \\  fault on prices: delay 300 ms
+        \\  fault on idp: delay 20 ms
         \\  failed 0 of 0 re-runs
         \\at x.dfl:3: (check #f)
         \\  what

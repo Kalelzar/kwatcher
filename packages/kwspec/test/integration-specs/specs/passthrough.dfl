@@ -73,4 +73,26 @@
   (send public (order "mug" 1)
     (check (= (http:body raw) "{\"item\":\"mug\",\"qty\":1,\"total\":200}"))))
 
-(export a-real-price-is-taken a-redirect-is-the-suts a-real-failure-is-passed-on one-is-real-and-one-is-not the-second-is-real)
+(defspec a-slow-price-is-taken () ()
+  "A price the upstream's response is held for is taken as any."
+  (on http-client (price-p raw) (passthrough (delay (ms 300))))
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once http-client (price-p raw))
+    (check (= (http:status (http:response raw)) 200))))
+
+(defspec a-price-too-late-is-502 () ((driver.upstream.timeout_ms 200))
+  "A price held for longer than the SUT waits for it is one it does not get."
+  (on http-client (price-p raw) (passthrough (delay (seconds 1))))
+  (send public (order "mug" 1)
+    (check (= (http:status raw) 502)))
+  (await (none amqp (priced-p raw))))
+
+(defspec a-delayed-price-is-not-free () ()
+  "Says that a slow price costs nothing, which it does not."
+  (on http-client (price-p raw) (passthrough (delay (ms 300))))
+  (send public (order "mug" 1)
+    (check (= (http:status raw) 200))))
+
+(export a-real-price-is-taken a-redirect-is-the-suts a-real-failure-is-passed-on one-is-real-and-one-is-not the-second-is-real
+        a-slow-price-is-taken a-price-too-late-is-502 a-delayed-price-is-not-free)

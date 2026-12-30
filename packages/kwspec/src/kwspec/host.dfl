@@ -82,7 +82,8 @@
   (status u16 "The status.")
   (headers (list header) "The headers.")
   (body string "The body.")
-  (passthrough bool "Whether the channel's upstream is to answer in its place: then the rest says nothing." :default #f))
+  (passthrough bool "Whether the channel's upstream is to answer in its place: then the rest but `delay` says nothing." :default #f)
+  (delay u64 "Of a `passthrough`, for how many milliseconds what the upstream responds is held before the SUT has it (design §8.5); 0 for none." :default 0))
 
 (defenum quantifier u8
   "How many matching records an `await` wants (design §4.5)."

@@ -166,6 +166,8 @@ pub const TestUpstream = struct {
     answer: []const u8,
     /// It answers once this is set.
     release: std.Io.Event = .unset,
+    /// When it began to answer, in ms of the awake clock.
+    answered_ms: i64 = 0,
     got: std.ArrayList(u8) = .empty,
     serving: ?std.Io.Future(void) = null,
     url_buf: [32]u8 = undefined,
@@ -210,6 +212,7 @@ pub const TestUpstream = struct {
         try up.got.appendSlice(testing.allocator, try reader.interface.take(length));
         try up.release.wait(testing.io);
         var writer = conn.writer(testing.io, &.{});
+        up.answered_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
         try writer.interface.writeAll(up.answer);
     }
 };

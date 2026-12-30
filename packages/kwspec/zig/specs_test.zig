@@ -89,7 +89,10 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "a-real-failure-is-passed-on\tpassed\n" ++
             "one-is-real-and-one-is-not\tpassed\n" ++
             "the-second-is-real\tpassed\n" ++
-            "7 specs: 6 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+            "a-slow-price-is-taken\tpassed\n" ++
+            "a-price-too-late-is-502\tpassed\n" ++
+            "a-delayed-price-is-not-free\tfailed check\n" ++
+            "10 specs: 8 passed, 2 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
         // `qty-below-100` is that of `package`, which `failing` has shrunk
         // and run ten times again: here it starts the SUT for its 2 cases,
         // and twice more.
@@ -111,7 +114,18 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "at specs/failing.dfl:26: (check (< qty 100))\n" ++
             "  (< qty 100)\n" ++
             "     |\n" ++
-            "     4294967295\n",
+            "     4294967295\n" ++
+            "spec a-delayed-price-is-not-free: failed: check\n" ++
+            "  Says that a slow price costs nothing, which it does not.\n" ++
+            "  defspec at specs/passthrough.dfl:91\n" ++
+            "  seed 7\n" ++
+            "  passthrough of http-client to http://127.0.0.1:47193\n" ++
+            "  fault on http-client: delay 300 ms\n" ++
+            "  failed 2 of 2 re-runs\n" ++
+            "at specs/passthrough.dfl:95: (check (= (kwspec:http:status raw) 200))\n" ++
+            "  (= (kwspec:http:status raw) 200)\n" ++
+            "     |\n" ++
+            "     201\n",
     },
 };
 
@@ -739,7 +753,8 @@ fn integration(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
         try suiteBeside(r, harness, sut, b);
 
         // One for each `(passthrough)` that ran, and none for the redirect.
-        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug" };
+        // The last three are those of the spec that fails and runs twice more.
+        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug", "mug", "mug", "mug", "mug", "mug" };
         if (up.got.items.len != wanted.len) r.wrong("the upstream got {d} requests, not {d}", .{ up.got.items.len, wanted.len });
         for (up.got.items[0..@min(up.got.items.len, wanted.len)], wanted) |head, item| {
             const start = try r.arena.print("GET /price?item={s} HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\nconnection: close\r\n", .{ item, Upstream.port });
