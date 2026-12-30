@@ -33,7 +33,8 @@ const dfl = @import("dfl");
 const gen = @import("gen.zig");
 const Checker = dfl.Typecheck.Checker;
 const IrNode = dfl.Ir.IrNode;
-const Node = dfl.Parser.Node;
+const Parser = dfl.Parser;
+const Node = Parser.Node;
 const NormalForm = dfl.NormalForm;
 const Resolver = dfl.Resolver;
 const Env = Resolver.Resolver.Environment;
@@ -46,10 +47,11 @@ const EnvObject = Env.EnvObject;
 pub fn of(g: *gen.Generators, resolver: *Resolver.Resolver, roots: []const Node, generated: ?u64) ![]const u8 {
     var w: Walk = .{ .g = g, .resolver = resolver, .source = resolver.source, .generated = generated };
     for (roots) |root| {
-        const o = resolver.root.lookupFn(root.function_definition.name).?;
-        // The file DFL reads its names in: `root` itself has none.
-        try w.names(try w.written(root), o.function.loc.file);
-        try w.body(o);
+        const name = root.function_definition.name;
+        try w.body(resolver.root.lookupFn(name).?);
+        // As it is in the program: `root` itself has no file, in which DFL
+        // reads its names.
+        try w.namesOf(.{ .function_definition = named(w.source.functions, name).? });
     }
     const definitions = sorted(&w.definitions);
     var hash: std.crypto.hash.Blake3 = .init(.{});
@@ -88,6 +90,19 @@ const Walk = struct {
     modules: Texts = .empty,
     /// The types, functions and values that are reached, as text.
     seen: Texts = .empty,
+    /// The bindings of the bodies walked so far that have a type written.
+    typed_bindings: std.AutoHashMapUnmanaged(Binding, void) = .empty,
+
+    const Binding = struct {
+        name: u64,
+        file: [*]const u8,
+        start: u32,
+        expansion: u32,
+
+        fn of(name: u64, loc: Parser.SrcLoc) Binding {
+            return .{ .name = name, .file = loc.file.ptr, .start = loc.start_byte, .expansion = loc.expansion };
+        }
+    };
 
     fn first(w: *Walk, what: []const u8) !bool {
         return !(try w.seen.getOrPut(w.g.a, what)).found_existing;
@@ -100,42 +115,21 @@ const Walk = struct {
         return true;
     }
 
-    fn written(w: *const Walk, node: Node) ![]const u8 {
-        return NormalForm.alloc(w.g.a, .{ .symbols = &w.source.symbol_table, .functions = &w.source.function_table }, node);
-    }
-
-    /// Add the definition `node`, and what `names` finds in it.
+    /// Add the definition `node`, and what its types name. What DFL made of
+    /// its code is walked before.
     fn definition(w: *Walk, node: Node) anyerror!void {
-        const text = try w.written(node);
+        const text = try NormalForm.alloc(w.g.a, .{ .symbols = &w.source.symbol_table, .functions = &w.source.function_table }, node);
         if ((try w.definitions.getOrPut(w.g.a, text)).found_existing) return;
-        try w.names(text, Resolver.nodeLoc(&node).file);
+        try w.namesOf(node);
     }
 
-    /// Reach the aliases, the constants and the error sets that `text`,
-    /// normalized source of the file `file`, names, however it spells them:
-    /// DFL leaves no trace of them in a type.
-    fn names(w: *Walk, text: []const u8, file: []const u8) anyerror!void {
-        const symbols = &w.source.symbol_table;
-        const terminated = try w.g.a.dupeSentinel(u8, text, 0);
-        var tokenizer: dfl.Tokenizer = .init(terminated, w.g.a);
-        defer tokenizer.deinit();
-        while (true) {
-            const token = tokenizer.next();
-            if (token.kind == .eof) return;
-            if (token.kind != .symbol) continue;
-            const id = symbols.table.getIndex(terminated[token.loc.start..token.loc.end]) orelse continue;
-            for (w.resolver.ctx.readingsOf(w.source, .symbol, id, file)) |reading| {
-                const name = reading orelse continue;
-                if (named(w.source.aliases, name)) |alias| {
-                    if (try w.counts(symbols.get(name))) try w.definition(.{ .alias_definition = alias });
-                } else if (named(w.source.error_sets, name)) |set| {
-                    if (try w.counts(symbols.get(name))) try w.definition(.{ .error_set_definition = set });
-                } else if (named(w.source.constants, name) != null) {
-                    try w.object(w.resolver.root.lookup(name) orelse continue);
-                } else continue;
-                break;
-            }
-        }
+    fn namesOf(w: *Walk, node: Node) anyerror!void {
+        const kinds: ?Parser.KindListNode = switch (node) {
+            inline .function_definition, .method_definition, .struct_definition, .trait_definition => |x| x.kinds,
+            else => null,
+        };
+        const names: Names = .{ .w = w, .file = Resolver.nodeLoc(&node).file, .kinds = if (kinds) |list| list.params else &.{} };
+        try names.in(&node);
     }
 
     /// Reach what the function `o` is made of.
@@ -161,7 +155,6 @@ const Walk = struct {
                 const name = if (x.instance) |instance| instance.template.name else x.name;
                 const text = try w.textOf(t);
                 if (!try w.counts(w.source.symbol_table.get(name)) or !try w.first(text)) return;
-                if (named(w.source.structs, name)) |node| try w.definition(.{ .struct_definition = node });
                 var made: std.ArrayList(u8) = .empty;
                 try made.print(w.g.a, "(struct {s}", .{text});
                 for (x.slots.items) |slot| {
@@ -174,6 +167,7 @@ const Walk = struct {
                 try made.append(w.g.a, ')');
                 try w.definitions.put(w.g.a, made.items, {});
                 if (x.instance) |instance| for (instance.args) |arg| try w.typed(arg);
+                if (named(w.source.structs, name)) |node| try w.definition(.{ .struct_definition = node });
             },
             .@"enum" => |x| {
                 const text = w.source.symbol_table.get(x.name);
@@ -202,10 +196,10 @@ const Walk = struct {
                 const name = if (x.instance) |instance| instance.template.name else x.name;
                 const text = try w.textOf(t);
                 if (!try w.counts(w.source.symbol_table.get(name)) or !try w.first(text)) return;
-                if (named(w.source.traits, name)) |node| try w.definition(.{ .trait_definition = node });
                 try w.definitions.put(w.g.a, try w.g.a.print("(trait {s} {s})", .{ text, try w.textOf(x.arg_type) }), {});
                 try w.typed(x.arg_type);
                 try w.nodes(x.body);
+                if (named(w.source.traits, name)) |node| try w.definition(.{ .trait_definition = node });
             },
         }
     }
@@ -243,6 +237,9 @@ const Walk = struct {
 
     const Visitor = struct {
         w: *Walk,
+        /// Also the clauses the checker found are never taken: which these
+        /// are may go by the value of a constant.
+        lowered_flow: bool = true,
         pub fn visit(v: Visitor, node: *const IrNode) anyerror!void {
             try v.w.one(node);
         }
@@ -259,7 +256,11 @@ const Walk = struct {
             .func_ref => |x| try w.object(x.target),
             .trait_test => |x| try w.typed(x.trait),
             .typecase => |x| for (x.clauses.items) |clause| try w.typed(clause.ctype),
-            .let => |x| for (x.bindings.items) |binding| try w.typed(binding.object.local.ltype),
+            .let => |x| for (x.bindings.items) |binding| {
+                const local = &binding.object.local;
+                if (!local.inferred) try w.typed_bindings.put(w.g.a, .of(local.name, local.loc), {});
+                try w.typed(local.ltype);
+            },
             .lambda => |x| try w.typed(x.signature),
             .struct_literal => |x| try w.typed(x.stype),
             else => {},
@@ -271,25 +272,166 @@ const Walk = struct {
             .variable, .constant => |x| {
                 const name = w.source.symbol_table.get(x.name);
                 if (!try w.counts(name) or !try w.first(name)) return;
-                if (named(w.source.constants, x.name)) |node| try w.definition(.{ .constant_declaration = node });
-                if (named(w.source.variables, x.name)) |node| try w.definition(.{ .variable_declaration = node });
                 try w.typed(x.vartype);
                 try w.nodes(x.body);
+                if (named(w.source.constants, x.name)) |node| try w.definition(.{ .constant_declaration = node });
+                if (named(w.source.variables, x.name)) |node| try w.definition(.{ .variable_declaration = node });
             },
             .function => |x| {
                 if (x.name == w.generated) return;
                 const name = w.source.function_table.get(x.name);
                 // The methods of a generic have one name.
                 if (!try w.counts(name) or !try w.first(try w.g.a.print("{s} {s}:{d}", .{ name, x.loc.file, x.loc.start_byte }))) return;
+                try w.body(o);
                 if (named(w.source.functions, x.name)) |node| try w.definition(.{ .function_definition = node });
                 for (w.source.methods) |node| if (std.meta.eql(node.loc, x.loc)) try w.definition(.{ .method_definition = node });
-                try w.body(o);
             },
             .enum_member => |x| try w.typed(x.owner),
             .accessor => |x| try w.typed(x.owner),
             .variant_constructor => |x| try w.typed(x.owner),
             // Those of a function are in its signature and its `let`s.
             .argument, .local, .intrinsic, .deferred => {},
+        }
+    }
+};
+
+/// The aliases, the error sets and the constants that a definition names where
+/// a type or a set of errors stands, however it spells them: DFL leaves no
+/// trace of them in what it makes of these. A name in an expression is none of
+/// them, though a binding may be spelled as one is: `Walk.one` sees what it is.
+const Names = struct {
+    w: *Walk,
+    /// The definition's file, in which DFL reads its names.
+    file: []const u8,
+    /// Its type parameters.
+    kinds: []const Parser.KindParamNode,
+
+    /// Reach what the types in `part`, a part of the definition, name.
+    fn in(n: Names, part: anytype) anyerror!void {
+        const T = @TypeOf(part.*);
+        switch (T) {
+            Node => return switch (part.*) {
+                .extension => {},
+                .function_call => |*x| n.inCall(x),
+                .let => |*x| {
+                    // Whether the first form of a `var` is a type DFL tells.
+                    if (x.var_form and n.w.typed_bindings.contains(.of(x.bindings[0].name, x.bindings[0].loc))) try n.types(x.bindings[0].value);
+                    try n.in(x);
+                },
+                inline else => |*x| n.in(x),
+            },
+            Parser.SrcLoc => return,
+            Parser.ArglistComponent => return if (part.tag == .arg) n.in(&part.value.arg),
+            Parser.KindParamNode => return if (part.registered == null) {
+                if (!part.top) try n.types(part.kind);
+            } else if (part.kind.* == .function_call) n.types(&part.kind.function_call.params),
+            Parser.RaisesItem => return if (part.* == .set) n.reach("error_sets", part.set.id),
+            else => {},
+        }
+        switch (@typeInfo(T)) {
+            .@"struct" => inline for (comptime std.meta.fieldNames(T)) |name| {
+                const field = &@field(part.*, name);
+                if (comptime isType(name, @TypeOf(field.*))) try n.types(field) else try n.in(field);
+            },
+            .optional => if (part.*) |*inner| try n.in(inner),
+            .pointer => |p| switch (p.size) {
+                .one => if (p.child == Node) try n.in(part.*),
+                .slice => if (p.child != u8) for (part.*) |*item| try n.in(item),
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    /// Whether the field `name` of a node, a `T`, holds types.
+    fn isType(name: []const u8, T: type) bool {
+        if (T != *Node and T != ?*Node and T != ?[]Node) return false;
+        for ([_][]const u8{ "type", "type_arg", "return_type", "instantiation" }) |of_type| if (std.mem.eql(u8, name, of_type)) return true;
+        return false;
+    }
+
+    /// `in` of a call. The first argument of `wrap` and `clamp` is a type,
+    /// also where a thread puts it there.
+    fn inCall(n: Names, x: *const Parser.FunctionCallNode) anyerror!void {
+        try n.types(&x.instantiation);
+        const head = n.w.source.function_table.get(x.name);
+        const narrows = isNarrow(head);
+        const threaded = (std.mem.eql(u8, head, "-->") or std.mem.eql(u8, head, "thread-first")) and x.params.len > 1 and
+            x.params[1] == .function_call and isNarrow(n.w.source.function_table.get(x.params[1].function_call.name));
+        for (x.params, 0..) |*param, i| {
+            if (i == 0 and (narrows or threaded))
+                try n.types(param)
+            else if (i == 1 and threaded)
+                try n.in(&param.function_call.params)
+            else
+                try n.in(param);
+        }
+    }
+
+    fn isNarrow(head: []const u8) bool {
+        return std.mem.eql(u8, head, "wrap") or std.mem.eql(u8, head, "clamp");
+    }
+
+    /// Reach what `part`, a type or some, names.
+    fn types(n: Names, part: anytype) anyerror!void {
+        switch (@TypeOf(part.*)) {
+            Node => {},
+            *Node => return n.types(part.*),
+            []Node => return for (part.*) |*node| try n.types(node),
+            else => return if (part.*) |*inner| n.types(inner),
+        }
+        const node: *const Node = part;
+        if (node.* == .ref) return n.alias(node.ref.symbol_id);
+        if (node.* != .function_call) return;
+        const x = &node.function_call;
+        if (std.mem.eql(u8, n.w.source.function_table.get(x.name), "fn")) {
+            // The list of its parameters' types is read as a call.
+            if (x.params[0] == .function_call) {
+                if (n.symbolOf(x.params[0].function_call.name)) |id| try n.alias(id);
+                try n.types(&x.params[0].function_call.params);
+            }
+            try n.types(&x.params[1]);
+            return if (x.fn_type) |options| n.in(options);
+        }
+        const head = n.symbolOf(x.name);
+        if (head) |id| try n.alias(id);
+        const trait = if (head) |id| for (n.readings(id)) |reading| {
+            if (named(n.w.source.traits, reading orelse continue)) |trait| break trait;
+        } else null else null;
+        for (x.params, 0..) |*param, i| {
+            if (trait == null or i == trait.?.subject_index)
+                try n.types(param)
+            else if (param.* == .ref)
+                try n.reach("constants", param.ref.symbol_id);
+        }
+    }
+
+    /// The name of a type that `id`, one of a function, is; null when the
+    /// program has none.
+    fn symbolOf(n: Names, id: u64) ?u64 {
+        const functions = &n.w.source.function_table;
+        return n.w.source.symbol_table.getOwned(functions.get(id), functions.owner(id));
+    }
+
+    fn readings(n: Names, id: u64) [2]?u64 {
+        return n.w.resolver.ctx.readingsOf(n.w.source, .symbol, id, n.file);
+    }
+
+    fn alias(n: Names, id: u64) anyerror!void {
+        const read = n.w.resolver.ctx.readingOf(.symbol, id, n.file);
+        for (n.kinds) |param| if (param.name == read) return;
+        try n.reach("aliases", id);
+    }
+
+    /// Reach that of the program's `what` which the name `id` is, if any.
+    fn reach(n: Names, comptime what: []const u8, id: u64) anyerror!void {
+        const w = n.w;
+        for (n.readings(id)) |reading| {
+            const name = reading orelse continue;
+            const found = named(@field(w.source, what), name) orelse continue;
+            if (comptime std.mem.eql(u8, what, "constants")) return w.object(w.resolver.root.lookup(name) orelse return);
+            if (!try w.counts(w.source.symbol_table.get(name))) return;
+            return w.definition(if (comptime std.mem.eql(u8, what, "aliases")) .{ .alias_definition = found } else .{ .error_set_definition = found });
         }
     }
 };

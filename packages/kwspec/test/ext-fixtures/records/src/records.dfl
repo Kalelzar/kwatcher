@@ -56,10 +56,13 @@
   "A `refusal`, of no other package."
   (error string "What was wrong."))
 
+;; Its `answer` is a binding, where the shop's is a type.
 (defcontract refuses-in-its-own-words ()
   "Names no type of the shop's."
   (request http (http:post "/orders" :body "[]"))
-  (response http (http:status 400) own-refusal))
+  (response http (http:status 400) own-refusal
+    (let ((answer string (.error it)))
+      (var said answer (> (length said) 0)))))
 
 (defcontract refuses-any-text ((text string))
   "Holds for some texts, and not for that of a line."

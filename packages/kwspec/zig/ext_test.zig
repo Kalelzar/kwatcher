@@ -618,9 +618,9 @@ fn records(r: *Runner, sut: []const u8) !void {
     if (cwd.access(r.io, Recorder.file, .{})) r.wrong("--record writes to the directory of another package", .{}) else |_| {}
 
     // The pin of a package that has a contract's types is in its identity,
-    // and in no other's, also when an alias is all that the contract names
-    // of it; of one at a path the lock has none. The lock is read as the
-    // harness runs.
+    // also when an alias is all that the contract names of it, and in no
+    // other's, though it has a binding spelled as that alias; of one at a
+    // path the lock has none. The lock is read as the harness runs.
     const lock = try r.read(from ++ "pkgdfl.lock");
     const at_path = "(package kwspec-shop :registry local :path \"shop\")";
     if (std.mem.find(u8, lock, at_path) == null) return r.wrong("{s}pkgdfl.lock has no {s}", .{ from, at_path });
