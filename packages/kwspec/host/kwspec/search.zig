@@ -521,6 +521,17 @@ test "the ratio of an integration suite is over both re-runs, with a verdict or 
         try s.ratio(&w);
         try testing.expectEqualStrings(wanted, w.buffered());
     }
+
+    // The same of an error whose place is not known.
+    var s: Search = .init(testing.allocator, try raising("5"));
+    defer s.deinit();
+    s.integration = true;
+    s.again(try raising("5"));
+    s.again(try failing("5", .environment, "s"));
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try s.ratio(&w);
+    try testing.expectStringStartsWith(w.buffered(), "  raised an error in 1 of 2 re-runs, not known to be the same one, and 1 came to no verdict\n");
 }
 
 test "a candidate that breaks another invariant is not taken" {
