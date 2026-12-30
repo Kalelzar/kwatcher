@@ -1,0 +1,58 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A spec for each way one ends but `blocked` and `environment`, which every
+;;; one of them does of a SUT that is not there. In copies of this file
+;;; zig/ext_test.zig puts other options where `:integration` is.
+
+(module kwspec-audiences)
+(require kwspec)
+(require kwspec:cron)
+
+(defstruct credentials
+  "How the SUT's AMQP driver logs in."
+  (username string "The user.")
+  (password string "The password."))
+
+(defsuite kwspec-audiences
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut."
+  :integration
+  :config ((driver.upstream.base_uri "http://suite.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(defspec holds () ()
+  "Holds."
+  (kwspec:check #t))
+
+(defun send-nowhere ((ex kwspec:executor))
+  "Sends on a channel the suite has not, which a defun is not checked for."
+  (kwspec:body
+    (kwspec:send nowhere (kwspec:cron:tick "heartbeat"))))
+
+;; Before the failure, and with inputs that a report would have.
+(defspec sends-nowhere ((secret u8)) ()
+  "Is wrong itself: a harness error."
+  (send-nowhere ex))
+
+(defspec below-100 ((qty u8)) ()
+  "Fails from 100 on."
+  (kwspec:check (< qty 100)))
+
+(export kwspec-audiences)

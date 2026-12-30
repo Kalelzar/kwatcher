@@ -45,7 +45,9 @@
 //!   written wrong do not compile, and the errors are where the mistakes are;
 //! - the hold-out and integration packages of `beside` build, and `--all` of
 //!   each runs the specs of its own and no other; that of the integration one
-//!   which fails is made no smaller and runs twice more (design §7.4).
+//!   which fails is made no smaller and runs twice more (design §7.4);
+//!   `--report` writes for the implementer what such a suite lets him see, and
+//!   of the visible suite all that it writes for the gate.
 
 const std = @import("std");
 
@@ -54,8 +56,8 @@ const package = "test/sut-specs";
 
 /// The spec packages beside `package`, a suite each: what `--all --seed 7`
 /// writes, whose specs are all that `--list` names, and what its standard
-/// error has.
-const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says: []const []const u8 }{
+/// error has. `implementer` is all that `--report` writes for him.
+const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says: []const []const u8, implementer: []const u8 }{
     .{
         .package = "test/holdout-specs",
         .exit = 1,
@@ -63,7 +65,13 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "a-quote-is-multiplied\tpassed\n" ++
             "a-next-order-is-priced-once\tpassed\n" ++
             "3 specs: 2 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
-        .says = &.{ "spec the-first-beat-is-numbered-0: failed: check\n", "  (= (.n it) 0)\n" },
+        .says = &.{
+            "harness: the spec 'the-first-beat-is-numbered-0' failed: running it again 10 times\n",
+            "spec the-first-beat-is-numbered-0: failed: check\n  Expects the first heartbeat to be numbered 0, and the SUT numbers it 1.\n  defspec at specs/heartbeat.dfl:",
+            "\n  seed 7\n  failed 10 of 10 re-runs\nat specs/heartbeat.dfl:",
+            "  (= (.n it) 0)\n",
+        },
+        .implementer = "1 of 3 hold-out specs failed\n",
     },
     .{
         .package = "test/integration-specs",
@@ -79,6 +87,19 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
             "spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n",
         },
+        // The report and no more: neither the progress nor the summary.
+        .implementer = "spec qty-below-100: failed: check\n" ++
+            "  Says that a u32 is below 100.\n" ++
+            "  defspec at specs/failing.dfl:24\n" ++
+            "  seed 7\n" ++
+            "  case 2 of 5\n" ++
+            "    qty = 4294967295\n" ++
+            "  not shrunk (integration suite)\n" ++
+            "  failed 2 of 2 re-runs\n" ++
+            "at specs/failing.dfl:26: (check (< qty 100))\n" ++
+            "  (< qty 100)\n" ++
+            "     |\n" ++
+            "     4294967295\n",
     },
 };
 
@@ -445,7 +466,7 @@ const fixtures = [_]Fixture{
     } },
 };
 
-const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N]\n";
+const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR]\n";
 
 const Runner = struct {
     arena: std.mem.Allocator,
@@ -550,6 +571,29 @@ fn build(r: *Runner, dfl: []const u8, dir: []const u8) !?[]const u8 {
     return try r.arena.print("{s}/{s}/zig-out/bin/harness{s}", .{ dir, cache, @import("builtin").target.exeFileExt() });
 }
 
+/// Where the test has the harness write its reports.
+const work = "zig/.zig-cache/specs_test";
+
+/// The two files `--report` wrote to `work`. The gate's has all that the
+/// harness said, `got`: each line of the one stream and of the other, in its
+/// order.
+fn reports(r: *Runner, name: []const u8, got: std.process.RunResult) !struct { gate: []const u8, implementer: []const u8 } {
+    const cwd = std.Io.Dir.cwd();
+    const gate_txt = try cwd.readFileAlloc(r.io, work ++ "/gate.txt", r.arena, .unlimited);
+    var out = got.stdout;
+    var err = got.stderr;
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, gate_txt, at, '\n')) |end| : (at = end + 1) {
+        const line = gate_txt[at .. end + 1];
+        const from = if (std.mem.startsWith(u8, out, line)) &out else if (std.mem.startsWith(u8, err, line)) &err else {
+            r.wrong("{s}: neither stream has next the line of gate.txt \"{s}\"", .{ name, line });
+            break;
+        };
+        from.* = from.*[line.len..];
+    } else if (at < gate_txt.len or out.len > 0 or err.len > 0) r.wrong("{s}: gate.txt ends before\n{s}{s}", .{ name, out, err });
+    return .{ .gate = gate_txt, .implementer = try cwd.readFileAlloc(r.io, work ++ "/implementer.txt", r.arena, .unlimited) };
+}
+
 /// Runs the suite of a package of `beside`: `--list` names the specs that
 /// `--all` runs, those of `ran` and no other.
 fn suiteBeside(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(beside[0])) !void {
@@ -565,16 +609,20 @@ fn suiteBeside(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
     }
     if (listed_lines.next() != null) r.wrong("{s} --list names more than its specs:\n{s}", .{ b.package, list.stdout });
 
-    const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut });
+    const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut, "--report", work });
     if (!std.meta.eql(got.term, .{ .exited = b.exit }) or !std.mem.eql(u8, got.stdout, b.ran))
         r.wrong("{s} --all: {f}\n{s}{s}", .{ b.package, got.term, got.stdout, got.stderr });
     for (b.says) |text| r.expect(b.package, got.stderr, text);
+    const written = try reports(r, b.package, got);
+    if (!std.mem.eql(u8, written.implementer, b.implementer)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ b.package, written.implementer, b.implementer });
 }
 
 /// Runs the suite once; what it says on its standard error.
 fn suite(r: *Runner, harness: []const u8, sut: []const u8, specs: []const []const u8) ![]const u8 {
-    const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut });
+    const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut, "--report", work });
     if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("--all: {f}", .{got.term});
+    const written = try reports(r, "--all", got);
+    if (!std.mem.eql(u8, written.gate, written.implementer)) r.wrong("--all: gate.txt and implementer.txt differ:\n{s}", .{written.implementer});
     var passes: usize = 0;
     var blocks: usize = 0;
     var lines = std.mem.splitScalar(u8, got.stdout, '\n');
@@ -762,6 +810,8 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .argv = &.{ harness, "--must-fail", "nope", "--must-fail", "wrong-total", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
         .{ .argv = &.{ harness, "--all", "--must-fail", "wrong-total", "--must-fail", "nope", "--sut", sut }, .says = "harness: no spec is named 'nope'\n" },
         .{ .argv = &.{ harness, "--must-fail", "wrong-total" }, .says = usage },
+        .{ .argv = &.{ harness, "--all", "--sut", sut, "--report" }, .says = usage },
+        .{ .argv = &.{ harness, "--report", work, "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--sut", sut, "--must-fail" }, .says = usage },
         .{ .argv = &.{ harness, "--must-fail=", "--must-fail", "wrong-total", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--spec", "order-is-priced", "--sut", sut }, .says = usage },

@@ -6,9 +6,9 @@ spike, found out whether the design's semantics hold
 ([docs/spike-findings.md](docs/spike-findings.md)); phase 2b replaced its
 hand-written parts with a compiler extension, card by card. Where the design
 must say something else is in [docs/delta/](docs/delta/). Hold-out and
-integration suites are spec packages of their own ([below](#hidden-suites));
-what each audience is shown of them, and `dfl test` running a suite, are still
-to come in phase 2c.
+integration suites are spec packages of their own ([below](#hidden-suites)), and
+`--report` writes what each audience is shown of one ([below](#reports)).
+`dfl test` running a suite is still to come in phase 2c.
 
 A spec starts the application (the SUT) as a subprocess, talks to it over
 loopback HTTP, plays its upstream, its broker and its timers, and checks what
@@ -247,7 +247,7 @@ spec of `test/sut-specs/` that shows it:
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own; no channel of it has an upstream yet |
 | `test/spec-library/` | what the three suites share: structs, a trait, predicates and contracts |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one with a second suite, and programs it must refuse |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 
@@ -281,9 +281,9 @@ on: a dependency's `:lazy` dependencies are not resolved.
 - **A hidden package cannot depend on the visible spec package** to share with
   it: that compiles the visible `defsuite` too, and a second suite in a program
   does not compile (`test/ext-fixtures/second-suite/`).
-- `:holdout` changes nothing yet, and `:integration` only the number of cases,
-  the search for smaller inputs and the number of re-runs: every report is in
-  full.
+- `:holdout` and `:integration` say what the implementer is shown of the suite's
+  reports ([below](#reports)). `:integration` also changes the number of cases,
+  the search for smaller inputs and the number of re-runs.
 
 ## Building and running
 
@@ -306,7 +306,7 @@ On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
 harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
-        [--sut PATH] [--seed S] [--cases N]
+        [--sut PATH] [--seed S] [--cases N] [--report DIR]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -358,6 +358,45 @@ the spec came to no verdict, which is no failure. The last line counts how the
 specs ended, whatever the gate wants of them. Which specs are new is for the
 caller to know: those that `--list` has and did not have before, for example.
 
+### Reports
+
+`--report DIR` writes two files in DIR, which it makes when there is none; the
+standard output and the standard error stay as they are:
+
+- `gate.txt`, for the gate and the reviewers: all that the harness wrote to
+  both, in its order;
+- `implementer.txt`, for who writes the SUT: what the suite's options let him see
+  of it. Forward this file and nothing else.
+
+| Suite | `implementer.txt` |
+|---|---|
+| visible | the same as `gate.txt` |
+| `:holdout`, or `:holdout :report-holdout count` | one line, `1 of 3 hold-out specs failed` |
+| `:holdout :report-holdout none` | nothing |
+| `:integration`, or `:integration :report-integration full` | the report of each spec that failed, with its docstring |
+| `:integration :report-integration count` | one line, `1 of 3 integration specs failed` |
+| `:integration :report-integration none` | nothing |
+
+A suite that is both `:holdout` and `:integration` is reported as a hold-out
+suite. `:report-holdout` without `:holdout`, and `:report-integration` without
+`:integration`, do not compile.
+
+A spec that ended in `environment` or in a `harness error` is never in
+`implementer.txt`, as no change of the SUT mends it: of a visible suite with one,
+the file has neither what was said of it nor its line, and the totals leave it
+out. A count has it among all the specs, not among those that failed.
+
+**The standard error of a hold-out suite is for the gate only**, with `--report`
+and without, and so is its standard output: they have the names, the docstrings,
+the seed, the inputs and the forms of its specs.
+
+Both files are emptied before the first spec runs and written after the last, so
+those of a run that was cut short are empty. After the exit status 2 they are as
+they were: nothing ran. Give each of two runs at the same time a DIR of its own.
+What a spec's own code writes, with `std:io` for example, is in neither.
+
+### Exit status
+
 The harness exits with
 
 | Status | When | Who can fix it |
@@ -367,6 +406,7 @@ The harness exits with
 | 1 | it passed, and `--must-fail` names it | who writes the spec |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start | who runs the harness |
+| 3 | `harness error: the reports cannot be written to DIR: ...`; no spec ran, unless it was at the end that they could not | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 
 Of several specs it is the greatest of what each alone would give. With 3 there

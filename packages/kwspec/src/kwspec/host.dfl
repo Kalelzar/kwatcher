@@ -243,9 +243,26 @@
 (extern :function summary ((s search)) string
   "What the summary of a suite run says of the case of S, which did not pass: `failed KIND`, `harness error` or `environment`.")
 
-(extern :function report ((s search) (case string)) u8
-  "Prints the report of S, whose case did not pass; CASE is its line that says which case it is, \"\" for a spec without arguments. The exit status: 1 when it failed, 3 when it came to no verdict. S is no more."
-  :effects (alloc io))
+(extern :function exit-status ((s search)) u8
+  "The exit status of the case of S, which did not pass: 1 when it failed, 3 when it came to no verdict.")
+
+(extern :function report ((s search) (case string)) string
+  "The report of S, whose case did not pass, which it prints too; CASE is its line that says which case it is, \"\" for a spec without arguments. S is no more."
+  :effects (alloc io) :context)
+
+;;; What the harness wrote, for the two files of `--report` (design §2.3).
+
+(extern :function note ((text string)) nil
+  "Keeps TEXT, which the harness writes, for `noted`. `report` does so itself."
+  :effects (alloc mutable))
+
+(extern :function noted () string
+  "All that was kept since the last call."
+  :effects (alloc mutable) :context)
+
+(extern :function write-reports ((dir string) (gate string) (implementer string)) (or string nil)
+  "Writes GATE to gate.txt and IMPLEMENTER to implementer.txt in the directory DIR, which it makes when there is none, in place of what they had. Nil, or why it cannot."
+  :effects (io fs-read fs-write fs-create))
 
 ;;; What the driver modules read a record with.
 
@@ -267,5 +284,5 @@
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again summary report
+        follow passed-p failed-p round-p may-p take again summary exit-status report note noted write-reports
         field record-header op status body)
