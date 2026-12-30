@@ -21,12 +21,16 @@
 
 (module kwspec-sut-holdout:package)
 (require pkgdfl)
+(require std:fs)
 
 (defpackage kwspec-sut-holdout "kwspec-sut's hold-out specs"
   "The hold-out suite of examples/kwspec-sut."
   (version "0.1.0")
   (extensions dfull kwspec)
-  (contents (harness)))
+  ;; What `dfl test` runs. pkgdfl lets no other command run a step that runs a
+  ;; test, so build and run name the step: dfl build harness, dfl run --step
+  ;; harness.
+  (contents (run-specs)))
 
 ;; Lazy, as only such a path may leave this package's directory.
 (defdependency kwspec local "../.." :lazy)
@@ -35,6 +39,11 @@
 ;; What kwspec's host files import, as in kwspec's package file.
 (defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
 (defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
+
+;; kwspec-sut's executable, which no step builds: from the top of the repo,
+;; `zig build install -Dkwspec-sut -Dtest-client`. Declared only so that
+;; run-specs may look there; nothing of it is compiled.
+(defdependency kwspec-sut-bin local "../../../../zig-out/bin" :lazy)
 
 (defartifact specs "specs" "The hold-out suite of examples/kwspec-sut and its specs.")
 
@@ -46,5 +55,16 @@
                                      kw-kwev)
                      :main "kwspec-sut-holdout:main"
                      :name "harness"))
+
+;; A function and not a step: contents has to make this call itself.
+(defun run-specs ()
+  "Runs the suite against kwspec-sut. Each spec that --must-fail names fails on purpose, and every other has to pass."
+  (pkgdfl:test-binary (harness)
+                      "--all"
+                      "--sut" (if (std:fs:exists-p "../../../../zig-out/bin/kwspec-sut.exe")
+                                  "../../../../zig-out/bin/kwspec-sut.exe"
+                                  "../../../../zig-out/bin/kwspec-sut")
+                      "--report" ".dfl-cache/report"
+                      "--must-fail" "the-first-beat-is-numbered-0"))
 
 (export kwspec-sut-holdout harness)

@@ -6,9 +6,9 @@ spike, found out whether the design's semantics hold
 ([docs/spike-findings.md](docs/spike-findings.md)); phase 2b replaced its
 hand-written parts with a compiler extension, card by card. Where the design
 must say something else is in [docs/delta/](docs/delta/). Hold-out and
-integration suites are spec packages of their own ([below](#hidden-suites)), and
-`--report` writes what each audience is shown of one ([below](#reports)).
-`dfl test` running a suite is still to come in phase 2c.
+integration suites are spec packages of their own ([below](#hidden-suites)),
+`--report` writes what each audience is shown of one ([below](#reports)), and
+`dfl test` runs one ([below](#running-a-suite-with-dfl-test)).
 
 A spec starts the application (the SUT) as a subprocess, talks to it over
 loopback HTTP, plays its upstream, its broker and its timers, and checks what
@@ -255,7 +255,8 @@ spec of `test/sut-specs/` that shows it:
 | `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
-| `test/integration-specs/` | its integration suite, a package of its own, whose upstream `zig/specs_test.zig` starts |
+| `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
+| `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
 | `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
 | `test/spec-library/` | what the three suites share: structs, a trait and predicates |
 | `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
@@ -307,10 +308,10 @@ zig build install -Dkwspec-sut -Dtest-client      # the SUT: zig-out/bin/kwspec-
 cd packages/kwspec
 dfl build                                         # the library
 dfl test                                          # the executor's unit tests
-(cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
-(cd test/sut-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
-(cd test/holdout-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
-(cd test/integration-specs && dfl run -- --spec an-order-of-any-quantity-is-priced --sut ../../../../zig-out/bin/kwspec-sut)   # but for one that must fail, its others need the upstream of zig/specs_test.zig
+(cd test/sut-specs && dfl run --step harness -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
+(cd test/sut-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
+(cd test/holdout-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
+(cd test/integration-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # one of it must fail
 (cd test/discovery-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)    # needs the internet
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
@@ -371,6 +372,41 @@ the spec came to no verdict, which is no failure. The last line counts how the
 specs ended, whatever the gate wants of them. Which specs are new is for the
 caller to know: those that `--list` has and did not have before, for example.
 
+### Running a suite with `dfl test`
+
+In the package of each of these three suites, `dfl test` runs the whole suite as
+a test:
+
+```sh
+cd packages/kwspec
+(cd test/sut-specs && dfl test)
+(cd test/holdout-specs && dfl test)
+(cd test/integration-specs && dfl test)
+```
+
+It passes only when the harness exits with 0, and then the Zig tests of the host
+files pass too. There `dfl build` and `dfl run` need the step named, `dfl build
+harness` and `dfl run --step harness -- ...`: alone they are refused, as pkgdfl
+lets only `dfl test` run a test.
+
+`test/passthrough-specs/` and `test/discovery-specs/` run no test, as their
+specs need an upstream that `dfl test` does not give them. `zig build test` in
+`zig/` runs them.
+
+- **The SUT is not built.** Build it first, with `zig build install -Dkwspec-sut
+  -Dtest-client` at the top of the repo. The step takes `zig-out/bin/kwspec-sut.exe`
+  there when that file is there, else `zig-out/bin/kwspec-sut`. Without it every
+  spec is `environment` and the harness exits with 3, so `dfl test` fails.
+- **The arguments are in `package.dfl`**, as `dfl test` takes none for the
+  harness: `--all`, the SUT, `--report .dfl-cache/report` (in the spec
+  package's directory) and a `--must-fail` for each spec that fails on purpose.
+  Every spec that is not named has to pass. So a spec that is to fail gets its
+  line there; `zig/specs_test.zig` fails while one is missing.
+- A spec package of your own does the same: a `:lazy` `local` dependency on the
+  directory of the SUT's executable, so that it may look there with
+  `std:fs:exists-p`, and a `contents` that gives its `pkgdfl:executable` to
+  `pkgdfl:test-binary`, itself or through a function (a `defun`, not a step).
+
 ### Reports
 
 `--report DIR` writes two files in DIR, which it makes when there is none; the
@@ -430,4 +466,5 @@ tears a record, takes no answer or closes the channel it was to answer on
 
 A spec added to `test/sut-specs/specs/` is in the harness with no further line,
 and `zig/specs_test.zig` fails until one of its lists says how it ends. So it
-does for one added to a hidden suite, until `beside` there has its line.
+does for one added to a hidden suite, until `beside` there has its line. A spec
+that fails there needs its `--must-fail` in the suite's `package.dfl` too.
