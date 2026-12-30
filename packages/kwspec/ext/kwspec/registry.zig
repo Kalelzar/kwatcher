@@ -32,13 +32,14 @@
 //! VALUE's type is checked (`encoded`). A suite's `main` is
 //!
 //!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES CASES
-//!                    INVARIANTS)
+//!                    INTEGRATION INVARIANTS)
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
 //! "FILE:LINE" GENERATED USES #'NAME%case)` over `(kwspec:main:no-entries)`,
 //! GENERATED whether the spec has arguments, USES a chain of
 //! `(kwspec:main:with-use USES "NAME")` over `(kwspec:main:no-uses)`, of the
 //! specs it has a `use` of (use.zig). `NAME%case` is gen.zig's.
+//! INTEGRATION is whether the suite is `:integration`.
 //! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
 //! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`.
 
@@ -199,6 +200,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
         try c.reference(loc, suite.function, "%config"),
         entries,
         .{ .integral = .{ .loc = loc, .value = try a.print("{d}", .{suite.what.suite.casesOfSpec()}) } },
+        if (suite.what.suite.integration) .{ .t = .{} } else .{ .f = .{} },
         held,
     })});
     return out;

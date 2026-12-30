@@ -19,7 +19,7 @@
 //!
 //! The harness goes through the candidates and runs them (src/kwspec/main.dfl,
 //! `shrunk`), as it has the values and their types; a `Search` says which are
-//! taken, and when to stop.
+//! taken, and when to stop. For an `:integration` suite there is no search.
 
 const std = @import("std");
 const run_ = @import("run.zig");
@@ -125,6 +125,9 @@ pub const Search = struct {
     first: *Failed,
     /// The smallest inputs so far that fail as `first` does.
     best: *Failed,
+    /// Whether the suite is `:integration`: no smaller input is looked for, to
+    /// spare the real providers it reaches (§7.4).
+    integration: bool = false,
     /// How many candidates were run.
     tries: u32 = 0,
     /// Of them, how many failed and were not taken only because nobody can
@@ -160,9 +163,10 @@ pub const Search = struct {
     /// Whether to go through the candidates once more. After the last round
     /// none of the candidates of `best` is known to fail as the case did,
     /// unless the search was cut short. There is no round when no candidate
-    /// could be told to, nor for a case without a verdict.
+    /// could be told to, nor for a case without a verdict or of an
+    /// `:integration` suite.
     pub fn round(s: *Search) bool {
-        if (!s.first.isVerdict() or !s.taken or s.cut_short or !s.first.placed) return false;
+        if (s.integration or !s.first.isVerdict() or !s.taken or s.cut_short or !s.first.placed) return false;
         s.taken = false;
         return true;
     }
@@ -221,7 +225,9 @@ pub const Search = struct {
             try w.print("{s}{s}", .{ case, f.inputs });
             // Not told by their text: `kwspec:cut` leaves out some of it.
             if (s.best != s.first) try w.print("  shrunk from\n{s}", .{s.first.inputs});
-            if (!s.first.placed)
+            if (s.integration)
+                try w.writeAll("  not shrunk (integration suite)\n")
+            else if (!s.first.placed)
                 try w.writeAll("  not fully minimal: no smaller input was tried, as it is not known where the error was raised\n")
             else if (s.cut_short)
                 try w.print("  not fully minimal: {d} smaller inputs were tried, and there are more\n", .{s.tries})
@@ -459,6 +465,40 @@ test "an error whose place is known is not said to be another than one whose pla
     s.again(try failing("255", .@"error", "the body of the spec\na b "));
     try testing.expectEqual(0, s.other);
     try testing.expectEqual(1, s.unknown);
+}
+
+test "of an integration suite no smaller input is looked for, and the report says so" {
+    // Also of an error whose place is not known: nothing is tried either way.
+    for ([_]bool{ true, false }) |placed| {
+        const failed = try failing("4000", .@"error", "the body of the spec\na b ");
+        failed.placed = placed;
+        var s: Search = .init(testing.allocator, failed);
+        defer s.deinit();
+        s.integration = true;
+        try testing.expect(!s.round());
+        for (0..2) |_| {
+            const again = try failing("4000", .@"error", "the body of the spec\na b ");
+            again.placed = placed;
+            s.again(again);
+        }
+        var buf: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try s.report("  case 2 of 5\n", &w);
+        try testing.expectStringStartsWith(w.buffered(),
+            \\spec a-spec: failed: error
+            \\  A spec.
+            \\  defspec at specs/x.dfl:9
+            \\  seed 7
+            \\  case 2 of 5
+            \\    qty = 4000
+            \\  not shrunk (integration suite)
+            \\
+        );
+        try testing.expect(std.mem.find(u8, w.buffered(), if (placed)
+            "\n  failed 2 of 2 re-runs\n"
+        else
+            "\n  raised an error in 2 of 2 re-runs, not known to be the same one\n") != null);
+    }
 }
 
 test "a candidate that breaks another invariant is not taken" {
