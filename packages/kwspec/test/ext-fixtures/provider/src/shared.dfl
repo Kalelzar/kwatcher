@@ -66,4 +66,19 @@
   (request http (http:post "/orders" :body o))
   (response http (http:status 201) priced-order))
 
-(export few order priced-order refusal refuses-what-is-no-order prices-an-order gives-up prices-after-a-refusal)
+(deftrait wait (it u32) "1 to 1500." (and (>= it 1) (<= it 1500)))
+
+(defcontract gives-up-after ((o order) (after wait))
+  "Gives its state a parameter that the SUT starts with."
+  (given upstream-is-slow after)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 502) refusal))
+
+(defcontract refuses-while-slow ((after wait))
+  "Its state gives the parameter to another contract."
+  (given gave-up-once after)
+  (request http (http:post "/orders" :body "{}"))
+  (response http (http:status 400) refusal))
+
+(export few order priced-order refusal wait refuses-what-is-no-order prices-an-order gives-up gives-up-after prices-after-a-refusal
+        refuses-while-slow)

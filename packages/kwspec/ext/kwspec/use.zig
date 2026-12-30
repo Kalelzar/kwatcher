@@ -55,8 +55,9 @@
 //!       (kwspec::verify-contract ex SITE "" "CH" (CONTRACT%contract) (CONTRACT PARAM...))))
 //!
 //! so that all said above of a used spec holds for the state: what fails there
-//! is a precondition, and its handlers answer until the spec ends. A PARAM that
-//! is not given becomes an argument of the spec, `CONTRACT.PARAM`. STATE is
+//! is a precondition, and its handlers answer until the spec ends. A CONFIG that
+//! the state brings may take a VALUE too, by way of `CONTRACT%given-K`. A PARAM
+//! that is not given becomes an argument of the spec, `CONTRACT.PARAM`. STATE is
 //! found by its name alone: the contract's module may be of a package that
 //! knows none of the program's. Which channel it is, channels.zig says.
 //!
@@ -442,7 +443,7 @@ const Walk = struct {
             return instead(u.a, u.module, loc, written.params);
         };
         const out = switch (call.which) {
-            .use => if (try w.ready(loc, .use, found)) try w.use(loc, call, u.forms[found], call.of.symbol_id, call.args) else null,
+            .use => if (try w.ready(loc, .use, found)) try w.use(loc, call, u.forms[found], call.of.symbol_id, call.args, null) else null,
             .verify => try w.verify(loc, call, u.forms[found]),
         };
         return if (out != null and w.refused.items.len == before) out.? else instead(u.a, u.module, loc, written.params);
@@ -466,6 +467,7 @@ const Walk = struct {
     /// What the arguments of a used spec, or the PARAMs of a contract, are
     /// here.
     const Arguments = struct {
+        args: []const form.Arg,
         types: []const *Node,
         /// Those that the form gives, and what binds them.
         given: []const ?Given,
@@ -531,18 +533,19 @@ const Walk = struct {
             try w.generated.append(a, .{ .name = try a.print("{s}.{s}", .{ prefix, arg.name }), .component = component });
             value.* = Uses.ref(loc, component.value.arg.name);
         }
-        return .{ .types = types, .given = given, .bindings = bindings.items, .values = values };
+        return .{ .args = args, .types = types, .given = given, .bindings = bindings.items, .values = values };
     }
 
     /// What `(use SPEC [:ARG VALUE]...)` comes to in the place of `call`, for
     /// SPEC, or the state of a contract, `used`, whose function the call names
-    /// `function`, and the `:ARG VALUE`s `written`.
-    fn use(w: *Walk, loc: SrcLoc, call: Call, used: *form.Payload, function: u64, written: []const Node) Error!Node {
+    /// `function`, and the `:ARG VALUE`s `written`. `contract`: the PARAMs that
+    /// those are made of, for a state.
+    fn use(w: *Walk, loc: SrcLoc, call: Call, used: *form.Payload, function: u64, written: []const Node, contract: ?Arguments) Error!Node {
         const u = w.u;
         const a = u.a;
         const name = used.name;
         const arguments = try w.argumentsFor(loc, .use, used, used.body().?.args, used.function.function_definition.arglist.arg[1..], written);
-        try w.join(loc, name, used, arguments.types, arguments.given, arguments.values);
+        try w.join(loc, name, used, arguments, contract);
 
         const ex: Node = .{ .ref = call.ex };
         const outer = try u.fresh("outer");
@@ -610,11 +613,7 @@ const Walk = struct {
                     .value = try u.one(.{ .function_call = .{ .loc = loc, .name = given.function_definition.name, .params = read_.items } }),
                 } };
             }
-            // The CONFIG of a spec the state uses is known before these are.
-            const outer = w.locals.items.len;
-            for (arguments.bindings) |b| try w.locals.append(a, b.name);
-            defer w.locals.shrinkRetainingCapacity(outer);
-            try body.append(a, try w.use(loc, call, state, state.function.function_definition.name, written));
+            try body.append(a, try w.use(loc, call, state, state.function.function_definition.name, written, arguments));
         }
         const value = try u.call(loc, try a.print("{s}%contract", .{u.module.function_table.get(contract.function.function_definition.name)}), &.{});
         // By the name the `verify` has: DFL says whether it may.
@@ -683,10 +682,9 @@ const Walk = struct {
 
     // -- CONFIG -----------------------------------------------------------
 
-    /// Join the CONFIG of `used`, the spec `name`, to that of `p`. `values`
-    /// are what its arguments are in the body of `p`, of the types `types`,
-    /// `given` those of them that the `use` gives.
-    fn join(w: *Walk, loc: SrcLoc, name: []const u8, used: *form.Payload, types: []const *Node, given: []const ?Given, values: []const Node) Error!void {
+    /// Join the CONFIG of `used`, the spec `name`, to that of `p`, whose body
+    /// gives it `arguments`, made of those of `contract` for a state.
+    fn join(w: *Walk, loc: SrcLoc, name: []const u8, used: *form.Payload, arguments: Arguments, contract: ?Arguments) Error!void {
         const u = w.u;
         const a = u.a;
         var out: std.ArrayList(form.Setting) = .fromOwnedSlice(w.p.body().?.config);
@@ -710,7 +708,7 @@ const Walk = struct {
             joined.origin = origin;
             if (try w.takes(used, setting) != null) {
                 joined.of_arguments = true;
-                joined.value = try w.closed(loc, name, used, setting, types, given, values, &joined.takes) orelse continue;
+                joined.value = try w.closed(loc, name, used, setting, arguments, contract, &joined.takes) orelse continue;
             }
             try out.append(a, joined);
         }
@@ -738,46 +736,78 @@ const Walk = struct {
     ///   (let ((GIVEN TYPE (with-effects (alloc) WRITTEN))...)
     ///     (let ((ARG TYPE GIVEN)...) VALUE))
     ///
+    /// For a state the GIVENs of `contract` that a WRITTEN reads come first.
+    ///
     /// WRITTEN is evaluated here besides in the body, so it may have no
     /// effect. Null when it cannot be: it reads what the body binds around the
     /// `use`. Where only DFL can tell, that is refused later (`form.Late`), as
     /// is what the body narrows there. `given_to`: the GIVENs, which are to be
     /// right for every input (start.zig).
-    fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node, given_to: *[]const form.Taken) Error!?Node {
+    fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *form.Payload, setting: *const form.Setting, arguments: Arguments, contract: ?Arguments, given_to: *[]const form.Taken) Error!?Node {
         const u = w.u;
         const a = u.a;
-        var outer: std.ArrayList(Parser.LetBindingNode) = .empty;
+        const params = used.function.function_definition.arglist.arg[1..];
         var inner: std.ArrayList(Parser.LetBindingNode) = .empty;
-        var taken: std.ArrayList(form.Taken) = .empty;
-        var known = true;
-        for (used.function.function_definition.arglist.arg[1..], used.body().?.args, types, given, values) |param, arg, t, g, value| {
+        const takes_it = try a.alloc(bool, params.len);
+        for (params, arguments.types, arguments.values, takes_it) |param, t, value, *is| {
             const own = param.value.arg;
-            if (try namedOf(a, u.module, setting.value, &.{own.name}, .may) == null) continue;
-            if (g) |is| {
+            is.* = try namedOf(a, u.module, setting.value, &.{own.name}, .may) != null;
+            if (is.*) try inner.append(a, try u.binding(loc, own.name, t, value));
+        }
+
+        var c: Closing = .{ .w = w, .name = name, .setting = setting };
+        if (contract) |of| for (of.args, of.types, of.given) |arg, t, g| if (g) |is| {
+            for (arguments.given, takes_it) |state_given, taken| {
+                if (taken) if (state_given) |state_is| if (try namedOf(a, u.module, state_is.value, &.{is.id}, .may) != null) break;
+            } else continue;
+            try c.add(arg, t, is, true);
+        };
+        for (arguments.args, arguments.types, arguments.given, takes_it) |arg, t, g, taken| {
+            // What a state is given reads only what is `contract`'s.
+            if (taken) if (g) |is| try c.add(arg, t, is, contract == null);
+        }
+        if (!c.known) return null;
+        given_to.* = c.taken.items;
+        return try u.let(loc, c.bindings.items, try u.let(loc, inner.items, setting.value));
+    }
+
+    /// The GIVENs of a CONFIG's VALUE that the body of `w` gives the spec or
+    /// the state `name`.
+    const Closing = struct {
+        w: *Walk,
+        name: []const u8,
+        setting: *const form.Setting,
+        bindings: std.ArrayList(Parser.LetBindingNode) = .empty,
+        taken: std.ArrayList(form.Taken) = .empty,
+        /// Whether each is known before the body runs.
+        known: bool = true,
+
+        /// Add `is`, for the argument `arg`. `of_body`: whether it is written
+        /// in the body, and so may read what that binds.
+        fn add(c: *Closing, arg: form.Arg, t: *Node, is: Given, of_body: bool) Error!void {
+            const w = c.w;
+            const u = w.u;
+            const a = u.a;
+            if (of_body) {
                 if (try namedOf(a, u.module, is.value, w.locals.items, .does)) |late| {
-                    known = false;
-                    try w.refuse(is.at, kinds.late_argument, arg.name, try w.whyLate(name, setting, try a.print("`{s}`", .{dfl.Resolver.lastComponent(u.module.symbol_table.get(late))})));
-                    continue;
+                    c.known = false;
+                    return w.refuse(is.at, kinds.late_argument, arg.name, try w.whyLate(c.name, c.setting, try a.print("`{s}`", .{dfl.Resolver.lastComponent(u.module.symbol_table.get(late))})));
                 }
                 try w.late.append(a, .{ .given = is.id, .refused = .{
                     .loc = is.at,
-                    .problem = .{ .kind = kinds.late_argument, .name = arg.name, .detail = try w.whyLate(name, setting, "what it reads, as the body binds or narrows it,") },
+                    .problem = .{ .kind = kinds.late_argument, .name = arg.name, .detail = try w.whyLate(c.name, c.setting, "what it reads, as the body binds or narrows it,") },
                 } });
-                try taken.append(a, .{
-                    .given = is.id,
-                    .arg = arg.name,
-                    .loc = is.at,
-                    .detail = try a.print("the CONFIG of `{s}`, which the SUT starts with, sets `{s}` by it", .{ name, setting.path }),
-                });
-                const body = try a.dupe(Node, &.{is.value});
-                try outer.append(a, try u.binding(is.at, is.id, t, .{ .progn = .{ .loc = is.at, .body = body, .effects = .{ .alloc = true } } }));
             }
-            try inner.append(a, try u.binding(loc, own.name, t, value));
+            try c.taken.append(a, .{
+                .given = is.id,
+                .arg = arg.name,
+                .loc = is.at,
+                .detail = try a.print("the CONFIG of `{s}`, which the SUT starts with, sets `{s}` by it", .{ c.name, c.setting.path }),
+            });
+            const body = try a.dupe(Node, &.{is.value});
+            try c.bindings.append(a, try u.binding(is.at, is.id, t, .{ .progn = .{ .loc = is.at, .body = body, .effects = .{ .alloc = true } } }));
         }
-        if (!known) return null;
-        given_to.* = taken.items;
-        return try u.let(loc, outer.items, try u.let(loc, inner.items, setting.value));
-    }
+    };
 
     /// Why the CONFIG of the spec `name` cannot have a value that reads `what`.
     fn whyLate(w: *Walk, name: []const u8, setting: *const form.Setting, what: []const u8) Error![]const u8 {

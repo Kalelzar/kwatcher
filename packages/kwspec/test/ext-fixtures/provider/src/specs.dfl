@@ -23,6 +23,7 @@
 (require kwspec:http)
 (require kwspec:http-client)
 (require kwspec-provider:shared)
+(require std:time)
 
 (defun handlers ((ex kwspec:executor))
   "How many handlers are in force."
@@ -114,5 +115,46 @@
   "What a state's spec is not given is an input, after those of the contract."
   (kwspec:verify kwspec-provider:shared:gives-up :channel public)
   (kwspec:check #f))
+
+;;; What the verify gives reaches the CONFIG of the spec that the state uses:
+;;; the SUT waits as long for the upstream, and 30 s, longer than a `verify`
+;;; waits, without it.
+
+(defun took ((start u64) (after u32))
+  "Whether AFTER ms are over since START, some of the clock's ticks aside."
+  (>= (+| u64 (-| u64 (std:time:now) start) 50) after))
+
+(defstate (gave-up-once (after kwspec-provider:shared:wait))
+  "The SUT gave up on the upstream once."
+  (kwspec:verify kwspec-provider:shared:gives-up-after :channel admin
+    :o (kwspec-provider:shared:make-order :item "mug" :qty 3) :after after))
+
+(defspec configures-by-a-literal () ()
+  "What the verify gives is written out."
+  (let ((start u64 (std:time:now)))
+    (kwspec:verify kwspec-provider:shared:gives-up-after :channel public :after 1200)
+    (let ((waited bool (took start 1200)))
+      (kwspec:check waited))))
+
+(defspec configures-by-an-argument ((after kwspec-provider:shared:wait)) ()
+  "What it gives is an argument of the spec."
+  (let ((start u64 (std:time:now)))
+    (kwspec:verify kwspec-provider:shared:gives-up-after :channel public :after after)
+    (let ((waited bool (took start after)))
+      (kwspec:check waited))))
+
+(defspec configures-through-a-state () ()
+  "The state gives it on, and a used spec too."
+  (let ((start u64 (std:time:now)))
+    (kwspec:verify kwspec-provider:shared:refuses-while-slow :channel public :after 1200)
+    (let ((waited bool (took start 1200)))
+      (kwspec:check waited))))
+
+(defspec configures-through-a-used () ()
+  "Gives it to a spec that verifies."
+  (let ((start u64 (std:time:now)))
+    (kwspec:use configures-by-an-argument :after 1200)
+    (let ((waited bool (took start 1200)))
+      (kwspec:check waited))))
 
 (export handlers)

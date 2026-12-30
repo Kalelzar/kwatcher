@@ -439,7 +439,8 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
 }
 
 /// Run the suite of provider/, whose specs verify contracts (§13.3). What a
-/// state uses is its spec's: the CONFIG, the inputs, and what blocks it.
+/// state uses is its spec's: the CONFIG, which takes what the `verify` gives,
+/// the inputs, and what blocks it.
 fn provider(r: *Runner, harness: []const u8, sut: []const u8) !void {
     const all = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut }, ".");
     if (!std.meta.eql(all.term, .{ .exited = 1 }) or !std.mem.eql(u8, all.stdout, "times-out\tfailed check\n" ++
@@ -453,7 +454,11 @@ fn provider(r: *Runner, harness: []const u8, sut: []const u8) !void {
         "uses-what-verifies\tpassed\n" ++
         "state-shows-values\tfailed precondition\n" ++
         "inputs-of-a-state\tblocked by times-out\n" ++
-        "11 specs: 8 passed, 2 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n")) r.wrong("provider: {f}\n{s}{s}", .{ all.term, all.stdout, all.stderr });
+        "configures-by-a-literal\tpassed\n" ++
+        "configures-by-an-argument\tpassed\n" ++
+        "configures-through-a-state\tpassed\n" ++
+        "configures-through-a-used\tpassed\n" ++
+        "15 specs: 12 passed, 2 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n")) r.wrong("provider: {f}\n{s}{s}", .{ all.term, all.stdout, all.stderr });
     r.expect("state-shows-values", all.stderr, "\n  precondition failed: `upstream-asks`: check\n");
     r.expect("state-shows-values", all.stderr, ": (verify is-asked-too-much :channel public)\n  (= path \"/price\")\n     |\n     \"/prices\"\n");
     r.expect("inputs-of-a-state", all.stderr, "\n    gives-up.o = #S(kwspec-provider:shared:order :item \"\" :qty 1)\n" ++

@@ -1,6 +1,7 @@
 ;;; pkgdfl.lock: the packages the package kwspec-provider depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
 ;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
 (lockfile 4 :package kwspec-provider)
+(package std:time :registry builtin :version "0.1.0" :hash "14be6d3cd24559d50746d607773b6baf")
 (lazy kw-core :registry zig :path "../../../../core")
 (lazy kw-kwev :registry zig :path "../../../../kwev")
 (lazy kwspec :registry local :path "../../..")

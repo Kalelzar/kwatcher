@@ -1095,9 +1095,9 @@ pub fn main(init: std.process.Init) !u8 {
     for (fixtures) |f| {
         const path = try arena.print("test/ext-fixtures/refused/{s}.dfl", .{f.name});
         const got = try r.run(&.{
-            dfl,                          "--check",             "--library",           "src/kwspec.dfl",
-            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl", "src/kwspec/host.dfl", "src/kwspec/http.dfl",
-            "src/kwspec/http-client.dfl", path,
+            dfl,                          "--check",                 "--library",           "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl",     "src/kwspec/host.dfl", "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", "src/kwspec/contract.dfl", path,
         });
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.name, got.term, got.stderr });
         const output = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });
