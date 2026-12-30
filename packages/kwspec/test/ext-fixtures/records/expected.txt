@@ -1,0 +1,4 @@
+kwspec-records:prices-a-line	1ec534351c998a7d2cce522988c16373355708b403f1c31580545b8118f7d8a0
+kwspec-records:refuses-in-any-words	7525ba317012b84e8ecd92704172fbeef8eaa5939e12ab761bf0f1ada2279bdf
+kwspec-records:refuses-in-its-own-words	70add19196aa2c37cb4e65f5f85a391ba7c64c8f211ab5e5395f59737c8255aa
+kwspec-records:refuses-what-is-no-line	137e0cb3f093a070c9c063d4ecd42f2abb2e13179883bee154252f89260b1b44

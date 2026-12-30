@@ -231,7 +231,8 @@
   "Sends M, a request of the contract C, in the body of EX, and holds the response to C."
   (let ((all executor (in-force ex))
         (check (fn (u16 string) kwspec:host:verdict) (.check c)))
-    (kwspec:host:verify (.sut ex) site later channel (.name c) (.response c) m
+    (kwspec:host:verify (.sut ex) site later channel (.name c) (.response c)
+                        (.path c) (.form c) (.types c) m
                         $(((r record)) (funcall check (kwspec:host:status r) (kwspec:host:body r)))
                         (.ids all) (dispatcher all))))
 
