@@ -53,9 +53,10 @@
 //!   such a suite lets him see, and of the visible suite all that it writes for
 //!   the gate. Those of the integration one with a live argument never have its
 //!   value in what they say, and without one come to no verdict (`live`);
-//! - `--all` of the package `passed_on` passes, and a request the SUT makes of
-//!   its upstream, which this program is then (`Upstream`), gets there as the
-//!   SUT made it, and without an upstream there a spec exits with 3;
+//! - `--all` of the package `passed_on` passes but for the spec that says a
+//!   delayed price is free, whose report names the fault; a request the SUT
+//!   makes of its upstream, which this program is then (`Upstream`), gets there
+//!   as the SUT made it, and without an upstream there a spec exits with 3;
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -788,15 +789,28 @@ fn mustFail(r: *Runner, dir: []const u8, named: []const []const u8) !void {
 /// upstream is this program (`Upstream`), so its `contents` runs no test.
 const passed_on: @TypeOf(beside[0]) = .{
     .package = "test/passthrough-specs",
-    .exit = 0,
+    .exit = 1,
     .ran = "a-real-price-is-taken\tpassed\n" ++
         "a-redirect-is-the-suts\tpassed\n" ++
         "a-real-failure-is-passed-on\tpassed\n" ++
         "one-is-real-and-one-is-not\tpassed\n" ++
         "the-second-is-real\tpassed\n" ++
-        "5 specs: 5 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+        "a-slow-price-is-taken\tpassed\n" ++
+        "a-price-too-late-is-502\tpassed\n" ++
+        "a-delayed-price-is-not-free\tfailed check\n" ++
+        "8 specs: 7 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
     .says = &.{},
-    .implementer = "",
+    .implementer = "spec a-delayed-price-is-not-free: failed: check\n" ++
+        "  Says that a slow price costs nothing, which it does not.\n" ++
+        "  defspec at specs/passthrough.dfl:115\n" ++
+        "  seed 7\n" ++
+        "  passthrough of http-client to http://127.0.0.1:47193\n" ++
+        "  fault on http-client: delay 300 ms\n" ++
+        "  failed 2 of 2 re-runs\n" ++
+        "at specs/passthrough.dfl:119: (check (= (kwspec:http:status raw) 200))\n" ++
+        "  (= (kwspec:http:status raw) 200)\n" ++
+        "     |\n" ++
+        "     201\n",
 };
 
 /// The upstream of `passed_on`, whose suite has its port.
@@ -825,12 +839,14 @@ const Upstream = struct {
         while (!std.mem.endsWith(u8, head.items, "\r\n\r\n")) try head.appendSlice(up.arena, try reader.interface.takeDelimiterInclusive('\n'));
         try up.got.append(up.arena, head.items);
         var writer = conn.writer(up.io, &.{});
-        try writer.interface.writeAll(if (std.mem.startsWith(u8, head.items, "GET /price?item=moved "))
-            "HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n"
-        else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken "))
-            "HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
-        else
-            "HTTP/1.1 200 OK\r\nX-Upstream: real\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"price\":200}\r\n0\r\n\r\n");
+        if (std.mem.startsWith(u8, head.items, "GET /price?item=moved ")) {
+            try writer.interface.writeAll("HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n");
+        } else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken ")) {
+            try writer.interface.writeAll("HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        } else {
+            // When it answers, on the clock of the specs' `std:time:now`.
+            try writer.interface.print("HTTP/1.1 200 OK\r\nX-Upstream: real\r\nX-Answered-At: {d}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{{\"price\":200}}\r\n0\r\n\r\n", .{std.Io.Timestamp.now(up.io, .real).toMilliseconds()});
+        }
     }
 };
 
@@ -845,8 +861,9 @@ fn passthrough(r: *Runner, harness: []const u8, sut: []const u8) !void {
         defer serving.cancel(r.io);
         try suiteBeside(r, harness, sut, passed_on);
 
-        // One for each `(passthrough)` that ran, and none for the redirect.
-        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug" };
+        // One for each request passed on, and none for the redirect.
+        // The last three are those of the spec that fails and runs twice more.
+        const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug", "mug", "mug", "mug", "mug", "mug", "mug" };
         if (up.got.items.len != wanted.len) r.wrong("the upstream got {d} requests, not {d}", .{ up.got.items.len, wanted.len });
         for (up.got.items[0..@min(up.got.items.len, wanted.len)], wanted) |head, item| {
             const start = try r.arena.print("GET /price?item={s} HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\nconnection: close\r\n", .{ item, Upstream.port });

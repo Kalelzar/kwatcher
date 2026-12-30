@@ -41,7 +41,8 @@
 //!   settled. It takes no record and moves no window, and what it matches is
 //!   not matched for `closed`, which is checked after it.
 //! - A forwarded request (§10.1) is a record from the time the SUT made it, and
-//!   a form looks at it once the upstream has responded. Until then nothing
+//!   a form looks at it once the upstream has responded, and a `delay` on it
+//!   has passed (§8.5). Until then nothing
 //!   settles, and the response, which the SUT has yet to act on, restarts the
 //!   settle period. While a form waits for one, its handlers take what came
 //!   after it.
@@ -508,7 +509,7 @@ pub const Run = struct {
                 handler.used += 1;
                 entry.answered = true;
                 entry.matched = true;
-                if (response.passthrough) entry.forward = try run.passOn(site, entry.record) else try run.answer(site, entry.record, response);
+                if (response.passthrough) entry.forward = try run.passOn(site, entry.record, response.delay) else try run.answer(site, entry.record, response);
                 break;
             }
         }
@@ -533,10 +534,10 @@ pub const Run = struct {
     // -- Passthrough (§10) ------------------------------------------------
 
     /// Forwards the request `r` to the upstream of its channel. `passBack`
-    /// answers it.
-    fn passOn(run: *Run, site: []const u8, r: *records.Record) Error!*process.Forward {
+    /// answers it, `delay_ms` after the upstream did.
+    fn passOn(run: *Run, site: []const u8, r: *records.Record, delay_ms: u64) Error!*process.Forward {
         const channel = try run.known(site, r.channel);
-        return run.proc.forward(r, channel.upstream) catch |err| switch (err) {
+        return run.proc.forward(r, channel.upstream, delay_ms) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // What the SUT asks for is no request.
             error.UnknownMethod, error.InvalidHeader => return run.fail(.transport, site, "  {f} cannot be forwarded: {t}\n", .{ r, err }),
@@ -1409,7 +1410,7 @@ fn onAmqp(quantifier: Quantifier, n: u32, body: []const u8) Clause {
     return .{ .text = body, .channel = "amqp", .quantifier = quantifier, .n = n };
 }
 
-const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false };
+const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0 };
 
 const None = struct {
     fn call(_: None, _: u32, _: u32, _: Record) error{}!?Response {
@@ -2431,8 +2432,9 @@ test "an answer or a tick the SUT does not take is its fault while it runs, and 
 /// Passes on every request but that whose body is `mocked`.
 const PassesOn = struct {
     mocked: []const u8 = "-",
+    delay: u64 = 0,
     fn call(p: PassesOn, _: u32, _: u32, r: Record) error{}!?Response {
-        return .{ .status = 200, .headers = &.{}, .body = "mock", .passthrough = !std.mem.eql(u8, r.r.body, p.mocked) };
+        return .{ .status = 200, .headers = &.{}, .body = "mock", .passthrough = !std.mem.eql(u8, r.r.body, p.mocked), .delay = p.delay };
     }
 };
 
@@ -2522,6 +2524,64 @@ fn passesOn(comptime interim: []const u8) !void {
     for ([_][]const u8{ "X-A", "busy" }) |text| try testing.expect(std.mem.find(u8, answer, text) != null);
     for ([_][]const u8{ "hint", "HTTP/1.1" }) |text| try testing.expectEqual(null, std.mem.find(u8, answer, text));
     try testing.expect(std.mem.find(u8, answer, &.{ 503 & 0xff, 503 >> 8 }) != null);
+}
+
+/// What the SUT reads of its two answers, and when.
+const Answers = struct {
+    at_ms: [2]i64 = undefined,
+    frames: [2][]const u8 = undefined,
+
+    fn read(a: *Answers, arena: std.mem.Allocator, input: std.Io.File) !void {
+        var stream: core.test_client.FrameStream = undefined;
+        stream.init(testing.io, input);
+        try stream.header("http-client");
+        for (&a.at_ms, &a.frames) |*at, *frame| {
+            frame.* = (try stream.next(arena)).?;
+            at.* = nowMs(testing.io);
+        }
+    }
+};
+
+test "a delayed response reaches the SUT that long after the upstream's, and another request is answered at once" {
+    var p: Passing = undefined;
+    try p.init("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nreal");
+    defer p.deinit();
+    try p.request("slow");
+    try p.request("mocked");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var answers: Answers = .{};
+    var reading = try testing.io.concurrent(Answers.read, .{ &answers, arena_state.allocator(), p.w.ch.sut_input });
+    const start = nowMs(testing.io);
+    p.up.release.set(testing.io);
+    // The `await` holds for the delayed request, once that has its response.
+    const r = try p.f.run.awaitRecords("s", "http-client", .some, 0, null, Responded{ .status = 200 }, &.{p.handler}, PassesOn{ .mocked = "mocked", .delay = 500 });
+    try testing.expectEqualStrings("slow", r.r.body);
+    try testing.expectEqualStrings("real", r.r.response.?.body);
+    try reading.await(testing.io);
+    try testing.expect(std.mem.find(u8, answers.frames[0], "mock") != null);
+    try testing.expect(std.mem.find(u8, answers.frames[1], "real") != null);
+    try testing.expect(answers.at_ms[0] - start < 500);
+    try testing.expect(answers.at_ms[1] - p.up.answered_ms >= 500);
+}
+
+test "a delay is not waited out for an upstream that fails, nor by a run that ends" {
+    var p: Passing = undefined;
+    try p.init("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort");
+    defer p.deinit();
+    p.up.release.set(testing.io);
+    try p.request("x");
+    try testing.expectError(error.SpecFailed, p.f.run.awaitRecords("s", "http-client", .some, 0, null, Responded{ .status = 200 }, &.{p.handler}, PassesOn{ .delay = std.math.maxInt(u64) }));
+    try p.f.expectFailure(.environment, "  the upstream http://127.0.0.1:");
+
+    // `deinit` cancels the one that is held.
+    var held: Passing = undefined;
+    try held.init("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    defer held.deinit();
+    held.up.release.set(testing.io);
+    try held.request("x");
+    try testing.expectError(error.SpecFailed, held.f.run.awaitRecords("s", "http-client", .some, 0, 200, Responded{ .status = 200 }, &.{held.handler}, PassesOn{ .delay = std.math.maxInt(u64) }));
+    try held.f.expectFailure(.@"await-timeout", " ms for the upstream http://127.0.0.1:");
 }
 
 test "while an upstream has yet to respond another request is answered, and nothing settles" {

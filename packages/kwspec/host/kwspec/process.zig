@@ -170,6 +170,9 @@ pub const Forward = struct {
     upstream: []const u8,
     arena: std.heap.ArenaAllocator,
     since_ms: i64,
+    /// How long the response is held before it is the outcome (`delay`,
+    /// §8.5), in ms; 0 for none.
+    delay_ms: u64 = 0,
     task: ?std.Io.Future(void) = null,
     /// The upstream is connected, with its TLS.
     reached: std.atomic.Value(bool) = .init(false),
@@ -440,11 +443,11 @@ pub const Process = struct {
     /// Sends the request `r` of the SUT's to the origin `upstream` on a task of
     /// its own, which sets `outcome` and wakes who waits for the inbox. On an
     /// error nothing is sent.
-    pub fn forward(self: *Process, r: *Record, upstream: []const u8) !*Forward {
+    pub fn forward(self: *Process, r: *Record, upstream: []const u8, delay_ms: u64) !*Forward {
         const arena = self.arena.allocator();
         try self.forwards.ensureUnusedCapacity(arena, 1);
         const f = try arena.create(Forward);
-        f.* = .{ .request = r, .upstream = upstream, .arena = .init(self.gpa), .since_ms = nowMs(self.io) };
+        f.* = .{ .request = r, .upstream = upstream, .arena = .init(self.gpa), .since_ms = nowMs(self.io), .delay_ms = delay_ms };
         errdefer f.arena.deinit();
         const request = try forwarding.requestOf(f.arena.allocator(), upstream, r);
         f.task = try self.io.concurrent(runForward, .{ self, f, request });
@@ -454,6 +457,9 @@ pub const Process = struct {
 
     fn runForward(self: *Process, f: *Forward, request: forwarding.Request) void {
         const got = forwarding.send(self.gpa, self.io, f.arena.allocator(), request, self.inbox.limit, &f.reached);
+        // A response is held on this task, so that nothing else waits for it.
+        // A failure is none, and is told at once. Canceled, the run is over.
+        if (got) |_| self.hold(f.delay_ms) catch return else |_| {}
         self.inbox.mutex.lockUncancelable(self.io);
         defer self.inbox.mutex.unlock(self.io);
         if (got) |response| {
@@ -463,6 +469,18 @@ pub const Process = struct {
         // The harness holds it, as it does what the SUT sends (§8.4).
         if (self.inbox.held > self.inbox.limit or got == error.StreamTooLong) self.inbox.overflowed = true;
         self.inbox.change(self.io);
+    }
+
+    /// Waits `ms` at least: one sleep of the system's may end early.
+    fn hold(self: *Process, ms: u64) std.Io.Cancelable!void {
+        if (ms == 0) return;
+        // `nowMs` rounds down, so one more. No run lasts `maxInt(i32)` ms.
+        const until = nowMs(self.io) + @as(i64, @intCast(@min(ms, std.math.maxInt(i32)))) + 1;
+        while (true) {
+            const left = until - nowMs(self.io);
+            if (left <= 0) return;
+            try self.io.sleep(.fromMilliseconds(left), .awake);
+        }
     }
 
     /// What became of `f`, null while the upstream has not responded.

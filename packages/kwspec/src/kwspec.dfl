@@ -44,7 +44,7 @@
 
 (deferrors form-error
   "A body form that is written wrong."
-  :malformed-form :unknown-quantifier :unknown-response :comes-with-phase-2d)
+  :malformed-form :unknown-quantifier :unknown-response :comes-with-phase-2d :unassigned-fault)
 
 (defun ms ((n u64))
   "N milliseconds."
@@ -232,9 +232,9 @@
     (push-back headers (kwspec:host:make-header :name "content-type" :value "application/json"))
     (kwspec:host:make-response :status status :headers headers :body body)))
 
-(defun passed-on ()
-  "What `(passthrough)` answers: what the channel's upstream does."
-  (kwspec:host:make-response :status 0 :headers nil :body "" :passthrough #t))
+(defun passed-on ((delay u64))
+  "What `(passthrough)` answers: what the channel's upstream does, DELAY milliseconds after it does; 0 for `(passthrough)` alone."
+  (kwspec:host:make-response :status 0 :headers nil :body "" :passthrough #t :delay delay))
 
 (defun decode-body [[t type]] ((r record))
   "What the body of R, as JSON, makes of a T."
@@ -601,8 +601,24 @@ top-level form has, as those one macro call makes have one column."
   "Whether NAME is a response of the design's phase 2d."
   (or (= name "contract") (= name "respond-recorded")))
 
+(defun delay-of ((passthrough (list dfull:form)))
+  "The D of `(passthrough (delay D))`, from the items of the response PASSTHROUGH; 0 when it has none. `delay` is the one fault there is (design §8.5)."
+  (declare (raises :malformed-form :comes-with-phase-2d :unassigned-fault))
+  (if (= (length passthrough) 1)
+      (dfull:form:literal (dfull:literal:integer "0"))
+      (let ((fault dfull:form (item passthrough 1)))
+        ;; What a capture is named.
+        (typecase fault (dfull:form:keyword (raise :comes-with-phase-2d)) (nil))
+        (when (= (head-of fault) "") (raise :malformed-form))
+        (unless (= (head-of fault) "delay") (raise :unassigned-fault))
+        (let ((parts (list dfull:form) (dfull:items fault)))
+          (unless (= (length parts) 2) (raise :malformed-form))
+          (when (> (length passthrough) 2)
+            (typecase (item passthrough 2) (dfull:form:keyword (raise :comes-with-phase-2d)) ((raise :malformed-form))))
+          (item parts 1)))))
+
 (defmacro on (&whole form &rest forms)
-  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, or (passthrough), what the channel's upstream responds to it; and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish."
+  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, or (passthrough), what the channel's upstream responds to it, which (passthrough (delay D)) holds for D milliseconds; and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish."
   (declare (transparent))
   (let ((site dfull:form (site-of "on" form forms))
         (channel dfull:form (string-form (name-of (item forms 0))))
@@ -619,11 +635,13 @@ top-level form has, as those one macro call makes have one column."
       (when (later-response-p (head-of it)) (raise :comes-with-phase-2d)))
     (when (= (length responses) 0) (raise :malformed-form))
     (foreach responses
+      ;; A fault as a response belongs to no phase yet (§15.1).
+      (when (= (head-of it) "fault") (raise :unassigned-fault))
       (unless (or (= (head-of it) "respond") (= (head-of it) "reply") (= (head-of it) "passthrough")) (raise :unknown-response))
       (let ((parts (list dfull:form) (dfull:items it))
             (replies bool (= (head-of it) "reply"))
             (passes bool (= (head-of it) "passthrough"))
-            (answer dfull:form (cond (passes '(kwspec::passed-on))
+            (answer dfull:form (cond (passes `(kwspec::passed-on ,(delay-of parts)))
                                      (replies `(kwspec:amqp:reply ,(item parts 1)))
                                      (#t `(answer ,(item parts 1) ,(item parts 2)))))
             (number dfull:form (dfull:form:literal (dfull:literal:integer (format "~D" at)))))
@@ -632,8 +650,6 @@ top-level form has, as those one macro call makes have one column."
         ;; One `passthrough` is enough for the channel to need an upstream.
         (unless (= answers "passthrough") (setf answers (head-of it)))
         (when (and replies (> (length parts) 2)) (raise :malformed-form))
-        ;; A delay, and what a capture is named.
-        (when (and passes (> (length parts) 1)) (raise :comes-with-phase-2d))
         (setf at (+| u64 at 1))
         (push-back clauses `(,(if (= at (length responses)) '#t `(= ,n ,number)) ,answer))))
     `(setf ,(symbol-form "ex")

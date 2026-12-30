@@ -250,6 +250,15 @@ report has the request, `waited 9950 ms for the upstream`: give the `await` a
 longer `:timeout`. The report of a spec that failed names each upstream,
 `passthrough of idp to https://auth.example`.
 
+`(passthrough (delay D))` holds what the upstream responds for D milliseconds,
+`(ms 300)` or `(seconds 2)`, before the SUT has it. The handlers answer the SUT's
+other requests meanwhile, and a SUT that waits less long than D takes the path of
+its own timeout. Nothing settles while a response is held: a D longer than the
+form that waits, or than the 10 seconds that the end of a spec does, is that
+wait's timeout. `delay` is the one fault there is: every other, and `(fault ...)`
+as a response, is the compile error `:unassigned-fault`. The report of a spec
+that failed names each delay it injected, `fault on idp: delay 300 ms`.
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
