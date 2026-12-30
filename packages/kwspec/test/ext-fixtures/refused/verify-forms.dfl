@@ -1,0 +1,42 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `verify` that its macro refuses, and one in an invariant.
+
+(module kwspec-fixtures:verify-forms)
+(require kwspec)
+(require kwspec:http)
+
+(defcontract answers ()
+  "Is of the family http."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec written-wrong () ()
+  "Names no contract, or no channel, or two."
+  (kwspec:verify) ;! :malformed-form
+  (kwspec:verify "answers") ;! :malformed-form
+  (kwspec:verify answers :channel) ;! :malformed-form
+  (kwspec:verify answers :channel "public") ;! :malformed-form
+  (kwspec:verify answers :channel public :channel public)) ;! :malformed-form
+
+(definvariant looks-back
+  "Looks at a run that is over."
+  (kwspec:verify answers)) ;! in definvariant looks-back: an invariant looks at a run that is over: it has no `verify`
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

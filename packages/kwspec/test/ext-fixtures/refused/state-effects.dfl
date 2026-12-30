@@ -1,0 +1,56 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A state may have the effects of a spec, which it is a part of, and so may
+;;; what a contract gives it.
+
+(module kwspec-fixtures:state-effects)
+(require kwspec)
+(require kwspec:http)
+(require std:fs)
+(require std:net:http :as web)
+
+(defsuite effectful ((public :real :driver http)) "Has one channel.")
+
+(defun ask ()
+  "The status of a page."
+  (web:response:status (web:fetch web:method:get "http://upstream.test/")))
+
+(defstate (reads-a-file) ;! effect not allowed in 'kwspec-fixtures:state-effects:reads-a-file' — has fs-read, which effect context `state body` does not allow
+  "Looks at a file."
+  (std:fs:exists-p "package.dfl"))
+
+(defstate (asks)
+  "Reaches the net by itself."
+  (kwspec:check (> (ask) 0))) ;! effect outside its with-effects bound in 'kwspec-fixtures:state-effects:asks' ;! effect not allowed in 'kwspec-fixtures:state-effects:asks' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:state-effects:ask → std:net:http:fetch
+
+(defstate (waits (n u16))
+  "Has net where it waits."
+  (kwspec:send public (kwspec:http:get (format "/~D" n))))
+
+(defcontract is-ready ()
+  "Asks for what it gives its state."
+  (given waits (ask))
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec verifies-it () ()
+  "Has what the contract does."
+  (kwspec:verify is-ready)) ;! effect not allowed in 'kwspec-fixtures:state-effects:verifies-it' — a spec's body may have net only through kwspec's forms that wait, but (net :connect) is reached: kwspec-fixtures:state-effects:is-ready%given-0 → kwspec-fixtures:state-effects:ask → std:net:http:fetch
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

@@ -42,9 +42,27 @@
 //! A type of SPEC's arguments is read as SPEC's module reads it: another
 //! module names it by an alias defined there, `SPEC%ARG%type`.
 //!
-//! The specs are done in the order they use each other, a used one first. All
-//! of this is before DFL resolves the program, so what the types say of it
-//! DFL reports, at the VALUE.
+//! `(verify CONTRACT [:channel CH] [:ARG VALUE]...)` (§13.3), whose macro gives
+//!
+//!   (kwspec::%verify ex SITE #'CONTRACT "" "CH" [:ARG VALUE]...)
+//!
+//! with "" for no CH, is written out here too, as it runs a body as well, that
+//! of the contract's `(given STATE GIVEN-ARG...)`:
+//!
+//!   (let ((GIVEN TYPE (kwspec::given [TYPE] VALUE))...)
+//!     (progn
+//!       what (use STATE :ARG (CONTRACT%given-K PARAM...)...) comes to
+//!       (kwspec::verify-contract ex SITE "" "CH" (CONTRACT%contract) (CONTRACT PARAM...))))
+//!
+//! so that all said above of a used spec holds for the state: what fails there
+//! is a precondition, and its handlers answer until the spec ends. A PARAM that
+//! is not given becomes an argument of the spec, `CONTRACT.PARAM`. STATE is
+//! found by its name alone: the contract's module may be of a package that
+//! knows none of the program's. Which channel it is, channels.zig says.
+//!
+//! The specs and states are done in the order they use each other, a used one
+//! first. All of this is before DFL resolves the program, so what the types say
+//! of it DFL reports, at the VALUE.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -62,49 +80,91 @@ fn kind(comptime name: []const u8, comptime description: []const u8) Kind {
 }
 
 const kinds = struct {
-    const unknown_spec = kind("unknown_spec", "a `use` of what is no spec of the program:");
-    const unknown_argument = kind("unknown_argument", "a `use` gives an argument that the spec does not have:");
-    const argument_twice = kind("argument_twice", "a `use` gives an argument twice:");
-    const malformed_use = kind("malformed_use", "a `use` that is written wrong, of the spec");
-    const use_cycle = kind("use_cycle", "a cycle of `use`s, of the spec");
+    const no_state = kind("no_state", "a `verify` of a contract whose state the program does not define:");
+    const state_arguments = kind("state_arguments", "a `verify` of a contract that gives its state too many arguments or too few:");
     const config_conflict = kind("config_conflict", "a `use` joins two CONFIGs that set the path");
     const late_argument = kind("late_argument", "a CONFIG takes a value that is known only as the spec runs, of the argument");
 };
 
-/// What the macro expands to, read.
-pub const Call = struct {
-    ex: Parser.RefNode,
-    site: Parser.StringNode,
-    spec: Parser.FuncRefNode,
-    /// Each `:ARG VALUE`, and what is none.
-    args: []Node,
+/// The forms that run a body from elsewhere.
+pub const Which = enum {
+    use,
+    verify,
 
-    /// The spec's name, without its module.
-    pub fn name(c: Call, module: *const Module) []const u8 {
-        return dfl.Resolver.lastComponent(module.function_table.get(c.spec.symbol_id));
+    /// How many of the operands of the macro's call are before its `:ARG`s.
+    fn operands(which: Which) usize {
+        return if (which == .use) 3 else 5;
+    }
+
+    /// What it names.
+    fn noun(which: Which) []const u8 {
+        return if (which == .use) "spec" else "contract";
+    }
+
+    fn unknown(which: Which) Kind {
+        return if (which == .use) kind("unknown_spec", "a `use` of what is no spec of the program:") else kind("unknown_contract", "a `verify` of what is no contract of the program:");
+    }
+
+    fn unknownArgument(which: Which) Kind {
+        return if (which == .use) kind("unknown_argument", "a `use` gives an argument that the spec does not have:") else kind("unknown_argument", "a `verify` gives an argument that the contract does not have:");
+    }
+
+    fn argumentTwice(which: Which) Kind {
+        return if (which == .use) kind("argument_twice", "a `use` gives an argument twice:") else kind("argument_twice", "a `verify` gives an argument twice:");
+    }
+
+    fn malformed(which: Which) Kind {
+        return if (which == .use) kind("malformed_use", "a `use` that is written wrong, of the spec") else kind("malformed_verify", "a `verify` that is written wrong, of the contract");
+    }
+
+    fn cycle(which: Which) Kind {
+        return if (which == .use) kind("use_cycle", "a cycle of `use`s, of the spec") else kind("verify_cycle", "a cycle of `verify`s, of the state");
     }
 };
 
-/// Whether `call` is a `use`.
-fn isUse(module: *const Module, call: *const Parser.FunctionCallNode) bool {
-    return std.mem.eql(u8, channels.functionOf(module, call) orelse return false, "%use");
+/// What the macro expands to, read.
+pub const Call = struct {
+    which: Which,
+    ex: Parser.RefNode,
+    site: Parser.StringNode,
+    /// The spec, or the contract.
+    of: Parser.FuncRefNode,
+    /// Of a `verify`, its operands for the `on`s after it and the channel.
+    waits: []Node,
+    /// Each `:ARG VALUE`, and what is none.
+    args: []Node,
+
+    /// The name of the spec or the contract, without its module.
+    pub fn name(c: Call, module: *const Module) []const u8 {
+        return dfl.Resolver.lastComponent(module.function_table.get(c.of.symbol_id));
+    }
+};
+
+/// Which of the forms `call` is; null for none.
+fn whichOf(module: *const Module, call: *const Parser.FunctionCallNode) ?Which {
+    const function = channels.functionOf(module, call) orelse return null;
+    return if (std.mem.eql(u8, function, "%use")) .use else if (std.mem.eql(u8, function, "%verify")) .verify else null;
 }
 
-/// `call` as a `use`; null when it is none, or a `-->` put its value first.
+/// `call` as a `use` or a `verify`; null when it is none, or a `-->` put its
+/// value first.
 pub fn read(module: *const Module, call: *const Parser.FunctionCallNode) ?Call {
-    if (!isUse(module, call) or call.params.len < 3) return null;
+    const which = whichOf(module, call) orelse return null;
+    const n = which.operands();
+    if (call.params.len < n) return null;
     if (call.params[0] != .ref or call.params[1] != .string or call.params[2] != .func_ref) return null;
-    return .{ .ex = call.params[0].ref, .site = call.params[1].string, .spec = call.params[2].func_ref, .args = call.params[3..] };
+    return .{ .which = which, .ex = call.params[0].ref, .site = call.params[1].string, .of = call.params[2].func_ref, .waits = call.params[3..n], .args = call.params[n..] };
 }
 
-/// Write out each `use` of the specs `specs`. What is refused is added to the
-/// `refused` of the spec it is in. `whole`: whether these are all that the
+/// Write out each `use` and `verify` of the specs and states among `forms`, the
+/// program's, which have its contracts too. What is refused is added to the
+/// `refused` of the form it is in. `whole`: whether these are all that the
 /// program has, or one may have been refused as it was read.
-pub fn lower(a: std.mem.Allocator, module: *Module, specs: []const *form.Payload, whole: bool) !void {
-    const states = try a.alloc(Uses.State, specs.len);
-    @memset(states, .new);
-    var u: Uses = .{ .a = a, .module = module, .specs = specs, .states = states, .whole = whole };
-    for (0..specs.len) |i| if (states[i] == .new) try u.spec(i);
+pub fn lower(a: std.mem.Allocator, module: *Module, forms: []const *form.Payload, whole: bool) !void {
+    const progress = try a.alloc(Uses.Progress, forms.len);
+    for (progress, forms) |*to, p| to.* = if (p.body() == null) .done else .new;
+    var u: Uses = .{ .a = a, .module = module, .forms = forms, .progress = progress, .whole = whole };
+    for (0..forms.len) |i| if (progress[i] == .new) try u.lowerForm(i);
 }
 
 /// `(NAME PARAM...)`.
@@ -112,7 +172,7 @@ fn callOf(a: std.mem.Allocator, module: *Module, loc: SrcLoc, name: []const u8, 
     return .{ .function_call = .{ .loc = loc, .name = try module.function_table.add(name), .params = try a.dupe(Node, params) } };
 }
 
-/// What stands for a `use` that is refused, of the operands `params`: a form
+/// What stands for a form that is refused, of the operands `params`: a form
 /// of any type, in which what they name is used, so that DFL has no error of
 /// its own to report.
 pub fn instead(a: std.mem.Allocator, module: *Module, loc: SrcLoc, params: []const Node) error{OutOfMemory}!Node {
@@ -130,46 +190,57 @@ pub fn instead(a: std.mem.Allocator, module: *Module, loc: SrcLoc, params: []con
 const Uses = struct {
     a: std.mem.Allocator,
     module: *Module,
-    specs: []const *form.Payload,
-    states: []State,
+    forms: []const *form.Payload,
+    progress: []Progress,
     whole: bool,
-    /// The specs that are being done, each used by the one before it.
+    /// The specs and states that are being done, each used by the one before
+    /// it.
     open: std.ArrayList(usize) = .empty,
 
-    const State = enum { new, open, done };
+    const Progress = enum { new, open, done };
     const Error = error{OutOfMemory};
+    const What = std.meta.Tag(@FieldType(form.Payload, "what"));
 
-    fn spec(u: *Uses, i: usize) Error!void {
-        u.states[i] = .open;
+    fn lowerForm(u: *Uses, i: usize) Error!void {
+        u.progress[i] = .open;
         try u.open.append(u.a, i);
-        const p = u.specs[i];
+        const p = u.forms[i];
         var w: Walk = .{ .u = u, .p = p };
         try w.all(p.function.function_definition.body);
         if (w.generated.items.len > 0) try w.addArguments();
         if (w.refused.items.len > 0) p.refused = try std.mem.concat(u.a, form.Refused, &.{ p.refused, w.refused.items });
         p.refused_late = w.late.items;
         _ = u.open.pop();
-        u.states[i] = .done;
+        u.progress[i] = .done;
     }
 
-    /// The spec whose function is `id`.
-    fn defined(u: *const Uses, id: u64) ?usize {
-        return for (u.specs, 0..) |p, i| {
-            if (p.function.function_definition.name == id) break i;
+    /// The form of the kind `what` whose function is `id`.
+    fn defined(u: *const Uses, what: What, id: u64) ?usize {
+        return for (u.forms, 0..) |p, i| {
+            if (p.what == what and p.function.function_definition.name == id) break i;
         } else null;
     }
 
-    /// The spec that a function named `id` in the module `from` is of, read as
+    /// The state named `name`, whatever its module: a program has one of a
+    /// name (extension.zig).
+    fn state(u: *const Uses, name: []const u8) ?usize {
+        return for (u.forms, 0..) |p, i| {
+            if (p.what == .state and std.mem.eql(u8, p.name, name)) break i;
+        } else null;
+    }
+
+    /// The spec or contract, as `what` says, that a function named `id` in the
+    /// module `from` is of, read as
     /// DFL will read the name of its call (docs/dfl/spec/03, §3.2): also one
     /// written `PATH::NAME`, or with the path of `from` itself, and one of a
     /// module that `from` `:use`s. Whether it may be named so, and is the only
     /// one, DFL says.
-    fn find(u: *const Uses, from: []const u8, id: u64) ?usize {
-        if (u.defined(id)) |i| return i;
+    fn find(u: *const Uses, what: What, from: []const u8, id: u64) ?usize {
+        if (u.defined(what, id)) |i| return i;
         const m = u.module;
         for (m.qualified_names) |q| {
             if (q.namespace != .function or q.id != id or !q.fallsBack() or !std.mem.eql(u8, q.module, from)) continue;
-            if (u.defined(q.other)) |i| return i;
+            if (u.defined(what, q.other)) |i| return i;
         }
         inline for (.{ m.functions, m.generics }) |definitions| for (definitions) |d| if (d.name == id) return null;
         const path, const name = std.mem.cutScalarLast(u8, m.function_table.get(id), ':') orelse return null;
@@ -177,11 +248,12 @@ const Uses = struct {
         var hidden: ?usize = null;
         for (m.file_requires) |file| {
             const of = for (m.module_requires) |mr| {
-                if (std.mem.eql(u8, mr.file, file.file)) break mr.module;
+                // As DFL tells two files of one name apart.
+                if (mr.file.ptr == file.file.ptr and mr.file.len == file.file.len) break mr.module;
             } else continue;
             if (!std.mem.eql(u8, of, from)) continue;
-            for (file.options, 0..) |options, r| if (options.use) for (u.specs, 0..) |p, i| {
-                if (!std.mem.eql(u8, p.module, file.modules[r]) or !std.mem.eql(u8, p.name, name)) continue;
+            for (file.options, 0..) |options, r| if (options.use) for (u.forms, 0..) |p, i| {
+                if (p.what != what or !std.mem.eql(u8, p.module, file.modules[r]) or !std.mem.eql(u8, p.name, name)) continue;
                 if (u.exports(p)) return i;
                 hidden = i;
             };
@@ -189,7 +261,7 @@ const Uses = struct {
         return hidden;
     }
 
-    /// Whether the module of the spec `p` exports it.
+    /// Whether the module of `p` exports it.
     fn exports(u: *const Uses, p: *const form.Payload) bool {
         const m = u.module;
         return for (m.exports, m.export_modules) |id, of| {
@@ -243,12 +315,13 @@ fn bindImplicit(a: std.mem.Allocator, module: *Module, bound: *std.ArrayList(u64
     if (binds.acc) try bound.append(a, call.acc orelse try module.symbol_table.add("acc"));
 }
 
-/// Goes through the body of a spec, `p`, for its `use`s.
+/// Goes through the body of a spec or a state, `p`, for its `use`s and
+/// `verify`s.
 const Walk = struct {
     u: *Uses,
     p: *form.Payload,
     refused: std.ArrayList(form.Refused) = .empty,
-    /// The arguments of used specs that become `p`'s.
+    /// The arguments of used specs, and of contracts, that become `p`'s.
     generated: std.ArrayList(Generated) = .empty,
     /// What is bound around the form the walk is at, in the body.
     locals: std.ArrayList(u64) = .empty,
@@ -322,16 +395,15 @@ const Walk = struct {
             try bindImplicit(a, module, &w.locals, call, i, threaded);
             if (i == 0 or param.* != .function_call) {
                 try w.walk(param);
-            } else if (isUse(module, &param.function_call) and handlers.stopsAtNil(name)) {
-                const used = &param.function_call;
-                try w.refuse(used.loc, kinds.malformed_use, specName(module, used), "it is a step of a threading form, whose value a `use` takes for no argument: name it, as in `(-|> VALUE (use SPEC :ARG it))`");
+            } else if (whichOf(module, &param.function_call) != null and handlers.stopsAtNil(name)) {
+                try w.refuseStep(&param.function_call);
                 step_refused = true;
             } else try w.callForm(param, handlers.givesFirst(name));
         }
         // Only a call may be a step.
         if (step_refused) {
             node.* = try instead(a, module, call.loc, call.params[0..1]);
-        } else if (isUse(module, call)) node.* = try w.use(call.*);
+        } else if (whichOf(module, call) != null) node.* = try w.lowered(call.*);
     }
 
     fn specName(module: *const Module, call: *const Parser.FunctionCallNode) []const u8 {
@@ -344,42 +416,82 @@ const Walk = struct {
         try w.refused.append(w.u.a, .{ .loc = loc, .problem = .{ .kind = of, .name = name, .detail = detail } });
     }
 
-    /// What the `use` `written` comes to.
-    fn use(w: *Walk, written: Parser.FunctionCallNode) Error!Node {
+    fn refuseStep(w: *Walk, call: *const Parser.FunctionCallNode) Error!void {
+        const which = whichOf(w.u.module, call).?;
+        try w.refuse(call.loc, which.malformed(), specName(w.u.module, call), switch (which) {
+            .use => "it is a step of a threading form, whose value a `use` takes for no argument: name it, as in `(-|> VALUE (use SPEC :ARG it))`",
+            .verify => "it is a step of a threading form, whose value a `verify` takes for no argument: name it, as in `(-|> VALUE (verify CONTRACT :ARG it))`",
+        });
+    }
+
+    /// What the `use` or the `verify` `written` comes to.
+    fn lowered(w: *Walk, written: Parser.FunctionCallNode) Error!Node {
         const u = w.u;
-        const a = u.a;
         const loc = written.loc;
         const before = w.refused.items.len;
         const call = read(u.module, &written) orelse {
-            try w.refuse(loc, kinds.malformed_use, specName(u.module, &written), "it is a step of a threading form, whose value a `use` takes for no argument: name it, as in `(-|> VALUE (use SPEC :ARG it))`");
+            try w.refuseStep(&written);
             return instead(u.a, u.module, loc, written.params);
         };
         const name = call.name(u.module);
-        const found = u.find(w.p.module, call.spec.symbol_id) orelse {
-            if (u.whole) try w.refuse(loc, kinds.unknown_spec, name, "a `use` runs the body of a `defspec` of the same program");
+        const found = u.find(if (call.which == .use) .spec else .contract, w.p.module, call.of.symbol_id) orelse {
+            if (u.whole) try w.refuse(loc, call.which.unknown(), name, switch (call.which) {
+                .use => "a `use` runs the body of a `defspec` of the same program",
+                .verify => "a `verify` holds the SUT to a `defcontract` of the same program",
+            });
             return instead(u.a, u.module, loc, written.params);
         };
-        switch (u.states[found]) {
-            .new => try u.spec(found),
+        const out = switch (call.which) {
+            .use => if (try w.ready(loc, .use, found)) try w.use(loc, call, u.forms[found], call.of.symbol_id, call.args) else null,
+            .verify => try w.verify(loc, call, u.forms[found]),
+        };
+        return if (out != null and w.refused.items.len == before) out.? else instead(u.a, u.module, loc, written.params);
+    }
+
+    /// Whether the body of the form `found` is written out and may be used
+    /// here, by a form that is `which`; it is refused when it uses this one.
+    fn ready(w: *Walk, loc: SrcLoc, which: Which, found: usize) Error!bool {
+        const u = w.u;
+        switch (u.progress[found]) {
+            .new => try u.lowerForm(found),
             .open => {
-                try w.refuse(loc, kinds.use_cycle, name, try w.cycle(found));
-                return instead(u.a, u.module, loc, written.params);
+                try w.refuse(loc, which.cycle(), u.forms[found].name, try w.cycle(found));
+                return false;
             },
             .done => {},
         }
-        const used = u.specs[found];
-        const args = used.what.spec.args;
-        const params = used.function.function_definition.arglist.arg[1..];
+        return true;
+    }
 
+    /// What the arguments of a used spec, or the PARAMs of a contract, are
+    /// here.
+    const Arguments = struct {
+        types: []const *Node,
+        /// Those that the form gives, and what binds them.
+        given: []const ?Given,
+        bindings: []const Parser.LetBindingNode,
+        /// What each is in the body.
+        values: []const Node,
+    };
+
+    /// The arguments `args` of `used`, its parameters `params`, for a form that
+    /// is `which` and gives those of `written`; the others become `p`'s.
+    fn argumentsFor(w: *Walk, loc: SrcLoc, which: Which, used: *const form.Payload, args: []const form.Arg, params: []const Parser.ArglistComponent, written: []const Node) Error!Arguments {
+        const u = w.u;
+        const a = u.a;
+        const name = used.name;
         const types = try a.alloc(*Node, args.len);
         for (types, args, params) |*t, arg, param| t.* = try w.typeHere(used, arg, param.value.arg);
 
         const given = try a.alloc(?Given, args.len);
         @memset(given, null);
         var bindings: std.ArrayList(Parser.LetBindingNode) = .empty;
-        for (call.args) |*arg| {
+        for (written) |*arg| {
             if (arg.* != .keyword_ref) {
-                try w.refuse(loc, kinds.malformed_use, name, "each argument has its name before it: (use SPEC [:ARG VALUE]...)");
+                try w.refuse(loc, which.malformed(), name, switch (which) {
+                    .use => "each argument has its name before it: (use SPEC [:ARG VALUE]...)",
+                    .verify => "each argument has its name before it: (verify CONTRACT [:channel CHANNEL] [:ARG VALUE]...)",
+                });
                 continue;
             }
             const keyword = arg.keyword_ref;
@@ -388,11 +500,11 @@ const Walk = struct {
             const i = for (args, 0..) |own, i| {
                 if (!own.of_use and std.mem.eql(u8, own.name, written_name)) break i;
             } else {
-                try w.refuse(at, kinds.unknown_argument, written_name, try argumentsOf(a, name, args));
+                try w.refuse(at, which.unknownArgument(), written_name, try argumentsOf(a, which.noun(), name, args));
                 continue;
             };
             if (given[i] != null) {
-                try w.refuse(at, kinds.argument_twice, written_name, try a.print("the spec `{s}` takes one value for it", .{name}));
+                try w.refuse(at, which.argumentTwice(), written_name, try a.print("the {s} `{s}` takes one value for it", .{ which.noun(), name }));
                 continue;
             }
             const id = try u.fresh(written_name);
@@ -405,7 +517,7 @@ const Walk = struct {
             try bindings.append(a, try u.binding(where, id, of, held));
         }
 
-        // `SPEC.`, with a number when another `use` here has made one.
+        // `SPEC.`, with a number when another form here has made one.
         const prefix = try w.unusedPrefix(name);
         const values = try a.alloc(Node, args.len);
         for (values, args, params, types, given) |*value, arg, param, t, g| {
@@ -419,14 +531,23 @@ const Walk = struct {
             try w.generated.append(a, .{ .name = try a.print("{s}.{s}", .{ prefix, arg.name }), .component = component });
             value.* = Uses.ref(loc, component.value.arg.name);
         }
-        try w.join(loc, name, used, types, given, values);
-        w.p.uses = try std.mem.concat(a, *form.Payload, &.{ w.p.uses, &.{used} });
-        if (w.refused.items.len > before) return instead(u.a, u.module, loc, written.params);
+        return .{ .types = types, .given = given, .bindings = bindings.items, .values = values };
+    }
+
+    /// What `(use SPEC [:ARG VALUE]...)` comes to in the place of `call`, for
+    /// SPEC, or the state of a contract, `used`, whose function the call names
+    /// `function`, and the `:ARG VALUE`s `written`.
+    fn use(w: *Walk, loc: SrcLoc, call: Call, used: *form.Payload, function: u64, written: []const Node) Error!Node {
+        const u = w.u;
+        const a = u.a;
+        const name = used.name;
+        const arguments = try w.argumentsFor(loc, .use, used, used.body().?.args, used.function.function_definition.arglist.arg[1..], written);
+        try w.join(loc, name, used, arguments.types, arguments.given, arguments.values);
 
         const ex: Node = .{ .ref = call.ex };
         const outer = try u.fresh("outer");
         // By its id: another module may have a function of the spelling.
-        const run: Node = .{ .function_call = .{ .loc = loc, .name = call.spec.symbol_id, .params = try std.mem.concat(a, Node, &.{ &.{ex}, values }) } };
+        const run: Node = .{ .function_call = .{ .loc = loc, .name = function, .params = try std.mem.concat(a, Node, &.{ &.{ex}, arguments.values }) } };
         const failed: Node = .{ .progn = .{ .loc = loc, .body = try a.dupe(Node, &.{
             try u.call(loc, "kwspec:raised", &.{ex}),
             try u.call(loc, "kwspec:use-raised", &.{ex}),
@@ -440,13 +561,66 @@ const Walk = struct {
         const after = try u.call(loc, "kwspec:after-use", &.{ ex, Uses.ref(loc, outer) });
         const u32_ = Uses.ref(loc, try u.module.symbol_table.add("u32"));
         const begun = try u.call(loc, "kwspec:using", &.{ ex, .{ .string = call.site }, .{ .string = .{ .loc = loc, .value = name } } });
-        return u.let(loc, bindings.items, .{ .let = .{
+        // A state is no spec of its own, so what it uses is `p`'s.
+        if (used.what == .state) {
+            w.p.uses = try std.mem.concat(a, *form.Payload, &.{ w.p.uses, used.uses });
+            w.p.verifies = try std.mem.concat(a, *form.Payload, &.{ w.p.verifies, &.{used}, used.verifies });
+        } else w.p.uses = try std.mem.concat(a, *form.Payload, &.{ w.p.uses, &.{used} });
+        return u.let(loc, arguments.bindings, .{ .let = .{
             .loc = loc,
             .with_form = true,
             .bindings = try a.dupe(Parser.LetBindingNode, &.{try u.binding(loc, outer, try u.one(u32_), begun)}),
             .body = try a.dupe(Node, &.{body}),
             .cleanups = try a.dupe(Parser.CleanupNode, &.{.{ .loc = loc, .kind = .all, .value = try u.one(after) }}),
         } });
+    }
+
+    /// What the `verify` `call` of `contract` comes to; null when it is
+    /// refused.
+    fn verify(w: *Walk, loc: SrcLoc, call: Call, contract: *form.Payload) Error!?Node {
+        const u = w.u;
+        const a = u.a;
+        const of = &contract.what.contract;
+        const arguments = try w.argumentsFor(loc, .verify, contract, of.params, contract.function.function_definition.arglist.arg, call.args);
+        w.p.verifies = try std.mem.concat(a, *form.Payload, &.{ w.p.verifies, &.{contract} });
+
+        var body: std.ArrayList(Node) = .empty;
+        if (of.state) |name| {
+            const found = u.state(name) orelse {
+                if (u.whole) try w.refuse(loc, kinds.no_state, name, try a.print("the contract `{s}` is given `{s}`, which is a `defstate` of the program that has the `verify`", .{ contract.name, name }));
+                return null;
+            };
+            if (!try w.ready(loc, .verify, found)) return null;
+            const state = u.forms[found];
+            var own: std.ArrayList([]const u8) = .empty;
+            for (state.body().?.args) |arg| if (!arg.of_use) try own.append(a, arg.name);
+            if (own.items.len != of.given.len) {
+                try w.refuse(loc, kinds.state_arguments, name, try a.print("the state takes {d}, and the contract `{s}` gives it {d}", .{ own.items.len, contract.name, of.given.len }));
+                return null;
+            }
+            const written = try a.alloc(Node, of.given.len);
+            for (written, own.items, of.given) |*arg, own_name, given| {
+                var read_: std.ArrayList(Node) = .empty;
+                for (given.function_definition.arglist.arg) |param| for (contract.function.function_definition.arglist.arg, arguments.values) |whole, value| {
+                    if (whole.value.arg.name == param.value.arg.name) try read_.append(a, value);
+                };
+                arg.* = .{ .keyword_ref = .{
+                    .loc = loc,
+                    .keyword = try u.module.symbol_table.add(own_name),
+                    .value = try u.one(.{ .function_call = .{ .loc = loc, .name = given.function_definition.name, .params = read_.items } }),
+                } };
+            }
+            // The CONFIG of a spec the state uses is known before these are.
+            const outer = w.locals.items.len;
+            for (arguments.bindings) |b| try w.locals.append(a, b.name);
+            defer w.locals.shrinkRetainingCapacity(outer);
+            try body.append(a, try w.use(loc, call, state, state.function.function_definition.name, written));
+        }
+        const value = try u.call(loc, try a.print("{s}%contract", .{u.module.function_table.get(contract.function.function_definition.name)}), &.{});
+        // By the name the `verify` has: DFL says whether it may.
+        const message: Node = .{ .function_call = .{ .loc = loc, .name = call.of.symbol_id, .params = try a.dupe(Node, arguments.values) } };
+        try body.append(a, try u.call(loc, "kwspec:verify-contract", &.{ .{ .ref = call.ex }, .{ .string = call.site }, call.waits[0], call.waits[1], value, message }));
+        return try u.let(loc, arguments.bindings, .{ .progn = .{ .loc = loc, .body = body.items } });
     }
 
     /// The type of `param`, the argument `arg` of `used`, in the module of
@@ -470,29 +644,29 @@ const Walk = struct {
     /// A value the `use` gives, which `id` is bound to.
     const Given = struct { id: u64, value: Node, at: SrcLoc };
 
-    /// "`a` uses `b`, which uses `a`", from the spec `found` on, which the
-    /// spec the walk is in uses.
+    /// "`a` uses `b`, which uses `a`", from the form `found` on, which the
+    /// one the walk is in uses.
     fn cycle(w: *Walk, found: usize) Error![]const u8 {
         const u = w.u;
         const from = std.mem.findScalar(usize, u.open.items, found).?;
         var out: std.ArrayList(u8) = .empty;
-        for (u.open.items[from..], 0..) |i, n| try out.print(u.a, "`{s}`{s} uses ", .{ u.specs[i].name, if (n == 0) "" else ", which" });
-        try out.print(u.a, "`{s}`", .{u.specs[found].name});
+        for (u.open.items[from..], 0..) |i, n| try out.print(u.a, "`{s}`{s} uses ", .{ u.forms[i].name, if (n == 0) "" else ", which" });
+        try out.print(u.a, "`{s}`", .{u.forms[found].name});
         return out.items;
     }
 
-    /// "`priced` takes :qty and :item".
-    fn argumentsOf(a: std.mem.Allocator, name: []const u8, args: []const form.Arg) Error![]const u8 {
+    /// "the spec `priced` has :qty and :item", which is a `noun`.
+    fn argumentsOf(a: std.mem.Allocator, noun: []const u8, name: []const u8, args: []const form.Arg) Error![]const u8 {
         var own: std.ArrayList([]const u8) = .empty;
         for (args) |arg| if (!arg.of_use) try own.append(a, arg.name);
-        if (own.items.len == 0) return a.print("the spec `{s}` has none", .{name});
+        if (own.items.len == 0) return a.print("the {s} `{s}` has none", .{ noun, name });
         var out: std.ArrayList(u8) = .empty;
-        try out.print(a, "the spec `{s}` has ", .{name});
+        try out.print(a, "the {s} `{s}` has ", .{ noun, name });
         for (own.items, 0..) |arg, i| try out.print(a, "{s}:{s}", .{ if (i == 0) "" else if (i + 1 == own.items.len) " and " else ", ", arg });
         return out.items;
     }
 
-    /// What the names of the arguments of a `use` of the spec `name` that `p`
+    /// What the names of the arguments of the spec or contract `name` that `p`
     /// is given start with: no other argument of `p` has it.
     fn unusedPrefix(w: *Walk, name: []const u8) Error![]const u8 {
         const a = w.u.a;
@@ -515,8 +689,8 @@ const Walk = struct {
     fn join(w: *Walk, loc: SrcLoc, name: []const u8, used: *form.Payload, types: []const *Node, given: []const ?Given, values: []const Node) Error!void {
         const u = w.u;
         const a = u.a;
-        var out: std.ArrayList(form.Setting) = .fromOwnedSlice(w.p.what.spec.config);
-        next: for (used.what.spec.config) |*setting| {
+        var out: std.ArrayList(form.Setting) = .fromOwnedSlice(w.p.body().?.config);
+        next: for (used.body().?.config) |*setting| {
             const of = if (setting.of.len > 0) setting.of else used.name;
             const origin = setting.origin orelse &setting.value;
             for (out.items) |*other| {
@@ -540,7 +714,7 @@ const Walk = struct {
             }
             try out.append(a, joined);
         }
-        w.p.what.spec.config = out.items;
+        w.p.body().?.config = out.items;
     }
 
     /// Whether one of two paths of the SUT's config is the other, or in it.
@@ -569,14 +743,14 @@ const Walk = struct {
     /// `use`. Where only DFL can tell, that is refused later (`form.Late`), as
     /// is what the body narrows there. `given_to`: the GIVENs, which are to be
     /// right for every input (start.zig).
-    fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *const form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node, given_to: *[]const form.Taken) Error!?Node {
+    fn closed(w: *Walk, loc: SrcLoc, name: []const u8, used: *form.Payload, setting: *const form.Setting, types: []const *Node, given: []const ?Given, values: []const Node, given_to: *[]const form.Taken) Error!?Node {
         const u = w.u;
         const a = u.a;
         var outer: std.ArrayList(Parser.LetBindingNode) = .empty;
         var inner: std.ArrayList(Parser.LetBindingNode) = .empty;
         var taken: std.ArrayList(form.Taken) = .empty;
         var known = true;
-        for (used.function.function_definition.arglist.arg[1..], used.what.spec.args, types, given, values) |param, arg, t, g, value| {
+        for (used.function.function_definition.arglist.arg[1..], used.body().?.args, types, given, values) |param, arg, t, g, value| {
             const own = param.value.arg;
             if (try namedOf(a, u.module, setting.value, &.{own.name}, .may) == null) continue;
             if (g) |is| {
@@ -630,7 +804,8 @@ const Walk = struct {
             node.* = Uses.ref(own.loc, own.name);
             item.* = .{ .loc = own.loc, .name = own.name, .ignorable = true };
         }
-        p.what.spec.args = try std.mem.concat(a, form.Arg, &.{ p.what.spec.args, args });
+        const own = p.body().?;
+        own.args = try std.mem.concat(a, form.Arg, &.{ own.args, args });
         for ([_]*Node{ &p.function, &p.configure, &p.entry }) |node| {
             const function = &node.function_definition;
             function.arglist.arg = try std.mem.concat(a, Parser.ArglistComponent, &.{ function.arglist.arg, components });

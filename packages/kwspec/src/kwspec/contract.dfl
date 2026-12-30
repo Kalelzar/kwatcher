@@ -37,6 +37,7 @@
   "A contract, for the forms that use one. The two that make a message take a seed and the number of the case, from 0: the same two give the same one. They raise :no-candidate when a type has no value."
   (name string "Its NAME.")
   (family string "The driver family it is of, `http`.")
+  (response string "Its `(response ...)` as written, for the reports.")
   (form string "The BLAKE3 hash of its form as printed, in hexadecimal: whatever the file's spaces, comments and line ends, it is the same.")
   (matches (fn (request) bool) "Whether MESSAGE could have made the request.")
   (check (fn (u16 string) kwspec:host:verdict) "What the contract makes of a response's status and body.")

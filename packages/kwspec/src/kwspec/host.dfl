@@ -19,7 +19,7 @@
 ;;; SUT, its records, the window and the failure; the module kwspec, whose
 ;;; body forms call these, keeps the handlers. A spec calls nothing here.
 ;;;
-;;; Those that wait (`send`, `await`, `await-all` and `end`) have `net`: a
+;;; Those that wait (`send`, `await`, `await-all`, `verify` and `end`) have `net`: a
 ;;; handler may ask an upstream while they do (design §10). A spec has it
 ;;; through them alone, and ext/kwspec/net.zig knows them by their names.
 
@@ -134,6 +134,12 @@
 (extern :function check-failed ((s sut) (site string) (expression string) (values (list subexpression)) (differences (list string))) nil
   "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
   :effects (alloc io time) :context :raises (:spec-failed))
+
+(extern :function verify ((s sut) (site string) (later string) (channel string) (contract string) (response string) (m message)
+                          (check (fn (record) verdict)) (ids (list u32))
+                          (dispatch (fn (u32 u32 record) (or response nil)))) nil
+  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
+  :effects (alloc io net time) :context :raises (:spec-failed))
 
 ;;; What stands around the call of a used spec's function (design §14), which
 ;;; the extension writes for a `use` (ext/kwspec/use.zig).
@@ -259,7 +265,7 @@
   "The body of R.")
 
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
-        start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
+        start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
         follow passed-p failed-p round-p may-p take again summary report
         field record-header op status body)

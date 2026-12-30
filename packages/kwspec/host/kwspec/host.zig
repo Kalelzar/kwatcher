@@ -150,6 +150,13 @@ pub fn await_(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, chann
     return sut.run.awaitRecords(site, channel, quantifierOf(quantifier), count, timeout, Predicate(@TypeOf(predicate)){ .of = predicate }, ids, dispatch);
 }
 
+pub fn verify(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, channel: []const u8, contract: []const u8, response: []const u8, m: anytype, check: anytype, ids: []const u32, dispatch: anytype) !void {
+    sut.run.contract = .{ .name = contract, .response = response };
+    defer sut.run.contract = null;
+    const got = try send(ctx, sut, site, later, channel, m, ids, dispatch);
+    return sut.run.checkContract(site, got, try (Predicate(@TypeOf(check)){ .of = check }).call(got));
+}
+
 /// The predicate of an `await`.
 fn Predicate(comptime Of: type) type {
     return struct {

@@ -27,7 +27,9 @@
 //!   break the ones they must; with `--all` each spec runs, those after one
 //!   that is wrong too, and one that uses a spec that failed is `blocked`,
 //!   also when the file has its specs the other way round (`reversed`);
-//! - both packages again, optimized: what such a harness does not know of an
+//! - `provider/`, a package too: its specs verify contracts, on either of two
+//!   channels, in states that are no specs of its suite;
+//! - the first two packages again, optimized: what such a harness does not know of an
 //!   error a body raised, its report does not say;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
 //!   take the versions of schemas;
@@ -95,6 +97,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     try specs(&r, try build(&r, fixtures, "fixtures", &.{}) orelse return 1, args[2]);
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
+    try provider(&r, try build(&r, fixtures ++ "/provider", "provider", &.{}) orelse return 1, args[2]);
     try optimized(&r, args[2]);
     try schemas(&r, args[2]);
     try secondSuite(&r);
@@ -429,6 +432,28 @@ fn invariants(r: *Runner, harness: []const u8, sut: []const u8) !void {
     if (!std.meta.eql(list.term, .{ .exited = 0 })) r.wrong("--list: {f}\n{s}", .{ list.term, list.stderr });
     const nowhere = std.mem.find(u8, source, "(defspec sends-nowhere ").?;
     r.expect("--list", list.stdout, try r.arena.print("\nsends-nowhere\t{s}:{d}\tIs wrong itself: a harness error.\n", .{ file, lineOf(source, nowhere) }));
+}
+
+/// Run the suite of provider/, whose specs verify contracts (§13.3). What a
+/// state uses is its spec's: the CONFIG, the inputs, and what blocks it.
+fn provider(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    const all = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut }, ".");
+    if (!std.meta.eql(all.term, .{ .exited = 1 }) or !std.mem.eql(u8, all.stdout, "times-out\tfailed check\n" ++
+        "verifies-on-admin\tpassed\n" ++
+        "verifies-on-public\tpassed\n" ++
+        "verifies-each\tpassed\n" ++
+        "verifies-in-a-configured-state\tpassed\n" ++
+        "verifies-in-a-state\tpassed\n" ++
+        "verifies-what-is-not-exported\tpassed\n" ++
+        "verifies-in-a-used\tpassed\n" ++
+        "uses-what-verifies\tpassed\n" ++
+        "state-shows-values\tfailed precondition\n" ++
+        "inputs-of-a-state\tblocked by times-out\n" ++
+        "11 specs: 8 passed, 2 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n")) r.wrong("provider: {f}\n{s}{s}", .{ all.term, all.stdout, all.stderr });
+    r.expect("state-shows-values", all.stderr, "\n  precondition failed: `upstream-asks`: check\n");
+    r.expect("state-shows-values", all.stderr, ": (verify is-asked-too-much :channel public)\n  (= path \"/price\")\n     |\n     \"/prices\"\n");
+    r.expect("inputs-of-a-state", all.stderr, "\n    gives-up.o = #S(kwspec-provider:shared:order :item \"\" :qty 1)\n" ++
+        "    upstream-is-slow.times-out.extra = 1\n  shrunk from\n");
 }
 
 /// Run the suite of invariants/ with the specs of its blocked.dfl from the last

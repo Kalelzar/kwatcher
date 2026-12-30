@@ -22,6 +22,7 @@
 //!   (definvariant NAME "DOC" FORM)
 //!   (defcontract NAME ((PARAM TYPE)...) "DOC" [(given STATE ARG...)]
 //!     (request FAMILY MESSAGE) (response FAMILY ENVELOPE TYPE [PRED]))
+//!   (defstate (NAME (ARG TYPE)...) "DOC" FORM...)
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
 //! runs it, and NAME%config, its CONFIG; each takes the spec's arguments,
@@ -30,11 +31,13 @@
 //! functions NAME%config calls are made in registry.zig, as their names are
 //! those of no module's `require`. A `definvariant` is the function NAME and
 //! NAME%run, as a spec's. A `defcontract` is the function NAME, which makes
-//! MESSAGE of the PARAMs, and those contract.zig says.
+//! MESSAGE of the PARAMs, and those contract.zig says. A `defstate` is all
+//! that a `defspec` without a CONFIG is, but for the registry: only a `verify`
+//! runs it (use.zig).
 //!
 //! An error is reported at the item it is about, or at the `)` of the list
-//! an item is missing from. The forms and options of later phases are known
-//! and refused, saying so.
+//! an item is missing from. The options of later phases are known and
+//! refused, saying so.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -63,7 +66,7 @@ pub const Payload = struct {
     /// The name of the function that runs a case of a spec (gen.zig), once
     /// the program it is in is known.
     case: []const u8 = "",
-    what: union(enum) { spec: Spec, suite: Suite, invariant, contract: Contract },
+    what: union(enum) { spec: Spec, suite: Suite, invariant, contract: Contract, state: Spec },
     /// What the program it is in makes of it (extension.zig, `lower`).
     problem: ?Problem = null,
     /// What its body forms may not say: an `on` in a lambda (handlers.zig),
@@ -73,9 +76,19 @@ pub const Payload = struct {
     refused_early: []const Refused = &.{},
     /// What its `use`s give a CONFIG and may not (use.zig).
     refused_late: []const Late = &.{},
-    /// The specs its `use`s name (use.zig).
+    /// The specs its `use`s name, and those of the states it has (use.zig).
     uses: []const *Payload = &.{},
+    /// The contracts its `verify`s name, and their states (use.zig).
+    verifies: []const *Payload = &.{},
     defined: bool = false,
+
+    /// What it has of a spec, when it has a body of body forms.
+    pub fn body(p: *Payload) ?*Spec {
+        return switch (p.what) {
+            .spec, .state => |*s| s,
+            else => null,
+        };
+    }
 
     pub fn config(p: *Payload) []Setting {
         return switch (p.what) {
@@ -147,13 +160,15 @@ pub const Contract = struct {
     holds: Node,
     /// `NAME%envelope`: calls what ENVELOPE names, for DFL to resolve it.
     envelope: Node,
-    /// `NAME%given-K` of the params: the K-th ARG of `(given STATE ARG...)`.
-    /// The forms of the later cards of phase 2d run STATE with them.
+    /// `NAME%given-K`: the K-th ARG of `(given STATE ARG...)`, of those of the
+    /// params that it names. A `verify` runs STATE with them (use.zig).
     given: []Node,
     state: ?[]const u8,
     /// A function of the parameter that is the body of MESSAGE, when one is,
     /// which has its type for contract.zig's `NAME%payload`.
     payload: ?Node,
+    /// `(response ...)` as written, for the reports.
+    response: []const u8,
     /// The BLAKE3 hash of the form as `canonical` prints it, in hexadecimal.
     hash: []const u8,
 };
@@ -247,7 +262,10 @@ pub const heads = [_]Head{
         .items = &.{ .raw, .raw, .raw, .raw },
         .rest = .code,
     } } },
-    .{ .name = "defstate", .parse = parseLater, .syntax = .raw },
+    .{ .name = "defstate", .parse = parseState, .syntax = .{ .list = &.{
+        .items = &.{ .raw, .raw, .raw },
+        .rest = .code,
+    } } },
 };
 
 /// A CONFIG. DFL reads a PATH with dots in it as several symbols
@@ -259,8 +277,7 @@ const config_syntax: Extension.Syntax = .{ .list = &.{ .rest = .{ .list = &.{ .i
 
 /// The forms in `top`, a top-level form, where macros expand, when it is one
 /// of `heads`; else null. They are the code positions of `heads`, told one by
-/// one, as a `Syntax` cannot say that a list with code in it is no call. A
-/// form of a later phase has none.
+/// one, as a `Syntax` cannot say that a list with code in it is no call.
 pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const *const Form {
     const items = FormParser.plainList(top) orelse return null;
     var out: std.ArrayList(*const Form) = .empty;
@@ -271,7 +288,7 @@ pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const 
         if (items.len > 4) for (items[4 .. items.len - 1], items[5..]) |*option, *value| {
             if (option.data == .keyword and std.mem.eql(u8, option.data.keyword, "config")) try appendValues(a, value, &out);
         };
-    } else if (isHead(items, "definvariant")) {
+    } else if (isHead(items, "definvariant") or isHead(items, "defstate")) {
         if (items.len > 3) for (items[3..]) |*item| try out.append(a, item);
     } else if (isHead(items, "defcontract")) {
         // The ARGs of `given`, and PRED: MESSAGE is no code, as a macro in it
@@ -285,7 +302,7 @@ pub fn code(a: std.mem.Allocator, top: *const Form) error{OutOfMemory}!?[]const 
                 continue;
             if (parts.len > at) for (parts[at..]) |*part| try out.append(a, part);
         };
-    } else if (!isHead(items, "defstate")) return null;
+    } else return null;
     return out.items;
 }
 
@@ -402,11 +419,6 @@ fn pathLength(parts: []const Form) usize {
     return n;
 }
 
-/// A top-level form of a later phase (§13).
-fn parseLater(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
-    return .{ .err = try report(p, FormParser.headSpan(form), "`{s}` comes with KWSPEC's phase 2d", .{headOf(form)}) };
-}
-
 /// Report an error at `span`; its node. `FormParser.report` leaves out a
 /// second error at one span, and all that a macro made has its call's.
 fn report(p: *FormParser, span: Span, comptime fmt: []const u8, args: anytype) !Node {
@@ -446,6 +458,15 @@ fn parseContract(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfM
     return r.payload(contract);
 }
 
+fn parseState(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
+    var r: Reading = try .init(p, form);
+    const state = r.state() catch |err| switch (err) {
+        error.Refused => return .{ .err = lastError(r.p) },
+        error.OutOfMemory => |e| return e,
+    };
+    return r.payload(state);
+}
+
 fn parseInvariant(_: ?*anyopaque, p: *FormParser, form: *const Form) error{OutOfMemory}!Extension.ParsedForm {
     var r: Reading = try .init(p, form);
     const invariant = r.invariant() catch |err| switch (err) {
@@ -466,8 +487,9 @@ const Reading = struct {
     p: *FormParser,
     form: *const Form,
     items: []const Form,
-    /// The form's name, once read.
+    /// The form's name, once read, and where it is.
     name: []const u8 = "",
+    name_form: Form = undefined,
     /// How many errors the file had before the form's.
     errors_before: usize,
 
@@ -508,6 +530,7 @@ const Reading = struct {
         const written = if (r.items.len > 1) FormParser.plainSymbol(&r.items[1]) else null;
         if (written == null or std.mem.findScalar(u8, written.?, ':') != null) return r.expected(r.form, 1, what);
         r.name = written.?;
+        r.name_form = r.items[1];
     }
 
     fn docstring(r: *Reading, i: usize) Error!*const Form {
@@ -522,8 +545,44 @@ const Reading = struct {
         const args = try r.arguments(written, "ex", "has the name of the executor the body forms use");
         if (r.items.len <= 3) return r.expected(r.form, 3, "the CONFIG, a list of (PATH VALUE)");
         const settings = try r.config(r.form, 3);
-        const doc = try r.docstring(4);
+        const run = try r.runnable(written, args, try r.docstring(4), 5);
+        return .{
+            .name = r.name,
+            .module = r.p.module_name,
+            .file = r.sourcePath(),
+            .function = run.function,
+            .configure = run.configure,
+            .entry = run.entry,
+            .what = .{ .spec = .{ .config = settings, .args = args } },
+        };
+    }
 
+    /// `(defstate (NAME (ARG TYPE)...) "DOC" FORM...)` (§13.4).
+    fn state(r: *Reading) Error!Payload {
+        const what = "(NAME (ARG TYPE)...), the state's name and its arguments";
+        const head = (if (r.items.len > 1) FormParser.plainList(&r.items[1]) else null) orelse return r.expected(r.form, 1, what);
+        const name = if (head.len > 0) FormParser.plainSymbol(&head[0]) else null;
+        if (name == null or std.mem.findScalar(u8, name.?, ':') != null) return r.expected(&r.items[1], 0, "the state's name, a symbol without a module's path");
+        r.name = name.?;
+        r.name_form = head[0];
+        const args = try r.arguments(head[1..], "ex", "has the name of the executor the body forms use");
+        const run = try r.runnable(head[1..], args, try r.docstring(2), 3);
+        return .{
+            .name = r.name,
+            .module = r.p.module_name,
+            .file = r.sourcePath(),
+            .function = run.function,
+            .configure = run.configure,
+            .entry = run.entry,
+            // Those of the specs it uses join it (use.zig).
+            .what = .{ .state = .{ .config = &.{}, .args = args } },
+        };
+    }
+
+    /// The functions of a spec or a state, whose body is the items of the form
+    /// from the one at `from` on, and whose arguments `args` are written as
+    /// `written`.
+    fn runnable(r: *Reading, written: []const Form, args: []const Arg, doc: *const Form, from: usize) Error!struct { function: Node, configure: Node, entry: Node } {
         // What `(kwspec:body FORM...)` expands to (src/kwspec.dfl), around
         // the body: `ex` is the executor the body forms name. A spec with
         // no form (§4.8 allows it) has the body `nil`.
@@ -539,7 +598,7 @@ const Reading = struct {
             try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignore"), b.symbol("depth%") }) }),
         };
         const none = [_]Form{.{ .span = b.at, .data = .nil }};
-        const forms: []const Form = if (r.items.len > 5) r.items[5..] else &none;
+        const forms: []const Form = if (r.items.len > from) r.items[from..] else &none;
         const body = try b.list(&.{
             b.symbol("let"),
             try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor"), try b.list(&.{ b.symbol("kwspec::enter"), ex }) })}),
@@ -548,19 +607,15 @@ const Reading = struct {
         const names = try b.a.alloc(Form, args.len);
         for (names, args) |*name, arg| name.* = b.symbol(arg.name);
         const params = try b.list(try std.mem.concat(b.a, Form, &.{ &.{try b.list(&.{ ex, b.symbol("kwspec:executor") })}, written }));
-        // An argument may be there for the CONFIG alone, or for the body.
+        // A spec's may be there for the CONFIG alone, or for the body.
         const declared: ?Form = if (args.len == 0) null else try b.list(&.{
             b.symbol("declare"),
             try b.list(try std.mem.concat(b.a, Form, &.{ &.{b.symbol("ignorable")}, names })),
         });
         return .{
-            .name = r.name,
-            .module = r.p.module_name,
-            .file = r.sourcePath(),
             .function = try r.named(r.name, params, doc, declared, body),
-            .configure = try r.configure(b, r.items[2], names, doc, declared),
+            .configure = try r.configure(b, try b.list(written), names, doc, declared),
             .entry = try r.runs(b, params, names, doc),
-            .what = .{ .spec = .{ .config = settings, .args = args } },
         };
     }
 
@@ -608,14 +663,22 @@ const Reading = struct {
         });
 
         var at: usize = 4;
-        var state: ?[]const u8 = null;
+        var state_name: ?[]const u8 = null;
         var given: std.ArrayList(Node) = .empty;
         if (r.items.len > at) if (partsOf(&r.items[at], "given")) |parts| {
-            state = (if (parts.len > 0) FormParser.plainSymbol(&parts[0]) else null) orelse
+            state_name = (if (parts.len > 0) FormParser.plainSymbol(&parts[0]) else null) orelse
                 return r.expected(&r.items[at], 1, "the name of a state");
             for (parts[1..], 2..) |*arg, i| {
                 if (arg.data == .keyword) return r.expected(&r.items[at], i, "an argument of the state");
-                try given.append(b.a, try r.named(try b.a.print("{s}%given-{d}", .{ r.name, i - 2 }), r.items[2], doc, declared, arg.*));
+                var read: std.ArrayList(Form) = .empty;
+                var ignorable: std.ArrayList(Form) = .empty;
+                try ignorable.append(b.a, b.symbol("ignorable"));
+                for (written, names, params) |param, name, own| if (Rewriter.mentions(arg, own.name)) {
+                    try read.append(b.a, param);
+                    try ignorable.append(b.a, name);
+                };
+                const of_read: ?Form = if (read.items.len == 0) null else try b.list(&.{ b.symbol("declare"), try b.list(ignorable.items) });
+                try given.append(b.a, try r.named(try b.a.print("{s}%given-{d}", .{ r.name, i - 2 }), try b.list(read.items), doc, of_read, arg.*));
             }
             at += 1;
         };
@@ -646,6 +709,7 @@ const Reading = struct {
         const it = b.symbol("it");
         const raw = b.symbol("raw");
         const pred = if (parts.len > 4) parts[4] else b.boolean(true);
+        const as_written = try canonical(b.a, &try r.asWritten());
         const holds = try b.list(&.{
             b.symbol("with-effects"),
             try b.list(&.{b.symbol("alloc")}),
@@ -680,7 +744,7 @@ const Reading = struct {
                     try b.list(&.{ envelope[0], raw }),
                 ),
                 .given = given.items,
-                .state = state,
+                .state = state_name,
                 .payload = if (message.parts.get(.body) == .param) try r.named(
                     try b.a.print("{s}%payload", .{r.name}),
                     try b.list(&.{written[message.parts.get(.body).param]}),
@@ -688,7 +752,8 @@ const Reading = struct {
                     try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignorable"), names[message.parts.get(.body).param] }) }),
                     try b.string(""),
                 ) else null,
-                .hash = try hashOf(b.a, try printed(b.a, &try canonical(b.a, &try r.asWritten()))),
+                .response = try printed(b.a, &FormParser.plainList(&as_written).?[at + 1]),
+                .hash = try hashOf(b.a, try printed(b.a, &as_written)),
             } },
         };
     }
@@ -809,7 +874,7 @@ const Reading = struct {
     fn runs(r: *Reading, b: Builder, params: Form, names: []const Form, doc: *const Form) Error!Node {
         const run = try b.list(&.{
             b.symbol("catch"),
-            try b.list(&.{ b.symbol("progn"), try b.list(&.{b.symbol("kwspec::traced")}), try b.list(try std.mem.concat(b.a, Form, &.{ &.{ r.items[1], b.symbol("ex") }, names })), b.boolean(true) }),
+            try b.list(&.{ b.symbol("progn"), try b.list(&.{b.symbol("kwspec::traced")}), try b.list(try std.mem.concat(b.a, Form, &.{ &.{ r.name_form, b.symbol("ex") }, names })), b.boolean(true) }),
             try b.list(&.{ b.boolean(true), try b.list(&.{ b.symbol("progn"), try b.list(&.{ b.symbol("kwspec::raised"), b.symbol("ex") }), b.boolean(false) }) }),
         });
         return r.named(try b.a.print("{s}%run", .{r.name}), params, doc, null, run);
@@ -910,7 +975,7 @@ const Reading = struct {
     /// function's, and refuses the form.
     fn named(r: *Reading, name: []const u8, params: Form, doc: *const Form, declared: ?Form, body: Form) !Node {
         var defun = r.form.*;
-        const written: Form = .{ .span = r.items[1].span, .data = .{ .symbol = name } };
+        const written: Form = .{ .span = r.name_form.span, .data = .{ .symbol = name } };
         defun.data.list.items = try std.mem.concat(r.p.allocator, Form, &.{
             &.{ r.items[0], written, params, doc.* }, if (declared) |d| &.{d} else &.{}, &.{body},
         });

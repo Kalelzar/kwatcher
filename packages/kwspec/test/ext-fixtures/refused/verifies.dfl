@@ -1,0 +1,111 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `verify` that is refused, each at the form.
+
+(module kwspec-fixtures:verifies)
+(require kwspec)
+(require kwspec:http)
+(require kwspec:http-client)
+
+(defsuite verifying
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted))
+  "Has one channel to send on.")
+
+(defcontract answers ((path string) (n u8))
+  "Has two parameters."
+  (request http (kwspec:http:request "GET" path nil nil))
+  (response http (kwspec:http:status 200) string))
+
+(defcontract is-stocked ()
+  "Is given a state that no one defines."
+  (given stocked "mug" 3)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defstate (counted (n u8) (path string))
+  "Takes two."
+  (kwspec:on http-client (kwspec:http-client:get-p raw path) (respond 200 (format "~D" n))))
+
+(defcontract is-given-one ()
+  "Gives one."
+  (given counted 3)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defcontract is-given-three ((n u8))
+  "Gives three."
+  (given counted n "/" 3)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec a-spec () () "Is no contract." (kwspec:closed amqp))
+
+(defspec verifies-nothing () ()
+  "Names what is none."
+  (kwspec:verify nowhere) ;! a `verify` of what is no contract of the program: 'nowhere' — a `verify` holds the SUT to a `defcontract` of the same program
+  (kwspec:verify a-spec) ;! a `verify` of what is no contract of the program: 'a-spec'
+  (kwspec:verify counted)) ;! a `verify` of what is no contract of the program: 'counted'
+
+(defspec uses-none () ()
+  "Uses what only a verify runs."
+  (kwspec:use counted :n 1 :path "/") ;! a `use` of what is no spec of the program: 'counted'
+  (kwspec:use answers)) ;! a `use` of what is no spec of the program: 'answers'
+
+(defspec gives-wrong () ()
+  "Gives what the contract has not, one twice, and one without its name."
+  (kwspec:verify answers :body "x") ;! a `verify` gives an argument that the contract does not have: 'body' — the contract `answers` has :path and :n
+  (kwspec:verify answers :n 1 :n 2) ;! a `verify` gives an argument twice: 'n' — the contract `answers` takes one value for it
+  (kwspec:verify answers "/")) ;! a `verify` that is written wrong, of the contract 'answers' — each argument has its name before it: (verify CONTRACT [:channel CHANNEL] [:ARG VALUE]...)
+
+(defspec has-no-state () ()
+  "Its contract is given a state, and there is none."
+  (kwspec:verify is-stocked)) ;! a `verify` of a contract whose state the program does not define: 'stocked' — the contract `is-stocked` is given `stocked`, which is a `defstate` of the program that has the `verify`
+
+(defspec has-another-state () ()
+  "The state takes more, or fewer."
+  (kwspec:verify is-given-one) ;! a `verify` of a contract that gives its state too many arguments or too few: 'counted' — the state takes 2, and the contract `is-given-one` gives it 1
+  (kwspec:verify is-given-three)) ;! too many arguments or too few: 'counted' — the state takes 2, and the contract `is-given-three` gives it 3
+
+(defspec verifies-in-a-lambda () ()
+  "A lambda may run at any time."
+  (let ((f (fn nil nil) $(() (kwspec:verify answers)))) ;! a `verify` in a lambda, of the contract 'answers' — the handlers of its state are in force from then to the end of the spec
+    (funcall f)))
+
+(defspec verifies-in-a-step () ()
+  "A step takes the value before it."
+  (--> 1 (kwspec:verify answers)) ;! a `verify` that is written wrong, of the contract 'answers' — it is a step of a threading form
+  (-some-> 1 (kwspec:verify answers))) ;! a `verify` that is written wrong, of the contract 'answers' — it is a step of a threading form
+
+(defcontract goes-round ()
+  "Is given a state that verifies it."
+  (given round-again)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defstate (round-again)
+  "Verifies the contract that is given it."
+  (kwspec:verify goes-round)) ;! a cycle of `verify`s, of the state 'round-again' — `round-again` uses `round-again`
+
+(defspec verifies-round () ()
+  "Starts there."
+  (kwspec:verify goes-round))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

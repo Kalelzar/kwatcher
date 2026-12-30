@@ -23,6 +23,7 @@
 (require kwspec:host :as host)
 (require kwspec:http :as http)
 (require kwspec:http-client :as http-client)
+(require kwspec-spec-library:contracts :use)
 (require kwspec-spec-library:orders :use)
 
 (defstruct shipped-order
@@ -290,5 +291,56 @@
   "Sends to an exchange that is none of the broker's own, whose type the harness cannot know."
   (send amqp (amqp:message "orders" "sales.invoice" "{}"))
   (await (some amqp (priced-p raw) :timeout (seconds 2))))
+
+;; What a `verify` says of a SUT that does not keep the contract: the response,
+;; and the contract that it breaks.
+(defcontract gives-a-discount ((o order-request))
+  "What is ordered costs less than one of it at the upstream."
+  (given upstream-has-a-price 1250)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order (< (.total it) 1250)))
+
+(defcontract says-who-ships ()
+  "An order is answered with a slot the SUT's answer lacks."
+  (given upstream-has-a-price 1250)
+  (request http (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}"))
+  (response http (http:status 201) shipped-order))
+
+(defcontract takes-an-order ()
+  "An order is taken, whatever the upstream does."
+  (request http (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}"))
+  (response http (http:status 202) string))
+
+(defstate (upstream-was-asked)
+  "The upstream was asked for something, which it was not."
+  (await (some http-client (price-p raw) :timeout (ms 300))))
+
+(defcontract asks-first ()
+  "Is given a state that the SUT does not get into."
+  (given upstream-was-asked)
+  (request http (http:post "/orders" :body "{}"))
+  (response http (http:status 400) string))
+
+(defspec breaks-a-contract () ()
+  "Has the wrong total for a contract."
+  (verify gives-a-discount))
+
+(defspec breaks-a-contract-by-its-type () ()
+  "Has none of the contract's TYPE for an answer."
+  (verify says-who-ships))
+
+(defspec breaks-a-contract-by-its-status () ((driver.upstream.timeout_ms 300))
+  "Has another status than the contract, as nothing answers the upstream's request."
+  (verify takes-an-order))
+
+(defspec leaves-a-contract-unanswered () ((driver.upstream.timeout_ms 60000))
+  "Does not answer the contract's request while the verify waits."
+  (verify takes-an-order)
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":1250}")))
+
+(defspec is-not-in-the-state () ()
+  "The state fails, and so the contract is not held against the SUT."
+  (verify asks-first))
 
 (export shipped-order)

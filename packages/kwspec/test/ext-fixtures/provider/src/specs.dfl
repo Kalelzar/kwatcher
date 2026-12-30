@@ -1,0 +1,118 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Each way to write a `verify` and a `defstate` (KWSPEC design §13.3, §13.4).
+
+(module kwspec-provider:specs)
+(require dfull)
+(require kwspec)
+(require kwspec:amqp)
+(require kwspec:http)
+(require kwspec:http-client)
+(require kwspec-provider:shared)
+
+(defun handlers ((ex kwspec:executor))
+  "How many handlers are in force."
+  (length (.ids (kwspec::in-force ex))))
+
+(defstate (upstream-asks (price kwspec-provider:shared:few) (path string))
+  "The upstream asks PRICE at PATH."
+  (kwspec:check (> price 0) (= path "/price"))
+  (kwspec:on http-client (kwspec:http-client:get-p raw path)
+    (respond 200 (format "{\"price\":~D}" price))))
+
+(defspec times-out ((after u32) (extra kwspec-provider:shared:few)) ((driver.upstream.timeout_ms after))
+  "The SUT gives up on the upstream after AFTER ms."
+  (kwspec:check (> after 0) (> extra 0))
+  extra)
+
+(defstate (upstream-is-slow (after u32))
+  "The upstream answers nothing, and the SUT waits AFTER ms for it: the CONFIG and an input are those of the spec it uses."
+  (kwspec:use times-out :after after))
+
+(defstate (has-refused)
+  "The SUT has refused an order, and has a price for the next."
+  (kwspec:verify kwspec-provider:shared:refuses-what-is-no-order :channel admin)
+  (kwspec:on http-client #t (respond 200 "{\"price\":7}")))
+
+;; Nothing is given it.
+(defstate (never-used (n u8)) "Is no contract's.")
+
+(defspec verifies-on-admin () ()
+  "The request is sent on the channel that the verify names, and on no other."
+  (kwspec:verify kwspec-provider:shared:refuses-what-is-no-order :channel admin)
+  (kwspec:await (exactly-once admin (kwspec:http:post-p raw "/orders"))
+    (kwspec:check (= (kwspec:http:status raw) 400)))
+  (kwspec:await (none public #t)))
+
+(defspec verifies-on-public () ()
+  "The channel may come after what the verify gives, and a state has its effect before the request."
+  (kwspec:verify kwspec-provider:shared:prices-an-order
+    :o (kwspec-provider:shared:make-order :item "mug" :qty 3) :channel public :price 5)
+  (kwspec:check (= (handlers ex) 1))
+  (kwspec:await (exactly-once public kwspec-provider:shared:priced-order (kwspec:http:post-p raw "/orders"))
+    (kwspec:check (= (.item it) "mug") (= (.total it) 15))))
+
+(defspec verifies-each () ()
+  "Each verify has a state of its own: that of the first answers all, as its handler came first."
+  (foreach (range 0 3)
+    (kwspec:verify kwspec-provider:shared:prices-an-order :channel public :price (+| u32 1 (wrap u32 it)))
+    (kwspec:check (= (handlers ex) (+| u64 it 1)))
+    (kwspec:await (exactly-once public kwspec-provider:shared:priced-order (= (.total it) (.qty it))))))
+
+(defspec verifies-in-a-configured-state () ()
+  "What a state uses is of the spec: its CONFIG and its inputs."
+  (kwspec:verify kwspec-provider:shared:gives-up :channel public
+    :o (kwspec-provider:shared:make-order :item "mug" :qty 3))
+  (kwspec:await (some http-client (kwspec:http-client:get-p raw "/price"))))
+
+(defspec verifies-in-a-state () ()
+  "A state may verify too."
+  (kwspec:verify kwspec-provider:shared:prices-after-a-refusal :channel public)
+  (kwspec:await (exactly-once public (kwspec:http:post-p raw "/orders"))))
+
+(defspec verifies-what-is-not-exported () ()
+  "A contract its module does not export, by its whole name; and one in a threading form."
+  (kwspec:verify kwspec-provider:shared::hidden :channel public)
+  (-|> 4 (kwspec:verify kwspec-provider:shared:prices-an-order :channel admin :price it)))
+
+(defspec verifies-in-a-used ((n kwspec-provider:shared:few)) ()
+  "Verifies with an argument of its own, of the name of the contract's."
+  (let ((price u32 n)
+        (o kwspec-provider:shared:order (kwspec-provider:shared:make-order :item "o" :qty 1)))
+    (kwspec:verify kwspec-provider:shared:prices-an-order :channel public :o o :price price)))
+
+(defspec uses-what-verifies () ()
+  "A used spec that verifies."
+  (kwspec:use verifies-in-a-used :n 9)
+  (kwspec:await (exactly-once public kwspec-provider:shared:priced-order (= (.total it) 9))))
+
+(defcontract is-asked-too-much ()
+  "Gives its state what that refuses."
+  (given upstream-asks 3 "/prices")
+  (request http (kwspec:http:post "/orders" :body "{}"))
+  (response http (kwspec:http:status 400) string))
+
+(defspec state-shows-values () ()
+  "The report of a check in a state has its values."
+  (kwspec:verify is-asked-too-much :channel public))
+
+(defspec inputs-of-a-state () ()
+  "What a state's spec is not given is an input, after those of the contract."
+  (kwspec:verify kwspec-provider:shared:gives-up :channel public)
+  (kwspec:check #f))
+
+(export handlers)

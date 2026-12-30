@@ -100,11 +100,18 @@
 (kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
  (definvariant beside "Calls a macro in its form." (kwspec-fixtures:macros:macros:refused)))
 
-;; A form of a later phase is refused before anything in it expands.
-(kwspec-fixtures:macros:macros:forms ;! `defstate` comes with KWSPEC's phase 2d
- (defstate (a-device-exists name)
+;; The body of a state is code, and its name and arguments are none.
+(kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
+ (defstate (a-device-exists (name string))
    "Is a state."
    (kwspec-fixtures:macros:macros:refused name)))
+(kwspec-fixtures:macros:macros:forms ;! in defstate a-device: expected an argument, (NAME TYPE), found the list
+ (defstate (a-device (kwspec-fixtures:macros:macros:refused))
+   "Has a call for an argument."
+   (kwspec:closed amqp)))
+(defstate (a-row (kwspec-fixtures:macros:macros:refused)) ;! in defstate a-row: expected an argument, (NAME TYPE), found the list
+  "Has one that no macro made."
+  (kwspec:closed amqp))
 
 ;; A contract's MESSAGE is no code: a macro in it is no builder, and is not
 ;; expanded. Its PREDICATE is, and the ARGs of its state are.

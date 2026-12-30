@@ -29,8 +29,8 @@
  (defspec beside-a-constant (&optional (x u32 0)) ((kwspec-fixtures:macros:macros:refused 5))
    "Has an argument."
    (kwspec:closed amqp)))
-(kwspec-fixtures:macros:macros:forms ;! `defstate` comes with KWSPEC's phase 2d
- (defstate (device code)
+(kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
+ (defstate (device (code u8))
    "Is a state."
    (kwspec-fixtures:macros:macros:refused code))
  (defun state () "Calls the function." (defstate defspec)))
