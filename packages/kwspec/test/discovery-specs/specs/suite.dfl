@@ -1,0 +1,37 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An integration suite of examples/kwspec-sut whose upstream is an identity
+;;; provider, over TLS. No credentials: a discovery document is public.
+;;;
+;;; The SUT puts `/price?item=ITEM` after its `base_uri`. That one ends in a
+;;; query here, so that it asks for the discovery document.
+
+(module kwspec-sut-discovery)
+(require kwspec)
+(require kwspec-spec-library:credentials :use)
+
+(defsuite kwspec-sut-discovery
+    ((public :real :driver http)
+     (idp :inverted :driver http-client :mount "upstream" :upstream "https://auth.kalelzar.xyz")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut, with an identity provider for its upstream."
+  :integration
+  :config ((driver.upstream.base_uri "https://idp.test/realms/local/.well-known/openid-configuration?from=")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(export kwspec-sut-discovery)

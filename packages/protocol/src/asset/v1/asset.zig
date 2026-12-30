@@ -14,7 +14,15 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! What other programs tell kw-asset-hub (schema/asset.dfl). The hub brings its own route, so there is only the message here.
+//! What kw-asset-hub, its workers and other programs tell each other (schema/asset.dfl). They bring their own routes, so
+//! there are only the messages here.
 pub const schema = @import("kw-asset-schema").kwatcher.protocol.asset;
 
 pub const Offer = schema.AssetOffer.V1;
+pub const Worker = schema.AssetWorker.V1;
+pub const Job = schema.AssetJob.V1;
+pub const Made = schema.AssetMade.V1;
+pub const Tool = schema.Tool;
+pub const Piece = schema.Piece;
+pub const Task = schema.Task;
+pub const Outcome = schema.Outcome;

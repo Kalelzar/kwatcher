@@ -75,6 +75,9 @@ pub const Record = struct {
     headers: []const Pair = &.{},
     status: u16 = 0,
     body: []const u8 = "",
+    /// Of a request that was forwarded, what the upstream responded, once the
+    /// SUT was answered with it (`Run.passBack`).
+    response: ?*const Record = null,
     /// How much of the harness's buffer it takes.
     size: usize = 0,
 
@@ -607,4 +610,25 @@ test "a message goes to the consumers a broker would give it to" {
         m.fields = &.{.{ .name = "exchange", .value = exchange }};
         try testing.expectEqual(.no, takes(&consumer, &m));
     }
+}
+
+test "an answer is these bytes" {
+    const pipe = try core.test_client.testPipe();
+    defer pipe[0].close(testing.io);
+    const id = CorrelationID.fromBytes(@as([32]u8, "0123456789abcdefghijklmnopqrstuv".*));
+    {
+        defer pipe[1].close(testing.io);
+        var out: Upstream = undefined;
+        try out.init(testing.io, testing.allocator, pipe[1], .http_client);
+        defer out.deinit();
+        const request: Record = .{ .channel = "idp", .driver = .http_client, .op = "request", .correlation = id, .correlation_bytes = "0123456789abcdefghijklmnopqrstuv" };
+        try respond(&out, &request, 200, &.{.{ .name = "content-type", .value = "application/json" }}, "{}");
+    }
+    var reader = pipe[0].readerStreaming(testing.io, &.{});
+    const bytes = try reader.interface.allocRemaining(testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    // After the recording's header, which has the time.
+    var hex: [512]u8 = undefined;
+    try testing.expectEqualStrings("5c000000020020303132333435363738396162636465666768696a6b6c6d6e6f707172737475767675740000000000c80001" ++
+        "0000000c000000636f6e74656e742d7479706500100000006170706c69636174696f6e2f6a736f6e020000007b7defb2400d", try std.mem.print(&hex, "{x}", .{bytes["KWRC".len + 1 + 8 + 2 + "http-client".len ..]}));
 }

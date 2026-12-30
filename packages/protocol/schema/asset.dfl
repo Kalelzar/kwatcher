@@ -16,7 +16,10 @@
 
 (module kwatcher:protocol:asset)
 
-;;; What other programs tell kw-asset-hub.
+;;; What other programs tell kw-asset-hub, and what it and its workers
+;;; (kw-asset-worker) tell each other. A worker says that it is there and what
+;;; it can do, the hub sends it jobs as it has room, and the bytes go over HTTP
+;;; with the job's ticket.
 
 (defstruct offer-info
   "A file that belongs to a source and that the source's own plugin can't get.
@@ -34,4 +37,78 @@ doesn't fetch, and anything else at that address it doesn't take.")
   (1 "From whoever has the file, when it is new and at every start."
     source name url sha256 bytes))
 
-(export offer offer-info)
+(defstruct tool
+  "A plugin that a worker has."
+  (name string "Its name.")
+  (version string "What it says its version is. Only jobs for this one fit."))
+
+(defstruct worker-info
+  "A worker that is there."
+  (name string "Tells this process from every other one, also on the same machine.")
+  (host string "The machine it runs on.")
+  (hands u32 "How many jobs it does at the same time. 0: it is about to end.")
+  (tools (list tool) "What it can do.")
+  (jobs (list u64) "The jobs that it has. One that isn't there got lost."))
+
+(defschema worker worker-info "asset-worker"
+  "Says that a worker is there."
+  (1 "From each worker, every few seconds and when it ends."
+    name host hands tools jobs))
+
+(defenum task u8
+  "What is to be done.
+file: take a file apart.
+preview: make a small picture of something."
+  file preview)
+
+(defstruct piece
+  "A file that a job needs."
+  (role string "preview of an asset: which part of it this is." :default "")
+  (name string "What it is called.")
+  (sha256 string "Its content, 64 lowercase hex digits. Empty: the hub hasn't got
+it."))
+
+(defstruct job-info
+  "Something for one plugin to do."
+  (id u64 "The job's number.")
+  (ticket string "Goes with every request about this job, and with the answer.")
+  (url string "Where the job's files are: `<url>/<sha256>` for those it needs, and
+the results are sent to `<url>`.")
+  (tool tool "Who is to do it.")
+  (task task "What.")
+  (name string "The file's name.")
+  (kind string "preview: what it is, in the hub's words." :default "")
+  (sha256 string "Its content.")
+  (keys (list string) "file: the names that the source gives for what is inside."
+    :default nil)
+  (pieces (list piece) "What else is needed." :default nil))
+
+(defschema job job-info "asset-job"
+  "A job for one worker."
+  (1 "From the hub, to the worker that has room for it."
+    id ticket url tool task name kind sha256 keys pieces))
+
+(defenum outcome u8
+  "How a job ended.
+done: its results are with the hub.
+refused: the plugin can't do it. It would say so again.
+later: the plugin can't do it now.
+failed: the worker couldn't. Another one may."
+  done refused later failed)
+
+(defstruct made-info
+  "What came of a job."
+  (id u64 "The job's number.")
+  (ticket string "That of the job.")
+  (outcome outcome "How it ended.")
+  (why string "Why it isn't done, in words." :default "")
+  (results string "file: a JSON list of {name, type, facts, sha256}, whose
+contents were sent before." :default "[]"))
+
+(defschema made made-info "asset-made"
+  "What came of a job."
+  (1 "From the worker, when it is through with it."
+    id ticket outcome why results))
+
+(export offer offer-info worker worker-info job job-info made made-info tool piece
+  task outcome)
