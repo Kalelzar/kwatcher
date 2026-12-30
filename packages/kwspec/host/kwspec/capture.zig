@@ -366,30 +366,50 @@ fn fingerprint(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
     return out.written();
 }
 
-/// `t` with the values of its fields that `names` has, and every live value in
-/// the rest, as fingerprints. It is still JSON, a form or a URL.
+/// `t` with the values of its fields that `names` has, and every live value, as
+/// fingerprints. It is still JSON, a form or a URL.
 fn redacted(arena: std.mem.Allocator, t: Text, names: []const []const u8) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    var from: usize = 0;
+    const Span = struct {
+        start: usize,
+        end: usize,
+        value: []const u8,
+        quoted: bool = false,
+        fn before(_: void, a: @This(), b: @This()) bool {
+            return a.start < b.start or (a.start == b.start and a.end > b.end);
+        }
+    };
+    var spans: std.ArrayList(Span) = .empty;
     for (t.fields) |f| {
         if (f.name) |name| if (!isOneOf(name, names)) continue;
-        try withoutLive(arena, &out.writer, t, t.text[from..f.start]);
-        if (t.as == .json) try out.writer.writeByte('"');
-        try writeAs(&out.writer, t, try fingerprint(arena, f.value));
-        if (t.as == .json) try out.writer.writeByte('"');
-        from = f.end;
+        try spans.append(arena, .{ .start = f.start, .end = f.end, .value = f.value, .quoted = t.as == .json });
     }
-    try withoutLive(arena, &out.writer, t, t.text[from..]);
-    return out.written();
-}
+    var pieces: redact.Pieces = .{ .text = t.text };
+    var at: usize = 0;
+    while (pieces.next()) |piece| : (at = pieces.at) {
+        if (piece == .secret) try spans.append(arena, .{ .start = at, .end = pieces.at, .value = piece.secret.value });
+    }
+    std.mem.sortUnstable(Span, spans.items, {}, Span.before);
 
-/// `part` of `t`, with its live values as fingerprints.
-fn withoutLive(arena: std.mem.Allocator, w: *std.Io.Writer, t: Text, part: []const u8) !void {
-    var pieces: redact.Pieces = .{ .text = part };
-    while (pieces.next()) |piece| switch (piece) {
-        .text => |text| try w.writeAll(text),
-        .secret => |secret| try writeAs(w, t, try fingerprint(arena, secret.value)),
-    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var from: usize = 0;
+    var i: usize = 0;
+    while (i < spans.items.len) {
+        var span = spans.items[i];
+        // A live value that is not escaped may go on after its field ends, at
+        // an `&` it has: the two are one.
+        i += 1;
+        while (i < spans.items.len and spans.items[i].start < span.end) : (i += 1) if (spans.items[i].end > span.end) {
+            span.end = spans.items[i].end;
+            span.value = t.text[span.start..span.end];
+        };
+        try out.writer.writeAll(t.text[from..span.start]);
+        if (span.quoted) try out.writer.writeByte('"');
+        try writeAs(&out.writer, t, try fingerprint(arena, span.value));
+        if (span.quoted) try out.writer.writeByte('"');
+        from = span.end;
+    }
+    try out.writer.writeAll(t.text[from..]);
+    return out.written();
 }
 
 /// `string` as `t` writes what is in a string.
@@ -574,6 +594,9 @@ test "each credential of a request is in no file, and wants a `:redact`" {
         .{ .{ .url = "http://idp.test/l1ve+%22v&lue%22/" }, "the live argument rt in its URL" },
         .{ .{ .headers = &.{.{ .name = "x-token", .value = "is l1ve \"v&lue\"/" }} }, "the live argument rt in its header x-token" },
         .{ .{ .headers = &.{form_type}, .body = "code=l1ve+%22v%26lue%22%2F" }, "the live argument rt in its body" },
+        // Its `&` ends the field, and not the value.
+        .{ .{ .headers = &.{form_type}, .body = "refresh_token=l1ve \"v&lue\"/&a=1" }, "the field refresh_token of its body" },
+        .{ .{ .url = "http://idp.test/x?password=l1ve+%22v&lue%22/#a" }, "the field password of its URL" },
         .{ .{ .headers = &.{json_type}, .body = "{\"a\":[\"x l1ve \\\"v&lue\\\"\\/\"]}" }, "the live argument rt in its body" },
         .{ .{ .headers = &.{.{ .name = "content-type", .value = "text/plain" }}, .body = "l1ve \"v&lue\"/" }, "the live argument rt in its body" },
     }) |case| {
