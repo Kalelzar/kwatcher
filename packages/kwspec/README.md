@@ -203,9 +203,43 @@ The request is a call of `http:get`, `http:post` or `http:request`, of literals
 and of the contract's parameters alone, so that it can be read backwards too:
 whether it could have made a request, and of which parameters. A value is
 generated for each parameter and for the response, so a type that has no
-generator does not compile. Nothing uses a contract yet: `verify`, `defstate` and
+generator does not compile ([docs/delta/2D-K1.md](docs/delta/2D-K1.md)).
+
+The suite of the side that answers holds its application to the contract with
+`verify`:
+
+```lisp
+(defcontract prices-an-order ((o order) (price small-price))
+  "An order is answered with its total, when the upstream has a price."
+  (given upstream-has-a-price price)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order (> (.qty it) 0)))
+
+(defstate (upstream-has-a-price (price u32))
+  "The upstream asks PRICE for whatever it is asked."
+  (on http-client (price-p raw)
+    (respond 200 (format "{\"price\":~D}" price))))
+
+(defspec keeps-the-price-contract () ()
+  "Any order is priced at any price."
+  (verify prices-an-order))
+```
+
+It runs the state that the contract is given, sends the request, waits for the
+response as `send` does, and holds its status, its type and the contract's
+predicate to it. `(verify prices-an-order :price 5)` gives a parameter; one that
+is not given is generated, and is in the report as `prices-an-order.o`. The
+request goes out on the suite's one `:real` channel of the driver `http`; with
+several, `(verify NAME :channel CHANNEL)` says which. A response that is not the
+contract's is a `check` that names the contract and shows the response, and no
+response an `await-timeout`.
+
+A `defstate` has the body of a spec, runs only in a `verify`, and is one of the
+program that has the `verify`; the contract may be in a library that both sides
+depend on. What fails in it is a precondition of the spec, as in a used spec.
+Contracts over `amqp`, a provider that is not the SUT and
 `(on CHANNEL (contract NAME))` come with later cards of phase 2d
-([docs/delta/2D-K1.md](docs/delta/2D-K1.md)).
+([docs/delta/2D-K2.md](docs/delta/2D-K2.md)).
 
 The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
 by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that
@@ -299,15 +333,15 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `src/kwspec/contract.dfl` | what the functions of a `defcontract` are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
 | `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
 | `test/capture-specs/` | one more, whose specs name exchanges for `--capture`; `zig/specs_test.zig` is its SUT and its upstream |
 | `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
-| `test/spec-library/` | what the three suites share: structs, a trait and predicates |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
+| `test/spec-library/` | what the three suites share: structs, a trait, predicates and contracts |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 

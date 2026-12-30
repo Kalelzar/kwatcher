@@ -39,6 +39,7 @@
 (module kwspec)
 (require dfull)
 (require kwspec:amqp)
+(require kwspec:contract)
 (require kwspec:host)
 (require std:json)
 
@@ -214,6 +215,18 @@
   "Notes where the error came from that the body of EX raised: called where the extension's code catches it, and inline, as the host reads what Zig keeps for the function that does (host/kwspec/host.zig)."
   (declare (inline #t))
   (kwspec:host:raised (.sut ex)))
+
+;;; What a `verify` comes to, after the state of its contract
+;;; (ext/kwspec/use.zig, which writes the call; the CHANNEL is
+;;; ext/kwspec/channels.zig's).
+
+(defun verify-contract ((ex executor) (site string) (later string) (channel string) (c kwspec:contract:contract) (m kwspec:host:message))
+  "Sends M, a request of the contract C, in the body of EX, and holds the response to C."
+  (let ((all executor (in-force ex))
+        (check (fn (u16 string) kwspec:host:verdict) (.check c)))
+    (kwspec:host:verify (.sut ex) site later channel (.name c) (.response c) m
+                        $(((r record)) (funcall check (kwspec:host:status r) (kwspec:host:body r)))
+                        (.ids all) (dispatcher all))))
 
 (defun closed-channel ((ex executor) (site string) (channel string))
   "`closed` in the body of EX."
@@ -759,10 +772,26 @@ top-level form has, as those one macro call makes have one column."
     ;; No function: the extension puts the call of SPEC's in its place.
     `(kwspec::%use ,(symbol-form "ex") ,site #',spec ,@(from forms 1))))
 
-(defmacro verify (&rest forms)
-  "(verify CONTRACT ...): comes with the design's phase 2d."
-  (declare (ignore forms))
-  (raise :comes-with-phase-2d))
+(defmacro verify (&whole form &rest forms)
+  "(verify CONTRACT [:channel CHANNEL] [:ARG VALUE]...): sends the SUT the request of CONTRACT, after the state it is given, and holds the response to it. An ARG not given is generated, as an argument of this spec is. CHANNEL is one of the suite's that takes the request; without it, the only one. Only a `defspec` or a `defstate` may have it."
+  (declare (transparent))
+  (let ((site dfull:form (site-of "verify" form forms))
+        (contract dfull:form (item forms 0))
+        (channel string "")
+        (named bool #f)
+        (rest (list dfull:form) nil))
+    (when (= (name-of contract) "") (raise :malformed-form))
+    (foreach (from forms 1)
+      (cond (named (setf channel (name-of it))
+                   (setf named #f)
+                   (when (= channel "") (raise :malformed-form)))
+            ((keyword-p it "channel")
+             (unless (= channel "") (raise :malformed-form))
+             (setf named #t))
+            (#t (push-back rest it))))
+    (when named (raise :malformed-form))
+    ;; No function: the extension puts the calls of CONTRACT's in its place.
+    `(kwspec::%verify ,(symbol-form "ex") ,site #',contract "" ,(string-form channel) ,@rest)))
 
 (export form-error ms seconds record clause live-context channel make-channel executor make decode-body json-or-nil
         verdict untyped-verdict verdict-of unread clause-of held

@@ -16,21 +16,24 @@
 
 //! KWSPEC's compiler extension (KWSPEC design §3.5), which package.dfl's
 //! `defextension kwspec` names and a project compiler links in: the
-//! top-level forms `defspec`, `defsuite`, `definvariant` and `defcontract`.
+//! top-level forms `defspec`, `defsuite`, `definvariant`, `defcontract` and
+//! `defstate`.
 //!
 //! - `form.zig` reads the forms (§4.2, §4.3, §4.8) and what they lower to,
 //!   as plain DFL forms; a malformed one is a syntax error at the item.
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
 //! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
-//! - `use.zig` writes out each `use` of another spec (§14).
+//! - `use.zig` writes out each `use` of another spec (§14), and each `verify`
+//!   of a contract with its state (§13.3).
 //! - `start.zig` refuses what a `use` gives a CONFIG that is not right for
 //!   every input.
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
 //!   case with their values (§7.1).
 //! - `contract.zig` makes the functions of a `defcontract` (§13.2).
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
-//!   and the `on`s that come after each form that waits.
+//!   the one a `verify` sends on, and the `on`s that come after each form that
+//!   waits.
 //! - `invariant.zig` gives the body forms their meaning in a `definvariant`
 //!   (§6.9).
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
@@ -43,8 +46,8 @@
 //! A `defspec` is the `defun` a spec was before there was a `defspec`: it is
 //! given to DFL as one the user wrote, each of its forms at its own place,
 //! so whatever is wrong in it is reported as in any function. So are the
-//! functions of its CONFIG, and a `definvariant`, which are the user's code
-//! too. A `defsuite`'s function is generated code (`Pipeline.emit`).
+//! functions of its CONFIG, a `defstate` and a `definvariant`, which are the
+//! user's code too. A `defsuite`'s function is generated code (`Pipeline.emit`).
 //!
 //! The body forms (`kwspec:send`, `kwspec:await`, ...) are macros of
 //! src/kwspec.dfl, expanded before the parsers here see them. The analysis
@@ -88,6 +91,8 @@ pub const extension: Extension.Extension = .{
 /// The effect context of a spec: its body is the user's code (§3.2). It has
 /// `net` through the forms that wait alone, which `net.zig` sees to.
 const spec_context = "spec body";
+/// That of a provider state, which is one of the spec that verifies.
+const state_context = "state body";
 /// The effect context of an invariant, which only looks at what a run left.
 const invariant_context = "invariant body";
 /// The effect context of the code generated here: the channels of a suite,
@@ -107,7 +112,7 @@ fn registerForms(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
 }
 
 fn declareContexts(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
-    try pipeline.declareEffectContext(spec_context, .{ .alloc = true, .io = true, .net = true, .time = true });
+    for ([_][]const u8{ spec_context, state_context }) |context| try pipeline.declareEffectContext(context, .{ .alloc = true, .io = true, .net = true, .time = true });
     try pipeline.declareEffectContext(invariant_context, .{ .alloc = true });
     try pipeline.declareGeneratedContext(name, generated_context, .all, &gen.externs);
 }
@@ -221,29 +226,30 @@ const kinds = struct {
     const no_suite_of_invariant = kind("no_suite", "an invariant in a program without a defsuite:");
     const duplicate_spec = kind("duplicate_spec", "a second spec of the program named");
     const duplicate_contract = kind("duplicate_contract", "a second contract of the module named");
+    const duplicate_state = kind("duplicate_state", "a second state of the program named");
     const live_argument = kind("live_argument", "a live argument in a suite that is not :integration:");
     const ungeneratable_argument = kind("ungeneratable_argument", "no value is generated for the argument");
 };
 
-/// End the handlers of each spec where they are to end (design §6.4), write
-/// out its `use`s (§14), and hold its body forms and those of each invariant to the channels of the
-/// suite (§4.3): the first, as a second is refused. Without one, `judge`
-/// says so.
+/// End the handlers of each spec and state where they are to end (design
+/// §6.4), write out its `use`s (§14) and `verify`s (§13.3), and hold its body
+/// forms and those of each invariant to the channels of the suite (§4.3): the
+/// first, as a second is refused. Without one, `judge` says so.
 fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
-    var specs: std.ArrayList(*form.Payload) = .empty;
+    var forms: std.ArrayList(*form.Payload) = .empty;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what != .spec) continue;
-        if (pipeline.errors == 0) try handlers.scope(a, module, p);
-        try specs.append(a, p);
+        if (p.body() == null and p.what != .contract) continue;
+        if (p.body() != null and pipeline.errors == 0) try handlers.scope(a, module, p);
+        try forms.append(a, p);
     }
     // After an error too, or DFL would report each `use` besides.
-    try use.lower(a, module, specs.items, pipeline.errors == 0);
+    try use.lower(a, module, forms.items, pipeline.errors == 0);
     // What a used spec's arguments and CONFIG are made of is then in the
-    // functions of the spec that uses it.
-    for (specs.items) |p| for (p.uses) |used| {
+    // functions of the spec that uses it; so are a contract's and a state's.
+    for (forms.items) |p| for ([_][]const *form.Payload{ p.uses, p.verifies }) |all| for (all) |used| {
         try require(a, module, p.module, &.{used.module});
         try require(a, module, p.module, try requiredBy(a, module, used.module));
     };
@@ -256,7 +262,7 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     } else return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what == .spec or p.what == .invariant) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
+        if (p.body() != null or p.what == .invariant) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
         if (p.what == .spec and !suite.what.suite.integration) for (p.what.spec.args) |arg| {
             // One of a used spec is refused there.
             if (arg.live == null or arg.of_use) continue;
@@ -297,7 +303,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 try pipeline.emit(node, p.name, p.function);
                 if (verdict.problem == null) suite = .{ .payload = p, .node = node, .loc = node.loc };
             },
-            .spec => |spec| {
+            .spec, .state => |spec| {
                 try require(a, module, p.module, &registry.needed);
                 try define(a, module, node.loc, p.function.function_definition);
                 try defineValues(pipeline, module, node, p);
@@ -305,7 +311,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 try define(a, module, node.loc, p.configure.function_definition);
                 try define(a, module, node.loc, p.entry.function_definition);
                 for (spec.args) |arg| if (arg.live) |live| if (!arg.of_use) try define(a, module, node.loc, live.function.function_definition);
-                if (verdict.problem == null) try specs.append(a, .{ .payload = p, .loc = node.loc });
+                if (verdict.problem == null and p.what == .spec) try specs.append(a, .{ .payload = p, .loc = node.loc });
             },
             .invariant => {
                 try define(a, module, node.loc, p.function.function_definition);
@@ -368,7 +374,7 @@ fn lowerTyped(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const checker = pipeline.checker orelse return;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
-        if (p.what == .spec and p.defined) try start.check(pipeline.allocator, module, resolver, checker, p);
+        if (p.body() != null and p.defined) try start.check(pipeline.allocator, module, resolver, checker, p);
     }
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
@@ -600,20 +606,29 @@ fn judge(pipeline: *const Extension.Pipeline, module: *const Resolver.PreparedMo
                 .{ .kind = kinds.duplicate_contract, .name = p.name, .detail = try a.print("the first is at {s}:{d}", .{ first.file, first.line }) }
             else
                 continue,
+            .state => if (std.mem.eql(u8, other.name, p.name))
+                .{ .kind = kinds.duplicate_state, .name = p.name, .detail = try a.print("the first is at {s}:{d}, and the `given` of a contract names one of them", .{ first.file, first.line }) }
+            else
+                continue,
         };
         // In one module DFL would refuse the second function of the name
         // too, saying the same.
         const same = std.mem.eql(u8, other.name, p.name) and std.mem.eql(u8, other.module, p.module);
         return .{ .problem = problem, .define = !same };
     }
-    // After an error in a file the defsuite may be what was refused. A
-    // contract is of a library too, which two programs share.
-    if (!has_suite and pipeline.errors == 0 and p.what != .contract) {
+    // After an error in a file the defsuite may be what was refused.
+    if (!has_suite and pipeline.errors == 0 and needsSuite(p)) {
         // Said once, at the first form.
-        for (nodes[0..i]) |other| if (payloadOf(other)) |before| if (before.what != .contract) return .{};
+        for (nodes[0..i]) |other| if (payloadOf(other)) |before| if (needsSuite(before)) return .{};
         return .{ .problem = .{ .kind = if (p.what == .spec) kinds.no_suite else kinds.no_suite_of_invariant, .name = p.name, .detail = "a program is one suite, whose defsuite binds the channels its specs name" } };
     }
     return .{};
+}
+
+/// Not a contract, which is of a library that two programs share, nor a state,
+/// which nothing runs in a program without specs.
+fn needsSuite(p: *const form.Payload) bool {
+    return p.what == .spec or p.what == .invariant;
 }
 
 fn requiresKwspec(module: *const Resolver.PreparedModule, in: []const u8) bool {
@@ -671,7 +686,7 @@ fn explainNothing(_: []const u8) ?Extension.UnresolvedExplanation {
     return null;
 }
 
-/// Hold each spec and each invariant to the effects it may have (§3.2).
+/// Hold each spec, state and invariant to the effects it may have (§3.2).
 fn checkSpecEffects(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const resolver = pipeline.resolver orelse return;
@@ -683,12 +698,13 @@ fn checkSpecEffects(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void
             // made of is run by the forms that use it.
             .suite, .contract => continue,
             .spec => spec_context,
+            .state => state_context,
             .invariant => invariant_context,
         };
         if (!p.defined) continue;
         const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
         _ = try pipeline.checkEffectContext(context, .{ .object = function });
-        if (p.what == .spec) try specs.append(pipeline.allocator, function);
+        if (p.what != .invariant) try specs.append(pipeline.allocator, function);
     }
     try net.check(pipeline, specs.items);
 }

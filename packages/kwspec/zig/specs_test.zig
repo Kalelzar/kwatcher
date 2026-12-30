@@ -188,6 +188,9 @@ const passing = [_][]const u8{
     "gives-its-own-it",
     "gives-what-it-narrows",
     "gives-in-a-clause",
+    "keeps-the-price-contract",
+    "keeps-the-price-contract-for-an-order",
+    "keeps-the-refusal-contract",
 };
 /// Those that are there for others to use. Only the suite run runs them by
 /// themselves, and `summary` is what it says of each.
@@ -206,7 +209,8 @@ const used = [_]struct { spec: []const u8, summary: []const u8 }{
     .{ .spec = "awaits-an-order", .summary = "failed await-timeout" },
     .{ .spec = "closes-amqp", .summary = "passed" },
 };
-/// Those of `passing` that have inputs, their own or a used spec's.
+/// Those of `passing` that have inputs, their own, a used spec's or a
+/// contract's.
 const generated = [_][]const u8{
     "any-order-is-priced",
     "any-quote-is-answered",
@@ -220,6 +224,9 @@ const generated = [_][]const u8{
     "gives-its-own-it",
     "gives-what-it-narrows",
     "gives-in-a-clause",
+    "keeps-the-price-contract",
+    "keeps-the-price-contract-for-an-order",
+    "keeps-the-refusal-contract",
 };
 const rounds = 3;
 
@@ -233,8 +240,8 @@ const Failing = struct {
     /// The channel of the `on` after `form`, which the report names with its
     /// place; no report names another `on`.
     later: ?[]const u8 = null,
-    /// The used spec that `form` is in, not the spec that runs, and how its
-    /// `use` starts there, the first of that text.
+    /// The used spec or the state that `form` is in, not the spec that runs,
+    /// and how its `use` or `verify` starts there, the first of that text.
     in: ?[]const u8 = null,
     use: ?[]const u8 = null,
     /// The spec it uses, directly or not, that fails by itself: what a suite
@@ -413,6 +420,39 @@ const failing = [_]Failing{
     // run says `blocked` of any that uses a spec that failed.
     .{ .spec = "fails-after-a-use", .kind = "check", .form = "(check ", .blocked_by = "below-20", .says = &.{} },
     .{ .spec = "fails-in-what-it-gives", .kind = "check", .form = "(check ", .blocked_by = "below-20", .says = &.{} },
+    // A `verify` (§13.3) shows the contract's response, as written, and the
+    // SUT's.
+    .{ .spec = "breaks-a-contract", .kind = "check", .form = "(verify ", .says = &.{
+        "\n    gives-a-discount.o = #S(kwspec-spec-library:contracts:order-request :item \"\" :qty 1)\n  shrunk from\n",
+        "\n  the response is not that of the contract `gives-a-discount`:\n" ++
+            "    (response http (http:status 201) priced-order (< (.total it) 1250))\n" ++
+            "  it is\n" ++
+            "    public response 201 {\"item\":\"\",\"qty\":1,\"total\":1250}\n",
+    } },
+    .{ .spec = "breaks-a-contract-by-its-type", .kind = "check", .form = "(verify ", .says = &.{
+        "\n  the response is not that of the contract `says-who-ships`:\n" ++
+            "    (response http (http:status 201) shipped-order)\n" ++
+            "  it is\n" ++
+            "    public response 201 {\"item\":\"mug\",\"qty\":3,\"total\":3750}\n" ++
+            "      it did not decode as shipped-order: missing-slot at $.carrier\n",
+    } },
+    .{ .spec = "breaks-a-contract-by-its-status", .kind = "check", .form = "(verify ", .says = &.{
+        "\n  the response is not that of the contract `takes-an-order`:\n" ++
+            "    (response http (http:status 202) string)\n" ++
+            "  it is\n" ++
+            "    public response 502 {\"error\":\"upstream\"}\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+    } },
+    .{ .spec = "leaves-a-contract-unanswered", .kind = "await-timeout", .form = "(verify ", .later = "http-client", .says = &.{
+        "\n  no response in 10000 ms, and the contract `takes-an-order` has one:\n" ++
+            "    (response http (http:status 202) string)\n" ++
+            "  http-client request GET http://upstream.test/price?item=mug waited ",
+    } },
+    // A state's failure is that of a used spec, and no contract is named.
+    .{ .spec = "is-not-in-the-state", .kind = "precondition", .form = "(await ", .in = "upstream-was-asked", .use = "(verify asks-first)", .says = &.{
+        "\n  precondition failed: `upstream-was-asked`: await-timeout\n",
+        "\n  after 300 ms 0 of 1 records match on http-client\n",
+    } },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",
         "its last KWEV record: event ",
@@ -1173,7 +1213,7 @@ pub fn main(init: std.process.Init) !u8 {
     r.expect("--cases 1", one.stderr, "spec qty-below-100: passed\n  cases 1, seed 7\n");
 
     const source = try std.Io.Dir.cwd().readFileAlloc(init.io, package ++ "/specs/failing.dfl", arena, .unlimited);
-    // One after the other, though each runs eleven times and two wait 10
+    // One after the other, though each runs eleven times and three wait 10
     // seconds each time: harnesses side by side may pick the same free port.
     for (failing) |f| {
         const got = try r.run(&.{ harness, "--spec", f.spec, "--seed", "7", "--sut", sut });
@@ -1186,7 +1226,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (alone.len == 0 or !std.mem.eql(u8, alone, with_others)) r.wrong("{s}: alone it says\n{s}\nand of --all\n{s}", .{ f.spec, alone, with_others });
         const defspec = std.mem.find(u8, source, try arena.print("(defspec {s} ", .{f.spec})).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  defspec at specs/failing.dfl:{d}\n", .{Runner.lineOf(source, defspec)}));
-        const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})).? else defspec;
+        const around = if (f.in) |in| std.mem.find(u8, source, try arena.print("(defspec {s} ", .{in})) orelse std.mem.find(u8, source, try arena.print("(defstate ({s}", .{in})).? else defspec;
         const form = std.mem.findPos(u8, source, around, f.form).?;
         r.expect(f.spec, got.stderr, try arena.print("\n  failed 10 of 10 re-runs\nat specs/failing.dfl:{d}: {s}", .{ Runner.lineOf(source, form), f.form }));
         for (f.says) |text| r.expect(f.spec, got.stderr, text);
@@ -1340,9 +1380,9 @@ pub fn main(init: std.process.Init) !u8 {
     for (fixtures) |f| {
         const path = try arena.print("test/ext-fixtures/refused/{s}.dfl", .{f.name});
         const got = try r.run(&.{
-            dfl,                          "--check",             "--library",           "src/kwspec.dfl",
-            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl", "src/kwspec/host.dfl", "src/kwspec/http.dfl",
-            "src/kwspec/http-client.dfl", path,
+            dfl,                          "--check",                 "--library",           "src/kwspec.dfl",
+            "src/kwspec/amqp.dfl",        "src/kwspec/cron.dfl",     "src/kwspec/host.dfl", "src/kwspec/http.dfl",
+            "src/kwspec/http-client.dfl", "src/kwspec/contract.dfl", path,
         });
         if (!std.meta.eql(got.term, .{ .exited = 1 })) r.wrong("{s}: {f}\n{s}", .{ f.name, got.term, got.stderr });
         const output = try std.mem.concat(arena, u8, &.{ got.stdout, got.stderr });

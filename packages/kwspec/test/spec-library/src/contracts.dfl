@@ -1,0 +1,48 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What the SUT and who orders from it agree on (KWSPEC design §13): its own
+;;; suite verifies these, and the states they are given are defined there.
+
+(module kwspec-spec-library:contracts)
+(require kwspec)
+(require kwspec:http :as http)
+(require kwspec-spec-library:orders :use)
+
+(deftrait small-price (it u32) "Up to 100.00, in cents." (<= it 10000))
+
+(defstruct order-request
+  "What orders something."
+  (item string "The item.")
+  (qty small-qty "How many."))
+
+(defstruct refusal
+  "What the SUT answers what it does not take."
+  (error string "What was wrong."))
+
+(defcontract prices-an-order ((o order-request) (price small-price))
+  "An order is answered with its total, when the upstream has a price."
+  (given upstream-has-a-price price)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 201) priced-order (>= (.qty it) 1)))
+
+(defcontract refuses-without-a-price ((o order-request))
+  "An order is refused when the upstream has no price."
+  (given upstream-has-no-price)
+  (request http (http:post "/orders" :body o))
+  (response http (http:status 502) refusal (= (.error it) "upstream")))
+
+(export small-price order-request refusal prices-an-order refuses-without-a-price)

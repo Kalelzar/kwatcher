@@ -25,17 +25,10 @@
   (request http (kwspec:http:get "/device"))
   (response http (kwspec:http:status 200) string))
 
-(defstate (a-device-exists name) ;! `defstate` comes with KWSPEC's phase 2d
-  "A state.")
-
 (defsuite suite
     ((http-client :inverted)
      (amqp :inverted))
   "Binds two channels that take answers.")
-
-(defspec later-forms () ()
-  "Verifies a contract."
-  (kwspec:verify device-announce)) ;! :comes-with-phase-2d
 
 (defspec later-contract () ()
   "Answers as a contract says."

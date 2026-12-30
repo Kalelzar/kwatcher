@@ -56,6 +56,10 @@
   "Has two that are wrong."
   (kwspec:closed amqp))
 
+(defstate (of-a-state (rt (kwspec:live token "ann"))) ;! in defstate of-a-state: a state's arguments are what a contract gives it: only a defspec has a live argument
+  "A contract gives it its arguments."
+  (kwspec:check (= rt "")))
+
 (defcontract of-a-contract ((rt (kwspec:live token "ann"))) ;! in defcontract of-a-contract: a contract's parameters are generated: only a defspec has a live argument
   "Its parameters are generated."
   (request http (kwspec:http:get rt))

@@ -1,0 +1,83 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `verify` gives, and a contract its state, is of the types they
+
+;;; What a `verify` gives a CONFIG is right for every input of the spec, as with
+;;; a `use` (use-partial.dfl, KWSPEC design §14.2).
+
+(module kwspec-fixtures:verify-partial)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite suite
+    ((public :real :driver http)
+     (amqp :inverted))
+  "Has one channel to send on.")
+
+(deftrait tiny (it u8) "At most 9." (<= it 9))
+
+(defspec timed ((timeout tiny)) ((driver.upstream.timeout_ms timeout))
+  "Has a CONFIG that takes a number of a range."
+  timeout)
+
+(defstate (ready (timeout tiny))
+  "Is ready with a CONFIG."
+  (kwspec:use timed :timeout timeout))
+
+(defcontract receives ((n tiny))
+  "Gives its state the parameter."
+  (given ready n)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defun few-of ((n u8))
+  "At most 9."
+  (typecase n (tiny n) ((clamp u8 9))))
+
+(defcontract receives-a-part ((n u8))
+  "Divides by the parameter for its state."
+  (given ready (few-of (/ 9 n)))
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec in-a-clause ((n u8)) ()
+  "The SUT would start with no other n, and none would be generated."
+  (typecase n
+    (tiny (kwspec:verify receives :n n)) ;! a CONFIG takes a value that is not right for every input, of the argument 'n' — the CONFIG of `ready`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it before the body has tested anything, and it is right only when `n` is in [0, 9]: give the argument of `in-a-clause` a type that says so, or test it in the value, as with a `typecase`
+    (nil)))
+
+(defspec divides ((n u8)) ()
+  "The body knows that it is not 0, and the CONFIG does not."
+  (when (> n 0)
+    (kwspec:verify receives :n (let ((m u8 (/ 9 n))) (typecase m (tiny m) ((clamp u8 9))))))) ;! a CONFIG takes a value that is not right for every input, of the argument 'n'
+
+(defspec divides-in-the-contract ((n u8)) ()
+  "It is the contract that divides, for its state."
+  (when (> n 0)
+    (kwspec:verify receives-a-part :n n))) ;! a CONFIG takes a value that is not right for every input, of the argument 'timeout'
+
+(defspec tests-it-in-the-value ((n u8)) ()
+  "No error."
+  (kwspec:verify receives :n (typecase n (tiny n) ((clamp u8 9)))))
+
+(defspec has-the-type ((n tiny)) ()
+  "No error."
+  (kwspec:verify receives :n n))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

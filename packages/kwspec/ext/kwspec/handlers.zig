@@ -39,7 +39,8 @@
 //! told by what its names are bound to, once DFL has bound them (`endsEarly`).
 //!
 //! The handlers a `use` (use.zig) hands on end with none of these forms, but
-//! with the body of the spec (§14.2). A `use` is refused in a lambda too.
+//! with the body of the spec (§14.2). A `use` is refused in a lambda too, and
+//! so is a `verify`, which runs a state as a `use` does a spec.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -54,6 +55,7 @@ const EnvObject = dfl.Resolver.Resolver.Environment.EnvObject;
 
 const in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_lambda", .description = "an `on` in a lambda, for the channel" } };
 const use_in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "use_in_lambda", .description = "a `use` in a lambda, of the spec" } };
+const verify_in_lambda: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "verify_in_lambda", .description = "a `verify` in a lambda, of the contract" } };
 const in_step: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_in_step", .description = "an `on` in an argument of a step that may loop, for the channel" } };
 const before_value: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "on_before_value", .description = "an `on` in the body of a step, before what is threaded to its end, for the channel" } };
 
@@ -329,7 +331,10 @@ const Walk = struct {
         const call = &node.function_call;
         if (use.read(w.module, call)) |used| {
             if (w.lambda_depth == 0) return null;
-            try w.refused.append(w.a, .{ .loc = call.loc, .problem = .{ .kind = use_in_lambda, .name = used.name(w.module), .detail = "the handlers of the spec are in force from then to the end of the one its `use` is in, and a lambda may run at any time: write the `use` outside of it" } });
+            try w.refused.append(w.a, .{ .loc = call.loc, .problem = switch (used.which) {
+                .use => .{ .kind = use_in_lambda, .name = used.name(w.module), .detail = "the handlers of the spec are in force from then to the end of the one its `use` is in, and a lambda may run at any time: write the `use` outside of it" },
+                .verify => .{ .kind = verify_in_lambda, .name = used.name(w.module), .detail = "the handlers of its state are in force from then to the end of the spec, and a lambda may run at any time: write the `verify` outside of it" },
+            } });
             node.* = try use.instead(w.a, w.module, call.loc, call.params);
             return null;
         }

@@ -181,6 +181,13 @@ pub fn shownSite(site: []const u8) []const u8 {
 
 pub const Error = error{ SpecFailed, OutOfMemory };
 
+/// The contract a `verify` holds the SUT to (§13.3).
+pub const Contract = struct {
+    name: []const u8,
+    /// Its `(response ...)`, as written.
+    response: []const u8,
+};
+
 const Entry = struct {
     record: *records.Record,
     at_ms: i64,
@@ -274,6 +281,8 @@ pub const Run = struct {
     /// The `on`s that come after the form that waits, a line `CHANNEL
     /// FILE:LINE` each; its caller's, for as long as it waits.
     later: []const u8 = "",
+    /// The contract whose request the form that waits sent; its caller's too.
+    contract: ?Contract = null,
 
     pub fn deinit(run: *Run) void {
         run.seen.deinit(run.gpa);
@@ -873,6 +882,7 @@ pub const Run = struct {
             if (nowMs(run.proc.io) >= start + run.timeout_ms) {
                 if (s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
                 try run.upstreamsReached(site);
+                if (run.contract) |c| return run.fail(.@"await-timeout", site, "  no response in {d} ms, and the contract `{s}` has one:\n    {s}\n{s}{s}", .{ run.timeout_ms, c.name, c.response, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
                 return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
             }
             run.proc.waitChange(s.version, start + run.timeout_ms);
@@ -1045,13 +1055,17 @@ pub const Run = struct {
             .other => {},
             .undecodable => |u| {
                 // The strings are the predicate's: copy them.
-                const arena = run.proc.arena.allocator();
-                const why = try arena.print("{s} at {s}", .{ u.kind, u.path });
-                // DFL names the kind `missing-slot`.
-                std.mem.replaceScalar(u8, why[0..u.kind.len], '_', '-');
-                try found.undecodable.append(run.gpa, .{ .at = at, .expected = try arena.dupe(u8, u.expected), .why = why });
+                try found.undecodable.append(run.gpa, .{ .at = at, .expected = try run.proc.arena.allocator().dupe(u8, u.expected), .why = try run.reason(u) });
             },
         }
+    }
+
+    /// "missing-slot at $.total".
+    fn reason(run: *Run, u: @FieldType(Verdict, "undecodable")) error{OutOfMemory}![]const u8 {
+        const why = try run.proc.arena.allocator().print("{s} at {s}", .{ u.kind, u.path });
+        // DFL names the kind `missing-slot`.
+        std.mem.replaceScalar(u8, why[0..u.kind.len], '_', '-');
+        return why;
     }
 
     /// Waits until each of `clauses` holds in the window, whatever the order
@@ -1208,6 +1222,19 @@ pub const Run = struct {
         for (differences) |line| out.writer.print("    {s}\n", .{line}) catch return error.OutOfMemory;
         if (about) |r| out.writer.print("  of the record\n    {f}\n", .{r.r}) catch return error.OutOfMemory;
         return run.fail(.check, site, "{s}{s}", .{ out.written(), if (run.invariant == null) try run.waiting(run.seen.items.len) else "" });
+    }
+
+    /// Fails the run when `verdict`, what `run.contract` makes of the response
+    /// `got`, is no match.
+    pub fn checkContract(run: *Run, site: []const u8, got: Record, verdict: Verdict) Error!void {
+        const c = run.contract.?;
+        const why = switch (verdict) {
+            .match => return,
+            // Its status or the PREDICATE, which are both above.
+            .other => "",
+            .undecodable => |u| try run.proc.arena.allocator().print("      it did not decode as {s}: {s}\n", .{ u.expected, try run.reason(u) }),
+        };
+        return run.fail(.check, site, "  the response is not that of the contract `{s}`:\n    {s}\n  it is\n    {f}\n{s}{s}", .{ c.name, c.response, got.r, why, try run.waiting(run.seen.items.len) });
     }
 
     /// `expression`, and under it each of `values` where it starts:

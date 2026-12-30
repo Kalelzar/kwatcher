@@ -40,7 +40,7 @@ const EnvType = Environment.EnvType;
 const IrNode = dfl.Ir.IrNode;
 
 /// The externs that wait (src/kwspec/host.dfl).
-const waiting = [_][]const u8{ "kwspec:host:send", "kwspec:host:await", "kwspec:host:await-all", "kwspec:host:end" };
+const waiting = [_][]const u8{ "kwspec:host:send", "kwspec:host:await", "kwspec:host:await-all", "kwspec:host:verify", "kwspec:host:end" };
 
 /// Report each place in the bodies of `specs`, the functions of the specs of
 /// the program, that reaches `net` but through `waiting`. DFL's check takes the

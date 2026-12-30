@@ -1,0 +1,53 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `defstate` written wrong, each an error at the item.
+
+(module kwspec-fixtures:states)
+(require kwspec)
+
+(defstate) ;! in defstate: expected (NAME (ARG TYPE)...), the state's name and its arguments, found the end of the form
+
+(defstate stocked ;! in defstate: expected (NAME (ARG TYPE)...), the state's name and its arguments, found the symbol
+  "Has a name alone.")
+
+(defstate () ;! in defstate: expected the state's name, a symbol without a module's path, found the end of the form
+  "Has no name.")
+
+(defstate ("stocked") ;! in defstate: expected the state's name, a symbol without a module's path, found the string
+  "Has a string for a name.")
+
+(defstate (other:stocked) ;! in defstate: expected the state's name, a symbol without a module's path, found the symbol
+  "Has the path of a module.")
+
+(defstate (untyped device) ;! in defstate untyped: expected an argument, (NAME TYPE), found the symbol
+  "Has an argument without a type.")
+
+(defstate (optional &optional (n u8 0)) ;! in defstate optional: expected an argument, (NAME TYPE), found the arglist marker `&optional`
+  "Has one that may be left out.")
+
+(defstate (executor (ex u8)) ;! in defstate executor: the argument `ex` has the name of the executor the body forms use
+  "Has one of the executor's name.")
+
+(defstate (twice (n u8) (n u8)) ;! in defstate twice: the argument `n` is given twice, first at line 45
+  "Has two of one name.")
+
+(defstate (undocumented)
+  (kwspec:closed amqp)) ;! in defstate undocumented: expected the docstring, found the list
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

@@ -1,0 +1,100 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `verify` gives, and a contract its state, is of the types they
+
+;;; What a `verify` gives the CONFIG of a spec that its contract's state uses:
+;;; the SUT starts with it, so it is known before the body runs (KWSPEC design
+;;; §13.3, §14.2). As with a `use` (use-configs.dfl).
+
+(module kwspec-fixtures:verify-configs)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite suite
+    ((public :real :driver http)
+     (amqp :inverted))
+  "Has one channel to send on.")
+
+(defspec config-for ((delay u32)) ((driver.upstream.timeout_ms delay))
+  "Has a CONFIG that takes its argument."
+  delay)
+
+(defstate (ready (delay u32) (n u32))
+  "Is ready with a CONFIG."
+  (kwspec:check (> n 0))
+  (kwspec:use config-for :delay delay))
+
+(defcontract receives ((delay u32) (n u32))
+  "Gives its state both."
+  (given ready (+| u32 delay 1) n)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec gives-a-literal () ()
+  "No error."
+  (kwspec:verify receives :delay 200))
+
+(defspec gives-its-argument ((delay u32)) ()
+  "No error."
+  (kwspec:verify receives :delay delay))
+
+(defspec gives-what-is-made-of-it ((ms (or nil u32))) ()
+  "Of an argument, and of what the value binds itself: no error."
+  (kwspec:verify receives :delay (let ((more u32 1)) (+| u32 (typecase ms (nil (clamp u32 100)) (ms)) more))))
+
+(defspec gives-another-late ((delay u32)) ()
+  "The CONFIG does not take :n, so that may be known late: no error."
+  (kwspec:send public (kwspec:http:get "/")
+    (let ((status u32 (kwspec:http:status raw)))
+      (kwspec:verify receives :delay delay :n status))))
+
+(defspec gives-it-late () ()
+  "It is known only once the SUT has answered."
+  (kwspec:send public (kwspec:http:get "/")
+    (let ((status u32 (kwspec:http:status raw)))
+      (kwspec:verify receives :delay status :n 1)))) ;! a CONFIG takes a value that is known only as the spec runs, of the argument 'delay' — the CONFIG of `ready`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and `status` has its value only then: give a value made of the arguments of `gives-it-late`
+
+(defspec gives-it-of-a-loop () ()
+  "Each time another."
+  (foreach (range 1 4)
+    (kwspec:verify receives :delay (wrap u32 it)))) ;! known only as the spec runs, of the argument 'delay' — the CONFIG of `ready`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and `it` has its value only then
+
+(defspec gives-it-a-var ((delay u32)) ()
+  "The var binds a value of no written type."
+  (kwspec:check (> delay 0))
+  (var delay (clamp u32 3)
+    (kwspec:verify receives :delay delay) ;! known only as the spec runs, of the argument 'delay' — the CONFIG of `ready`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and what it reads, as the body binds or narrows it, has its value only then
+    (kwspec:check (= delay 3))))
+
+(defspec gives-it-narrowed-by-the-body ((ms (or nil u32))) ()
+  "That it is a u32 is known in the clause only."
+  (typecase ms
+    (nil nil)
+    ((kwspec:verify receives :delay ms)))) ;! and what it reads, as the body binds or narrows it, has its value only then
+
+(defstate (ready-again (delay u32))
+  "A state may give its own on: no error."
+  (kwspec:verify receives :delay delay))
+
+(defstate (ready-late (delay u32))
+  "But nothing that its body binds."
+  (let ((own u32 delay))
+    (kwspec:verify receives :delay own))) ;! known only as the spec runs, of the argument 'delay' — the CONFIG of `ready`, which the SUT starts with, sets `driver.upstream.timeout_ms` by it, and `own` has its value only then
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

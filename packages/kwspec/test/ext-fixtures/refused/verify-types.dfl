@@ -1,0 +1,56 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What a `verify` gives, and a contract its state, is of the types they
+;;; take; and the errors of a state's body are those of any function's.
+
+(module kwspec-fixtures:verify-types)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite typed ((public :real :driver http)) "Has one channel.")
+
+(deftrait few (it u8) "Below 10." (< it 10))
+
+(defcontract takes-few ((n few))
+  "Takes a number."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defstate (named (name string))
+  "Takes a name."
+  (kwspec:check (= name "x")))
+
+(defcontract gives-a-number ()
+  "Gives its state a number."
+  (given named 3)
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec gives-what-it-does-not-take () ()
+  "Gives a number out of bounds, and a string."
+  (kwspec:verify takes-few :n 3)
+  (kwspec:verify takes-few :n 30) ;! no possible value satisfies the requirement on 'value of kwspec:given called from kwspec-fixtures:verify-types:gives-what-it-does-not-take' — the argument is in [30, 30] but must be in (-inf, 9]
+  (kwspec:verify takes-few :n "3") ;! argument type mismatch for 'value of kwspec:given' — expected few, got a string
+  (kwspec:verify gives-a-number)) ;! argument type mismatch for 'value of kwspec:given' — expected string, got a number
+
+(defstate (ill-typed)
+  "Is refused though nothing is given it."
+  (kwspec:check (= (kwspec:http:status "x") 200))) ;! argument type mismatch for 'r of kwspec:http:status' — expected kwspec:host:record
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)
