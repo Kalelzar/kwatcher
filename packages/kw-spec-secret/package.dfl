@@ -1,0 +1,54 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Credentials for KWSPEC's integration suites (README.md): the module
+;;; kw-spec-secret, whose functions make `kwspec:live` arguments, and in host/
+;;; the client of a secret store. Only integration spec packages depend on it.
+
+(module kw-spec-secret:package)
+(require pkgdfl)
+
+(defpackage kw-spec-secret "kw-spec-secret"
+  "Live credentials for the integration suites of kwatcher applications."
+  (version "0.1.0")
+  (extensions dfull)
+  (contents (library)))
+
+;; The packages beside this one, lazy as only such a path may leave this
+;; package's directory. A package that depends on this one names all of them
+;; itself, without `:test-client`: only the root's are resolved. Here it is for
+;; `dfl test`, where the tests of the host files play the broker and the timers.
+(defdependency kwspec local "../kwspec" :lazy)
+(defdependency kw-core zig "../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../kwev" :lazy :module "kw-kwev" :args (:metrics #f))
+(defdependency kwatcher zig "../runtime" :lazy :module "kwatcher" :args (:metrics #f :test-client #t))
+(defdependency kw-amqp zig "../amqp" :lazy :module "kw-amqp" :args (:metrics #f :test-client #t))
+(defdependency kw-cron zig "../cron" :lazy :module "kw-cron" :args (:metrics #f :test-client #t))
+(defdependency kw-protocol zig "../protocol" :lazy :module "kw-protocol" :args (:metrics #f :test-client #t))
+
+(defartifact sources "src" "The module kw-spec-secret and what its host file implements.")
+
+(defstep library ()
+  "The modules, compiled with kwspec."
+  (pkgdfl:compile (sources) kwspec
+                  kw-core
+                  kw-kwev
+                  kwatcher
+                  kw-amqp
+                  kw-cron
+                  kw-protocol))
+
+(export kw-spec-secret library)
