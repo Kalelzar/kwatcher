@@ -132,6 +132,10 @@ pub const Config = struct {
     /// `body` answers 413 to a body that wasn't collected. Null collects
     /// every body, as do chunked bodies always.
     lazy_read_size: ?usize = null,
+    /// Longest body that is collected before the request is routed; a longer
+    /// one is answered with 413. Each is held in memory until the response is
+    /// out. Null keeps httpz's default (1 MiB).
+    max_body_size: ?usize = null,
     /// Spin iterations an httpz thread polls for its request to finish
     /// before sleeping on a futex. 0 sleeps straight away. Only used when
     /// requests can't be parked (Windows).
@@ -404,6 +408,7 @@ pub fn DriverBuilder(
                                         .request = .{
                                             .max_pipeline = conf.max_pipeline,
                                             .lazy_read_size = conf.lazy_read_size,
+                                            .max_body_size = conf.max_body_size,
                                             .buffer_size = conf.request_buffer_size,
                                             .block_source = if (self.request_blocks) |rb| rb.source() else null,
                                         },
