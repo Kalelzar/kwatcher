@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const capturing = @import("capture.zig");
 const process = @import("process.zig");
 const records = @import("records.zig");
 const redact = @import("redact.zig");
@@ -270,6 +271,7 @@ pub fn finish(sut: Sut, ended: bool) Outcome {
     };
     if (!ended) run.failRaised("the body of the spec");
     run.proc.stop();
+    run.capture() catch @panic("OOM");
     const failed = search.Failed.of(gpa, run) catch @panic("OOM");
     const threaded = run.proc.threaded;
     run.deinit();
@@ -390,6 +392,12 @@ pub fn beginRecords(ctx: anytype, path: []const u8, module: []const u8) !?[]cons
 
 pub fn writeRecords(ctx: anytype, path: []const u8) !?[]const u8 {
     return verifications.write(ctx.allocator, std.Io.Threaded.global_single_threaded.io(), std.Io.Dir.cwd(), path);
+}
+
+pub fn writeCaptures(path: []const u8) ?[]const u8 {
+    capturing.asked = true;
+    capturing.write(std.Io.Threaded.global_single_threaded.io(), path) catch |err| return @errorName(err);
+    return null;
 }
 
 pub fn field(r: Record, name: []const u8) ?[]const u8 {

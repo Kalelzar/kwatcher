@@ -41,8 +41,8 @@
   (kwspec:on idp #t (passthrough (delay 5) (refuse)))) ;! :malformed-form
 
 (defspec delays-and-captures () ()
-  "A capture is not there yet, after a delay either."
-  (kwspec:on idp #t (passthrough (delay 5) :capture "token"))) ;! :comes-with-phase-2d
+  "Is right: a capture comes after the fault."
+  (kwspec:on idp #t (passthrough (delay 5) :capture "token")))
 
 (defun nothing () "A module exports something." nil)
 

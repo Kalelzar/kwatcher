@@ -1,0 +1,74 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The SUT sends one request, as the CONFIG says, and once it has the response
+;;; a GET of /answered. Each credential has `s3cr3t` in it, which
+;;; zig/specs_test.zig looks for in all that the harness writes.
+
+(module kwspec-capture:captures)
+(require kwspec :use)
+(require kwspec:http-client :as client)
+
+(defun token ((context live-context) (user string))
+  "Stands for a function that asks a secret store for the token of USER."
+  (declare (ignore context))
+  (format "s3cr3t+~A/1" user))
+
+(defspec the-discovery-document-is-captured () ((url "http://idp.test/.well-known/openid-configuration"))
+  "Its request has no credential, so it needs no `:redact`."
+  (on idp (client:get-p raw "/.well-known/openid-configuration") (passthrough :capture "idp/discovery"))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
+(defspec a-refresh-is-captured ((rt (kwspec:live token "ann")))
+    ((url "http://idp.test/token") (method "POST") (body (format "grant_type=refresh_token&refresh_token=~A" rt)))
+  "The tokens of the response are named, and the request's is a `kwspec:live` value."
+  (on idp (client:post-p raw "/token") (passthrough :capture "idp/token" :redact ("access_token" "refresh_token")))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
+(defspec the-user-is-captured () ((url "http://idp.test/me") (authorization "Bearer s3cr3t") (api-key "s3cr3t-key"))
+  "The author says that the body has no credential."
+  (on idp (client:get-p raw "/me") (passthrough :capture "me" :redact ()))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
+(defspec a-refresh-without-redact ()
+    ((url "http://idp.test/token") (method "POST") (body "grant_type=refresh_token&refresh_token=s3cr3t"))
+  "Is refused: the response may have a credential that nobody named."
+  (on idp (client:post-p raw "/token") (passthrough :capture "idp/refused"))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
+(defspec a-page-with-redact () ((url "http://idp.test/page") (api-key "s3cr3t-key"))
+  "Is refused: no FIELD can be found in HTML."
+  (on idp (client:get-p raw "/page") (passthrough :capture "page" :redact ("token")))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
+(deftrait password (it string) "What the credential of a request may be."
+  (string:match "s3cr3t-[a-z]" it))
+
+(defspec a-query-without-redact ((token password))
+    ((url (format "http://idp.test/userinfo?access_token=~A&fixed=s3cr3t" token)))
+  "Is refused. The credential is an input, and in the text of the `on`."
+  (on idp (and (= (client:path raw) "/userinfo") (not (= (client:url raw) "http://idp.test/userinfo?access_token=s3cr3t")))
+    (passthrough :capture "userinfo"))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
+(export the-discovery-document-is-captured a-refresh-is-captured the-user-is-captured
+        a-refresh-without-redact a-page-with-redact a-query-without-redact)

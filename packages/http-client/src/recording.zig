@@ -61,6 +61,9 @@ pub const Request = struct {
     body: ?[]const u8,
     /// The route's name: its `@name`, or its declaration.
     route: []const u8,
+    /// A byte for each of `headers`, 1 for one the route marks secret. Only
+    /// the test client's records have it, whose values are not redacted.
+    secrets: ?[]const u8 = null,
 };
 
 pub const Response = struct {
@@ -131,6 +134,7 @@ pub fn write(rec: *Recorder, correlation: []const u8, record: Record) !void {
             try writeHeaders(rec, r.headers);
             try rec.strOpt(r.body);
             try rec.str(r.route);
+            if (r.secrets) |marks| try rec.str(marks);
         },
         .response => |r| {
             try rec.begin(.response, correlation);
@@ -181,7 +185,8 @@ pub fn next(r: *Reader, allocator: std.mem.Allocator) !?Entry {
             errdefer allocator.free(headers);
             const body = try r.strOpt();
             const route = try r.str();
-            break :blk .{ .request = .{ .method = method, .url = url, .headers = headers, .body = body, .route = route } };
+            const secrets = if (r.point < r.record_end.?) try r.str() else null;
+            break :blk .{ .request = .{ .method = method, .url = url, .headers = headers, .body = body, .route = route, .secrets = secrets } };
         },
         .response => blk: {
             const span = try r.int(u64);
@@ -263,6 +268,7 @@ test "each op round trips" {
         .{ .request = .{ .method = .POST, .url = "http://upstream.test/a?b=c", .headers = &headers, .body = "{}", .route = "create" } },
         .{ .request = .{ .method = .GET, .url = "http://upstream.test/", .headers = &.{}, .body = null, .route = "GET /" } },
         .{ .request = .{ .method = .PUT, .url = "http://upstream.test/x", .headers = &.{}, .body = "", .route = "put" } },
+        .{ .request = .{ .method = .GET, .url = "http://upstream.test/", .headers = &headers, .body = null, .route = "get", .secrets = &.{ 0, 1 } } },
         .{ .response = .{ .span = 0xABCDEF, .status = .not_found, .headers = &headers, .body = "{\"ok\":false}" } },
         .{ .response = .{ .span = 0, .status = @fromBackingInt(599), .headers = &.{}, .body = "" } },
         .{ .@"error" = .{ .span = 7, .kind = .refused } },

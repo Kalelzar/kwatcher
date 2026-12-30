@@ -57,6 +57,9 @@
 //!   delayed price is free, whose report names the fault; a request the SUT
 //!   makes of its upstream, which this program is then (`Upstream`), gets there
 //!   as the SUT made it, and without an upstream there a spec exits with 3;
+//! - what `--capture` writes of test/capture-specs, whose SUT is this program
+//!   too (`asksIdp`), has no credential in it and is the same each time, and
+//!   an exchange that may have one is refused (`captures`);
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -499,7 +502,7 @@ const fixtures = [_]Fixture{
     } },
 };
 
-const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--record] [--secret-config FILE]\n";
+const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--record] [--secret-config FILE]\n";
 
 const Runner = struct {
     arena: std.mem.Allocator,
@@ -853,7 +856,8 @@ const passed_on: @TypeOf(beside[0]) = .{
         "     201\n",
 };
 
-/// The upstream of `passed_on`, whose suite has its port.
+/// The upstream of `passed_on` and of test/capture-specs/, whose suites have
+/// its port.
 const Upstream = struct {
     const port = 47193;
 
@@ -871,7 +875,7 @@ const Upstream = struct {
         }
     }
 
-    /// No request the SUT makes has a body.
+    /// Only a request for a token has a body, which is not looked at.
     fn answer(up: *Upstream, conn: std.Io.net.Stream) !void {
         var buffer: [4096]u8 = undefined;
         var reader = conn.reader(up.io, &buffer);
@@ -883,12 +887,217 @@ const Upstream = struct {
             try writer.interface.writeAll("HTTP/1.1 302 Found\r\nLocation: /price?item=mug\r\nContent-Length: 0\r\n\r\n");
         } else if (std.mem.startsWith(u8, head.items, "GET /price?item=broken ")) {
             try writer.interface.writeAll("HTTP/1.1 103 Early Hints\r\nLink: </price>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        } else if (for (idp) |page| {
+            if (std.mem.startsWith(u8, head.items, page.request)) break page;
+        } else null) |page| {
+            const length = "content-length: ";
+            if (std.ascii.findIgnoreCase(head.items, length)) |at| {
+                const end = std.mem.findScalarPos(u8, head.items, at, '\r').?;
+                try reader.interface.discardAll(try std.fmt.parseInt(usize, head.items[at + length.len .. end], 10));
+            }
+            // No two responses have the same date.
+            try writer.interface.print("HTTP/1.1 200 OK\r\nDate: {d}\r\nSet-Cookie: sid=" ++ secret ++ "\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ up.got.items.len, page.type, page.body.len, page.body });
         } else {
             // When it answers, on the clock of the specs' `std:time:now`.
             try writer.interface.print("HTTP/1.1 200 OK\r\nX-Upstream: real\r\nX-Answered-At: {d}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{{\"price\":200}}\r\n0\r\n\r\n", .{std.Io.Timestamp.now(up.io, .real).toMilliseconds()});
         }
     }
 };
+
+/// What the upstream of test/capture-specs/ answers.
+const idp = [_]struct { request: []const u8, type: []const u8 = "application/json", body: []const u8 }{
+    .{ .request = "GET /.well-known/openid-configuration ", .body = "{\"issuer\": \"http://idp.test\"}\n" },
+    .{ .request = "POST /token ", .body = "{\"access_token\":\"" ++ secret ++ "-at\",\"token_type\":\"Bearer\",\"expires_in\":300,\"refresh_token\":\"" ++ secret ++ "-rt\"}" },
+    .{ .request = "GET /me ", .body = "{\"name\":\"ann\"}" },
+    .{ .request = "GET /userinfo?access_token=" ++ secret ++ "-", .body = "{\"name\":\"" ++ secret ++ "\"}" },
+    .{ .request = "GET /page ", .type = "text/html", .body = "<p>" ++ secret ++ "</p>" },
+};
+
+/// As the SUT of test/capture-specs/, whose http-client has the channel `fds`:
+/// sends the request that its config has, and one for /answered once there is a
+/// response to it.
+fn asksIdp(io: std.Io, arena: std.mem.Allocator, fds: []const u8) !u8 {
+    const Config = struct { method: []const u8, url: []const u8, body: []const u8, authorization: []const u8, @"api-key": []const u8 };
+    // The harness names it after the executable, which zig/build.zig names.
+    const config = try std.json.parseFromSliceLeaky(Config, arena, try std.Io.Dir.cwd().readFileAlloc(io, "specs_test.json", arena, .unlimited), .{ .ignore_unknown_fields = true });
+    const to = try writesTo(fds);
+    var from = to;
+    const fd = try std.fmt.parseInt(usize, fds[0..std.mem.findScalar(u8, fds, ',').?], 10);
+    from.handle = if (@import("builtin").target.os.tag == .windows) @ptrFromInt(fd) else @intCast(fd);
+
+    var buffer: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try w.writeAll("KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 11, 0 } ++ "http-client");
+    try ask(&w, config.method, config.url, config.body, &.{ .{ "authorization", config.authorization, 0 }, .{ "x-api-key", config.@"api-key", 1 } });
+    try to.writeStreamingAll(io, w.buffered());
+
+    var reading: [4096]u8 = undefined;
+    var reader = from.readerStreaming(io, &reading);
+    const r = &reader.interface;
+    // The recording's header, then the response and its CRC.
+    try r.discardAll(4 + 1 + 8);
+    try r.discardAll(try r.takeInt(u16, .little));
+    try r.discardAll(try r.takeInt(u32, .little) + 4);
+    w = .fixed(&buffer);
+    try ask(&w, "GET", "http://idp.test/answered", "", &.{});
+    try to.writeStreamingAll(io, w.buffered());
+    try io.sleep(.fromSeconds(30), .awake);
+    return 0;
+}
+
+/// Writes a `request` of the driver http-client, with those of `headers` that
+/// have a value: a name, that, and 1 for one that is secret.
+fn ask(w: *std.Io.Writer, method: []const u8, url: []const u8, body: []const u8, headers: []const struct { []const u8, []const u8, u8 }) !void {
+    const start = w.end;
+    try w.writeInt(u32, 0, .little);
+    try w.writeAll(&(.{ 1, 0, 32 } ++ @as([32]u8, @splat(1))));
+    try string(w, method);
+    try string(w, url);
+    var count: u32 = @intFromBool(body.len > 0);
+    for (headers) |h| count += @intFromBool(h[1].len > 0);
+    try w.writeInt(u32, count, .little);
+    var secrets: std.ArrayList(u8) = .empty;
+    var marks: [8]u8 = undefined;
+    secrets = .initBuffer(&marks);
+    for (headers) |h| if (h[1].len > 0) {
+        try string(w, h[0]);
+        try w.writeByte(0);
+        try string(w, h[1]);
+        secrets.appendAssumeCapacity(h[2]);
+    };
+    if (body.len > 0) {
+        try string(w, "content-type");
+        try w.writeByte(0);
+        try string(w, "application/x-www-form-urlencoded");
+        secrets.appendAssumeCapacity(0);
+        try w.writeByte(1);
+        try string(w, body);
+    } else try w.writeByte(0);
+    try string(w, "route");
+    try string(w, secrets.items);
+    std.mem.writeInt(u32, w.buffer[start..][0..4], @intCast(w.end - start - 4), .little);
+    try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(w.buffer[start..w.end]), .little);
+}
+
+fn string(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeInt(u32, @intCast(text.len), .little);
+    try w.writeAll(text);
+}
+
+/// Every file under `path` with what it has, by name.
+fn filesUnder(r: *Runner, path: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(r.io, path, .{ .iterate = true });
+    defer dir.close(r.io);
+    var files: std.ArrayList([]const u8) = .empty;
+    var walker = try dir.walk(r.arena);
+    while (try walker.next(r.io)) |entry| if (entry.kind != .directory) {
+        const name = try r.arena.dupe(u8, entry.path);
+        std.mem.replaceScalar(u8, name, '\\', '/');
+        try files.append(r.arena, try r.arena.print("{s}: {s}\n", .{ name, try entry.dir.readFileAlloc(r.io, entry.basename, r.arena, .unlimited) }));
+    };
+    std.mem.sortUnstable([]const u8, files.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    return std.mem.concat(r.arena, u8, files.items);
+}
+
+/// KWRC's fingerprint of `value`; in JSON its quotes are escaped.
+fn fingerprint(r: *Runner, value: []const u8, quote: []const u8) ![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(value, &digest, .{});
+    return r.arena.print(".{{.len={d},.blake3={s}{x}{s}}}", .{ value.len, quote, &digest, quote });
+}
+
+/// The number of the line of `text` that has the first `part`.
+fn lineOf(text: []const u8, part: []const u8) usize {
+    return std.mem.countScalar(u8, text[0..std.mem.find(u8, text, part).?], '\n') + 1;
+}
+
+/// Runs test/capture-specs/, whose SUT is this program (`asksIdp`), and its
+/// upstream too: what `--capture` writes, and that no credential is in it.
+fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const dir = work ++ "/captures";
+    try cwd.deleteTree(r.io, dir);
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(Upstream.port) };
+    var up: Upstream = .{ .arena = r.arena, .io = r.io, .listener = try address.listen(r.io, .{ .reuse_address = true }) };
+    defer up.listener.deinit(r.io);
+    var serving = try r.io.concurrent(Upstream.serve, .{&up});
+    defer serving.cancel(r.io);
+    const self = try std.process.executablePathAlloc(r.io, r.arena);
+
+    // Without the option nothing is refused, and nothing written.
+    const without = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self });
+    if (!std.meta.eql(without.term, .{ .exited = 0 })) r.wrong("--all without --capture: {f}\n{s}{s}", .{ without.term, without.stdout, without.stderr });
+    if (cwd.access(r.io, dir, .{})) r.wrong("without --capture there is {s}", .{dir}) else |_| {}
+
+    const ran = "the-discovery-document-is-captured\tpassed\n" ++
+        "a-refresh-is-captured\tpassed\n" ++
+        "the-user-is-captured\tpassed\n" ++
+        "a-refresh-without-redact\tharness error\n" ++
+        "a-page-with-redact\tharness error\n" ++
+        "a-query-without-redact\tharness error\n" ++
+        "6 specs: 3 passed, 0 failed, 0 blocked, 3 harness error, 0 environment; seed 7\n";
+    const specs = try cwd.readFileAlloc(r.io, "test/capture-specs/specs/captures.dfl", r.arena, .unlimited);
+    var first: []const u8 = "";
+    for ([_][]const u8{ dir ++ "/1", dir ++ "/2", dir ++ "/1" }) |to| {
+        const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self, "--report", work, "--capture", to });
+        if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stdout, ran)) r.wrong("--capture: {f}\n{s}{s}", .{ got.term, got.stdout, got.stderr });
+        r.expect("--capture", got.stderr, "harness error: the spec 'a-refresh-without-redact': the exchange 'idp/refused' is not captured: its request carries a credential, the field refresh_token of its body, and the `passthrough` has no `:redact`\nat specs/captures.dfl:");
+        r.expect("--capture", got.stderr, "harness error: the spec 'a-page-with-redact': the exchange 'page' is not captured: its request carries a credential, the header x-api-key, and the body of its response is neither JSON nor a form, in which `:redact` finds no field\nat specs/captures.dfl:");
+        // Neither the text of a form nor the inputs, which have the credential.
+        r.expect("--capture", got.stderr, try r.arena.print(
+            \\harness error: the spec 'a-query-without-redact': the exchange 'userinfo' is not captured: its request carries a credential, the field access_token of its URL, and the `passthrough` has no `:redact`
+            \\  case 1 of 5
+            \\  seed 7
+            \\at specs/captures.dfl:{d}
+            \\
+        , .{lineOf(specs, "(on idp (and ")}));
+        const written = try reports(r, "--capture", got);
+        noSecret(r, "--capture", got, written.gate, written.implementer);
+        const files = try filesUnder(r, to);
+        if (first.len == 0) first = files;
+        if (!std.mem.eql(u8, files, first)) r.wrong("--capture writes to {s}\n{f}\nand did write\n{f}", .{ to, std.ascii.hexEscape(files, .lower), std.ascii.hexEscape(first, .lower) });
+    }
+    if (std.mem.find(u8, first, secret) != null) r.wrong("there is a secret in the captures\n{f}", .{std.ascii.hexEscape(first, .lower)});
+    if (std.mem.count(u8, first, "KWRC" ++ .{4}) != 3) r.wrong("there are not 3 captures but\n{f}", .{std.ascii.hexEscape(first, .lower)});
+
+    var index: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ "idp/discovery", "idp/token", "me" }) |name| {
+        const bytes = try cwd.readFileAlloc(r.io, try r.arena.print("{s}/1/{s}.kwrc", .{ dir, name }), r.arena, .unlimited);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        try index.print(r.arena, "{s}\t{x}\n", .{ name, &digest });
+    }
+    const written = try cwd.readFileAlloc(r.io, dir ++ "/1/kwspec.fixtures", r.arena, .unlimited);
+    if (!std.mem.eql(u8, written, index.items)) r.wrong("kwspec.fixtures is\n{s}not\n{s}", .{ written, index.items });
+
+    for ([_][]const u8{
+        idp[0].body,
+        try r.arena.print("{{\"access_token\":\"{s}\",\"token_type\":\"Bearer\",\"expires_in\":300,\"refresh_token\":\"{s}\"}}", .{ try fingerprint(r, secret ++ "-at", "\\\""), try fingerprint(r, secret ++ "-rt", "\\\"") }),
+        try fingerprint(r, "Bearer " ++ secret, "\""),
+        try fingerprint(r, secret ++ "-key", "\""),
+        try fingerprint(r, "sid=" ++ secret, "\""),
+        idp[2].body,
+        "grant_type=refresh_token&refresh_token=.",
+    }) |text| r.expect("the captures", first, text);
+
+    // The real http-client's request, in the same way.
+    const priced = try r.run(&.{ real_harness, "--spec", "a-real-price-is-taken", "--seed", "7", "--sut", sut, "--capture", dir ++ "/real" });
+    if (!std.meta.eql(priced.term, .{ .exited = 0 })) r.wrong("--capture of a price: {f}\n{s}", .{ priced.term, priced.stderr });
+    const price = try cwd.readFileAlloc(r.io, dir ++ "/real/price.kwrc", r.arena, .unlimited);
+    for ([_][]const u8{ "http://upstream.test/price?item=mug", "x-correlation-id", "{\"price\":200}" }) |text| r.expect("price.kwrc", price, text);
+
+    // Where nothing can be written no spec runs.
+    const before = up.got.items.len;
+    const nowhere = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self, "--capture", dir ++ "/1/me.kwrc" });
+    if (!std.meta.eql(nowhere.term, .{ .exited = 3 }) or nowhere.stdout.len > 0 or up.got.items.len != before) r.wrong("--capture to a file: {f}\n{s}{s}", .{ nowhere.term, nowhere.stdout, nowhere.stderr });
+    r.expect("--capture to a file", nowhere.stderr, "harness error: the captures cannot be written to " ++ dir ++ "/1/me.kwrc: ");
+    const empty = try r.run(&.{ harness, "--all", "--sut", self, "--capture", "" });
+    if (!std.meta.eql(empty.term, .{ .exited = 2 }) or !std.mem.eql(u8, empty.stderr, usage)) r.wrong("an empty --capture: {f}\n{s}", .{ empty.term, empty.stderr });
+}
 
 /// Runs the suite of `passed_on` with its upstream, and then a spec without
 /// one.
@@ -961,6 +1170,7 @@ test discoveryUnreached {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    if (init.environ_map.get("KW_TEST_CLIENT_IDP")) |fds| return asksIdp(init.io, init.arena.allocator(), fds);
     if (init.environ_map.get("KW_TEST_CONTROL")) |fds| return closesControl(init.io, fds, init.environ_map.get("KW_TEST_CLIENT_AMQP").?);
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -994,7 +1204,9 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, b.package, "test/integration-specs")) try live(&r, built, sut);
         try dflTest(&r, dfl, b);
     }
-    try passthrough(&r, try build(&r, dfl, passed_on.package) orelse return 1, sut);
+    const passing_on = try build(&r, dfl, passed_on.package) orelse return 1;
+    try passthrough(&r, passing_on, sut);
+    try captures(&r, try build(&r, dfl, "test/capture-specs") orelse return 1, passing_on, sut);
     try discovery(&r, try build(&r, dfl, "test/discovery-specs") orelse return 1, sut);
 
     const specs = try listed(&r, harness);
@@ -1081,6 +1293,8 @@ pub fn main(init: std.process.Init) !u8 {
         // It has no live argument.
         .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut", sut, "--secret-config", "x" }, .says = "harness: --secret-config is for a suite with a kwspec:live argument, and this one has none\n" },
         .{ .argv = &.{ harness, "--all", "--sut", sut, "--secret-config", "" }, .says = usage },
+        // It has no upstream.
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut", sut, "--capture", work }, .says = "harness: --capture is for an :integration suite, and this one is none\n" },
         // What follows another option is its value.
         .{ .argv = &.{ harness, "--sut", "--must-fail" }, .says = usage },
     }) |case| {
