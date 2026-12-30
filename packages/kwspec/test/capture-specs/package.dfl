@@ -1,0 +1,47 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Specs that name exchanges for `--capture` (KWSPEC design §10.4). Their SUT
+;;; and its upstream are both zig/specs_test.zig, which runs them, so this is a
+;;; package of its own, which runs no test.
+
+(module kwspec-capture:package)
+(require pkgdfl)
+
+(defpackage kwspec-capture "kwspec's capture specs"
+  "An integration suite whose SUT sends the request that a spec's CONFIG has."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../.." :lazy)
+
+;; What kwspec's host files import, as in kwspec's package file.
+(defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
+
+(defartifact specs "specs" "The suite and its specs.")
+
+(defstep harness ()
+  "The harness: harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N] [--capture DIR]."
+  (pkgdfl:executable (pkgdfl:compile (specs) kwspec
+                                     kw-core
+                                     kw-kwev)
+                     :main "kwspec-capture:main"
+                     :name "harness"))
+
+(export kwspec-capture harness)

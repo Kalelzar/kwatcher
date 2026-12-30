@@ -27,6 +27,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("kw-core");
 const kwev = @import("kw-kwev");
+const capture = @import("capture.zig");
 const forwarding = @import("forward.zig");
 const records = @import("records.zig");
 const redact = @import("redact.zig");
@@ -180,6 +181,8 @@ pub const Forward = struct {
     outcome: ?Outcome = null,
     /// The spec's thread has seen the outcome, and answered the SUT with it.
     done: bool = false,
+    /// What `--capture` wants of it, null for nothing.
+    captured_as: ?capture.Wanted = null,
 
     pub const Outcome = union(enum) { response: *Record, failed: anyerror };
 };

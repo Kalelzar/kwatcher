@@ -18,8 +18,8 @@
 ;;; extension makes in the defsuite's module calls `run` with the registry of
 ;;; the program's specs (ext/kwspec/registry.zig).
 ;;;
-;;;   harness (--spec NAME | --all) --sut PATH [--seed S] [--cases N] [--report DIR] [--secret-config FILE]
-;;;   harness [--all] (--must-fail NAME)... --sut PATH [--seed S] [--cases N] [--report DIR] [--secret-config FILE]
+;;;   harness (--spec NAME | --all) --sut PATH [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]
+;;;   harness [--all] (--must-fail NAME)... --sut PATH [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]
 ;;;   harness --list
 ;;;
 ;;; `--all` runs every spec, one after the other, and writes a line for each to
@@ -31,6 +31,10 @@
 ;;;
 ;;; `--report` writes what the harness wrote to DIR/gate.txt too, and what the
 ;;; implementer may see of it to DIR/implementer.txt (design §2.3).
+;;;
+;;; `--capture` writes each exchange with an upstream that a `(passthrough
+;;; :capture NAME)` names to DIR/NAME.kwrc, and the index of DIR (design §10.4).
+;;; It is given only to an `:integration` suite.
 ;;;
 ;;; A spec with arguments runs once for each of N cases, each with generated
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
@@ -63,7 +67,7 @@
 
 ;;; Without --spec, `spec` is a zero byte, which no argument of a program has:
 ;;; `--spec ""` is given, and wrong. A default has to be a literal. The same of
-;;; `report`, of `secret-config`, and of `must-fail`, which has the last NAME only (`must-fail-names`
+;;; `report`, of `capture`, of `secret-config`, and of `must-fail`, which has the last NAME only (`must-fail-names`
 ;;; has them all).
 
 (std:args:defparser cli
@@ -76,6 +80,7 @@
   (cases string "" "How many cases a spec with arguments has; as many as the suite says without it.")
   (sut   string "" "The SUT's executable, built with -Dtest-client.")
   (report string "\x00" "A directory for gate.txt, all that a run says, and implementer.txt, what the implementer may see of it.")
+  (capture string "\x00" "A directory for the exchanges that the specs name, as KWRC files, and their index.")
   (secret-config string "\x00" "The file that what makes the live arguments is configured with."))
 
 ;;; A spec and its CONFIG are the user's code, which may have any effect as
@@ -92,7 +97,7 @@
       :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
   "A spec: whether its body raised nothing.")
 
-(defconstant usage string "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--secret-config FILE]"
+(defconstant usage string "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]"
   "How the harness is called.")
 
 (defconstant no-verdict u8 3
@@ -596,6 +601,14 @@
       ((progn (say (format "harness error: the reports cannot be written to ~A: ~A" dir why))
               #f)))))
 
+(defun captured-p ((dir string))
+  "Whether the directory of `--capture` DIR has the exchanges named so far, and its index. Says so when it cannot."
+  (let ((why (or string nil) (kwspec:host:write-captures dir)))
+    (typecase why
+      (nil #t)
+      ((progn (say (format "harness error: the captures cannot be written to ~A: ~A" dir why))
+              #f)))))
+
 ;;; The gate for new specs (design §2.2). What counts as a failure is what has
 ;;; the exit status 1: every kind but `environment`, and no harness error.
 
@@ -686,6 +699,8 @@
         (sut string (.sut parsed))
         (dir string (.report parsed))
         (reported bool (not (= dir "\x00")))
+        (fixtures string (.capture parsed))
+        (capturing bool (not (= fixtures "\x00")))
         (config string (.secret-config parsed))
         (configured bool (not (= config "\x00")))
         (seed (or u64 nil) (number-of (.seed parsed)))
@@ -693,7 +708,7 @@
         (found (or entry nil) (entry-named entries name)))
     (unless (and (number-p "--seed" (.seed parsed) 0) (number-p "--cases" (.cases parsed) 1))
       (return 2))
-    (when (or (= name "") (= dir "") (= config "") (kwspec:gen:member-p "" must-fail)
+    (when (or (= name "") (= dir "") (= fixtures "") (= config "") (kwspec:gen:member-p "" must-fail)
               (not (= (+ (if named 1 0) (if several 1 0) (if (.list parsed) 1 0)) 1)))
       (say usage)
       (return 2))
@@ -703,18 +718,25 @@
     (when (and configured (not (live-p entries)))
       (say "harness: --secret-config is for a suite with a kwspec:live argument, and this one has none")
       (return 2))
+    (when (and capturing (not integration))
+      (say "harness: --capture is for an :integration suite, and this one is none")
+      (return 2))
     (when (= sut "")
       (say usage)
       (return 2))
     ;; So that a run that is cut short leaves nothing of the one before it.
     (when (and reported (not (reported-p dir "" ""))) (return no-verdict))
+    ;; From here on the runs keep what they capture.
+    (when (and capturing (not (captured-p fixtures))) (return no-verdict))
     (let ((chosen u64 (or seed (std:random:seed-from-os)))
           (count u64 (or wanted cases))
           (secret-config (or string nil) (if configured config nil))
           (ran account (typecase found
                          (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count integration secret-config))
-                         ((run-one found sut channels suite-config invariants chosen count integration secret-config)))))
-      (if (and reported (not (reported-p dir (.gate ran) (shown-to who ran))))
+                         ((run-one found sut channels suite-config invariants chosen count integration secret-config))))
+          (written bool (or (not capturing) (captured-p fixtures))))
+      (setf ran (with-said ran #f))
+      (if (or (and reported (not (reported-p dir (.gate ran) (shown-to who ran)))) (not written))
           no-verdict
           (.status ran)))))
 
