@@ -113,7 +113,10 @@ pub const Suite = struct {
     holdout: bool = false,
     integration: bool = false,
     cases: ?u32 = null,
+    /// What the implementer is shown (§2.3), of a hold-out suite and of an
+    /// integration suite.
     report_holdout: ?ReportHoldout = null,
+    report_integration: ?ReportIntegration = null,
 
     /// How many cases a spec with arguments has (§7.4): each has a SUT of
     /// its own, and one of an `:integration` suite costs more.
@@ -123,6 +126,7 @@ pub const Suite = struct {
 };
 
 pub const ReportHoldout = enum { count, none };
+pub const ReportIntegration = enum { full, count, none };
 
 /// A `(PATH VALUE)` of a CONFIG, VALUE an expression of the form's module.
 pub const Setting = struct {
@@ -737,10 +741,13 @@ const Reading = struct {
 
     /// The options of a `defsuite`, its items after the docstring.
     fn options(r: *Reading) Error!Suite {
-        const Option = enum { holdout, integration, cases, @"report-holdout", config };
-        const all = ":holdout, :integration, :cases, :report-holdout, :config";
+        const Option = enum { holdout, integration, cases, @"report-holdout", @"report-integration", config };
+        const all = ":holdout, :integration, :cases, :report-holdout, :report-integration, :config";
         var out: Suite = .{};
         var given: std.EnumSet(Option) = .empty;
+        // Where the two are that want another option, which may come later.
+        var of_holdout: ?*const Form = null;
+        var of_integration: ?*const Form = null;
         var i: usize = 4;
         while (i < r.items.len) : (i += 1) {
             const item = &r.items[i];
@@ -757,7 +764,14 @@ const Reading = struct {
                     if (n == 0) return r.expected(r.form, i, "how many cases a spec has, a positive integer");
                     out.cases = n;
                 },
+                .@"report-integration" => {
+                    of_integration = item;
+                    i += 1;
+                    out.report_integration = (if (i < r.items.len and r.items[i].data == .symbol) std.meta.stringToEnum(ReportIntegration, r.items[i].data.symbol) else null) orelse
+                        return r.expected(r.form, i, "what is reported of an integration suite, full, count or none");
+                },
                 .@"report-holdout" => {
+                    of_holdout = item;
                     i += 1;
                     out.report_holdout = (if (i < r.items.len and r.items[i].data == .symbol) std.meta.stringToEnum(ReportHoldout, r.items[i].data.symbol) else null) orelse
                         return r.expected(r.form, i, "what is reported of a hold-out suite, count or none");
@@ -769,6 +783,8 @@ const Reading = struct {
                 },
             }
         }
+        if (of_holdout) |item| if (!out.holdout) try r.wrong(FormParser.headSpan(item), "`:report-holdout` is for a suite that is :holdout, and this one is not", .{});
+        if (of_integration) |item| if (!out.integration) try r.wrong(FormParser.headSpan(item), "`:report-integration` is for a suite that is :integration, and this one is not", .{});
         return out;
     }
 
