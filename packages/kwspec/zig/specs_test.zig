@@ -44,9 +44,10 @@
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
 //! - the hold-out and integration packages of `beside` build, and `--all` of
-//!   each runs the specs of its own and no other; `--report` writes for the
-//!   implementer what such a suite lets him see, and of the visible suite all
-//!   that it writes for the gate.
+//!   each runs the specs of its own and no other; that of the integration one
+//!   which fails is made no smaller and runs twice more (design §7.4);
+//!   `--report` writes for the implementer what such a suite lets him see, and
+//!   of the visible suite all that it writes for the gate.
 
 const std = @import("std");
 
@@ -74,11 +75,31 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
     },
     .{
         .package = "test/integration-specs",
-        .exit = 0,
-        .ran = "an-order-of-any-quantity-is-priced\tpassed\n" ++
-            "1 specs: 1 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
-        .says = &.{"spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n"},
-        .implementer = "",
+        .exit = 1,
+        .ran = "qty-below-100\tfailed check\n" ++
+            "an-order-of-any-quantity-is-priced\tpassed\n" ++
+            "2 specs: 1 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+        // `qty-below-100` is that of `package`, which `failing` has shrunk
+        // and run ten times again: here it starts the SUT for its 2 cases,
+        // and twice more.
+        .says = &.{
+            "harness: the spec 'qty-below-100' failed in its case 2 of 5, seed 7: running it again 2 times\n",
+            "\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
+            "spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n",
+        },
+        // The report and no more: neither the progress nor the summary.
+        .implementer = "spec qty-below-100: failed: check\n" ++
+            "  Says that a u32 is below 100.\n" ++
+            "  defspec at specs/failing.dfl:24\n" ++
+            "  seed 7\n" ++
+            "  case 2 of 5\n" ++
+            "    qty = 4294967295\n" ++
+            "  not shrunk (integration suite)\n" ++
+            "  failed 2 of 2 re-runs\n" ++
+            "at specs/failing.dfl:26: (check (< qty 100))\n" ++
+            "  (< qty 100)\n" ++
+            "     |\n" ++
+            "     4294967295\n",
     },
 };
 

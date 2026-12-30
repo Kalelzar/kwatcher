@@ -36,7 +36,9 @@
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
 ;;; runs once. Of a case that failed the smallest inputs are looked for that
 ;;; fail as it did (design §7.3), and it runs again with them, to tell how
-;;; often it fails (§7.4), each time with a SUT of its own too.
+;;; often it fails (§7.4), each time with a SUT of its own too. An
+;;; `:integration` suite, which reaches real providers, looks for no smaller
+;;; inputs, and runs it again fewer times.
 ;;;
 ;;; Exit status (design §5.1): 0 when the spec passed; 1 when it failed; 2 when
 ;;; the arguments are wrong: no spec or no SUT is named, or there is no such
@@ -116,6 +118,7 @@
   (seed u64 "The seed of the run.")
   (index u64 "Which of its cases it is, from 0.")
   (count u64 "How many it has.")
+  (integration bool "Whether the suite is `:integration`.")
   (inputs string "Its generated arguments, a line of the report for each."))
 
 (defalias outcome (or kwspec:host:outcome nil)
@@ -296,20 +299,22 @@
          (hold sut (.invariants c))
          (kwspec:host:finish sut ended))))))
 
-(defconstant re-runs u64 10
-  "How often a case that failed runs again.")
+(defun re-runs ((c case)) :returns u64
+  "How often C, when it failed, runs again (design §7.4)."
+  (if (.integration c) 2 10))
 
 (defun begin ((c case) (got outcome))
   "The search for smaller inputs than C's, whose run became GOT. Says at once that C failed, as the report comes only after many more runs."
-  (let ((s kwspec:host:search (kwspec:host:follow got)))
+  (let ((s kwspec:host:search (kwspec:host:follow got (.integration c))))
     (typecase got
       (nil (say (format "harness error: the CONFIG of the spec '~A' raised an error" (.spec c)))
         (unless (= (.inputs c) "") (say (format "~A~A  seed ~D" (numbered c) (.inputs c) (.seed c)))))
       ((when (kwspec:host:failed-p s)
          (if (= (.inputs c) "")
-             (say (format "harness: the spec '~A' failed: running it again ~D times" (.spec c) re-runs))
-             (say (format "harness: the spec '~A' failed in its case ~D of ~D, seed ~D: looking for smaller inputs, then running it again ~D times"
-                          (.spec c) (+| u64 (.index c) 1) (.count c) (.seed c) re-runs))))))
+             (say (format "harness: the spec '~A' failed: running it again ~D times" (.spec c) (re-runs c)))
+             (say (format "harness: the spec '~A' failed in its case ~D of ~D, seed ~D: ~Arunning it again ~D times"
+                          (.spec c) (+| u64 (.index c) 1) (.count c) (.seed c)
+                          (if (.integration c) "" "looking for smaller inputs, then ") (re-runs c)))))))
     s))
 
 (defun shrunk [[t type]] ((s kwspec:host:search) (value t) (scalars bool)
@@ -336,7 +341,7 @@
     (nil (harness-error))
     ((progn
        (when (kwspec:host:failed-p s)
-         (foreach (range 0 re-runs)
+         (foreach (range 0 (re-runs c))
            (declare (ignore it))
            (kwspec:host:again s (funcall run))))
        (if (kwspec:host:passed-p s)
@@ -365,7 +370,7 @@
     fits))
 
 (defun run-spec ((e entry) (sut string) (channels (list kwspec:host:channel)) (suite-config configure) (invariants (list invariant))
-                 (seed u64) (cases u64)) :returns ending
+                 (seed u64) (cases u64) (integration bool)) :returns ending
   "Runs the spec E as `run` says, one with arguments for CASES cases with inputs of SEED: how it ended, which the standard error is told. SUITE-CONFIG is computed for it alone, so that nothing of a spec before it reaches it."
   (let ((shared (or (list kwspec:host:setting) nil) (funcall suite-config)))
     (typecase shared
@@ -377,7 +382,8 @@
          (while (and (= (.status ended) 0) (< index count))
            (setf ended (funcall (.run e) (make-case :spec (.name e) :doc (.doc e) :site (.site e) :sut sut
                                                     :channels channels :settings shared :invariants invariants
-                                                    :seed seed :index index :count count :inputs "")))
+                                                    :seed seed :index index :count count :integration integration
+                                                    :inputs "")))
            (setf index (+| u64 index 1)))
          (when (= (.status ended) 0)
            (say (format "spec ~A: passed" (.name e)))
@@ -578,22 +584,22 @@
           (+| u64 passes (+| u64 failures (+| u64 blocks (+| u64 mistakes absences)))) passes failures blocks mistakes absences seed))
 
 (defun run-one ((e entry) (sut string) (channels (list kwspec:host:channel)) (suite-config configure) (invariants (list invariant))
-                (seed u64) (cases u64))
+                (seed u64) (cases u64) (integration bool))
   "Runs the spec E alone, as `run-spec` does: the account of it."
-  (let ((ended ending (run-spec e sut channels suite-config invariants seed cases))
+  (let ((ended ending (run-spec e sut channels suite-config invariants seed cases integration))
         (out account (with-ending (no-account) ended)))
     (setf (.status out) (.status ended))
     out))
 
 (defun run-all ((suite (list entry)) (entries (list entry)) (must-fail (list string)) (sut string) (channels (list kwspec:host:channel)) (suite-config configure) (invariants (list invariant))
-                (seed u64) (cases u64))
+                (seed u64) (cases u64) (integration bool))
   "Runs ENTRIES, of the specs of SUITE, one after the other, each as `run-spec` does and whatever became of those before, and writes how each ended, of one that MUST-FAIL names also whether it failed, in their order and as soon as it is known, then how many ended so: the account of it."
   (let ((status u8 0) (passes u64 0) (failures u64 0) (blocks u64 0) (mistakes u64 0) (absences u64 0)
         (results (list result) nil)
         (told u64 0)
         (out account (no-account)))
     (foreach entries
-      (let ((ended ending (run-spec it sut channels suite-config invariants seed cases)))
+      (let ((ended ending (run-spec it sut channels suite-config invariants seed cases integration)))
         (push-back results (make-result :spec it :ended ended))
         (setf out (with-ending out ended)))
       ;; It, and those before it that waited for it.
@@ -626,8 +632,8 @@
     out))
 
 (defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64)
-            (invariants (list invariant)) (who audience))
-  "Does with ENTRIES what ARGS say: runs the spec they name, or all, or those that must fail, against the SUT they name, or lists them. A run is with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. A spec with arguments has CASES cases, unless ARGS say how many. Each run is held to INVARIANTS. WHO is the implementer, for `--report`."
+            (integration bool) (invariants (list invariant)) (who audience))
+  "Does with ENTRIES what ARGS say: runs the spec they name, or all, or those that must fail, against the SUT they name, or lists them. A run is with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. A spec with arguments has CASES cases, unless ARGS say how many. INTEGRATION says that the suite is `:integration`. Each run is held to INVARIANTS. WHO is the implementer, for `--report`."
   (let ((parsed cli (catch (cli:parse args)
                       (#t (say usage) (return 2))))
         (name string (.spec parsed))
@@ -657,8 +663,8 @@
     (let ((chosen u64 (or seed (std:random:seed-from-os)))
           (count u64 (or wanted cases))
           (ran account (typecase found
-                         (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count))
-                         ((run-one found sut channels suite-config invariants chosen count)))))
+                         (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count integration))
+                         ((run-one found sut channels suite-config invariants chosen count integration)))))
       (if (and reported (not (reported-p dir (.gate ran) (shown-to who ran))))
           no-verdict
           (.status ran)))))

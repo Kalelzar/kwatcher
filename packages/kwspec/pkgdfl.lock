@@ -8,5 +8,5 @@
 (package std:random :registry builtin :version "0.1.0" :hash "cb047223d6bdb42ee4d67198b506a861")
 (lazy kw-core :registry zig :path "../core")
 (lazy kw-kwev :registry zig :path "../kwev")
-(extension kwspec :package kwspec :module "ext/kwspec/extension.zig" :api 2 :hash "8796d6e848bf21a7bb4afeeb7e0375c9")
+(extension kwspec :package kwspec :module "ext/kwspec/extension.zig" :api 2 :hash "12a2f9461d6640b5a17431bc841b59bd")
 (expander dfull :packages (kwspec std:args))

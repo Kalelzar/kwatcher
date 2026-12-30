@@ -32,14 +32,16 @@
 //! VALUE's type is checked (`encoded`). A suite's `main` is
 //!
 //!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES CASES
-//!                    INVARIANTS (kwspec:main:audience-of HOLDOUT
-//!                    "REPORT-HOLDOUT" INTEGRATION "REPORT-INTEGRATION"))
+//!                    INTEGRATION INVARIANTS
+//!                    (kwspec:main:audience-of HOLDOUT "REPORT-HOLDOUT"
+//!                    INTEGRATION "REPORT-INTEGRATION"))
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
 //! "FILE:LINE" GENERATED USES #'NAME%case)` over `(kwspec:main:no-entries)`,
 //! GENERATED whether the spec has arguments, USES a chain of
 //! `(kwspec:main:with-use USES "NAME")` over `(kwspec:main:no-uses)`, of the
 //! specs it has a `use` of (use.zig). `NAME%case` is gen.zig's.
+//! INTEGRATION is whether the suite is `:integration`.
 //! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
 //! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`. The last
 //! argument is what the suite's options say of its reports (§2.3), those that
@@ -207,6 +209,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
         try c.reference(loc, suite.function, "%config"),
         entries,
         .{ .integral = .{ .loc = loc, .value = try a.print("{d}", .{kind.casesOfSpec()}) } },
+        boolean(kind.integration),
         held,
         try c.call(loc, "kwspec:main:audience-of", &.{
             boolean(kind.holdout),
