@@ -28,10 +28,10 @@ const std = @import("std");
 const net = std.Io.net;
 
 pub const Relay = struct {
+    /// As `Lookup` needs it.
     gpa: std.mem.Allocator,
     io: std.Io,
-    /// The broker's. `gpa` has to be thread-safe, and to outlive the process's
-    /// last name lookup (`Lookup`).
+    /// The broker's.
     host: []const u8,
     port: i32,
     listener: net.Server,
@@ -135,8 +135,9 @@ fn pass(io: std.Io, from: net.Stream, to: net.Stream, over: *std.Io.Event) void 
 }
 
 /// The lookup of a host's addresses, on a thread that is not waited for: glibc's
-/// cannot be interrupted, and lasts long where no name server answers.
-const Lookup = struct {
+/// cannot be interrupted, and lasts long where no name server answers. So `gpa`
+/// has to be thread-safe, and to be there for as long as the process is.
+pub const Lookup = struct {
     gpa: std.mem.Allocator,
     name: [net.HostName.max_len]u8,
     len: usize,
@@ -149,7 +150,7 @@ const Lookup = struct {
     /// The thread, and who started it: the last to leave frees this.
     users: std.atomic.Value(u8),
 
-    fn start(gpa: std.mem.Allocator, host: []const u8, port: u16) !*Lookup {
+    pub fn start(gpa: std.mem.Allocator, host: []const u8, port: u16) !*Lookup {
         const name: net.HostName = try .init(host);
         const lookup = try gpa.create(Lookup);
         errdefer gpa.destroy(lookup);
@@ -169,7 +170,7 @@ const Lookup = struct {
         lookup.leave();
     }
 
-    fn leave(lookup: *Lookup) void {
+    pub fn leave(lookup: *Lookup) void {
         if (lookup.users.fetchSub(1, .acq_rel) == 1) lookup.gpa.destroy(lookup);
     }
 };

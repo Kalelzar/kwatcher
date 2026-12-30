@@ -23,6 +23,7 @@ const forward = @import("../kwspec/forward.zig");
 const records = @import("../kwspec/records.zig");
 const redact = @import("../kwspec/redact.zig");
 const Keycloak = @import("config.zig").Keycloak;
+const Lookup = @import("relay.zig").Lookup;
 
 pub const Minted = union(enum) {
     token: []const u8,
@@ -43,7 +44,7 @@ const Response = struct {
 
 /// A new refresh token of `user`, whose password is `password`; in `arena`. No
 /// token of the response is in what the harness writes from here on, but
-/// `<redacted NAME>`.
+/// `<redacted NAME>`. `gpa` is as `Lookup` needs it.
 pub fn refreshToken(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, keycloak: Keycloak, name: []const u8, user: []const u8, password: []const u8, timeout_ms: u32) !Minted {
     var form: std.ArrayList(u8) = .empty;
     for ([_]struct { []const u8, ?[]const u8 }{
@@ -67,13 +68,21 @@ pub fn refreshToken(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator
         .body = form.items,
     });
 
+    const limited: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+    const deadline = limited.toDeadline(io);
+    // The one of `forward.send` cannot be interrupted everywhere: it is not
+    // begun where no name server answers.
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try std.Io.net.HostName.fromUri(request.uri, &host_buf);
+    const lookup: *Lookup = try .start(gpa, host.bytes, request.uri.port orelse 443);
+    defer lookup.leave();
+    lookup.done.waitTimeout(io, deadline) catch |err| return silent(arena, keycloak, timeout_ms, err);
+    lookup.result catch |err| return refused(arena, "{s} cannot be reached: {t}", .{ keycloak.upstream, err });
+
     var sending: Sending = .{ .gpa = gpa, .io = io, .arena = arena, .request = request };
     var task = try io.concurrent(Sending.run, .{&sending});
     defer _ = task.cancel(io) catch {};
-    sending.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }) catch |err| switch (err) {
-        error.Timeout => return refused(arena, "{s} did not respond in {d} ms", .{ keycloak.upstream, timeout_ms }),
-        error.Canceled => return err,
-    };
+    sending.done.waitTimeout(io, deadline) catch |err| return silent(arena, keycloak, timeout_ms, err);
     const response = task.await(io) catch |err| return refused(arena, "{s} cannot be reached, or failed: {t}", .{ keycloak.upstream, err });
 
     const got: Response = std.json.parseFromSliceLeaky(Response, arena, response.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -87,6 +96,13 @@ pub fn refreshToken(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator
     const token = got.refresh_token orelse "";
     if (token.len == 0) return refused(arena, "{s} gave the client {s} in the realm {s} no refresh token", .{ keycloak.upstream, keycloak.client_id, keycloak.realm });
     return .{ .token = token };
+}
+
+fn silent(arena: std.mem.Allocator, keycloak: Keycloak, timeout_ms: u32, err: error{ Timeout, Canceled }) error{ OutOfMemory, Canceled }!Minted {
+    return switch (err) {
+        error.Timeout => refused(arena, "{s} did not respond in {d} ms", .{ keycloak.upstream, timeout_ms }),
+        error.Canceled => error.Canceled,
+    };
 }
 
 fn refused(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!Minted {
