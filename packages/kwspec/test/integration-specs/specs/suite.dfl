@@ -14,9 +14,9 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; The integration suite of examples/kwspec-sut. Its upstream is a server that
-;;; zig/specs_test.zig starts, `Upstream` there, on this port; without it the
-;;; specs that pass a request on come to no verdict.
+;;; The integration suite of examples/kwspec-sut. It names an upstream, so its
+;;; reports say where requests would go, but none of its specs passes one on:
+;;; nothing has to listen there. Those that do are ../../passthrough-specs.
 
 (module kwspec-sut-integration)
 (require kwspec)

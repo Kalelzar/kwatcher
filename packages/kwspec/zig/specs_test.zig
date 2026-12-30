@@ -43,6 +43,9 @@
 //!   is not delivered, as a fanout exchange would give it to both;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
+//! - the `run-specs` of each spec package, which its `contents` calls, names
+//!   with `--must-fail` the specs that fail here, and no other (`mustFail`);
+//! - `dfl test` alone in each package of `beside` runs its suite (`dflTest`);
 //! - the hold-out and integration packages of `beside` build, and `--all` of
 //!   each runs the specs of its own and no other; that of the integration one
 //!   which fails is made no smaller and runs twice more (design §7.4), and its
@@ -50,9 +53,9 @@
 //!   such a suite lets him see, and of the visible suite all that it writes for
 //!   the gate. Those of the integration one with a live argument never have its
 //!   value in what they say, and without one come to no verdict (`live`);
-//! - a request the SUT makes of the integration suite's upstream, which this
-//!   program is then (`Upstream`), gets there as the SUT made it, and without an
-//!   upstream there a spec exits with 3;
+//! - `--all` of the package `passed_on` passes, and a request the SUT makes of
+//!   its upstream, which this program is then (`Upstream`), gets there as the
+//!   SUT made it, and without an upstream there a spec exits with 3;
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -92,12 +95,7 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "a-live-argument-in-a-check\tfailed check\n" ++
             "uses-a-live-argument\tblocked by a-live-argument-in-a-check\n" ++
             "an-order-of-any-quantity-is-priced\tpassed\n" ++
-            "a-real-price-is-taken\tpassed\n" ++
-            "a-redirect-is-the-suts\tpassed\n" ++
-            "a-real-failure-is-passed-on\tpassed\n" ++
-            "one-is-real-and-one-is-not\tpassed\n" ++
-            "the-second-is-real\tpassed\n" ++
-            "13 specs: 7 passed, 5 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n",
+            "8 specs: 2 passed, 5 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n",
         // `qty-below-100` is that of `package`, which `failing` has shrunk
         // and run ten times again: here it starts the SUT for its 2 cases,
         // and twice more.
@@ -550,11 +548,11 @@ fn listed(r: *Runner, harness: []const u8) ![]const []const u8 {
     return names.items;
 }
 
-/// The harness of the spec package in `dir`, which `dfl build` makes, or null
-/// when it does not build. `dfl build` says where the executable is; its
+/// The harness of the spec package in `dir`, which `dfl build harness` makes,
+/// or null when it does not build. It says where the executable is; its
 /// directory is named by a hash.
 fn build(r: *Runner, dfl: []const u8, dir: []const u8) !?[]const u8 {
-    const built = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "build" }, .cwd = .{ .path = dir } });
+    const built = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "build", "harness" }, .cwd = .{ .path = dir } });
     const said = "executable 'harness' (";
     const at = std.mem.find(u8, built.stderr, said);
     if (!built.term.success() or at == null) {
@@ -652,6 +650,24 @@ fn noSecret(r: *Runner, name: []const u8, got: std.process.RunResult, gate_txt: 
     for ([_][]const u8{ got.stdout, got.stderr, gate_txt, implementer }) |text| {
         if (std.mem.find(u8, text, secret) != null) r.wrong("{s}: there is a secret in\n{s}", .{ name, text });
     }
+}
+
+/// `dfl test` alone, in the package of `b`, runs its suite. The package takes
+/// the SUT from `zig-out/bin` at the top of the repo, whatever `-Dsut` says:
+/// with one there it passes, and without one no spec comes to a verdict.
+fn dflTest(r: *Runner, dfl: []const u8, b: @TypeOf(beside[0])) !void {
+    const sut = for ([_][]const u8{ "../../zig-out/bin/kwspec-sut.exe", "../../zig-out/bin/kwspec-sut" }) |path| {
+        std.Io.Dir.cwd().access(r.io, path, .{}) catch continue;
+        break true;
+    } else false;
+    const specs = std.mem.count(u8, b.ran, "\t");
+    const totals = if (sut)
+        try r.arena.print("{d} specs: {d} passed, {d} failed, {d} blocked, 0 harness error, 0 environment", .{ specs, std.mem.count(u8, b.ran, "\tpassed\n"), std.mem.count(u8, b.ran, "\tfailed "), std.mem.count(u8, b.ran, "\tblocked ") })
+    else
+        try r.arena.print("{0d} specs: 0 passed, 0 failed, 0 blocked, 0 harness error, {0d} environment", .{specs});
+    const got = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "test" }, .cwd = .{ .path = b.package } });
+    if (!std.meta.eql(got.term, .{ .exited = if (sut) 0 else 1 })) r.wrong("dfl test of {s}: {f}\n{s}", .{ b.package, got.term, got.stderr });
+    r.expect(b.package, got.stderr, totals);
 }
 
 /// Runs the suite once; what it says on its standard error.
@@ -757,7 +773,33 @@ fn bind(w: *std.Io.Writer, key: []const u8) !void {
     try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(w.buffer[start..w.end]), .little);
 }
 
-/// The upstream of test/integration-specs/, whose suite has its port.
+/// The `contents` of the package in `dir`, which `dfl test` runs, is
+/// `run-specs`, which gives `--must-fail` for each of `named` and for no other
+/// spec.
+fn mustFail(r: *Runner, dir: []const u8, named: []const []const u8) !void {
+    const file = try std.Io.Dir.cwd().readFileAlloc(r.io, try r.arena.print("{s}/package.dfl", .{dir}), r.arena, .unlimited);
+    r.expect(dir, file, "(contents (run-specs)))");
+    const times = std.mem.count(u8, file, "\"--must-fail\" \"");
+    if (times != named.len) r.wrong("{s}/package.dfl: {d} --must-fail, not {d}", .{ dir, times, named.len });
+    for (named) |spec| r.expect(dir, file, try r.arena.print("\"--must-fail\" \"{s}\"", .{spec}));
+}
+
+/// The spec package of those that pass a request on. Not one of `beside`: its
+/// upstream is this program (`Upstream`), so its `contents` runs no test.
+const passed_on: @TypeOf(beside[0]) = .{
+    .package = "test/passthrough-specs",
+    .exit = 0,
+    .ran = "a-real-price-is-taken\tpassed\n" ++
+        "a-redirect-is-the-suts\tpassed\n" ++
+        "a-real-failure-is-passed-on\tpassed\n" ++
+        "one-is-real-and-one-is-not\tpassed\n" ++
+        "the-second-is-real\tpassed\n" ++
+        "5 specs: 5 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+    .says = &.{},
+    .implementer = "",
+};
+
+/// The upstream of `passed_on`, whose suite has its port.
 const Upstream = struct {
     const port = 47193;
 
@@ -792,16 +834,16 @@ const Upstream = struct {
     }
 };
 
-/// Runs the suite `b` of test/integration-specs/ with its upstream, and then a
-/// spec without one, and those with a live argument, which need none.
-fn integration(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(beside[0])) !void {
+/// Runs the suite of `passed_on` with its upstream, and then a spec without
+/// one.
+fn passthrough(r: *Runner, harness: []const u8, sut: []const u8) !void {
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(Upstream.port) };
     {
         var up: Upstream = .{ .arena = r.arena, .io = r.io, .listener = try address.listen(r.io, .{ .reuse_address = true }) };
         defer up.listener.deinit(r.io);
         var serving = try r.io.concurrent(Upstream.serve, .{&up});
         defer serving.cancel(r.io);
-        try suiteBeside(r, harness, sut, b);
+        try suiteBeside(r, harness, sut, passed_on);
 
         // One for each `(passthrough)` that ran, and none for the redirect.
         const wanted = [_][]const u8{ "mug", "moved", "broken", "mug", "mug" };
@@ -821,7 +863,6 @@ fn integration(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
     r.expect("without its upstream", got.stderr, try r.arena.print("environment: the spec '{s}': the upstream http://127.0.0.1:{d} cannot be reached, or failed: ConnectionRefused\n" ++
         "  http-client request GET http://upstream.test/price?item=mug was forwarded to it\nat specs/passthrough.dfl:", .{ spec, Upstream.port }));
     if (std.mem.find(u8, got.stderr, ": failed: ") != null) r.wrong("{s} without its upstream has a verdict:\n{s}", .{ spec, got.stderr });
-    try live(r, harness, sut);
 }
 
 /// The spec of test/discovery-specs/.
@@ -874,11 +915,29 @@ pub fn main(init: std.process.Init) !u8 {
     const dfl = args[1];
     const sut = args[2];
 
+    var fails: std.ArrayList([]const u8) = .empty;
+    for (failing) |f| try fails.append(arena, f.spec);
+    for (used) |u| if (!std.mem.eql(u8, u.summary, "passed")) try fails.append(arena, u.spec);
+    try mustFail(&r, package, fails.items);
+    for (beside) |b| {
+        var named: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, b.ran, '\n');
+        while (lines.next()) |line| {
+            // The line of the totals has no tab.
+            const name, const summary = std.mem.cutScalar(u8, line, '\t') orelse continue;
+            if (!std.mem.eql(u8, summary, "passed")) try named.append(arena, name);
+        }
+        try mustFail(&r, b.package, named.items);
+    }
+
     const harness = try build(&r, dfl, package) orelse return 1;
     for (beside) |b| {
         const built = try build(&r, dfl, b.package) orelse return 1;
-        if (std.mem.eql(u8, b.package, "test/integration-specs")) try integration(&r, built, sut, b) else try suiteBeside(&r, built, sut, b);
+        try suiteBeside(&r, built, sut, b);
+        if (std.mem.eql(u8, b.package, "test/integration-specs")) try live(&r, built, sut);
+        try dflTest(&r, dfl, b);
     }
+    try passthrough(&r, try build(&r, dfl, passed_on.package) orelse return 1, sut);
     try discovery(&r, try build(&r, dfl, "test/discovery-specs") orelse return 1, sut);
 
     const specs = try listed(&r, harness);

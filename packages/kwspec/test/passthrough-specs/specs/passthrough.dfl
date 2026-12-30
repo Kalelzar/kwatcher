@@ -19,7 +19,7 @@
 ;;; server's price is 200, `moved` it answers with a redirect to a price, and
 ;;; `broken` with a 503.
 
-(module kwspec-sut-integration:passthrough)
+(module kwspec-sut-passthrough:passthrough)
 (require kwspec :use)
 (require kwspec:amqp :as amqp)
 (require kwspec:http :as http)

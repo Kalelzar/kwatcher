@@ -19,12 +19,16 @@
 
 (module kwspec-sut-integration:package)
 (require pkgdfl)
+(require std:fs)
 
 (defpackage kwspec-sut-integration "kwspec-sut's integration specs"
   "The integration suite of examples/kwspec-sut."
   (version "0.1.0")
   (extensions dfull kwspec)
-  (contents (harness)))
+  ;; What `dfl test` runs. pkgdfl lets no other command run a step that runs a
+  ;; test, so build and run name the step: dfl build harness, dfl run --step
+  ;; harness.
+  (contents (run-specs)))
 
 ;; Lazy, as only such a path may leave this package's directory.
 (defdependency kwspec local "../.." :lazy)
@@ -33,6 +37,11 @@
 ;; What kwspec's host files import, as in kwspec's package file.
 (defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
 (defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev")
+
+;; kwspec-sut's executable, which no step builds: from the top of the repo,
+;; `zig build install -Dkwspec-sut -Dtest-client`. Declared only so that
+;; run-specs may look there; nothing of it is compiled.
+(defdependency kwspec-sut-bin local "../../../../zig-out/bin" :lazy)
 
 (defartifact specs "specs" "The integration suite of examples/kwspec-sut and its specs.")
 
@@ -44,5 +53,21 @@
                                      kw-kwev)
                      :main "kwspec-sut-integration:main"
                      :name "harness"))
+
+;; A function and not a step: contents has to make this call itself.
+(defun run-specs ()
+  "Runs the suite against kwspec-sut. Each spec that --must-fail names fails on purpose, and every other has to pass."
+  (pkgdfl:test-binary (harness)
+                      "--all"
+                      "--sut" (if (std:fs:exists-p "../../../../zig-out/bin/kwspec-sut.exe")
+                                  "../../../../zig-out/bin/kwspec-sut.exe"
+                                  "../../../../zig-out/bin/kwspec-sut")
+                      "--report" ".dfl-cache/report"
+                      "--must-fail" "qty-below-100"
+                      "--must-fail" "a-live-argument-is-not-shown"
+                      "--must-fail" "a-live-argument-in-a-crash"
+                      "--must-fail" "a-live-argument-with-no-price"
+                      "--must-fail" "a-live-argument-in-a-check"
+                      "--must-fail" "uses-a-live-argument"))
 
 (export kwspec-sut-integration harness)
