@@ -29,6 +29,12 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addFail("give the SUT: -Dsut=PATH, kwspec-sut built with -Dtest-client (README.md)").step);
         return;
     };
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("specs_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) })).step);
+
     // One after the other: both run `dfl` on the package.
     var before: ?*std.Build.Step = null;
     for ([_][]const u8{ "specs_test", "ext_test" }) |name| {

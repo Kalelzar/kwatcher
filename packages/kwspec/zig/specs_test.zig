@@ -758,15 +758,42 @@ fn integration(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
     if (std.mem.find(u8, got.stderr, ": failed: ") != null) r.wrong("{s} without its upstream has a verdict:\n{s}", .{ spec, got.stderr });
 }
 
+/// The spec of test/discovery-specs/.
+const discovery_spec = "the-discovery-document-is-real";
+
 /// Runs test/discovery-specs/, whose upstream is on the internet. That it is
-/// not reached from here is no failure: the harness has to say so.
+/// not reached from here is no failure: the harness has to say so. So only the
+/// harness itself shows that the document is had over TLS, not this program.
 fn discovery(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    const spec = "the-discovery-document-is-real";
-    const got = try r.run(&.{ harness, "--spec", spec, "--seed", "7", "--sut", sut });
+    const got = try r.run(&.{ harness, "--spec", discovery_spec, "--seed", "7", "--sut", sut });
     if (std.meta.eql(got.term, .{ .exited = 0 })) return;
-    std.debug.print("specs_test: {s}: {f}\n{s}", .{ spec, got.term, got.stderr });
-    if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.startsWith(u8, got.stderr, "environment: the spec '" ++ spec ++ "': the upstream https://auth.kalelzar.xyz cannot be reached, or failed: "))
-        r.wrong("{s} neither passes nor says that its upstream is not reached", .{spec});
+    std.debug.print("specs_test: {s}: {f}\n{s}", .{ discovery_spec, got.term, got.stderr });
+    if (!discoveryUnreached(got.term, got.stderr)) r.wrong("{s} neither passes nor says that its upstream is not reached", .{discovery_spec});
+}
+
+/// Whether the harness of `discovery` says that the upstream is not reached: it
+/// failed, or was not connected when a form gave up (`passBack` and
+/// `upstreamsReached` in host/kwspec/run.zig).
+fn discoveryUnreached(term: std.process.Child.Term, stderr: []const u8) bool {
+    return std.meta.eql(term, .{ .exited = 3 }) and
+        std.mem.startsWith(u8, stderr, "environment: the spec '" ++ discovery_spec ++ "': the upstream https://auth.kalelzar.xyz cannot be reached");
+}
+
+test discoveryUnreached {
+    const the_spec = "the spec '" ++ discovery_spec ++ "': ";
+    const upstream = the_spec ++ "the upstream https://auth.kalelzar.xyz ";
+    for ([_]struct { bool, u8, []const u8 }{
+        .{ true, 3, "environment: " ++ upstream ++ "cannot be reached, or failed: ConnectionRefused\n" },
+        .{ true, 3, "environment: " ++ upstream ++ "cannot be reached: it is not connected after 9500 ms\n" },
+        .{ false, 3, "environment: " ++ the_spec ++ "the SUT no-such-sut cannot be started: FileNotFound\n" },
+        .{ false, 3, "harness error: " ++ upstream ++ "cannot be reached\n" },
+        .{ false, 3, "" },
+        .{ false, 1, "spec " ++ discovery_spec ++ ": failed: blocked-send\n" },
+        .{ false, 1, "environment: " ++ upstream ++ "cannot be reached, or failed: ConnectionRefused\n" },
+    }) |case| {
+        const wanted, const status, const stderr = case;
+        try std.testing.expectEqual(wanted, discoveryUnreached(.{ .exited = status }, stderr));
+    }
 }
 
 pub fn main(init: std.process.Init) !u8 {
