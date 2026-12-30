@@ -1,0 +1,60 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An integration suite of examples/kwspec-sut with a live credential: what a
+;;; package that depends on kw-spec-secret has to say. ../../zig/live_test.zig
+;;; runs it where there is no secret store, and ../../README.md says how the user
+;;; does where there is one.
+
+(module kw-spec-secret-live:package)
+(require pkgdfl)
+
+(defpackage kw-spec-secret-live "kw-spec-secret's live specs"
+  "An integration suite whose argument is a refresh token."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  ;; Compiled and not run: a run needs a secret store.
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../../../kwspec" :lazy)
+(defdependency kw-spec-secret local "../.." :lazy)
+
+;; What the host files of the two import, as in kw-spec-secret's package file,
+;; but with the real clients.
+(defdependency kw-core zig "../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../kwev" :lazy :module "kw-kwev" :args (:metrics #f))
+(defdependency kwatcher zig "../../../runtime" :lazy :module "kwatcher" :args (:metrics #f))
+(defdependency kw-amqp zig "../../../amqp" :lazy :module "kw-amqp" :args (:metrics #f))
+(defdependency kw-cron zig "../../../cron" :lazy :module "kw-cron" :args (:metrics #f))
+(defdependency kw-protocol zig "../../../protocol" :lazy :module "kw-protocol" :args (:metrics #f))
+
+(defartifact specs "specs" "The suite and its specs.")
+
+(defstep harness ()
+  "The harness: harness (--spec NAME | --all | --list) [--sut PATH] [--seed S] [--cases N] [--secret-config FILE]."
+  (pkgdfl:executable (pkgdfl:compile (specs) kwspec
+                                     kw-spec-secret
+                                     kw-core
+                                     kw-kwev
+                                     kwatcher
+                                     kw-amqp
+                                     kw-cron
+                                     kw-protocol)
+                     :main "kw-spec-secret-live:main"
+                     :name "harness"))
+
+(export kw-spec-secret-live harness)
