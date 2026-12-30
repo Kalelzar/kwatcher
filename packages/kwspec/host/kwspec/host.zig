@@ -308,16 +308,48 @@ pub fn summary(s: Search) []const u8 {
     return s.of.?.first.summary();
 }
 
-pub fn report(s: Search, case: []const u8) u8 {
+pub fn exitStatus(s: Search) u8 {
+    return s.of.?.first.exitStatus();
+}
+
+pub fn report(ctx: anytype, s: Search, case: []const u8) ![]const u8 {
     const of = s.of.?;
-    var buf: [1024]u8 = undefined;
-    var stderr = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buf);
-    of.report(case, &stderr.interface) catch {};
-    stderr.interface.flush() catch {};
-    const exit_status = of.first.exitStatus();
+    var text: std.Io.Writer.Allocating = .init(ctx.allocator);
+    of.report(case, &text.writer) catch return error.OutOfMemory;
+    var stderr = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &.{});
+    stderr.interface.writeAll(text.written()) catch {};
+    note(text.written());
     of.deinit();
     gpa.destroy(of);
-    return exit_status;
+    return text.written();
+}
+
+/// What the harness has written since `noted` was last asked: it runs one
+/// spec at a time.
+var notes: std.ArrayList(u8) = .empty;
+
+pub fn note(text: []const u8) void {
+    notes.appendSlice(gpa, text) catch @panic("OOM");
+}
+
+pub fn noted(ctx: anytype) ![]const u8 {
+    defer notes.clearRetainingCapacity();
+    return ctx.allocator.dupe(u8, notes.items);
+}
+
+pub fn writeReports(path: []const u8, gate: []const u8, implementer: []const u8) ?[]const u8 {
+    writeBoth(path, gate, implementer) catch |err| return @errorName(err);
+    return null;
+}
+
+fn writeBoth(path: []const u8, gate: []const u8, implementer: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
+    defer dir.close(io);
+    // First the one that is forwarded: when the other cannot be written, this
+    // is no more that of an earlier run.
+    try dir.writeFile(io, .{ .sub_path = "implementer.txt", .data = implementer });
+    try dir.writeFile(io, .{ .sub_path = "gate.txt", .data = gate });
 }
 
 pub fn field(r: Record, name: []const u8) ?[]const u8 {
