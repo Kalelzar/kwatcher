@@ -741,12 +741,20 @@ const Reading = struct {
         };
         const call = try b.a.dupe(Form, items);
         var position: usize = 0;
+        var body_at: ?*const Form = null;
         var whole = true;
         var i: usize = 1;
         while (i < items.len) : (i += 1) {
             var part: ?Part = null;
             if (items[i].data == .keyword) {
-                if (builder == .post and std.mem.eql(u8, items[i].data.keyword, "body")) part = .body;
+                if (builder == .post and std.mem.eql(u8, items[i].data.keyword, "body")) {
+                    part = .body;
+                    // DFL takes the first, and has no error for the others.
+                    if (body_at) |first| {
+                        whole = false;
+                        try r.wrong(FormParser.headSpan(&items[i]), ":body is given twice, first at line {d}", .{first.span.line});
+                    } else body_at = &items[i];
+                }
                 i += 1;
             } else {
                 if (position < positions.len) part = positions[position];
@@ -761,8 +769,8 @@ const Reading = struct {
                 error.OutOfMemory => |e| return e,
             };
             const to = part orelse continue;
-            // A body is a text, and one that is not there an empty one.
-            made.set(to, if (to == .body and value == .nil) .{ .text = "" } else value);
+            // To DFL nil is an empty string too. Only a content type may be none.
+            made.set(to, if (to != .@"content-type" and value == .nil) .{ .text = "" } else value);
             if (to == .body and value == .param) call[i] = try b.list(&.{ b.symbol(try b.a.print("{s}%payload", .{r.name})), items[i] });
         }
         if (!whole) return error.Refused;

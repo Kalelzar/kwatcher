@@ -75,6 +75,22 @@
   (request http (http:request "POST" text "text/plain" text))
   (response http (http:status 200) string))
 
+;; DFL takes nil for a string, the empty one: only a content type may be none.
+(defcontract gets-nil ()
+  "A path that is nil."
+  (request http (http:get nil))
+  (response http (http:status 200) string))
+
+(defcontract posts-nil ()
+  "A body that is nil."
+  (request http (http:post "/start" :body nil))
+  (response http (http:status 200) string))
+
+(defcontract requests-nil ()
+  "Every part is nil."
+  (request http (http:request nil nil nil nil))
+  (response http (http:status 200) string))
+
 (defun posted ((content-type (or string nil)) (body string))
   "A POST of BODY to /orders."
   (kwspec:contract:make-request :method "POST" :target "/orders" :content-type content-type :body body))
@@ -201,6 +217,23 @@
   "Its hash is of the form as printed, so it is this one on every platform; `identity/` has what it is of."
   (kwspec:check (= (.form (has-a-price%contract)) "ff70fbe09ad86c8d3735e5d14d61a94a4928826efba4340106074b6e50ef8e9c"))
   (kwspec:check (not (= (.form (has-a-price%contract)) (.form (has-the-price%contract))))))
+
+(defspec contract-reads-nil-as-its-builder () ()
+  "A part that is nil is what the builder makes of it: no content type, and any other part empty."
+  (let ((contracts (list kwspec:contract:contract) nil)
+        (r kwspec:contract:request (kwspec:contract:make-request :method "" :target "" :content-type nil :body "")))
+    (kwspec:check (funcall (.matches (requests-nil%contract)) r))
+    (setf (.content-type r) "")
+    (kwspec:check (not (funcall (.matches (requests-nil%contract)) r)))
+    (setf r (got "/"))
+    (kwspec:check (not (funcall (.matches (gets-nil%contract)) r)))
+    (push-back contracts (gets-nil%contract))
+    (push-back contracts (posts-nil%contract))
+    (push-back contracts (requests-nil%contract))
+    (foreach contracts
+      (let ((c kwspec:contract:contract it)
+            (m kwspec:host:message (funcall (.request c) 0 0)))
+        (kwspec:check (funcall (.matches c) (as-request m)))))))
 
 (defun nothing () "A module exports something." nil)
 

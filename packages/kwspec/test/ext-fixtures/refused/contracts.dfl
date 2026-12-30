@@ -41,6 +41,11 @@
   (request http (http:post path :body (list 1))) ;! expected a literal or a parameter of the contract, found the symbol `path` ;! expected a literal or a parameter of the contract, found the list `(list 1)`
   (response http (http:status 200) string))
 
+(defcontract two-bodies ((x u32))
+  "Its message has two bodies, of which the builder would take the first."
+  (request http (http:post "/price" :body "3" :body x)) ;! in defcontract two-bodies: :body is given twice, first at line 46
+  (response http (http:status 200) string))
+
 (defcontract missing-argument ()
   "Its message has no path."
   (request http (http:get)) ;! expected the path, found the end of the form

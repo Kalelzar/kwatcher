@@ -146,7 +146,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []c
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there", "contract-binds-a-body", "contract-matches-a-query", "contract-holds-to-defaults", "contract-binds-each-part", "contract-checks-a-response", "contract-generates-its-messages", "contract-has-an-identity" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there", "contract-binds-a-body", "contract-matches-a-query", "contract-holds-to-defaults", "contract-binds-each-part", "contract-checks-a-response", "contract-generates-its-messages", "contract-has-an-identity", "contract-reads-nil-as-its-builder" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
