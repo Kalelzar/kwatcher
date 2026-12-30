@@ -297,7 +297,7 @@ dfl test                                          # the executor's unit tests
 (cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
 (cd test/sut-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
 (cd test/holdout-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
-(cd test/integration-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # one of it must fail
+(cd test/integration-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # two of it must pass
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
