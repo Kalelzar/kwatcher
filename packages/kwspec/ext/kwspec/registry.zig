@@ -32,7 +32,8 @@
 //! VALUE's type is checked (`encoded`). A suite's `main` is
 //!
 //!   (kwspec:main:run args (SUITE) #'SUITE%config ENTRIES CASES
-//!                    INVARIANTS)
+//!                    INVARIANTS (kwspec:main:audience-of HOLDOUT
+//!                    "REPORT-HOLDOUT" INTEGRATION "REPORT-INTEGRATION"))
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
 //! "FILE:LINE" GENERATED USES #'NAME%case)` over `(kwspec:main:no-entries)`,
@@ -40,7 +41,9 @@
 //! `(kwspec:main:with-use USES "NAME")` over `(kwspec:main:no-uses)`, of the
 //! specs it has a `use` of (use.zig). `NAME%case` is gen.zig's.
 //! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
-//! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`.
+//! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`. The last
+//! argument is what the suite's options say of its reports (§2.3), those that
+//! are not given as their defaults.
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -111,6 +114,10 @@ const Code = struct {
     }
 };
 
+fn boolean(value_: bool) Node {
+    return if (value_) .{ .t = .{} } else .{ .f = .{} };
+}
+
 /// `NAME%value-K`, the VALUE of the K-th setting of `payload`'s CONFIG: the
 /// user's code, checked as such.
 pub fn value(a: std.mem.Allocator, module: *Module, payload: *const form.Payload, k: usize, setting: form.Setting) !Parser.FunctionDefinitionNode {
@@ -164,6 +171,7 @@ pub fn settings(a: std.mem.Allocator, module: *Module, payload: *const form.Payl
 /// and whose invariants are `invariants`.
 pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, specs: []const Spec, invariants: []const Spec, loc: SrcLoc) !Parser.FunctionDefinitionNode {
     const c: Code = .{ .a = a, .module = module };
+    const kind = suite.what.suite;
     var entries = try c.call(loc, "kwspec:main:no-entries", &.{});
     for (specs) |spec| {
         const p = spec.payload;
@@ -174,7 +182,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             Code.string(spec.loc, p.name),
             Code.string(spec.loc, p.function.function_definition.docstring),
             Code.string(spec.loc, try a.print("{s}:{d}", .{ p.file, spec.loc.line })),
-            if (p.what.spec.args.len > 0) .{ .t = .{} } else .{ .f = .{} },
+            boolean(p.what.spec.args.len > 0),
             uses,
             .{ .func_ref = .{ .loc = spec.loc, .symbol_id = try module.function_table.add(p.case) } },
         });
@@ -198,8 +206,14 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
         try c.call(loc, c.nameOf(suite.function), &.{}),
         try c.reference(loc, suite.function, "%config"),
         entries,
-        .{ .integral = .{ .loc = loc, .value = try a.print("{d}", .{suite.what.suite.casesOfSpec()}) } },
+        .{ .integral = .{ .loc = loc, .value = try a.print("{d}", .{kind.casesOfSpec()}) } },
         held,
+        try c.call(loc, "kwspec:main:audience-of", &.{
+            boolean(kind.holdout),
+            Code.string(loc, @tagName(kind.report_holdout orelse .count)),
+            boolean(kind.integration),
+            Code.string(loc, @tagName(kind.report_integration orelse .full)),
+        }),
     })});
     return out;
 }

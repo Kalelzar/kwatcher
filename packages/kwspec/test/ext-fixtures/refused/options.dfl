@@ -33,7 +33,7 @@
 
 (defsuite unknown-option ()
   "Has an option no suite has."
-  :parallel) ;! in defsuite unknown-option: expected an option, :holdout, :integration, :cases, :report-holdout, :config, found the keyword `:parallel`
+  :parallel) ;! in defsuite unknown-option: expected an option, :holdout, :integration, :cases, :report-holdout, :report-integration, :config, found the keyword `:parallel`
 
 (defsuite option-twice ()
   "Says it again."
@@ -44,6 +44,36 @@
   "Reports what it may not."
   :holdout
   :report-holdout all) ;! in defsuite report-all: expected what is reported of a hold-out suite, count or none, found the symbol `all`
+
+(defsuite report-some ()
+  "Reports what it may not."
+  :integration
+  :report-integration some) ;! in defsuite report-some: expected what is reported of an integration suite, full, count or none, found the symbol `some`
+
+(defsuite report-text ()
+  "Says it with a string."
+  :integration
+  :report-integration "count") ;! in defsuite report-text: expected what is reported of an integration suite, full, count or none, found the string
+
+(defsuite report-nameless ()
+  "Does not say what."
+  :integration
+  :report-integration) ;! in defsuite report-nameless: expected what is reported of an integration suite, full, count or none, found the end of the form
+
+(defsuite report-of-no-holdout ()
+  "Is another kind of suite."
+  :integration
+  :report-holdout none) ;! in defsuite report-of-no-holdout: `:report-holdout` is for a suite that is :holdout, and this one is not
+
+(defsuite report-of-no-integration ()
+  "Is another kind of suite."
+  :report-integration count ;! in defsuite report-of-no-integration: `:report-integration` is for a suite that is :integration, and this one is not
+  :holdout)
+
+(defsuite report-of-neither ()
+  "Is a visible suite."
+  :report-integration full ;! in defsuite report-of-neither: `:report-integration` is for a suite that is :integration, and this one is not
+  :report-holdout count) ;! in defsuite report-of-neither: `:report-holdout` is for a suite that is :holdout, and this one is not
 
 (defun nothing () "A module exports something." nil)
 

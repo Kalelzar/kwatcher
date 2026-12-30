@@ -18,8 +18,8 @@
 ;;; extension makes in the defsuite's module calls `run` with the registry of
 ;;; the program's specs (ext/kwspec/registry.zig).
 ;;;
-;;;   harness (--spec NAME | --all) --sut PATH [--seed S] [--cases N]
-;;;   harness [--all] (--must-fail NAME)... --sut PATH [--seed S] [--cases N]
+;;;   harness (--spec NAME | --all) --sut PATH [--seed S] [--cases N] [--report DIR]
+;;;   harness [--all] (--must-fail NAME)... --sut PATH [--seed S] [--cases N] [--report DIR]
 ;;;   harness --list
 ;;;
 ;;; `--all` runs every spec, one after the other, and writes a line for each to
@@ -28,6 +28,9 @@
 ;;; application as it was before the change they are about, each has to fail.
 ;;; Without `--all` only the specs it names run. With either a spec that failed
 ;;; is `blocked` when one it uses ran too and failed (`blockers`).
+;;;
+;;; `--report` writes what the harness wrote to DIR/gate.txt too, and what the
+;;; implementer may see of it to DIR/implementer.txt (design §2.3).
 ;;;
 ;;; A spec with arguments runs once for each of N cases, each with generated
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
@@ -53,7 +56,8 @@
 
 ;;; Without --spec, `spec` is a zero byte, which no argument of a program has:
 ;;; `--spec ""` is given, and wrong. A default has to be a literal. The same of
-;;; `must-fail`, which has the last NAME only (`must-fail-names` has them all).
+;;; `report`, and of `must-fail`, which has the last NAME only (`must-fail-names`
+;;; has them all).
 
 (std:args:defparser cli
   "The arguments of a suite's harness."
@@ -63,7 +67,8 @@
   (list  bool   #f "Write the name, the place and the docstring of each spec, and run none.")
   (seed  string "" "The seed of the generated inputs, a u64; a fresh one without it. It is reported.")
   (cases string "" "How many cases a spec with arguments has; as many as the suite says without it.")
-  (sut   string "" "The SUT's executable, built with -Dtest-client."))
+  (sut   string "" "The SUT's executable, built with -Dtest-client.")
+  (report string "\x00" "A directory for gate.txt, all that a run says, and implementer.txt, what the implementer may see of it."))
 
 ;;; A spec and its CONFIG are the user's code, which may have any effect as
 ;;; far as this module goes: the extension holds a spec to its effects
@@ -79,7 +84,7 @@
       :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
   "A spec: whether its body raised nothing.")
 
-(defconstant usage string "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N]"
+(defconstant usage string "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR]"
   "How the harness is called.")
 
 (defconstant no-verdict u8 3
@@ -88,7 +93,8 @@
 (defstruct ending
   "How a spec ended, or a case of it."
   (status u8 "The exit status: 0 when it passed, 1 when it failed, 3 when there is no verdict.")
-  (summary string "The same as a suite run says it: `passed`, `failed KIND`, `harness error` or `environment`."))
+  (summary string "The same as a suite run says it: `passed`, `failed KIND`, `harness error` or `environment`.")
+  (report string "Its report, \"\" when it has none." :default ""))
 
 (defun passed ()
   "The ending of what passed."
@@ -240,6 +246,7 @@
 
 (defun say ((text string))
   "Writes TEXT and a newline to the standard error. That it cannot changes nothing: the exit status says what became of the spec."
+  (kwspec:host:note (format "~A~%" text))
   (catch (std:io:format-line std:io:err "~A" text)
     (#t nil)))
 
@@ -334,8 +341,9 @@
            (kwspec:host:again s (funcall run))))
        (if (kwspec:host:passed-p s)
            (passed)
-           (let ((summary string (kwspec:host:summary s)))
-             (make-ending :status (kwspec:host:report s (numbered c)) :summary summary)))))))
+           (let ((status u8 (kwspec:host:exit-status s))
+                 (summary string (kwspec:host:summary s)))
+             (make-ending :status status :summary summary :report (kwspec:host:report s (numbered c)))))))))
 
 (defun run-once ((c case) (config configure) (body spec-run)) :returns ending
   "Runs a spec without arguments: how it ended."
@@ -385,6 +393,7 @@
 
 (defun tell ((text string))
   "Writes TEXT and a newline to the standard output: the exit status, 0 unless it cannot. Then who reads it is missing a line."
+  (kwspec:host:note (format "~A~%" text))
   (catch (progn (std:io:format-line std:io:out "~A" text) (clamp u8 0))
     (#t (say "harness error: the standard output cannot be written to") no-verdict)))
 
@@ -478,6 +487,66 @@
               (nil))))))
     out))
 
+;;; What `--report` writes, and for whom (design §2.3). Whatever the suite, the
+;;; implementer is told nothing of a spec that came to no verdict, as no change
+;;; of the SUT mends that.
+
+(defstruct audience
+  "What the implementer is shown of the suite's runs."
+  (shown string "`full`, `count` or `none`.")
+  (suite string "What a count calls the suite: `hold-out` or `integration`; \"\" for a visible one, of which all is shown and not the reports alone."))
+
+(defun audience-of ((holdout bool) (report-holdout string) (integration bool) (report-integration string))
+  "The audience of a suite with these options: one that is a hold-out suite is that first."
+  (cond (holdout (make-audience :shown report-holdout :suite "hold-out"))
+        (integration (make-audience :shown report-integration :suite "integration"))
+        (#t (make-audience :shown "full" :suite ""))))
+
+(defstruct account
+  "What a run said, and how it ended."
+  (status u8 "The exit status so far.")
+  (gate string "All that it said.")
+  (visible string "The same without the specs that came to no verdict.")
+  (reports string "The reports of the specs that failed.")
+  (failures u64 "How many failed.")
+  (specs u64 "How many ran."))
+
+(defun no-account ()
+  "That of a run that has not begun."
+  (make-account :status 0 :gate "" :visible "" :reports "" :failures 0 :specs 0))
+
+(defun with-said ((a account) (shown bool))
+  "A, then what the harness has said since the last call, which is in `visible` too when SHOWN."
+  (let ((out account a)
+        (said string (kwspec:host:noted)))
+    (setf (.gate out) (concat (.gate a) said))
+    (when shown (setf (.visible out) (concat (.visible a) said)))
+    out))
+
+(defun with-ending ((a account) (e ending))
+  "A, then a spec that has just ended with E."
+  (let ((out account (with-said a (not (= (.status e) no-verdict)))))
+    (setf (.specs out) (+| u64 (.specs a) 1))
+    (when (= (.status e) 1)
+      (setf (.failures out) (+| u64 (.failures a) 1))
+      (setf (.reports out) (concat (.reports a) (.report e))))
+    out))
+
+(defun shown-to ((who audience) (a account))
+  "What WHO is shown of A."
+  (cond ((= (.shown who) "count") (format "~D of ~D ~A specs failed~%" (.failures a) (.specs a) (.suite who)))
+        ((not (= (.shown who) "full")) "")
+        ((= (.suite who) "") (.visible a))
+        (#t (.reports a))))
+
+(defun reported-p ((dir string) (gate string) (implementer string))
+  "Whether the files of `--report` DIR have GATE and IMPLEMENTER now. Says so when they cannot."
+  (let ((why (or string nil) (kwspec:host:write-reports dir gate implementer)))
+    (typecase why
+      (nil #t)
+      ((progn (say (format "harness error: the reports cannot be written to ~A: ~A" dir why))
+              #f)))))
+
 ;;; The gate for new specs (design §2.2). What counts as a failure is what has
 ;;; the exit status 1: every kind but `environment`, and no harness error.
 
@@ -503,14 +572,30 @@
     (foreach entries (when (kwspec:gen:member-p (.name it) names) (push-back out it)))
     out))
 
+(defun totals ((passes u64) (failures u64) (blocks u64) (mistakes u64) (absences u64) (seed u64))
+  "The last line of a suite run with SEED: how many specs there are, and how many ended in each way."
+  (format "~D specs: ~D passed, ~D failed, ~D blocked, ~D harness error, ~D environment; seed ~D"
+          (+| u64 passes (+| u64 failures (+| u64 blocks (+| u64 mistakes absences)))) passes failures blocks mistakes absences seed))
+
+(defun run-one ((e entry) (sut string) (channels (list kwspec:host:channel)) (suite-config configure) (invariants (list invariant))
+                (seed u64) (cases u64))
+  "Runs the spec E alone, as `run-spec` does: the account of it."
+  (let ((ended ending (run-spec e sut channels suite-config invariants seed cases))
+        (out account (with-ending (no-account) ended)))
+    (setf (.status out) (.status ended))
+    out))
+
 (defun run-all ((suite (list entry)) (entries (list entry)) (must-fail (list string)) (sut string) (channels (list kwspec:host:channel)) (suite-config configure) (invariants (list invariant))
                 (seed u64) (cases u64))
-  "Runs ENTRIES, of the specs of SUITE, one after the other, each as `run-spec` does and whatever became of those before, and writes how each ended, of one that MUST-FAIL names also whether it failed, in their order and as soon as it is known, then how many ended so: the exit status."
+  "Runs ENTRIES, of the specs of SUITE, one after the other, each as `run-spec` does and whatever became of those before, and writes how each ended, of one that MUST-FAIL names also whether it failed, in their order and as soon as it is known, then how many ended so: the account of it."
   (let ((status u8 0) (passes u64 0) (failures u64 0) (blocks u64 0) (mistakes u64 0) (absences u64 0)
         (results (list result) nil)
-        (told u64 0))
+        (told u64 0)
+        (out account (no-account)))
     (foreach entries
-      (push-back results (make-result :spec it :ended (run-spec it sut channels suite-config invariants seed cases)))
+      (let ((ended ending (run-spec it sut channels suite-config invariants seed cases)))
+        (push-back results (make-result :spec it :ended ended))
+        (setf out (with-ending out ended)))
       ;; It, and those before it that waited for it.
       (let ((i u64 0))
         (foreach results
@@ -518,25 +603,31 @@
             (let ((name string (.name (.spec it)))
                   (ended ending (.ended it))
                   (by string (listed (blockers suite results it)))
-                  (summary string (if (= by "") (.summary ended) (format "blocked by ~A" by))))
+                  (summary string (if (= by "") (.summary ended) (format "blocked by ~A" by)))
+                  (written u8 (tell (format "~A\t~A" name summary))))
               (setf told (+| u64 told 1))
-              (setf status (worse status (tell (format "~A\t~A" name summary))))
               (if (kwspec:gen:member-p name must-fail)
                   (let ((verdict string (if (= (.status ended) 1) "ok" (format "does not fail on the unmodified app (~A)" summary))))
-                    (setf status (worse status (worse (gated (.status ended)) (tell (format "must-fail ~A: ~A" name verdict))))))
+                    (setf written (worse written (tell (format "must-fail ~A: ~A" name verdict))))
+                    (setf status (worse status (gated (.status ended)))))
                   (setf status (worse status (.status ended))))
+              (setf status (worse status written))
+              ;; That a line could not be written is a harness error too.
+              (setf out (with-said out (not (= (worse (.status ended) written) no-verdict))))
               (cond ((= (.status ended) 0) (setf passes (+| u64 passes 1)))
                     ((not (= by "")) (setf blocks (+| u64 blocks 1)))
                     ((= (.status ended) 1) (setf failures (+| u64 failures 1)))
                     ((= summary "environment") (setf absences (+| u64 absences 1)))
                     (#t (setf mistakes (+| u64 mistakes 1))))))
           (setf i (+| u64 i 1)))))
-    (worse status (tell (format "~D specs: ~D passed, ~D failed, ~D blocked, ~D harness error, ~D environment; seed ~D"
-                                (length entries) passes failures blocks mistakes absences seed)))))
+    (setf (.status out) (worse status (tell (totals passes failures blocks mistakes absences seed))))
+    (setf out (with-said out #f))
+    (setf (.visible out) (format "~A~A~%" (.visible out) (totals passes failures blocks 0 0 seed)))
+    out))
 
 (defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64)
-            (invariants (list invariant)))
-  "Does with ENTRIES what ARGS say: runs the spec they name, or all, or those that must fail, against the SUT they name, or lists them. A run is with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. A spec with arguments has CASES cases, unless ARGS say how many. Each run is held to INVARIANTS."
+            (invariants (list invariant)) (who audience))
+  "Does with ENTRIES what ARGS say: runs the spec they name, or all, or those that must fail, against the SUT they name, or lists them. A run is with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. A spec with arguments has CASES cases, unless ARGS say how many. Each run is held to INVARIANTS. WHO is the implementer, for `--report`."
   (let ((parsed cli (catch (cli:parse args)
                       (#t (say usage) (return 2))))
         (name string (.spec parsed))
@@ -544,12 +635,14 @@
         (must-fail (list string) (must-fail-names args))
         (several bool (or (.all parsed) (> (length must-fail) 0)))
         (sut string (.sut parsed))
+        (dir string (.report parsed))
+        (reported bool (not (= dir "\x00")))
         (seed (or u64 nil) (number-of (.seed parsed)))
         (wanted (or u64 nil) (number-of (.cases parsed)))
         (found (or entry nil) (entry-named entries name)))
     (unless (and (number-p "--seed" (.seed parsed) 0) (number-p "--cases" (.cases parsed) 1))
       (return 2))
-    (when (or (= name "") (kwspec:gen:member-p "" must-fail)
+    (when (or (= name "") (= dir "") (kwspec:gen:member-p "" must-fail)
               (not (= (+ (if named 1 0) (if several 1 0) (if (.list parsed) 1 0)) 1)))
       (say usage)
       (return 2))
@@ -559,11 +652,16 @@
     (when (= sut "")
       (say usage)
       (return 2))
+    ;; So that a run that is cut short leaves nothing of the one before it.
+    (when (and reported (not (reported-p dir "" ""))) (return no-verdict))
     (let ((chosen u64 (or seed (std:random:seed-from-os)))
-          (count u64 (or wanted cases)))
-      (typecase found
-        (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count))
-        ((.status (run-spec found sut channels suite-config invariants chosen count)))))))
+          (count u64 (or wanted cases))
+          (ran account (typecase found
+                         (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count))
+                         ((run-one found sut channels suite-config invariants chosen count)))))
+      (if (and reported (not (reported-p dir (.gate ran) (shown-to who ran))))
+          no-verdict
+          (.status ran)))))
 
 (export configure spec-run case ending entry no-entries no-uses with-use with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64
-        no-settings with-setting case-seed argument with-input ungenerated no-case outcome run-case begin shrunk end run-once run)
+        no-settings with-setting case-seed argument with-input ungenerated no-case outcome run-case begin shrunk end run-once audience-of run)

@@ -27,7 +27,10 @@
 //!   break the ones they must; with `--all` each spec runs, those after one
 //!   that is wrong too, and one that uses a spec that failed is `blocked`,
 //!   also when the file has its specs the other way round (`reversed`);
-//! - both packages again, optimized: what such a harness does not know of an
+//! - `audiences/`, a package with an integration suite, and copies of it that
+//!   are a visible suite or a hold-out suite: what `--report` writes for the
+//!   gate and for the implementer;
+//! - the first two packages again, optimized: what such a harness does not know of an
 //!   error a body raised, its report does not say;
 //! - test/schema-fixtures/, compiled by Zettel's extension besides: specs
 //!   take the versions of schemas;
@@ -93,6 +96,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     try specs(&r, try build(&r, fixtures, "fixtures", &.{}) orelse return 1, args[2]);
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
+    try audiences(&r, args[2]);
     try optimized(&r, args[2]);
     try schemas(&r, args[2]);
     try secondSuite(&r);
@@ -484,6 +488,147 @@ fn reversed(r: *Runner, forward: []const u8, sut: []const u8) !void {
 /// Whether `line`, of the summary of a suite run, is that of `spec`.
 fn isLineOf(line: []const u8, spec: []const u8) bool {
     return std.mem.startsWith(u8, line, spec) and line.len > spec.len and line[spec.len] == '\t';
+}
+
+/// The two files that `--report` writes to `dir`.
+fn reports(r: *Runner, dir: []const u8) ![2][]const u8 {
+    return .{ try r.read(try r.arena.print("{s}/gate.txt", .{dir})), try r.read(try r.arena.print("{s}/implementer.txt", .{dir})) };
+}
+
+/// What `--report` writes of the suite of audiences/, and of copies of it with
+/// other options (KWSPEC design §2.3): the gate gets all that the harness says,
+/// and the implementer no more than the options let him.
+fn audiences(r: *Runner, sut: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const from = fixtures ++ "/audiences/";
+    const source = try r.read(from ++ "src/audiences.dfl");
+    const option = "  :integration\n";
+    if (std.mem.count(u8, source, option) != 1) return r.wrong("audiences: not one line `{s}`", .{option});
+
+    // What is shown of the failure: nothing, how many, its report, or all that
+    // is not of the spec without a verdict.
+    const Shown = union(enum) { none, count: []const u8, report, all };
+    for ([_]struct { options: []const u8, shown: Shown }{
+        .{ .options = option, .shown = .report },
+        .{ .options = "  :report-integration count\n  :integration\n", .shown = .{ .count = "integration" } },
+        .{ .options = "  :integration\n  :report-integration none\n", .shown = .none },
+        .{ .options = "", .shown = .all },
+        .{ .options = "  :holdout\n  :report-holdout none\n", .shown = .none },
+        // D-aud: the rules of a hold-out suite.
+        .{ .options = "  :holdout\n  :integration\n  :report-integration full\n", .shown = .{ .count = "hold-out" } },
+    }, 0..) |case, i| {
+        const package = if (i == 0) fixtures ++ "/audiences" else copied: {
+            // As deep as audiences/, whose package.dfl names its dependencies
+            // by their relative paths.
+            const package = try r.arena.print("zig/.zig-cache/audiences-{d}", .{i});
+            try cwd.createDirPath(r.io, try r.arena.print("{s}/src", .{package}));
+            for ([_][]const u8{ "package.dfl", "pkgdfl.lock" }) |file|
+                try cwd.writeFile(r.io, .{ .sub_path = try r.arena.print("{s}/{s}", .{ package, file }), .data = try r.read(try r.arena.print("{s}{s}", .{ from, file })) });
+            const before, const after = std.mem.cut(u8, source, option).?;
+            try cwd.writeFile(r.io, .{ .sub_path = try r.arena.print("{s}/src/audiences.dfl", .{package}), .data = try std.mem.concat(r.arena, u8, &.{ before, case.options, after }) });
+            break :copied package;
+        };
+        const name = try r.arena.print("audiences with\n{s}", .{case.options});
+        const harness = try build(r, package, "audiences", &.{}) orelse return r.wrong("{s}: no harness", .{name});
+
+        // The directory is made, with the one it is in.
+        const dir = try r.arena.print("{s}/reports-{d}/all", .{ work, i });
+        const all = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", sut, "--report", dir }, ".");
+        const totals = "3 specs: 1 passed, 1 failed, 0 blocked, 1 harness error, 0 environment; seed 7\n";
+        if (!std.meta.eql(all.term, .{ .exited = 3 }) or !std.mem.eql(u8, all.stdout, "holds\tpassed\nsends-nowhere\tharness error\nbelow-100\tfailed check\n" ++ totals))
+            r.wrong("{s}: {f}\n{s}{s}", .{ name, all.term, all.stdout, all.stderr });
+        const passed = "spec holds: passed\n";
+        const mistake = std.mem.find(u8, all.stderr, "harness error: the spec 'sends-nowhere': ") orelse all.stderr.len;
+        const progress = std.mem.find(u8, all.stderr, "harness: the spec 'below-100' failed in its case ") orelse all.stderr.len;
+        const failure = std.mem.find(u8, all.stderr, "spec below-100: failed: check\n  Fails from 100 on.\n") orelse all.stderr.len;
+        if (mistake != passed.len or progress <= mistake or failure <= progress or failure == all.stderr.len) return r.wrong("{s}: not what each spec says:\n{s}", .{ name, all.stderr });
+        r.expect(name, all.stderr[mistake..progress], "    secret = ");
+        const failed = all.stderr[failure..];
+
+        const gate, const implementer = try reports(r, dir);
+        if (!std.mem.eql(u8, gate, try std.mem.concat(r.arena, u8, &.{
+            passed,                         "holds\tpassed\n",
+            all.stderr[mistake..progress],  "sends-nowhere\tharness error\n",
+            all.stderr[progress..],         "below-100\tfailed check\n",
+            totals,
+        }))) r.wrong("{s}: gate.txt is\n{s}", .{ name, gate });
+        const wanted = switch (case.shown) {
+            .none => "",
+            .count => |suite| try r.arena.print("1 of 3 {s} specs failed\n", .{suite}),
+            .report => failed,
+            .all => try std.mem.concat(r.arena, u8, &.{
+                passed,                 "holds\tpassed\n",
+                all.stderr[progress..], "below-100\tfailed check\n",
+                "2 specs: 1 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+            }),
+        };
+        if (!std.mem.eql(u8, implementer, wanted)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ name, implementer, wanted });
+
+        // In place of what is there. Of a SUT that is not there no spec has a
+        // verdict: one that ran alone, or all.
+        for ([_]struct { argv: []const []const u8, exit: u8, says: []const u8, wanted: []const u8 }{
+            .{ .argv = &.{ "--spec", "holds", "--sut", sut }, .exit = 0, .says = passed, .wanted = switch (case.shown) {
+                .none, .report => "",
+                .count => |suite| try r.arena.print("0 of 1 {s} specs failed\n", .{suite}),
+                .all => passed,
+            } },
+            .{ .argv = &.{ "--spec", "below-100", "--sut", sut }, .exit = 1, .says = failed, .wanted = switch (case.shown) {
+                .none => "",
+                .count => |suite| try r.arena.print("1 of 1 {s} specs failed\n", .{suite}),
+                .report => failed,
+                .all => all.stderr[progress..],
+            } },
+            .{ .argv = &.{ "--spec", "sends-nowhere", "--sut", sut }, .exit = 3, .says = all.stderr[mistake..progress], .wanted = switch (case.shown) {
+                .none, .report, .all => "",
+                .count => |suite| try r.arena.print("0 of 1 {s} specs failed\n", .{suite}),
+            } },
+            .{ .argv = &.{ "--all", "--sut", "no-such-sut" }, .exit = 3, .says = "environment: the spec 'below-100': ", .wanted = switch (case.shown) {
+                .none, .report => "",
+                .count => |suite| try r.arena.print("0 of 3 {s} specs failed\n", .{suite}),
+                .all => "0 specs: 0 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+            } },
+            // The lines of the gate for new specs are as those of the specs.
+            .{ .argv = &.{ "--must-fail", "holds", "--must-fail", "sends-nowhere", "--sut", sut }, .exit = 3, .says = "must-fail sends-nowhere: does not fail on the unmodified app (harness error)\n", .wanted = switch (case.shown) {
+                .none, .report => "",
+                .count => |suite| try r.arena.print("0 of 2 {s} specs failed\n", .{suite}),
+                .all => passed ++ "holds\tpassed\nmust-fail holds: does not fail on the unmodified app (passed)\n" ++
+                    "1 specs: 1 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+            } },
+        }) |run| {
+            const got = try r.run(try std.mem.concat(r.arena, []const u8, &.{ &.{ harness, "--seed", "7", "--report", dir }, run.argv }), ".");
+            const said, const shown = try reports(r, dir);
+            if (!std.meta.eql(got.term, .{ .exited = run.exit }) or said.len != got.stdout.len + got.stderr.len) r.wrong("{s}: {s} {s}: {f}, and gate.txt is\n{s}not of\n{s}{s}", .{ name, run.argv[0], run.argv[1], got.term, said, got.stdout, got.stderr });
+            r.expect(name, said, run.says);
+            if (!std.mem.eql(u8, shown, run.wanted)) r.wrong("{s}: {s} {s}: implementer.txt is\n{s}not\n{s}", .{ name, run.argv[0], run.argv[1], shown, run.wanted });
+        }
+        if (i > 0) continue;
+
+        // Negative: without the option nothing is written, and it says the same.
+        const none = work ++ "/without-reports";
+        try cwd.createDirPath(r.io, none);
+        const without = try r.run(&.{ try cwd.realPathFileAlloc(r.io, harness, r.arena), "--all", "--seed", "7", "--sut", sut }, none);
+        if (!std.meta.eql(without.term, all.term) or !std.mem.eql(u8, without.stdout, all.stdout) or !std.mem.eql(u8, without.stderr, all.stderr))
+            r.wrong("{s}: without --report {f}\n{s}{s}", .{ name, without.term, without.stdout, without.stderr });
+        var left = try cwd.openDir(r.io, none, .{ .iterate = true });
+        defer left.close(r.io);
+        var files = left.iterate();
+        while (try files.next(r.io)) |file| r.wrong("{s}: without --report there is a {s}", .{ name, file.name });
+
+        // Where no directory can be made no spec runs, and nothing is said of
+        // the SUT. A wrong call leaves the files as they are.
+        const nowhere = work ++ "/diff.txt";
+        try cwd.writeFile(r.io, .{ .sub_path = nowhere, .data = "" });
+        const refusal = try r.run(&.{ harness, "--all", "--sut", sut, "--report", nowhere ++ "/x" }, ".");
+        if (!std.meta.eql(refusal.term, .{ .exited = 3 }) or refusal.stdout.len > 0 or std.mem.countScalar(u8, refusal.stderr, '\n') != 1 or
+            !std.mem.startsWith(u8, refusal.stderr, "harness error: the reports cannot be written to " ++ nowhere ++ "/x: "))
+            r.wrong("{s}: --report below a file: {f}\n{s}{s}", .{ name, refusal.term, refusal.stdout, refusal.stderr });
+        const earlier = try reports(r, dir);
+        for ([_][]const []const u8{ &.{ "--report", "" }, &.{"--report="}, &.{ "--report", dir, "--spec", "holds" }, &.{ "--report", dir, "--must-fail", "nope" } }) |wrong_argv| {
+            const got = try r.run(try std.mem.concat(r.arena, []const u8, &.{ &.{ harness, "--all", "--sut", sut }, wrong_argv }), ".");
+            if (!std.meta.eql(got.term, .{ .exited = 2 }) or got.stdout.len > 0) r.wrong("{s}: a wrong call: {f}\n{s}{s}", .{ name, got.term, got.stdout, got.stderr });
+        }
+        for (earlier, try reports(r, dir)) |before, after| if (!std.mem.eql(u8, before, after)) r.wrong("{s}: a wrong call writes\n{s}", .{ name, after });
+    }
 }
 
 /// An optimized harness does not know where an error was raised, in a body or

@@ -1,0 +1,47 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An integration suite with a failure and a harness error, whose reports are
+;;; not for everybody (KWSPEC design §2.3). zig/ext_test.zig runs it, and
+;;; copies of it with other options of its defsuite. `dfl test` does not.
+
+(module kwspec-audiences:package)
+(require pkgdfl)
+
+(defpackage kwspec-audiences "kwspec's audiences"
+  "A suite whose reports the implementer is not shown as they are, compiled with the extension kwspec."
+  (version "0.1.0")
+  (extensions dfull kwspec)
+  (contents (harness)))
+
+;; Lazy, as only such a path may leave this package's directory.
+(defdependency kwspec local "../../.." :lazy)
+
+;; What kwspec's host files import, as in kwspec's package file.
+(defdependency kw-core zig "../../../../core" :lazy :module "kw-core" :args (:metrics #f))
+(defdependency kw-kwev zig "../../../../kwev" :lazy :module "kw-kwev")
+
+(defartifact sources "src" "The suite and its specs.")
+
+(defstep harness ()
+  "The harness: audiences (--spec NAME | --all) --sut PATH [--report DIR]."
+  (pkgdfl:executable (pkgdfl:compile (sources) kwspec
+                                     kw-core
+                                     kw-kwev)
+                     :main "kwspec-audiences:main"
+                     :name "audiences"))
+
+(export kwspec-audiences harness)
