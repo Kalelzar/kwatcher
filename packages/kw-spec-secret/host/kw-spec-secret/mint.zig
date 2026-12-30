@@ -23,7 +23,7 @@ const forward = @import("../kwspec/forward.zig");
 const records = @import("../kwspec/records.zig");
 const redact = @import("../kwspec/redact.zig");
 const Keycloak = @import("config.zig").Keycloak;
-const Lookup = @import("relay.zig").Lookup;
+const relay = @import("relay.zig");
 
 pub const Minted = union(enum) {
     token: []const u8,
@@ -44,7 +44,7 @@ const Response = struct {
 
 /// A new refresh token of `user`, whose password is `password`; in `arena`. No
 /// token of the response is in what the harness writes from here on, but
-/// `<redacted NAME>`. `gpa` is as `Lookup` needs it.
+/// `<redacted NAME>`. `gpa` is thread-safe.
 pub fn refreshToken(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, keycloak: Keycloak, name: []const u8, user: []const u8, password: []const u8, timeout_ms: u32) !Minted {
     var form: std.ArrayList(u8) = .empty;
     for ([_]struct { []const u8, ?[]const u8 }{
@@ -70,16 +70,10 @@ pub fn refreshToken(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator
 
     const limited: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
     const deadline = limited.toDeadline(io);
-    // The one of `forward.send` cannot be interrupted everywhere: it is not
-    // begun where no name server answers.
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try std.Io.net.HostName.fromUri(request.uri, &host_buf);
-    const lookup: *Lookup = try .start(gpa, host.bytes, request.uri.port orelse 443);
-    defer lookup.leave();
-    lookup.done.waitTimeout(io, deadline) catch |err| return silent(arena, keycloak, timeout_ms, err);
-    lookup.result catch |err| return refused(arena, "{s} cannot be reached: {t}", .{ keycloak.upstream, err });
-
-    var sending: Sending = .{ .gpa = gpa, .io = io, .arena = arena, .request = request };
+    // The client looks the provider's name up as it connects, and `cancel`
+    // waits for that to end.
+    var vtable: std.Io.VTable = undefined;
+    var sending: Sending = .{ .gpa = gpa, .io = relay.withLookups(io, &vtable), .arena = arena, .request = request };
     var task = try io.concurrent(Sending.run, .{&sending});
     defer _ = task.cancel(io) catch {};
     sending.done.waitTimeout(io, deadline) catch |err| return silent(arena, keycloak, timeout_ms, err);
@@ -138,4 +132,85 @@ fn encoded(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]cons
         if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~", c) != null) try out.append(arena, c) else try out.print(arena, "%{X:0>2}", .{c});
     }
     return out.items;
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+const net = std.Io.net;
+
+/// The name server of the test, which alone knows `keycloak.test`; and an `Io`
+/// whose own lookups last long. Neither is interrupted, as glibc's is not.
+const Names = struct {
+    const Queue = std.Io.Queue(net.HostName.LookupResult);
+    const long: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+    var stalled: bool = false;
+    var asked: std.atomic.Value(u32) = .init(0);
+    var over: std.Io.Event = .unset;
+    var vtable: std.Io.VTable = undefined;
+
+    fn resolve(name: net.HostName, io: std.Io, resolved: *Queue, options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+        defer resolved.close(io);
+        _ = asked.fetchAdd(1, .acq_rel);
+        if (stalled) {
+            over.waitTimeout(io, long) catch {};
+            return error.NameServerFailure;
+        }
+        if (!std.mem.eql(u8, name.bytes, "keycloak.test")) return error.UnknownHostName;
+        resolved.putOneUncancelable(io, .{ .address = .{ .ip4 = .loopback(options.port) } }) catch unreachable;
+    }
+
+    fn direct(_: ?*anyopaque, _: net.HostName, resolved: *Queue, _: net.HostName.LookupOptions) net.HostName.LookupError!void {
+        const io = testing.io;
+        defer resolved.close(io);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+        over.waitTimeout(io, long) catch {};
+        return error.NameServerFailure;
+    }
+};
+
+test "the provider's name is looked up once, by what connects to it, and for no longer than there is time" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    defer redact.forget();
+    Names.vtable = testing.io.vtable.*;
+    Names.vtable.netLookup = Names.direct;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &Names.vtable };
+    relay.Lookup.resolve = Names.resolve;
+    defer relay.Lookup.resolve = net.HostName.lookup;
+    // Lets go of the lookup that was given up.
+    defer Names.over.set(testing.io);
+
+    for ([_]bool{ false, true }) |stalled| {
+        Names.stalled = stalled;
+        Names.asked.store(0, .release);
+        var up: forward.TestUpstream = undefined;
+        const origin = try up.start("HTTP/1.1 200 OK\r\n\r\n{\"refresh_token\":\"t0k.en\"}");
+        defer up.stop();
+        up.release.set(testing.io);
+        const authority = try arena.print("keycloak.test{s}", .{origin["http://127.0.0.1".len..]});
+        const keycloak: Keycloak = .{ .upstream = try arena.print("http://{s}", .{authority}), .client_id = "kwspec" };
+
+        const before = std.Io.Timestamp.now(io, .awake);
+        const minted = try refreshToken(testing.allocator, io, arena, keycloak, "token", "user", "s3cr3t", 1000);
+        const ms = before.durationTo(.now(io, .awake)).toMilliseconds();
+        errdefer std.debug.print("stalled: {}, {d} ms, asked {d} times: {s}\n", .{ stalled, ms, Names.asked.load(.acquire), switch (minted) {
+            inline else => |text| text,
+        } });
+        try testing.expect(ms < 3000);
+        try testing.expectEqual(1, Names.asked.load(.acquire));
+        if (stalled) {
+            try testing.expectEqualStrings(try arena.print("http://{s} did not respond in 1000 ms", .{authority}), minted.refused);
+            try testing.expectEqual(0, up.got.items.len);
+        } else {
+            try testing.expectEqualStrings("t0k.en", minted.token);
+            // The provider is still asked by its name.
+            up.serving.?.await(testing.io);
+            up.serving = null;
+            try testing.expect(std.mem.find(u8, up.got.items, try arena.print("\r\nhost: {s}\r\n", .{authority})) != null);
+        }
+    }
 }

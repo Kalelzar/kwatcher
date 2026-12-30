@@ -165,7 +165,7 @@ pub const Lookup = struct {
         // The caller's may be gone before this is.
         const io = std.Io.Threaded.global_single_threaded.io();
         const name: net.HostName = .{ .bytes = lookup.name[0..lookup.len] };
-        lookup.result = name.lookup(io, &lookup.found, .{ .port = lookup.port });
+        lookup.result = resolve(name, io, &lookup.found, .{ .port = lookup.port });
         lookup.done.set(io);
         lookup.leave();
     }
@@ -173,7 +173,36 @@ pub const Lookup = struct {
     pub fn leave(lookup: *Lookup) void {
         if (lookup.users.fetchSub(1, .acq_rel) == 1) lookup.gpa.destroy(lookup);
     }
+
+    /// What looks a name up; a test has its own.
+    pub var resolve: *const fn (net.HostName, std.Io, *std.Io.Queue(net.HostName.LookupResult), net.HostName.LookupOptions) net.HostName.LookupError!void = net.HostName.lookup;
 };
+
+/// `io`, but that looking a name up is a `Lookup`, so that what connects to one
+/// ends as soon as it is canceled. For connections: they ask for the addresses
+/// of each family, and not for the canonical name. `vtable` is the result's.
+pub fn withLookups(io: std.Io, vtable: *std.Io.VTable) std.Io {
+    vtable.* = io.vtable.*;
+    vtable.netLookup = netLookup;
+    return .{ .userdata = io.userdata, .vtable = vtable };
+}
+
+fn netLookup(_: ?*anyopaque, name: net.HostName, resolved: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+    // Which `Threaded` it is does not matter: a wait is the thread's, and is
+    // canceled with the task there.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    defer resolved.close(io);
+    const lookup = Lookup.start(std.heap.smp_allocator, name.bytes, options.port) catch return error.SystemResources;
+    defer lookup.leave();
+    try lookup.done.wait(io);
+    try lookup.result;
+    while (lookup.found.getOneUncancelable(io)) |found| {
+        resolved.putOne(io, found) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => unreachable, // Not before this returns.
+        };
+    } else |_| {}
+}
 
 // ---------------------------------------------------------------------------
 

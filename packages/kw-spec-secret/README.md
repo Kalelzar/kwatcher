@@ -61,7 +61,7 @@ and its harness then has no broker client in it.
 | `keycloak.upstream` | An origin, `http://HOST[:PORT]` or `https://HOST[:PORT]` |
 | `keycloak.realm` | `local` without it |
 | `keycloak.client_id`, `keycloak.client_secret` | The test client; a public one has no secret |
-| `timeout_ms` | How long to wait for the store, and then for Keycloak; 30000 without it. The connections to the broker end with it, whatever the broker does |
+| `timeout_ms` | How long to wait for the store, and then for Keycloak, looking up their names included; 30000 without it. The connections to the broker end with it, whatever the broker does |
 
 A field that is not one of these is an error. The key is a file of 32 bytes that only
 its owner can read; on Windows it has the permissions of its directory.
