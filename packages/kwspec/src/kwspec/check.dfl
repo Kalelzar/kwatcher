@@ -44,13 +44,23 @@
 
 (defalias subexpression kwspec:host:subexpression "A subexpression of a `check` that was evaluated.")
 
+(defun shown ((printed string))
+  "PRINTED, what `~S` printed, as a report has it: `cut`, and before that without the values of the live arguments, of which a part would be left."
+  (cut (kwspec:host:redacted printed)))
+
+(defun all-shown ((lines (list string)))
+  "LINES, each as `shown` has it."
+  (let ((out (list string) nil))
+    (foreach lines (push-back out (shown it)))
+    out))
+
 (defun check-failed ((ex executor) (site string) (expression string) (values (list subexpression)) (differences (list string)))
   "The failure of a `check` in the body of EX: EXPRESSION is false."
-  (kwspec:host:check-failed (.sut ex) site expression values differences))
+  (kwspec:host:check-failed (.sut ex) site expression values (all-shown differences)))
 
 (defun invariant-check-failed ((ex executor) (about (or record nil)) (site string) (expression string) (values (list subexpression)) (differences (list string)))
   "What the extension makes of `check-failed` in a `definvariant` (ext/kwspec/invariant.zig): the failure of a `check` ABOUT the record of the `await` it is in."
-  (kwspec:host:invariant-check-failed (.sut ex) about site expression values differences))
+  (kwspec:host:invariant-check-failed (.sut ex) about site expression values (all-shown differences)))
 
 (defun note ((values (list subexpression)) (at u32) (place string) (text string) (printed (or string nil)))
   "VALUES, then the subexpression TEXT, written at PLACE and at AT of the expression's text, whose value is PRINTED; VALUES when it has no printed form."
@@ -58,7 +68,7 @@
     (foreach values (push-back out it))
     (typecase printed
       (nil nil)
-      ((push-back out (kwspec:host:make-subexpression :at at :place place :text text :value (cut printed)))))
+      ((push-back out (kwspec:host:make-subexpression :at at :place place :text text :value (shown printed)))))
     out))
 
 (defun unshown ((path string))

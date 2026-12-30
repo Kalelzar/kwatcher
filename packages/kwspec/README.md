@@ -122,6 +122,39 @@ and a spec that failed runs again twice, not ten times:
 The ratio is over both re-runs there, also over one that came to no verdict:
 `failed 1 of 2 re-runs, and 1 came to no verdict`.
 
+An argument of a spec of an `:integration` suite may be a credential, which is
+made for it and not generated:
+
+```lisp
+(defspec refresh-against-keycloak
+    ((rt (kwspec:live live-refresh-token "kw-secret-test-user"))) ()
+  "A refresh token is exchanged for a new one."
+  ...)
+```
+
+`live-refresh-token` is a function in scope. It is given a `kwspec:live-context`,
+then what follows its name, which must be literals, and returns a string:
+
+```lisp
+(defun live-refresh-token ((context kwspec:live-context) (user string))
+  "A refresh token of USER."
+  (let ((file (or string nil) (.secret-config context)))
+    ...))
+```
+
+`(.secret-config context)` is the FILE of the harness's `--secret-config`, nil when
+it was given none. kwspec does not read that file. The function runs once for each
+case, before the case's SUT starts, and the re-runs of a case have its value too.
+When it raises, or returns nil, the spec ends in `environment`, without a verdict.
+In another suite a live argument does not compile.
+
+Nothing that the harness writes has the value: there is `<redacted rt>` instead,
+in the inputs of a report, a record, the values of a `check`, what the SUT wrote to
+its standard error, and both files of `--report`. It is found as it is, and as a
+string, JSON or a URL writes it. What is made of it is not, such as a part, a hash or
+its Base64, nor what the spec's own code or that function writes itself
+([docs/delta/2D-S1.md](docs/delta/2D-S1.md)).
+
 A spec may use another of the program, whose body then runs in its place:
 
 ```lisp
@@ -251,6 +284,15 @@ report has the request, `waited 9950 ms for the upstream`: give the `await` a
 longer `:timeout`. The report of a spec that failed names each upstream,
 `passthrough of idp to https://auth.example`.
 
+`(passthrough (delay D))` holds what the upstream responds for D milliseconds,
+`(ms 300)` or `(seconds 2)`, before the SUT has it. The handlers answer the SUT's
+other requests meanwhile, and a SUT that waits less long than D takes the path of
+its own timeout. Nothing settles while a response is held: a D longer than the
+form that waits, or than the 10 seconds that the end of a spec does, is that
+wait's timeout. `delay` is the one fault there is: every other, and `(fault ...)`
+as a response, is the compile error `:unassigned-fault`. The report of a spec
+that failed names each delay it injected, `fault on idp: delay 300 ms`.
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
@@ -273,7 +315,7 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/check.dfl` | `check`, whose report has the values of the subexpressions |
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
-| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report |
+| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, and what no output may have (`redact.zig`) |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `src/kwspec/contract.dfl` | what the functions of a `defcontract` are made of |
@@ -336,7 +378,7 @@ dfl test                                          # the executor's unit tests
 (cd test/sut-specs && dfl run --step harness -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
 (cd test/sut-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
 (cd test/holdout-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
-(cd test/integration-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # one of it must fail
+(cd test/integration-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # six of it must fail
 (cd test/discovery-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)    # needs the internet
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
@@ -345,7 +387,7 @@ On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
 harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
-        [--sut PATH] [--seed S] [--cases N] [--report DIR]
+        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--secret-config FILE]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -479,7 +521,8 @@ The harness exits with
 | 1 | it failed: `spec NAME: failed: KIND` and a report; `blocked` counts as this | who writes the SUT |
 | 1 | it passed, and `--must-fail` names it | who writes the spec |
 | 2 | the arguments are wrong: none or more than one of `--spec`, `--all` and `--list`, `--must-fail` with `--spec` or `--list`, no SUT for a run, no such spec or option, or S or N is no such number | who runs the harness |
-| 3 | `environment: ...`: PATH is missing or does not start, or an upstream is not reached or breaks off | who runs the harness |
+| 2 | `--secret-config` is given to a suite with no `kwspec:live` argument | who runs the harness |
+| 3 | `environment: ...`: PATH is missing or does not start, a `kwspec:live` argument has no value, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`; no spec ran, unless it was at the end that they could not | who runs the harness |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 

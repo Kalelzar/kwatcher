@@ -1,0 +1,49 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The faults that belong to no phase yet (design §8.5): `delay` on a
+;;; `(passthrough)` is the one there is.
+
+(module kwspec-fixtures:faults)
+(require kwspec)
+
+(defspec refuses-a-passthrough () ()
+  "Another fault on a passthrough."
+  (kwspec:on idp #t (passthrough (refuse)))) ;! :unassigned-fault
+
+(defspec answers-with-a-fault () ()
+  "A fault as a response."
+  (kwspec:on idp #t (fault (status 500)))) ;! :unassigned-fault
+
+(defspec ends-in-a-fault () ()
+  "Also the one of a passthrough, after a response."
+  (kwspec:on idp #t (respond 200 "{}") (fault (delay 5)))) ;! :unassigned-fault
+
+(defspec delays-by-nothing () ()
+  "Says no duration."
+  (kwspec:on idp #t (passthrough (delay)))) ;! :malformed-form
+
+(defspec delays-and-refuses () ()
+  "A passthrough takes one fault."
+  (kwspec:on idp #t (passthrough (delay 5) (refuse)))) ;! :malformed-form
+
+(defspec delays-and-captures () ()
+  "A capture is not there yet, after a delay either."
+  (kwspec:on idp #t (passthrough (delay 5) :capture "token"))) ;! :comes-with-phase-2d
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

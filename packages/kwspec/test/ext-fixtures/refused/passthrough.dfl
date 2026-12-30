@@ -21,7 +21,8 @@
 
 (defspec passes-on () ()
   "Is right: the channel has an upstream."
-  (kwspec:on idp #t (respond 200 "{}") (passthrough)))
+  (kwspec:on idp #t (respond 200 "{}") (passthrough))
+  (kwspec:on idp #t (passthrough (delay (kwspec:ms 300))) (passthrough (delay (kwspec:seconds 2)))))
 
 (defspec passes-on-to-nothing () ()
   "Its channel has no upstream."

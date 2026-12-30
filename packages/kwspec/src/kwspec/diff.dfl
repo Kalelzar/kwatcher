@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Where two values differ (KWSPEC design §12.2). A report prints values with
-;;; `format`'s `~S`, cut by `cut`.
+;;; `format`'s `~S`, cut by `cut`. The lines of `diff` are not cut: `check-failed`
+;;; (check.dfl) does that, once no value of a live argument is in them.
 ;;;
 ;;; `diff` is over the generic `diff-at`, whose methods are here for the types
 ;;; DFL has, and made by the extension for each struct, enum and union of the
@@ -69,7 +70,7 @@
 (defun line ((path string) (a string) (b string))
   "The one line for PATH, where one value is printed as A and the other as B."
   (let ((out (list string) nil))
-    (push-back out (line-of path (format "~A ≠ ~A" (cut a) (cut b))))
+    (push-back out (line-of path (format "~A ≠ ~A" a b)))
     out))
 
 (defun joined (&rest (parts (list string)))
@@ -141,7 +142,7 @@
       (let ((key k it)
             (x (or v nil) (alist-get key a))
             (y (or v nil) (alist-get key b))
-            (place string (format "~A[~A]" path (cut (format "~S" key)))))
+            (place string (format "~A[~S]" path key)))
         (foreach (cond ((not (alist-has-key key a)) (line place "nothing" (format "~S" y)))
                        ((not (alist-has-key key b)) (line place (format "~S" x) "nothing"))
                        (#t (diff-at x y place)))
