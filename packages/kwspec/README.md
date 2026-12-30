@@ -548,11 +548,14 @@ fingerprint, its length and BLAKE3:
 
 A request with one of these carried a credential. Its exchange is refused when
 the `passthrough` has no `:redact`, and one with a `:redact` when the body of the
-response is neither JSON nor a form: no file is written, the SUT has its response,
-and the run is a `harness error` that names the exchange and the header or the
-field, never its value. **No other credential is noticed**: one in a field of
-another name is captured as it is. Read what a new capture has before you commit
-it ([docs/delta/2D-F1.md](docs/delta/2D-F1.md)).
+response is neither JSON nor a form; and any with a live value where no
+fingerprint can be: in the name of a header, the method, or the scheme or the
+port of the URL. No file is written, the SUT has its response, and the run is a
+`harness error` that names the exchange, the header or the field, never its value,
+and the place of the `on`, not its text or the case's inputs. **No other
+credential is noticed**: one in a field of another name is captured as it is.
+Read what a new capture has before you commit it
+([docs/delta/2D-F1.md](docs/delta/2D-F1.md)).
 
 ### Exit status
 

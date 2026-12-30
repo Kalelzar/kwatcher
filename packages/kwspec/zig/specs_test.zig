@@ -909,6 +909,7 @@ const idp = [_]struct { request: []const u8, type: []const u8 = "application/jso
     .{ .request = "GET /.well-known/openid-configuration ", .body = "{\"issuer\": \"http://idp.test\"}\n" },
     .{ .request = "POST /token ", .body = "{\"access_token\":\"" ++ secret ++ "-at\",\"token_type\":\"Bearer\",\"expires_in\":300,\"refresh_token\":\"" ++ secret ++ "-rt\"}" },
     .{ .request = "GET /me ", .body = "{\"name\":\"ann\"}" },
+    .{ .request = "GET /userinfo?access_token=" ++ secret ++ "-", .body = "{\"name\":\"" ++ secret ++ "\"}" },
     .{ .request = "GET /page ", .type = "text/html", .body = "<p>" ++ secret ++ "</p>" },
 };
 
@@ -1009,6 +1010,11 @@ fn fingerprint(r: *Runner, value: []const u8, quote: []const u8) ![]const u8 {
     return r.arena.print(".{{.len={d},.blake3={s}{x}{s}}}", .{ value.len, quote, &digest, quote });
 }
 
+/// The number of the line of `text` that has the first `part`.
+fn lineOf(text: []const u8, part: []const u8) usize {
+    return std.mem.countScalar(u8, text[0..std.mem.find(u8, text, part).?], '\n') + 1;
+}
+
 /// Runs test/capture-specs/, whose SUT is this program (`asksIdp`), and its
 /// upstream too: what `--capture` writes, and that no credential is in it.
 fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []const u8) !void {
@@ -1032,13 +1038,23 @@ fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []co
         "the-user-is-captured\tpassed\n" ++
         "a-refresh-without-redact\tharness error\n" ++
         "a-page-with-redact\tharness error\n" ++
-        "5 specs: 3 passed, 0 failed, 0 blocked, 2 harness error, 0 environment; seed 7\n";
+        "a-query-without-redact\tharness error\n" ++
+        "6 specs: 3 passed, 0 failed, 0 blocked, 3 harness error, 0 environment; seed 7\n";
+    const specs = try cwd.readFileAlloc(r.io, "test/capture-specs/specs/captures.dfl", r.arena, .unlimited);
     var first: []const u8 = "";
     for ([_][]const u8{ dir ++ "/1", dir ++ "/2", dir ++ "/1" }) |to| {
         const got = try r.run(&.{ harness, "--all", "--seed", "7", "--sut", self, "--report", work, "--capture", to });
         if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stdout, ran)) r.wrong("--capture: {f}\n{s}{s}", .{ got.term, got.stdout, got.stderr });
         r.expect("--capture", got.stderr, "harness error: the spec 'a-refresh-without-redact': the exchange 'idp/refused' is not captured: its request carries a credential, the field refresh_token of its body, and the `passthrough` has no `:redact`\nat specs/captures.dfl:");
         r.expect("--capture", got.stderr, "harness error: the spec 'a-page-with-redact': the exchange 'page' is not captured: its request carries a credential, the header x-api-key, and the body of its response is neither JSON nor a form, in which `:redact` finds no field\nat specs/captures.dfl:");
+        // Neither the text of a form nor the inputs, which have the credential.
+        r.expect("--capture", got.stderr, try r.arena.print(
+            \\harness error: the spec 'a-query-without-redact': the exchange 'userinfo' is not captured: its request carries a credential, the field access_token of its URL, and the `passthrough` has no `:redact`
+            \\  case 1 of 5
+            \\  seed 7
+            \\at specs/captures.dfl:{d}
+            \\
+        , .{lineOf(specs, "(on idp (and ")}));
         const written = try reports(r, "--capture", got);
         noSecret(r, "--capture", got, written.gate, written.implementer);
         const files = try filesUnder(r, to);

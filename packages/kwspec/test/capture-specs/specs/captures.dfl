@@ -59,5 +59,16 @@
   (on idp (client:get-p raw "/answered") (respond 200 ""))
   (await (exactly-once idp (client:get-p raw "/answered"))))
 
+(deftrait password (it string) "What the credential of a request may be."
+  (string:match "s3cr3t-[a-z]" it))
+
+(defspec a-query-without-redact ((token password))
+    ((url (format "http://idp.test/userinfo?access_token=~A&fixed=s3cr3t" token)))
+  "Is refused. The credential is an input, and in the text of the `on`."
+  (on idp (and (= (client:path raw) "/userinfo") (not (= (client:url raw) "http://idp.test/userinfo?access_token=s3cr3t")))
+    (passthrough :capture "userinfo"))
+  (on idp (client:get-p raw "/answered") (respond 200 ""))
+  (await (exactly-once idp (client:get-p raw "/answered"))))
+
 (export the-discovery-document-is-captured a-refresh-is-captured the-user-is-captured
-        a-refresh-without-redact a-page-with-redact)
+        a-refresh-without-redact a-page-with-redact a-query-without-redact)

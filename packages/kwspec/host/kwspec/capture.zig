@@ -143,8 +143,8 @@ fn credentialOf(arena: std.mem.Allocator, request: *const Record) error{OutOfMem
         const name = f.name orelse return "the user in its URL";
         if (isOneOf(name, &credential_fields)) return try arena.print("the field {s} of its {s}", .{ name, where });
     };
-    for ([_]Text{ url, body }, [_][]const u8{ "URL", "body" }) |part, where| {
-        if (redact.nameIn(part.text)) |name| return try arena.print("the live argument {s} in its {s}", .{ name, where });
+    for ([_][]const u8{ url.text, body.text, request.field("route") orelse "" }, [_][]const u8{ "URL", "body", "route" }) |text, where| {
+        if (redact.nameIn(text)) |name| return try arena.print("the live argument {s} in its {s}", .{ name, where });
     }
     for (request.headers) |h| {
         if (redact.nameIn(h.value)) |name| return try arena.print("the live argument {s} in its header {s}", .{ name, h.name });
@@ -242,7 +242,9 @@ fn urlOf(arena: std.mem.Allocator, url: []const u8) error{OutOfMemory}!Text {
 fn bodyOf(arena: std.mem.Allocator, r: *const Record) error{OutOfMemory}!?Text {
     if (r.header("content-encoding")) |encoding| if (!std.ascii.eqlIgnoreCase(encoding, "identity")) return null;
     if (try jsonFields(arena, r.body)) |fields| return .{ .text = r.body, .fields = fields, .as = .json };
-    const form = std.ascii.startsWithIgnoreCase(r.header("content-type") orelse "", "application/x-www-form-urlencoded");
+    const content_type = r.header("content-type") orelse "";
+    const media_type = content_type[0 .. std.mem.findScalar(u8, content_type, ';') orelse content_type.len];
+    const form = std.ascii.eqlIgnoreCase(std.mem.trim(u8, media_type, " \t"), "application/x-www-form-urlencoded");
     if (!form and !r.synchronous() and r.body.len > 0) return null;
     var out: std.ArrayList(Field) = .empty;
     try formFields(arena, &out, r.body, 0, "&");
@@ -259,6 +261,14 @@ fn inMultipart(arena: std.mem.Allocator, request: *const Record) error{OutOfMemo
     return null;
 }
 
+/// The live value of `r` that is where a file can have no fingerprint: in its
+/// method or the name of a header. Null when there is none.
+fn inName(arena: std.mem.Allocator, r: *const Record) error{OutOfMemory}!?[]const u8 {
+    if (redact.nameIn(r.field("method") orelse "")) |name| return try arena.print("the live argument {s} in its method", .{name});
+    for (r.headers) |h| if (redact.nameIn(h.name)) |name| return try arena.print("the live argument {s} in the name of a header", .{name});
+    return null;
+}
+
 // -- The file of an exchange ------------------------------------------------
 
 /// The bytes of the file of an exchange, or why there is none, which has no
@@ -270,6 +280,13 @@ pub fn fileOf(arena: std.mem.Allocator, io: std.Io, wanted: Wanted, request: *co
         return .{ .refused = "the SUT does not say which headers of its request are secret, as its kw-http-client is an older one" };
     if (try inMultipart(arena, request)) |field|
         return .{ .refused = try arena.print("its request carries a credential, the field {s} of a multipart body, which nothing can redact", .{field}) };
+    for ([_]*const Record{ request, response }, [_][]const u8{ "request", "response" }) |r, what| if (try inName(arena, r)) |where|
+        return .{ .refused = try arena.print("its {s} has {s}, which nothing can redact", .{ what, where }) };
+    const url = request.field("url") orelse "";
+    if (redact.nameIn(url)) |name| {
+        const got = redacted(arena, try urlOf(arena, url), &.{}) catch return error.OutOfMemory;
+        if (isUrl(url) and !isUrl(got)) return .{ .refused = try arena.print("its request has the live argument {s} in the scheme or the port of its URL, which nothing can redact", .{name}) };
+    }
     const credential = try credentialOf(arena, request);
     if (credential) |c| if (wanted.redact == null)
         return .{ .refused = try arena.print("its request carries a credential, {s}, and the `passthrough` has no `:redact`", .{c}) };
@@ -279,6 +296,10 @@ pub fn fileOf(arena: std.mem.Allocator, io: std.Io, wanted: Wanted, request: *co
             if (credential) |c| try arena.print("its request carries a credential, {s}, and ", .{c}) else "",
         }) };
     return .{ .file = encode(arena, io, wanted, request, response, body orelse .{ .text = response.body }) catch return error.OutOfMemory };
+}
+
+fn isUrl(text: []const u8) bool {
+    return if (std.Uri.parse(text)) |_| true else |_| false;
 }
 
 /// Every file has the same id but for the operation, the hash of its name.
@@ -366,8 +387,51 @@ fn fingerprint(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
     return out.written();
 }
 
+/// A string, a key too, or another value of a JSON text, and where it is.
+const Node = struct { start: usize, end: usize, string: bool };
+
+/// The strings and the values of `text`, which is JSON, each after those it is
+/// in.
+fn nodesOf(arena: std.mem.Allocator, text: []const u8) ![]const Node {
+    var nodes: std.ArrayList(Node) = .empty;
+    var open: std.ArrayList(usize) = .empty;
+    var scanner: std.json.Scanner = .initCompleteInput(arena, text);
+    while (true) {
+        const kind = try scanner.peekNextTokenType();
+        const start = scanner.cursor;
+        switch (kind) {
+            .object_begin, .array_begin => {
+                _ = try scanner.next();
+                try open.append(arena, nodes.items.len);
+                try nodes.append(arena, .{ .start = start, .end = text.len, .string = false });
+            },
+            .object_end, .array_end => {
+                _ = try scanner.next();
+                nodes.items[open.pop().?].end = scanner.cursor;
+            },
+            .end_of_document => return nodes.items,
+            else => {
+                try scanner.skipValue();
+                try nodes.append(arena, .{ .start = start, .end = scanner.cursor, .string = kind == .string });
+            },
+        }
+    }
+}
+
+/// How long the escape is that `text` starts with, as JSON or a URL has it; 1
+/// when there is none. Two that are one character of JSON are one.
+fn escapeLen(as: @FieldType(Text, "as"), text: []const u8) usize {
+    return switch (as) {
+        .plain => 1,
+        .json => if (text[0] != '\\') 1 else if (text.len < 6 or text[1] != 'u') 2 else if (std.ascii.toLower(text[2]) == 'd' and std.mem.findScalar(u8, "89abAB", text[3]) != null) 12 else 6,
+        .url => if (text.len >= 3 and text[0] == '%' and std.ascii.isHex(text[1]) and std.ascii.isHex(text[2])) 3 else 1,
+    };
+}
+
 /// `t` with the values of its fields that `names` has, and every live value, as
-/// fingerprints. It is still JSON, a form or a URL.
+/// fingerprints. It is still JSON, a form or a URL: where a live value is a
+/// part of an escape the whole escape goes, and of JSON, unless it is inside of
+/// a string, the whole value that it is in.
 fn redacted(arena: std.mem.Allocator, t: Text, names: []const []const u8) ![]const u8 {
     const Span = struct {
         start: usize,
@@ -383,10 +447,35 @@ fn redacted(arena: std.mem.Allocator, t: Text, names: []const []const u8) ![]con
         if (f.name) |name| if (!isOneOf(name, names)) continue;
         try spans.append(arena, .{ .start = f.start, .end = f.end, .value = f.value, .quoted = t.as == .json });
     }
+    const nodes: []const Node = if (t.as == .json and redact.nameIn(t.text) != null) try nodesOf(arena, t.text) else &.{};
     var pieces: redact.Pieces = .{ .text = t.text };
     var at: usize = 0;
     while (pieces.next()) |piece| : (at = pieces.at) {
-        if (piece == .secret) try spans.append(arena, .{ .start = at, .end = pieces.at, .value = piece.secret.value });
+        if (piece != .secret) continue;
+        var span: Span = .{ .start = at, .end = pieces.at, .value = piece.secret.value };
+        var escapes: usize = 0;
+        if (t.as == .json) {
+            // The last that it is in is the innermost.
+            var in: Node = .{ .start = 0, .end = t.text.len, .string = false };
+            for (nodes) |node| {
+                if (node.start > span.start) break;
+                if (node.end >= span.end) in = node;
+            }
+            escapes = in.start + 1;
+            if (!in.string or span.start == in.start or span.end == in.end) {
+                span.start = in.start;
+                span.end = in.end;
+                span.quoted = true;
+            }
+        }
+        if (!span.quoted) while (escapes < span.end) {
+            const end = escapes + escapeLen(t.as, t.text[escapes..]);
+            if (span.start > escapes and span.start < end) span.start = escapes;
+            if (span.end < end) span.end = end;
+            escapes = end;
+        };
+        if (span.start != at or span.end != pieces.at) span.value = t.text[span.start..span.end];
+        try spans.append(arena, span);
     }
     std.mem.sortUnstable(Span, spans.items, {}, Span.before);
 
@@ -452,9 +541,11 @@ const Exchange = struct {
     response_headers: []const Pair = &.{},
     response: []const u8 = "{}",
     redact: ?[]const []const u8 = null,
+    method: ?[]const u8 = null,
+    route: []const u8 = "token",
 
     fn result(e: Exchange, arena: std.mem.Allocator) !Result {
-        const fields = [_]Pair{ .{ .name = "method", .value = if (e.body.len > 0) "POST" else "GET" }, .{ .name = "url", .value = e.url }, .{ .name = "route", .value = "token" } };
+        const fields = [_]Pair{ .{ .name = "method", .value = e.method orelse if (e.body.len > 0) "POST" else "GET" }, .{ .name = "url", .value = e.url }, .{ .name = "route", .value = e.route } };
         const request: Record = .{ .channel = "idp", .driver = .http_client, .op = "request", .correlation = null, .fields = &fields, .headers = e.headers, .secrets_told = true, .body = e.body };
         const response: Record = .{ .channel = "", .driver = .http, .op = "response", .correlation = null, .headers = e.response_headers, .status = 200, .body = e.response };
         return fileOf(arena, testing.io, .{ .name = "idp/token", .redact = e.redact }, &request, &response);
@@ -486,6 +577,7 @@ const File = struct {
     url: []const u8,
     headers: []const Pair,
     body: ?[]const u8,
+    route: []const u8,
     status: u16,
     response_headers: []const Pair,
     response: []const u8,
@@ -504,7 +596,7 @@ const File = struct {
         f.url = try r.str();
         f.headers = try readHeaders(arena, &r);
         f.body = try r.strOpt();
-        try testing.expectEqualStrings("token", try r.str());
+        f.route = try r.str();
         const response = (try r.next()).?;
         try testing.expectEqual(.response, response.op);
         try testing.expectEqualSlices(u8, request.correlation, response.correlation);
@@ -551,6 +643,7 @@ test "an exchange without a credential is captured as it is, and the same in eve
             .response_headers = &.{ json_type, .{ .name = "Date", .value = run }, .{ .name = "Content-Length", .value = "61" } },
         }).file(arena);
         try testing.expectEqualStrings("GET", f.method);
+        try testing.expectEqualStrings("token", f.route);
         try testing.expectEqualStrings("http://idp.test/.well-known/openid-configuration?a=b%20c", f.url);
         try testing.expectEqualDeep(@as([]const Pair, &.{
             .{ .name = "accept", .value = "refresh_token=x" },
@@ -598,6 +691,7 @@ test "each credential of a request is in no file, and wants a `:redact`" {
         .{ .{ .headers = &.{form_type}, .body = "refresh_token=l1ve \"v&lue\"/&a=1" }, "the field refresh_token of its body" },
         .{ .{ .url = "http://idp.test/x?password=l1ve+%22v&lue%22/#a" }, "the field password of its URL" },
         .{ .{ .headers = &.{json_type}, .body = "{\"a\":[\"x l1ve \\\"v&lue\\\"\\/\"]}" }, "the live argument rt in its body" },
+        .{ .{ .route = "l1ve \"v&lue\"/" }, "the live argument rt in its route" },
         .{ .{ .headers = &.{.{ .name = "content-type", .value = "text/plain" }}, .body = "l1ve \"v&lue\"/" }, "the live argument rt in its body" },
     }) |case| {
         const without, const what = case;
@@ -623,7 +717,7 @@ test "the tokens of a response that `:redact` names are fingerprints, and the re
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request: Exchange = .{ .headers = &.{form_type}, .body = "grant_type=refresh_token&refresh_token=r%2F1&code=c1" };
-    for ([_]struct { headers: []const Pair = &.{json_type}, response: []const u8, redact: []const []const u8, wanted: []const u8 }{
+    for ([_]struct { headers: []const Pair = &.{json_type}, form: bool = false, response: []const u8, redact: []const []const u8, wanted: []const u8 }{
         .{
             .response = "{\"access_token\": \"a\\/1\",\"token_type\":\"Bearer\",\n\"expires_in\" : 300, \"refresh_token\":\"r/1\"}",
             .redact = &.{ "access_token", "refresh_token" },
@@ -635,7 +729,8 @@ test "the tokens of a response that `:redact` names are fingerprints, and the re
         .{ .response = "{\"data\":{\"a\":1}}", .redact = &.{"a"}, .wanted = "{\"data\":{\"a\":1}}" },
         .{ .response = "[{\"a\":1}]", .redact = &.{"a"}, .wanted = "[{\"a\":1}]" },
         .{ .response = "{\"access_token\":\"a1\"}", .redact = &.{}, .wanted = "{\"access_token\":\"a1\"}" },
-        .{ .headers = &.{form_type}, .response = "access_token=a%2F1&scope=&token%5Ftype=b", .redact = &.{ "access_token", "token_type" }, .wanted = "access_token=<a/1>&scope=&token%5Ftype=<b>" },
+        .{ .headers = &.{.{ .name = "content-type", .value = "Application/X-WWW-Form-Urlencoded ; charset=utf-8" }}, .form = true, .response = "a=1", .redact = &.{"a"}, .wanted = "a=<1>" },
+        .{ .headers = &.{form_type}, .form = true, .response = "access_token=a%2F1&scope=&token%5Ftype=b", .redact = &.{ "access_token", "token_type" }, .wanted = "access_token=<a/1>&scope=&token%5Ftype=<b>" },
         // There is nothing in it.
         .{ .headers = &.{}, .response = "", .redact = &.{"a"}, .wanted = "" },
     }) |case| {
@@ -644,20 +739,7 @@ test "the tokens of a response that `:redact` names are fingerprints, and the re
         e.response = case.response;
         e.redact = case.redact;
         const f = try e.file(arena);
-        // `<VALUE>` is the fingerprint of VALUE, as the body writes it.
-        var wanted: std.ArrayList(u8) = .empty;
-        var rest = case.wanted;
-        while (std.mem.findScalar(u8, rest, '<')) |start| {
-            const end = std.mem.findScalar(u8, rest, '>').?;
-            const written: Text = .{ .text = "", .as = if (std.mem.eql(u8, case.headers[0].value, form_type.value)) .url else .json };
-            var out: std.Io.Writer.Allocating = .init(arena);
-            try writeAs(&out.writer, written, try fingerprint(arena, rest[start + 1 .. end]));
-            try wanted.appendSlice(arena, rest[0..start]);
-            try wanted.appendSlice(arena, out.written());
-            rest = rest[end + 1 ..];
-        }
-        try wanted.appendSlice(arena, rest);
-        try testing.expectEqualStrings(wanted.items, f.response);
+        try testing.expectEqualStrings(try expanded(arena, .{ .text = "", .as = if (case.form) .url else .json }, case.wanted), f.response);
         try expectNone(f.body.?, "r%2F1");
         try expectNone(f.body.?, "r/1");
         try testing.expect(std.mem.startsWith(u8, f.body.?, "grant_type=refresh_token&refresh_token=.") and std.mem.endsWith(u8, f.body.?, "&code=c1"));
@@ -701,6 +783,93 @@ test "of a response too, a header that is a credential is a fingerprint, and one
     try testing.expectEqualStrings(try fingerprint(arena, "hunter2"), body.code);
 }
 
+test "a live value is a fingerprint wherever JSON, a form or a URL has it, and these stay what they are" {
+    defer redact.forget();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // `<TEXT>` is the fingerprint of TEXT.
+    for ([_]struct { live: []const u8, as: @FieldType(Text, "as") = .json, text: []const u8, wanted: []const u8 }{
+        .{ .live = "4711", .text = "{\"pin\": 4711 ,\"n\":[1.50,null], \"s\":\"is 4711.\"}", .wanted = "{\"pin\": \"<4711>\" ,\"n\":[1.50,null], \"s\":\"is <4711>.\"}" },
+        // A part of a number, of another value, or of a key.
+        .{ .live = "4711", .text = "{\"a\":[1,-14711.5e3],\"b\":2}", .wanted = "{\"a\":[1,\"<-14711.5e3>\"],\"b\":2}" },
+        .{ .live = "ru", .text = "[true,\"true\",false]", .wanted = "[\"<true>\",\"t<ru>e\",false]" },
+        .{ .live = "4711", .text = "{\"x4711\":{\"4711\":4711}}", .wanted = "{\"x<4711>\":{\"<4711>\":\"<4711>\"}}" },
+        .{ .live = "4711", .text = " 4711\n", .wanted = " \"<4711>\"\n" },
+        // JSON itself, or with a part of what is around it.
+        .{ .live = "{\"k\":[1]}", .text = "{\"a\":{\"k\":[1]},\"b\":2}", .wanted = "{\"a\":\"<{\"k\":[1]}>\",\"b\":2}" },
+        .{ .live = "\"k\"", .text = "[\"k\",\"\\\"k\\\"\"]", .wanted = "[\"<\"k\">\",\"<\"k\">\"]" },
+        .{ .live = "k\"", .text = "[\"ok\",1]", .wanted = "[\"<\"ok\">\",1]" },
+        .{ .live = "1,2", .text = "{\"a\":[1,2],\"b\":2}", .wanted = "{\"a\":\"<[1,2]>\",\"b\":2}" },
+        .{ .live = "4711\n", .text = "4711\n", .wanted = "\"<4711\n>\"" },
+        // A part of an escape.
+        .{ .live = "nb", .text = "[\"a\\nb\\\\nb\"]", .wanted = "[\"a<\\nb>\\\\<nb>\"]" },
+        .{ .live = "0022", .text = "[\"a\\u0022b\"]", .wanted = "[\"a<\\u0022>b\"]" },
+        .{ .live = "de00", .text = "[\"a\\ud83d\\ude00b\"]", .wanted = "[\"a<\\ud83d\\ude00>b\"]" },
+        .{ .live = "2F", .as = .url, .text = "a=1%2F&b=2F&c=%252F", .wanted = "a=1<%2F>&b=<2F>&c=%25<2F>" },
+        .{ .live = "x%", .as = .url, .text = "a=x%41&b=x%&c=1", .wanted = "a=<x%41>&b=<x%>&c=1" },
+    }) |case| {
+        errdefer std.debug.print("of {s} in {s}\n", .{ case.live, case.text });
+        redact.forget();
+        try redact.add("rt", case.live);
+        const t: Text = .{ .text = case.text, .as = case.as };
+        const got = try redacted(arena, t, &.{});
+        try testing.expectEqualStrings(try expanded(arena, t, case.wanted), got);
+        if (case.as != .json) continue;
+        try testing.expect(try std.json.validate(arena, got));
+        // The same in a file, of either side.
+        const f = try (Exchange{ .headers = &.{json_type}, .body = case.text, .response_headers = &.{json_type}, .response = case.text, .redact = &.{} }).file(arena);
+        try testing.expectEqualStrings(got, f.body.?);
+        try testing.expectEqualStrings(got, f.response);
+    }
+    // With a FIELD that has it, and one that has not.
+    redact.forget();
+    try redact.add("rt", "4711");
+    const text = "{\"a\":[4711],\"b\":4711,\"c\":1}";
+    const got = try redacted(arena, .{ .text = text, .as = .json, .fields = (try jsonFields(arena, text)).? }, &.{ "a", "c" });
+    try testing.expectEqualStrings(try expanded(arena, .{ .text = "", .as = .json }, "{\"a\":\"<[4711]>\",\"b\":\"<4711>\",\"c\":\"<1>\"}"), got);
+}
+
+/// `wanted` with the fingerprint of TEXT, as `t` writes it, for each `<TEXT>`.
+fn expanded(arena: std.mem.Allocator, t: Text, wanted: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var rest = wanted;
+    while (std.mem.findScalar(u8, rest, '<')) |start| {
+        const end = std.mem.findScalar(u8, rest, '>').?;
+        try out.writer.writeAll(rest[0..start]);
+        try writeAs(&out.writer, t, try fingerprint(arena, rest[start + 1 .. end]));
+        rest = rest[end + 1 ..];
+    }
+    try out.writer.writeAll(rest);
+    return out.written();
+}
+
+test "an exchange with a live value where no fingerprint can be is refused, with a `:redact` too" {
+    defer redact.forget();
+    try redact.add("pin", "4711");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]?[]const []const u8{ null, &.{} }) |fields| {
+        for ([_]struct { Exchange, []const u8 }{
+            .{ .{ .headers = &.{.{ .name = "x-4711-a", .value = "1" }} }, "its request has the live argument pin in the name of a header" },
+            .{ .{ .headers = &.{.{ .name = "4711", .value = "1", .secret = true }} }, "its request has the live argument pin in the name of a header" },
+            .{ .{ .response_headers = &.{ json_type, .{ .name = "x-4711", .value = "1" } } }, "its response has the live argument pin in the name of a header" },
+            .{ .{ .method = "GET4711" }, "its request has the live argument pin in its method" },
+            .{ .{ .url = "http://idp.test:4711/token" }, "its request has the live argument pin in the scheme or the port of its URL" },
+            .{ .{ .url = "http4711://idp.test/token" }, "its request has the live argument pin in the scheme or the port of its URL" },
+        }) |case| {
+            var e = case[0];
+            e.redact = fields;
+            try e.expectRefused(arena, try arena.print("{s}, which nothing can redact", .{case[1]}));
+        }
+    }
+    // Its host can have one.
+    const f = try (Exchange{ .url = "http://a4711.test/", .redact = &.{} }).file(arena);
+    try expectNone(f.url, "4711");
+    _ = try std.Uri.parse(f.url);
+}
+
 test "what nothing can redact is refused" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -709,6 +878,9 @@ test "what nothing can redact is refused" {
     for ([_]Exchange{
         .{ .response = "<html>hunter2</html>" },
         .{ .response = "access_token=hunter2" }, // of no type
+        // Of one that only starts as a form's does.
+        .{ .response = "access_token=hunter2", .response_headers = &.{.{ .name = "content-type", .value = "application/x-www-form-urlencoded-v2" }} },
+        .{ .response = "access_token=hunter2", .response_headers = &.{.{ .name = "content-type", .value = "application/x-www-form-urlencoded+x; charset=utf-8" }} },
         .{ .response = "{\"access_token\":\"hunter2\"" },
         .{ .response = "{\"access_token\":\"hunter2\"}{}" },
         .{ .response = "access_token=hunter2", .response_headers = &.{ form_type, .{ .name = "content-encoding", .value = "gzip" } } },

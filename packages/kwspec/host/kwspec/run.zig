@@ -179,6 +179,14 @@ pub fn shownSite(site: []const u8) []const u8 {
     return site[0 .. std.mem.findScalar(u8, site, '\n') orelse site.len];
 }
 
+/// The place of a site without its text, which may have a credential.
+fn placeOf(site: []const u8) []const u8 {
+    const shown = shownSite(site);
+    if (std.mem.find(u8, shown, ": (")) |end| if (shown[0] != '(') return shown[0..end];
+    // What is no form has no text of the spec's.
+    return if (std.mem.findScalar(u8, shown, '(') == null) shown else "an unknown place";
+}
+
 pub const Error = error{ SpecFailed, OutOfMemory };
 
 /// The contract a `verify` holds the SUT to (§13.3).
@@ -573,7 +581,8 @@ pub const Run = struct {
     /// Keeps each exchange of the run that is named, for `--capture`, whatever
     /// became of the run. One that is refused makes it a harness error, also
     /// when it has failed: that is the spec's mistake, and the failure may show
-    /// what the exchange may not.
+    /// what the exchange may not. So may the text of a form, which can compare
+    /// with a credential, and the inputs: the report has neither.
     pub fn capture(run: *Run) error{OutOfMemory}!void {
         const arena = run.proc.arena.allocator();
         var refused: std.ArrayList(u8) = .empty;
@@ -591,8 +600,9 @@ pub const Run = struct {
             }
         }
         if (refused.items.len == 0) return;
-        if (run.failure) |f| try refused.print(arena, "  the spec failed too: {s}, at {s}\n", .{ if (f.kind) |kind| @tagName(kind) else "harness error", shownSite(f.site) });
-        run.failure = .{ .kind = harness_error, .site = site, .text = refused.items };
+        if (run.failure) |f| try refused.print(arena, "  the spec failed too: {s}, at {s}\n", .{ if (f.kind) |kind| @tagName(kind) else "harness error", placeOf(f.site) });
+        run.failure = .{ .kind = harness_error, .site = placeOf(site), .text = refused.items };
+        run.inputs = "";
     }
 
     /// Answers the SUT's requests with what their upstreams have responded. The
@@ -2577,7 +2587,7 @@ test "a refused capture is a harness error, whatever became of the run, and the 
     const refused = "  the exchange 'idp/token' is not captured: its request carries a credential, the field refresh_token of its body, and the `passthrough` has no `:redact`\n";
     for ([_]struct { asked: bool = true, redact: ?[]const []const u8 = null, fails: bool = false, text: ?[]const u8 }{
         .{ .text = refused },
-        .{ .fails = true, .text = refused ++ "  the spec failed too: check, at x.dfl:9: (check #f)\n" },
+        .{ .fails = true, .text = refused ++ "  the spec failed too: check, at x.dfl:9\n" },
         .{ .redact = &.{"access_token"}, .text = null },
         .{ .redact = &.{"access_token"}, .fails = true, .text = "  of the token hunter22\n" },
         // Without `--capture` there is none.
@@ -2589,21 +2599,34 @@ test "a refused capture is a harness error, whatever became of the run, and the 
         try p.init(answer);
         defer p.deinit();
         p.up.release.set(testing.io);
-        const site = "x.dfl:3: (on http-client #t (passthrough))";
+        // The spec has the token too.
+        const site = "x.dfl:3: (on http-client (= (body raw) \"a: (hunter22\") (passthrough))\n3 form%1";
+        p.f.run.inputs = "    token = \"hunter22\"\n";
         p.handler = try p.f.run.install(site, "http-client", "passthrough");
         try p.request("refresh_token=hunter22");
         const r = try p.f.run.awaitRecords("s", "http-client", .some, 0, null, Responded{ .status = 200 }, &.{p.handler}, Captures{ .redact = case.redact });
         try testing.expectEqualStrings("{\"access_token\":\"hunter22\"}", r.r.response.?.body);
-        if (case.fails) p.f.run.fail(.check, "x.dfl:9: (check #f)\n1", "  of the token hunter22\n", .{}) catch {};
+        if (case.fails) p.f.run.fail(.check, "x.dfl:9: (check (= token \"hunter22\"))\n1", "  of the token hunter22\n", .{}) catch {};
         try p.f.run.capture();
         try testing.expectEqual(case.asked and case.redact != null, capturing.isKept("idp/token"));
         if (case.text) |text| {
             try testing.expectEqualStrings(text, p.f.run.failure.?.text);
             const is_refused = case.redact == null;
             try testing.expectEqual(if (is_refused) harness_error else .check, p.f.run.failure.?.kind);
-            if (is_refused) try testing.expectEqualStrings(site, p.f.run.failure.?.site);
+            if (is_refused) try testing.expectEqualStrings("x.dfl:3", p.f.run.failure.?.site);
+            try testing.expectEqualStrings(if (is_refused) "" else "    token = \"hunter22\"\n", p.f.run.inputs);
         } else try testing.expect(p.f.run.failure == null);
     }
+}
+
+test "the place of a site has nothing of its form" {
+    for ([_][2][]const u8{
+        .{ "x.dfl:9: (check (= a \": (b\"))\n1", "x.dfl:9" },
+        .{ "C:/a (b)/x.dfl:9: (check #t)", "C:/a (b)/x.dfl:9" },
+        .{ "the body of the spec\n7ff6", "the body of the spec" },
+        .{ "(on idp (= a \"x:1: (b\") (passthrough))", "an unknown place" },
+        .{ "", "" },
+    }) |case| try testing.expectEqualStrings(case[1], placeOf(case[0]));
 }
 
 test "a request is passed on, and an await sees it with the upstream's response, which the SUT has by then" {
