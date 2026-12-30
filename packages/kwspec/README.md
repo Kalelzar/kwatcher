@@ -261,10 +261,10 @@ zig build install -Dkwspec-sut -Dtest-client      # the SUT: zig-out/bin/kwspec-
 cd packages/kwspec
 dfl build                                         # the library
 dfl test                                          # the executor's unit tests
-(cd test/sut-specs && dfl run -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
-(cd test/sut-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
-(cd test/holdout-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
-(cd test/integration-specs && dfl run -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # one of it must fail
+(cd test/sut-specs && dfl run --step harness -- --spec order-is-priced --sut ../../../../zig-out/bin/kwspec-sut)
+(cd test/sut-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)   # the whole suite, with those that must fail
+(cd test/holdout-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)      # one of it must fail
+(cd test/integration-specs && dfl run --step harness -- --all --sut ../../../../zig-out/bin/kwspec-sut)  # one of it must fail
 (cd zig && zig build test -Dsut=../../../zig-out/bin/kwspec-sut)   # every spec, and the extension's fixtures
 ```
 
@@ -326,19 +326,19 @@ caller to know: those that `--list` has and did not have before, for example.
 
 ### Running a suite with `dfl test`
 
-The package of each suite has a step, `run-specs`, which runs the whole suite as
-a test:
+In the package of each suite, `dfl test` runs the whole suite as a test:
 
 ```sh
 cd packages/kwspec
-(cd test/sut-specs && dfl test --step run-specs)
-(cd test/holdout-specs && dfl test --step run-specs)
-(cd test/integration-specs && dfl test --step run-specs)
+(cd test/sut-specs && dfl test)
+(cd test/holdout-specs && dfl test)
+(cd test/integration-specs && dfl test)
 ```
 
-`dfl test` passes only when the harness exits with 0, and then the Zig tests of
-the host files pass too. The step is run by its name: `dfl test` alone runs no
-suite, and `dfl build` and `dfl run` build and run the harness as before.
+It passes only when the harness exits with 0, and then the Zig tests of the host
+files pass too. There `dfl build` and `dfl run` need the step named, `dfl build
+harness` and `dfl run --step harness -- ...`: alone they are refused, as pkgdfl
+lets only `dfl test` run a test.
 
 - **The SUT is not built.** Build it first, with `zig build install -Dkwspec-sut
   -Dtest-client` at the top of the repo. The step takes `zig-out/bin/kwspec-sut.exe`
@@ -350,9 +350,9 @@ suite, and `dfl build` and `dfl run` build and run the harness as before.
   Every spec that is not named has to pass. So a spec that is to fail gets its
   line there; `zig/specs_test.zig` fails while one is missing.
 - A spec package of your own does the same: a `:lazy` `local` dependency on the
-  directory of the SUT's executable, so that the step may look there with
-  `std:fs:exists-p`, and a step that gives its `pkgdfl:executable` to
-  `pkgdfl:test-binary`.
+  directory of the SUT's executable, so that it may look there with
+  `std:fs:exists-p`, and a `contents` that gives its `pkgdfl:executable` to
+  `pkgdfl:test-binary`, itself or through a function (a `defun`, not a step).
 
 ### Reports
 

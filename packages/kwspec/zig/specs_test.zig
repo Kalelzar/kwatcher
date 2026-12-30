@@ -43,8 +43,9 @@
 //!   is not delivered, as a fanout exchange would give it to both;
 //! - a predicate that reaches `io` (KWSPEC design §3.2) and an `await-all`
 //!   written wrong do not compile, and the errors are where the mistakes are;
-//! - the step `run-specs` of each spec package names with `--must-fail` the
-//!   specs that fail here, and no other (`mustFail`);
+//! - the `run-specs` of each spec package, which its `contents` calls, names
+//!   with `--must-fail` the specs that fail here, and no other (`mustFail`);
+//! - `dfl test` alone in each package of `beside` runs its suite (`dflTest`);
 //! - the hold-out and integration packages of `beside` build, and `--all` of
 //!   each runs the specs of its own and no other; that of the integration one
 //!   which fails is made no smaller and runs twice more (design §7.4);
@@ -518,11 +519,11 @@ fn listed(r: *Runner, harness: []const u8) ![]const []const u8 {
     return names.items;
 }
 
-/// The harness of the spec package in `dir`, which `dfl build` makes, or null
-/// when it does not build. `dfl build` says where the executable is; its
+/// The harness of the spec package in `dir`, which `dfl build harness` makes,
+/// or null when it does not build. It says where the executable is; its
 /// directory is named by a hash.
 fn build(r: *Runner, dfl: []const u8, dir: []const u8) !?[]const u8 {
-    const built = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "build" }, .cwd = .{ .path = dir } });
+    const built = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "build", "harness" }, .cwd = .{ .path = dir } });
     const said = "executable 'harness' (";
     const at = std.mem.find(u8, built.stderr, said);
     if (!built.term.success() or at == null) {
@@ -577,6 +578,24 @@ fn suiteBeside(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
     for (b.says) |text| r.expect(b.package, got.stderr, text);
     const written = try reports(r, b.package, got);
     if (!std.mem.eql(u8, written.implementer, b.implementer)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ b.package, written.implementer, b.implementer });
+}
+
+/// `dfl test` alone, in the package of `b`, runs its suite. The package takes
+/// the SUT from `zig-out/bin` at the top of the repo, whatever `-Dsut` says:
+/// with one there it passes, and without one no spec comes to a verdict.
+fn dflTest(r: *Runner, dfl: []const u8, b: @TypeOf(beside[0])) !void {
+    const sut = for ([_][]const u8{ "../../zig-out/bin/kwspec-sut.exe", "../../zig-out/bin/kwspec-sut" }) |path| {
+        std.Io.Dir.cwd().access(r.io, path, .{}) catch continue;
+        break true;
+    } else false;
+    const specs = std.mem.count(u8, b.ran, "\t");
+    const totals = if (sut)
+        try r.arena.print("{d} specs: {d} passed, {d} failed, 0 blocked, 0 harness error, 0 environment", .{ specs, std.mem.count(u8, b.ran, "\tpassed\n"), std.mem.count(u8, b.ran, "\tfailed ") })
+    else
+        try r.arena.print("{0d} specs: 0 passed, 0 failed, 0 blocked, 0 harness error, {0d} environment", .{specs});
+    const got = try std.process.run(r.arena, r.io, .{ .argv = &.{ dfl, "test" }, .cwd = .{ .path = b.package } });
+    if (!std.meta.eql(got.term, .{ .exited = if (sut) 0 else 1 })) r.wrong("dfl test of {s}: {f}\n{s}", .{ b.package, got.term, got.stderr });
+    r.expect(b.package, got.stderr, totals);
 }
 
 /// Runs the suite once; what it says on its standard error.
@@ -682,10 +701,12 @@ fn bind(w: *std.Io.Writer, key: []const u8) !void {
     try w.writeInt(u32, std.hash.crc.@"CRC-32/ISCSI".hash(w.buffer[start..w.end]), .little);
 }
 
-/// The step `run-specs` of the package in `dir`, which `dfl test` runs, gives
-/// `--must-fail` for each of `named` and for no other spec.
+/// The `contents` of the package in `dir`, which `dfl test` runs, is
+/// `run-specs`, which gives `--must-fail` for each of `named` and for no other
+/// spec.
 fn mustFail(r: *Runner, dir: []const u8, named: []const []const u8) !void {
     const file = try std.Io.Dir.cwd().readFileAlloc(r.io, try r.arena.print("{s}/package.dfl", .{dir}), r.arena, .unlimited);
+    r.expect(dir, file, "(contents (run-specs)))");
     const times = std.mem.count(u8, file, "\"--must-fail\" \"");
     if (times != named.len) r.wrong("{s}/package.dfl: {d} --must-fail, not {d}", .{ dir, times, named.len });
     for (named) |spec| r.expect(dir, file, try r.arena.print("\"--must-fail\" \"{s}\"", .{spec}));
@@ -719,7 +740,10 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const harness = try build(&r, dfl, package) orelse return 1;
-    for (beside) |b| try suiteBeside(&r, try build(&r, dfl, b.package) orelse return 1, sut, b);
+    for (beside) |b| {
+        try suiteBeside(&r, try build(&r, dfl, b.package) orelse return 1, sut, b);
+        try dflTest(&r, dfl, b);
+    }
 
     const specs = try listed(&r, harness);
     const together = try suite(&r, harness, sut, specs);

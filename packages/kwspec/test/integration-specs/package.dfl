@@ -25,7 +25,10 @@
   "The integration suite of examples/kwspec-sut."
   (version "0.1.0")
   (extensions dfull kwspec)
-  (contents (harness)))
+  ;; What `dfl test` runs. pkgdfl lets no other command run a step that runs a
+  ;; test, so build and run name the step: dfl build harness, dfl run --step
+  ;; harness.
+  (contents (run-specs)))
 
 ;; Lazy, as only such a path may leave this package's directory.
 (defdependency kwspec local "../.." :lazy)
@@ -51,8 +54,9 @@
                      :main "kwspec-sut-integration:main"
                      :name "harness"))
 
-(defstep run-specs ()
-  "Runs the suite against kwspec-sut: dfl test --step run-specs. Each spec that --must-fail names fails on purpose, and every other has to pass."
+;; A function and not a step: contents has to make this call itself.
+(defun run-specs ()
+  "Runs the suite against kwspec-sut. Each spec that --must-fail names fails on purpose, and every other has to pass."
   (pkgdfl:test-binary (harness)
                       "--all"
                       "--sut" (if (std:fs:exists-p "../../../../zig-out/bin/kwspec-sut.exe")
@@ -61,4 +65,4 @@
                       "--report" ".dfl-cache/report"
                       "--must-fail" "qty-below-100"))
 
-(export kwspec-sut-integration harness run-specs)
+(export kwspec-sut-integration harness)
