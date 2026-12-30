@@ -267,6 +267,11 @@
   (request http (http:get target))
   (response http (http:status 200) (or small-qty nil)))
 
+(defcontract is-of-a-raw-request ((raw string) (request string) (record string))
+  "Its parameters are named as what the handler reads them from."
+  (request http (http:request request raw nil record))
+  (response http (http:status 200) price))
+
 (defspec contract-answers-by-its-seed ((seed u64)) ()
   "Each answer is the contract's own, the same for the same seed, and another for another match."
   (let ((contracts (list kwspec:contract:contract) nil))
@@ -318,6 +323,14 @@
       (kwspec:check (= (kwspec:host:body raw) "{\"item\":\"mug\",\"qty\":3,\"total\":21}"))))
   (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")
     (kwspec:check (= (kwspec:host:body raw) "{\"item\":\"mug\",\"qty\":3,\"total\":27}"))))
+
+(defspec contract-answers-by-each-parameter () ()
+  "A `:respond` reads each parameter from the request, whatever their names are."
+  (kwspec:on http-client
+    (contract is-of-a-raw-request
+              :respond (make-price :price (if (= (concat request " " raw " " record) "GET /price?item=mug ") 7 1))))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")
+    (kwspec:check (= (kwspec:host:body raw) "{\"item\":\"mug\",\"qty\":3,\"total\":21}"))))
 
 ;; Each is wrong itself: a harness error, at its `on`.
 (defspec answers-against-the-contract ((price u32)) ()

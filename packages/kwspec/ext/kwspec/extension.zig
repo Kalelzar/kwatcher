@@ -659,6 +659,11 @@ fn report(resolver: *Resolver.Resolver, stage: Extension.ResolveStage) anyerror!
             .after_types => {},
             .after_functions => {
                 if (p.what == .contract and p.defined) try contract.checkNames(resolver, p);
+                // DFL then holds each to the exports of its module, and to be of
+                // one contract only, as it does the name in a `verify`.
+                if (p.defined) for (p.answer_names) |of| {
+                    _ = resolver.ctx.noteReferenceAt(.function, of.id, of.loc, of.loc);
+                };
                 if (!p.defined or p.refused_early.len + p.refused_late.len == 0) continue;
                 const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
                 for (p.refused_early, 1..) |r, number| {

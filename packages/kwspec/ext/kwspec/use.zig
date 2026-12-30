@@ -75,13 +75,16 @@
 //! so that a request that is none of the contract's is no match. ANSWER is
 //! `(kwspec::contract-answer ex (CONTRACT%contract) N)`, or for an EXPR
 //!
-//!   (let ((PARAM TYPE (kwspec:contract:taken [TYPE] (kwspec:contract:payload-of [TYPE] PART)))...)
+//!   (let ((REQUEST kwspec:contract:request (kwspec:contract:request-of raw))
+//!         (PARAM TYPE (kwspec:contract:taken [TYPE] (kwspec:contract:payload-of [TYPE] PART)))...)
 //!     (catch (kwspec:contract:responded (CONTRACT%contract)
 //!              (kwspec:answer STATUS (kwspec:contract:written [TYPE] (with-effects (alloc) EXPR))))
 //!       (:out-of-memory (raise :out-of-memory))
 //!       (#t (kwspec:contract:not-responded (CONTRACT%contract)))))
 //!
-//! with each PARAM that EXPR names and that is a PART of the request.
+//! with each PARAM that EXPR names and that is a PART of the REQUEST, a name the
+//! program does not have: a PARAM may be named `raw`. DFL is told of CONTRACT as
+//! the `on` names it (extension.zig), as nothing here calls it.
 //!
 //! The specs and states are done in the order they use each other, a used one
 //! first. All of this is before DFL resolves the program, so what the types say
@@ -668,6 +671,7 @@ const Walk = struct {
         const u = w.u;
         const a = u.a;
         w.p.answers = try std.mem.concat(a, *form.Payload, &.{ w.p.answers, &.{contract} });
+        w.p.answer_names = try std.mem.concat(a, form.Named, &.{ w.p.answer_names, &.{.{ .id = call.of.symbol_id, .loc = loc }} });
         const n, const raw = .{ call.waits[0], call.waits[1] };
         const own = try w.contractOf(loc, contract);
         const answered = if (call.args.len == 0)
@@ -686,7 +690,10 @@ const Walk = struct {
         const u = w.u;
         const a = u.a;
         const of = &contract.what.contract;
+        const request = try u.fresh("request");
+        const request_type = Uses.ref(loc, try u.module.symbol_table.add("kwspec:contract:request"));
         var bindings: std.ArrayList(Parser.LetBindingNode) = .empty;
+        try bindings.append(a, try u.binding(loc, request, try u.one(request_type), try u.call(loc, "kwspec:contract:request-of", &.{raw})));
         for (of.params, contract.function.function_definition.arglist.arg, 0..) |arg, param, k| {
             const part = contracts.placeOf(&of.message, k) orelse continue;
             // DFL has the name of a local with the module it is written in.
@@ -696,7 +703,7 @@ const Walk = struct {
             }
             const id = try namedOf(a, u.module, payload, ids.items, .may) orelse continue;
             const t = try w.typeHere(contract, arg, param.value.arg);
-            const text = try u.call(loc, try a.print("kwspec:contract:request:{t}", .{part}), &.{try u.call(loc, "kwspec:contract:request-of", &.{raw})});
+            const text = try u.call(loc, try a.print("kwspec:contract:request:{t}", .{part}), &.{Uses.ref(loc, request)});
             var read_ = try u.call(loc, if (part == .@"content-type") "kwspec:contract:header-of" else "kwspec:contract:payload-of", &.{text});
             read_.function_call.instantiation = try a.dupe(Node, &.{t.*});
             var taken = try u.call(loc, "kwspec:contract:taken", &.{read_});
@@ -720,7 +727,7 @@ const Walk = struct {
                 .{ .loc = loc, .handles = null, .value = try u.one(try u.call(loc, "kwspec:contract:not-responded", &.{own})), .value_loc = loc },
             }),
         } };
-        return u.let(loc, bindings.items, caught);
+        return u.let(loc, if (bindings.items.len > 1) bindings.items else &.{}, caught);
     }
 
     /// The type of `param`, the argument `arg` of `used`, in the module of

@@ -1,0 +1,48 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An `on` names a contract of another module as any code names a function of
+;;; it, a `verify` among it: one that is exported, or by `::`, and one only.
+
+(module kwspec-fixtures:contract-modules)
+(require kwspec)
+(require kwspec-fixtures:contract-modules:one :use)
+(require kwspec-fixtures:contract-modules:two :use) ;! ambiguous name 'shared' — modules `kwspec-fixtures:contract-modules:one` and `kwspec-fixtures:contract-modules:two`, both of which `kwspec-fixtures:contract-modules` uses, export it
+
+(defsuite suite ((http-client :inverted)) "Has one channel.")
+
+(defspec of-two-modules () ()
+  "Names one that both export."
+  (kwspec:on http-client (contract shared)))
+
+(defspec not-exported () ()
+  "Names one that its module keeps, alone and after a matcher."
+  (kwspec:on http-client #t (respond 200 "") (contract kept :respond "x"))) ;! unexported name 'kept' — module `kwspec-fixtures:contract-modules:one`, which `kwspec-fixtures:contract-modules` uses, does not export `kept`
+
+(defstate (not-exported-by-its-path)
+  "A state is held to the same."
+  (kwspec:on http-client (contract kwspec-fixtures:contract-modules:two:hidden))) ;! unexported name 'kwspec-fixtures:contract-modules:two:hidden' — module `kwspec-fixtures:contract-modules:two` does not export `hidden`
+
+(defspec rightly-named () ()
+  "Is right: one is exported, one is told from the other, and one is named by `::`."
+  (kwspec:on http-client (contract exported))
+  (kwspec:on http-client (contract kwspec-fixtures:contract-modules:one:shared))
+  (kwspec:on http-client (contract kwspec-fixtures:contract-modules:two:shared :respond 2))
+  (kwspec:on http-client (contract kwspec-fixtures:contract-modules:one::kept)))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

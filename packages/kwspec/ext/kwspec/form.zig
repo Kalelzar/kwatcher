@@ -83,8 +83,10 @@ pub const Payload = struct {
     uses: []const *Payload = &.{},
     /// The contracts its `verify`s name, and their states (use.zig).
     verifies: []const *Payload = &.{},
-    /// The contracts its `on`s answer by (use.zig).
+    /// The contracts its `on`s answer by, and the name each `on` has for its
+    /// own, which is in none of the code that DFL reads (use.zig).
     answers: []const *Payload = &.{},
+    answer_names: []const Named = &.{},
     defined: bool = false,
 
     /// What it has of a spec, when it has a body of body forms.
@@ -102,6 +104,9 @@ pub const Payload = struct {
         };
     }
 };
+
+/// The name `id` of a function, at `loc`.
+pub const Named = struct { id: u64, loc: dfl.Parser.SrcLoc };
 
 pub const Problem = struct {
     kind: dfl.Resolver.Diagnostic.Kind,
