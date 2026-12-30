@@ -1,0 +1,56 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A `(contract NAME [:respond EXPR])` that is written wrong (design §13.3).
+
+(module kwspec-fixtures:contract-forms)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite suite ((http-client :inverted)) "Has one channel.")
+
+(defcontract has-a-price ()
+  "The upstream has a price."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) u32))
+
+(defspec no-name () ()
+  "Has nothing."
+  (kwspec:on http-client (contract))) ;! :malformed-form
+
+(defspec a-number () ()
+  "Has no name."
+  (kwspec:on http-client (contract 3))) ;! :malformed-form
+
+(defspec no-value () ()
+  "Has no EXPR."
+  (kwspec:on http-client (contract has-a-price :respond))) ;! :malformed-form
+
+(defspec two-values () ()
+  "Has one more."
+  (kwspec:on http-client (contract has-a-price :respond 1 2))) ;! :malformed-form
+
+(defspec another-option () ()
+  "Has an option of `verify`."
+  (kwspec:on http-client (contract has-a-price :path "/"))) ;! :malformed-form
+
+(defspec with-a-reply () ()
+  "Answers a publish too, which no channel does."
+  (kwspec:on http-client #t (contract has-a-price) (reply "{}"))) ;! :malformed-form
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

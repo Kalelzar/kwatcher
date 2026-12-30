@@ -188,6 +188,9 @@ const passing = [_][]const u8{
     "keeps-the-price-contract",
     "keeps-the-price-contract-for-an-order",
     "keeps-the-refusal-contract",
+    "asks-as-the-contract-says",
+    "is-quoted-anew",
+    "is-quoted-what-the-spec-says",
 };
 /// Those that are there for others to use. Only the suite run runs them by
 /// themselves, and `summary` is what it says of each.
@@ -224,6 +227,7 @@ const generated = [_][]const u8{
     "keeps-the-price-contract",
     "keeps-the-price-contract-for-an-order",
     "keeps-the-refusal-contract",
+    "asks-as-the-contract-says",
 };
 const rounds = 3;
 
@@ -449,6 +453,16 @@ const failing = [_]Failing{
     .{ .spec = "is-not-in-the-state", .kind = "precondition", .form = "(await ", .in = "upstream-was-asked", .use = "(verify asks-first)", .says = &.{
         "\n  precondition failed: `upstream-was-asked`: await-timeout\n",
         "\n  after 300 ms 0 of 1 records match on http-client\n",
+    } },
+    // What an `(on CHANNEL (contract NAME))` answers (§13.3) is of the seed
+    // alone, and new for each request.
+    .{ .spec = "says-what-a-contract-answered", .kind = "check", .form = "(check ", .says = &.{
+        "\n  (= (length totals) 0)\n     |       |\n     |       (2064618665 4294967295 1 2147483647)\n     4\n",
+    } },
+    // A request that is not the contract's has no answer, as without it.
+    .{ .spec = "asks-what-the-contract-has-not", .kind = "check", .form = "(check ", .says = &.{
+        "\n     502\n  http-client request GET http://upstream.test/price?item=cup waited ",
+        " ms with no handler\n",
     } },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",

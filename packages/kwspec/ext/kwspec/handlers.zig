@@ -330,10 +330,12 @@ const Walk = struct {
     fn installed(w: *Walk, node: *Node) Error!Open {
         const call = &node.function_call;
         if (use.read(w.module, call)) |used| {
-            if (w.lambda_depth == 0) return null;
+            // That of an `on` is in the function of its handler.
+            if (w.lambda_depth == 0 or used.which == .contract) return null;
             try w.refused.append(w.a, .{ .loc = call.loc, .problem = switch (used.which) {
                 .use => .{ .kind = use_in_lambda, .name = used.name(w.module), .detail = "the handlers of the spec are in force from then to the end of the one its `use` is in, and a lambda may run at any time: write the `use` outside of it" },
                 .verify => .{ .kind = verify_in_lambda, .name = used.name(w.module), .detail = "the handlers of its state are in force from then to the end of the spec, and a lambda may run at any time: write the `verify` outside of it" },
+                .contract => unreachable,
             } });
             node.* = try use.instead(w.a, w.module, call.loc, call.params);
             return null;

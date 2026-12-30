@@ -169,8 +169,60 @@
   "That a response is not the contract's, whose TYPE is written EXPECTED: for FAILURE, or, when that is nil, for its status or the PREDICATE."
   (kwspec:host:make-verdict :matches #f :expected expected :undecodable failure))
 
+;;; What the handler of a contract answers (design §13.3). Whatever it is, the
+;;; contract's `check` says whether it is a response of the contract's, as it
+;;; does of what a SUT responded to a `verify`.
+
+(defconstant answer-tries u64 100
+  "How many responses are generated for one answer, until one satisfies the PREDICATE.")
+
+(defun takes-p ((c contract) (r kwspec:host:record))
+  "Whether R is a request that the MESSAGE of C could have made."
+  (funcall (.matches c) (request-of r)))
+
+(defun unanswered ((c contract) (why string)) :returns kwspec:host:response
+  "No response, as C has none that a handler could give, for WHY."
+  (kwspec:host:make-response :status 0 :headers nil :body ""
+                             :breach (kwspec:host:make-breach :contract (.name c) :response (.response c) :why why :verdict nil)))
+
+(defun generated ((c contract) (seed u64) (index u64) (place u64) (n u32)) :returns kwspec:host:response
+  "The response to the Nth match of a handler of C, in the case INDEX, whose inputs are of SEED; PLACE handlers are before it. It is the first of those generated that C takes for its own. The first of these is the candidate INDEX + PLACE + N of the TYPE's generator. When C refuses that, others are drawn, each anew of SEED, so that no two matches get the candidate after it; and then come the candidates from the first on, for a PREDICATE that no other value satisfies."
+  (let ((start u64 (+| u64 index place n))
+        ;; Each try has a seed of its own. SEED itself is that of the inputs.
+        (from u64 (+% u64 1 (*% u64 place 281474976710656) (*% u64 answer-tries n)))
+        (half u64 (/ answer-tries 2)))
+    (foreach (range 0 answer-tries)
+      ;; No generator has as many candidates as 1024.
+      (let ((at u64 (if (< it half) (+| u64 start (*| u64 it 1024)) (-| u64 it half)))
+            (made (or kwspec:host:response nil) (catch (funcall (.answer c) (+% u64 seed from it) at)
+                                                  (:no-candidate (return (unanswered c "no value of its TYPE was found")))
+                                                  ;; It has no JSON.
+                                                  (:refinement-violated nil))))
+        (typecase made
+          (nil nil)
+          ((let ((verdict kwspec:host:verdict (funcall (.check c) (.status made) (.body made))))
+             (when (.matches verdict) (return made)))))))
+    (unanswered c (format "none of ~D values generated satisfies its PREDICATE" answer-tries))))
+
+(defun responded ((c contract) (response kwspec:host:response)) :returns kwspec:host:response
+  "RESPONSE, which a `:respond` gives, when C takes it for its own; else why not."
+  (let ((verdict kwspec:host:verdict (funcall (.check c) (.status response) (.body response)))
+        (out kwspec:host:response response))
+    (unless (.matches verdict)
+      (setf (.breach out) (kwspec:host:make-breach :contract (.name c) :response (.response c) :why "the value of its `:respond` breaks it" :verdict verdict)))
+    out))
+
+(defun not-responded ((c contract)) :returns kwspec:host:response
+  "No response, as the EXPR of a `:respond` raised, or gave what is not of the TYPE of C."
+  (unanswered c "its `:respond` raised an error, or its value is not of the TYPE"))
+
+(defun taken [[t type]] ((r (reading t)))
+  "The value that R has, of a request that the contract takes."
+  (foreach (.values r) (return it))
+  (raise :refinement-violated))
+
 (defun no-message ()
   "A message that is none, until the extension knows how to generate one."
   (kwspec:host:make-message :kind kwspec:host:http-request :method "" :target "" :headers nil :body nil))
 
-(export request contract reading request-of same-target-p media-type-p payload-of header-of written body-text whether unmet no-message)
+(export request contract reading request-of same-target-p media-type-p payload-of header-of written body-text whether takes-p generated responded not-responded taken unmet no-message)

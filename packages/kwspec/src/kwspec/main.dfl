@@ -337,7 +337,7 @@
     (typecase own
       (nil nil)
       ((let ((sut kwspec:host:sut (kwspec:host:start (.sut c) (.spec c) (.doc c) (.site c) (.seed c) (.inputs c) (.channels c) (joined (.settings c) own)))
-             (ended bool (funcall body (kwspec:make sut))))
+             (ended bool (funcall body (kwspec::make-for sut (case-seed c) (.index c)))))
          (hold sut (.invariants c))
          (kwspec:host:finish sut ended))))))
 

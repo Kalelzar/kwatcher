@@ -62,6 +62,27 @@
 //! found by its name alone: the contract's module may be of a package that
 //! knows none of the program's. Which channel it is, channels.zig says.
 //!
+//! `(contract CONTRACT [:respond EXPR])`, a response of an `on` (§13.3), whose
+//! macro has
+//!
+//!   (kwspec::%contract ex SITE #'CONTRACT N raw [EXPR])
+//!
+//! in the function of the handler, N the number of the match, runs no body, but
+//! is found and refused as a `verify` is. It becomes
+//!
+//!   (cond ((kwspec:contract:takes-p (CONTRACT%contract) raw) ANSWER) (#t nil))
+//!
+//! so that a request that is none of the contract's is no match. ANSWER is
+//! `(kwspec::contract-answer ex (CONTRACT%contract) N)`, or for an EXPR
+//!
+//!   (let ((PARAM TYPE (kwspec:contract:taken [TYPE] (kwspec:contract:payload-of [TYPE] PART)))...)
+//!     (catch (kwspec:contract:responded (CONTRACT%contract)
+//!              (kwspec:answer STATUS (kwspec:contract:written [TYPE] (with-effects (alloc) EXPR))))
+//!       (:out-of-memory (raise :out-of-memory))
+//!       (#t (kwspec:contract:not-responded (CONTRACT%contract)))))
+//!
+//! with each PARAM that EXPR names and that is a PART of the request.
+//!
 //! The specs and states are done in the order they use each other, a used one
 //! first. All of this is before DFL resolves the program, so what the types say
 //! of it DFL reports, at the VALUE.
@@ -69,6 +90,7 @@
 const std = @import("std");
 const dfl = @import("dfl");
 const channels = @import("channels.zig");
+const contracts = @import("contract.zig");
 const form = @import("form.zig");
 const handlers = @import("handlers.zig");
 const Parser = dfl.Parser;
@@ -88,10 +110,12 @@ const kinds = struct {
     const late_argument = kind("late_argument", "a CONFIG takes a value that is known only as the spec runs, of the argument");
 };
 
-/// The forms that run a body from elsewhere.
+/// The forms that run a body from elsewhere, and the response that a contract
+/// makes, which has no `:ARG` and is never a step.
 pub const Which = enum {
     use,
     verify,
+    contract,
 
     /// How many of the operands of the macro's call are before its `:ARG`s.
     fn operands(which: Which) usize {
@@ -104,7 +128,11 @@ pub const Which = enum {
     }
 
     fn unknown(which: Which) Kind {
-        return if (which == .use) kind("unknown_spec", "a `use` of what is no spec of the program:") else kind("unknown_contract", "a `verify` of what is no contract of the program:");
+        return switch (which) {
+            .use => kind("unknown_spec", "a `use` of what is no spec of the program:"),
+            .verify => kind("unknown_contract", "a `verify` of what is no contract of the program:"),
+            .contract => kind("unknown_contract", "an `on` that answers by what is no contract of the program:"),
+        };
     }
 
     fn unknownArgument(which: Which) Kind {
@@ -131,9 +159,10 @@ pub const Call = struct {
     site: Parser.StringNode,
     /// The spec, or the contract.
     of: Parser.FuncRefNode,
-    /// Of a `verify`, its operands for the `on`s after it and the channel.
+    /// Of a `verify`, its operands for the `on`s after it and the channel. Of a
+    /// `contract`, the number of the match and the request.
     waits: []Node,
-    /// Each `:ARG VALUE`, and what is none.
+    /// Each `:ARG VALUE`, and what is none. Of a `contract`, EXPR, if any.
     args: []Node,
 
     /// The name of the spec or the contract, without its module.
@@ -145,10 +174,10 @@ pub const Call = struct {
 /// Which of the forms `call` is; null for none.
 fn whichOf(module: *const Module, call: *const Parser.FunctionCallNode) ?Which {
     const function = channels.functionOf(module, call) orelse return null;
-    return if (std.mem.eql(u8, function, "%use")) .use else if (std.mem.eql(u8, function, "%verify")) .verify else null;
+    return if (std.mem.eql(u8, function, "%use")) .use else if (std.mem.eql(u8, function, "%verify")) .verify else if (std.mem.eql(u8, function, "%contract")) .contract else null;
 }
 
-/// `call` as a `use` or a `verify`; null when it is none, or a `-->` put its
+/// `call` as one of `Which`; null when it is none, or a `-->` put its
 /// value first.
 pub fn read(module: *const Module, call: *const Parser.FunctionCallNode) ?Call {
     const which = whichOf(module, call) orelse return null;
@@ -423,10 +452,11 @@ const Walk = struct {
         try w.refuse(call.loc, which.malformed(), specName(w.u.module, call), switch (which) {
             .use => "it is a step of a threading form, whose value a `use` takes for no argument: name it, as in `(-|> VALUE (use SPEC :ARG it))`",
             .verify => "it is a step of a threading form, whose value a `verify` takes for no argument: name it, as in `(-|> VALUE (verify CONTRACT :ARG it))`",
+            .contract => unreachable, // the macro puts it in a `cond`
         });
     }
 
-    /// What the `use` or the `verify` `written` comes to.
+    /// What the `use`, the `verify` or the `contract` `written` comes to.
     fn lowered(w: *Walk, written: Parser.FunctionCallNode) Error!Node {
         const u = w.u;
         const loc = written.loc;
@@ -440,12 +470,14 @@ const Walk = struct {
             if (u.whole) try w.refuse(loc, call.which.unknown(), name, switch (call.which) {
                 .use => "a `use` runs the body of a `defspec` of the same program",
                 .verify => "a `verify` holds the SUT to a `defcontract` of the same program",
+                .contract => "`(contract NAME)` answers as a `defcontract` of the same program says",
             });
             return instead(u.a, u.module, loc, written.params);
         };
         const out = switch (call.which) {
             .use => if (try w.ready(loc, .use, found)) try w.use(loc, call, u.forms[found], call.of.symbol_id, call.args, null) else null,
             .verify => try w.verify(loc, call, u.forms[found]),
+            .contract => try w.answer(loc, call, u.forms[found]),
         };
         return if (out != null and w.refused.items.len == before) out.? else instead(u.a, u.module, loc, written.params);
     }
@@ -494,6 +526,7 @@ const Walk = struct {
                 try w.refuse(loc, which.malformed(), name, switch (which) {
                     .use => "each argument has its name before it: (use SPEC [:ARG VALUE]...)",
                     .verify => "each argument has its name before it: (verify CONTRACT [:channel CHANNEL] [:ARG VALUE]...)",
+                    .contract => unreachable, // it gives none
                 });
                 continue;
             }
@@ -616,11 +649,78 @@ const Walk = struct {
             }
             try body.append(a, try w.use(loc, call, state, state.function.function_definition.name, written, arguments));
         }
-        const value = try u.call(loc, try a.print("{s}%contract", .{u.module.function_table.get(contract.function.function_definition.name)}), &.{});
+        const value = try w.contractOf(loc, contract);
         // By the name the `verify` has: DFL says whether it may.
         const message: Node = .{ .function_call = .{ .loc = loc, .name = call.of.symbol_id, .params = try a.dupe(Node, arguments.values) } };
         try body.append(a, try u.call(loc, "kwspec:verify-contract", &.{ .{ .ref = call.ex }, .{ .string = call.site }, call.waits[0], call.waits[1], value, message }));
         return try u.let(loc, arguments.bindings, .{ .progn = .{ .loc = loc, .body = body.items } });
+    }
+
+    /// `(CONTRACT%contract)`.
+    fn contractOf(w: *Walk, loc: SrcLoc, contract: *const form.Payload) Error!Node {
+        const u = w.u;
+        return u.call(loc, try u.a.print("{s}%contract", .{u.module.function_table.get(contract.function.function_definition.name)}), &.{});
+    }
+
+    /// What the `(contract NAME [:respond EXPR])` `call` of `contract` comes to,
+    /// nil for a request that is none of its own.
+    fn answer(w: *Walk, loc: SrcLoc, call: Call, contract: *form.Payload) Error!Node {
+        const u = w.u;
+        const a = u.a;
+        w.p.answers = try std.mem.concat(a, *form.Payload, &.{ w.p.answers, &.{contract} });
+        const n, const raw = .{ call.waits[0], call.waits[1] };
+        const own = try w.contractOf(loc, contract);
+        const answered = if (call.args.len == 0)
+            try u.call(loc, "kwspec:contract-answer", &.{ .{ .ref = call.ex }, own, n })
+        else
+            try w.respond(loc, raw, contract, own, call.args[0]);
+        return .{ .cond = .{ .loc = loc, .conditions = try a.dupe(Parser.ConsNode, &.{
+            .{ .loc = loc, .left = try u.one(try u.call(loc, "kwspec:contract:takes-p", &.{ own, raw })), .right = try u.one(answered), .right_loc = loc },
+            .{ .loc = loc, .left = try u.one(.{ .t = .{} }), .right = try u.one(.{ .nil = .{} }), .right_loc = loc },
+        }) } };
+    }
+
+    /// The response of `contract`, which `own` is, whose payload is `payload`,
+    /// the EXPR of a `:respond`, for the request `raw`.
+    fn respond(w: *Walk, loc: SrcLoc, raw: Node, contract: *const form.Payload, own: Node, payload: Node) Error!Node {
+        const u = w.u;
+        const a = u.a;
+        const of = &contract.what.contract;
+        var bindings: std.ArrayList(Parser.LetBindingNode) = .empty;
+        for (of.params, contract.function.function_definition.arglist.arg, 0..) |arg, param, k| {
+            const part = contracts.placeOf(&of.message, k) orelse continue;
+            // DFL has the name of a local with the module it is written in.
+            var ids: std.ArrayList(u64) = .empty;
+            for ([_][]const u8{ arg.name, try a.print("{s}:{s}", .{ w.p.module, arg.name }) }) |spelling| {
+                if (u.module.symbol_table.table.getIndex(spelling)) |id| try ids.append(a, id);
+            }
+            const id = try namedOf(a, u.module, payload, ids.items, .may) orelse continue;
+            const t = try w.typeHere(contract, arg, param.value.arg);
+            const text = try u.call(loc, try a.print("kwspec:contract:request:{t}", .{part}), &.{try u.call(loc, "kwspec:contract:request-of", &.{raw})});
+            var read_ = try u.call(loc, if (part == .@"content-type") "kwspec:contract:header-of" else "kwspec:contract:payload-of", &.{text});
+            read_.function_call.instantiation = try a.dupe(Node, &.{t.*});
+            var taken = try u.call(loc, "kwspec:contract:taken", &.{read_});
+            taken.function_call.instantiation = read_.function_call.instantiation;
+            try bindings.append(a, try u.binding(loc, id, t, taken));
+        }
+        const place = dfl.Resolver.nodeLoc(&payload);
+        const at = if (place.line > 0) place else loc;
+        // `%` is in no name of a parameter's that this could take for its own.
+        const t = try w.typeHere(contract, .{ .name = "%response", .loc = of.type_loc }, of.holds.function_definition.arglist.arg[0].value.arg);
+        const expression: Node = .{ .progn = .{ .loc = at, .body = try a.dupe(Node, &.{payload}), .effects = .{ .alloc = true } } };
+        var written = try u.call(at, "kwspec:contract:written", &.{expression});
+        written.function_call.instantiation = try a.dupe(Node, &.{t.*});
+        const status: Node = .{ .integral = .{ .loc = loc, .value = try a.print("{d}", .{of.status}) } };
+        const oom = "out-of-memory";
+        const caught: Node = .{ .catch_form = .{
+            .loc = loc,
+            .expr = try u.one(try u.call(loc, "kwspec:contract:responded", &.{ own, try u.call(loc, "kwspec:answer", &.{ status, written }) })),
+            .clauses = try a.dupe(Parser.CatchClauseNode, &.{
+                .{ .loc = loc, .handles = .{ .member = oom }, .value = try u.one(try u.call(loc, "raise", &.{.{ .string = .{ .loc = loc, .value = oom } }})), .value_loc = loc },
+                .{ .loc = loc, .handles = null, .value = try u.one(try u.call(loc, "kwspec:contract:not-responded", &.{own})), .value_loc = loc },
+            }),
+        } };
+        return u.let(loc, bindings.items, caught);
     }
 
     /// The type of `param`, the argument `arg` of `used`, in the module of

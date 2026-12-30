@@ -20,8 +20,9 @@
 //!
 //! - Each channel a form names must be bound by the suite, and that of an
 //!   `on` by a driver that takes what it answers with, and with an upstream
-//!   when that is a `(passthrough)`. This holds for an invariant's forms too,
-//!   as invariant.zig writes them.
+//!   when that is a `(passthrough)`. One that answers as a contract does needs
+//!   a channel of the contract's family on which the SUT asks (§13.3). This
+//!   holds for an invariant's forms too, as invariant.zig writes them.
 //! - A `verify` (use.zig) sends on the channel it gives, or on the only one of
 //!   the suite that takes the contract's request (§13.3), which is written in
 //!   here.
@@ -154,6 +155,13 @@ const Walk = struct {
         } else return w.refuse(call.loc, unknown_channel, channel, try w.a.print("the suite '{s}' binds {s}", .{ w.suite.name, try w.channelNames() }));
         if (!std.mem.eql(u8, name, "with-handler")) return;
         if (call.params[3] != .string) return;
+        // Each contract is of the family http.
+        const agreed = std.mem.eql(u8, call.params[3].string.value, "contract");
+        if (agreed) {
+            if (bound.driver != .@"http-client") return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {s}, and a contract of the family http answers on a channel of the driver http-client, which is :inverted", .{@tagName(bound.driver)}));
+            // To the host it is a response as another.
+            call.params[3].string.value = "respond";
+        }
         const answers = call.params[3].string.value;
         const passes = std.mem.eql(u8, answers, "passthrough");
         const takes, const written = switch (bound.driver) {

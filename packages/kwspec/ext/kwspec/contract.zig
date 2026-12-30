@@ -85,7 +85,7 @@ const Code = struct {
 };
 
 /// Whether the parameter `k` is somewhere in the message, and where first.
-fn placeOf(message: *const form.Message, k: usize) ?form.Message.Part {
+pub fn placeOf(message: *const form.Message, k: usize) ?form.Message.Part {
     for (std.enums.values(form.Message.Part)) |part| {
         const value = message.parts.get(part);
         if (value == .param and value.param == k) return part;

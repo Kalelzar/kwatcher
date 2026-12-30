@@ -68,6 +68,12 @@ pub const Verdict = union(enum) {
     /// The body writes none of the `await`'s TYPE, so it is no match, for
     /// the decoder's failure `kind` at `path` (§3.4).
     undecodable: struct { expected: []const u8, kind: []const u8, path: []const u8 },
+
+    /// That of `v`, a `kwspec:host:verdict`, whose type this module cannot name.
+    pub fn of(v: anytype) Verdict {
+        const failure = v.undecodable orelse return if (v.matches) .match else .other;
+        return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
+    }
 };
 
 /// A subexpression of a `check`'s expression, with its value.
@@ -227,6 +233,8 @@ const Handed = struct { depth: u32, of: [*:0]const u8, function: *const anyopaqu
 const Waiting = struct { message: *const records.Record, since_ms: i64 };
 
 const Handler = struct {
+    /// Its `on`, as `site-of` writes it.
+    site: []const u8,
     channel: []const u8,
     /// The first record in its reach.
     from: usize,
@@ -499,7 +507,7 @@ pub const Run = struct {
         };
         if (passes and c.driver == .http_client and c.upstream.len == 0) return run.fail(harness_error, site, "  channel {s} has no upstream, and so takes no `passthrough`\n", .{channel});
         if (!std.mem.eql(u8, answers, taken)) return run.fail(harness_error, site, "  channel {s} is {s}, which takes no `{s}`\n", .{ channel, c.driver.wireName(), answers });
-        try run.handlers.append(run.gpa, .{ .channel = c.name, .from = run.reach });
+        try run.handlers.append(run.gpa, .{ .site = try run.proc.arena.allocator().dupe(u8, site), .channel = c.name, .from = run.reach });
         return @intCast(run.handlers.items.len - 1);
     }
 
@@ -507,7 +515,7 @@ pub const Run = struct {
     /// `from` up to `to`, that a handler of `ids` takes: the first, in
     /// installation order.
     /// `dispatch.call(id, n, record)` is the handler's response to its `n`th
-    /// match, null when it is none.
+    /// match, null when it is none. One that a contract refuses ends the run.
     fn handle(run: *Run, site: []const u8, from: usize, to: usize, ids: []const u32, dispatch: anytype) !void {
         for (run.seen.items[from..to], from..) |*entry, i| {
             if (entry.answered or !entry.record.answerable()) continue;
@@ -518,10 +526,25 @@ pub const Run = struct {
                 handler.used += 1;
                 entry.answered = true;
                 entry.matched = true;
+                if (response.breach != null) return run.breached(handler.site, response);
                 if (response.passthrough) entry.forward = try run.passOn(site, entry.record, response.delay) else try run.answer(site, entry.record, response);
                 break;
             }
         }
+    }
+
+    /// Fails the run as the handler at `site` has no response of its contract,
+    /// but `response` (§13.3), which the SUT is not given: the spec is wrong.
+    fn breached(run: *Run, site: []const u8, response: anytype) Error {
+        const breach = response.breach.?;
+        const got = if (breach.verdict) |verdict| try run.proc.arena.allocator().print("  it is\n    {d} {f}\n{s}", .{
+            response.status, redact.Start{ .text = response.body, .most = 512, .more = "..." }, try run.undecoded(.of(verdict)),
+        }) else if (run.inputs.len == 0)
+            // What was generated is of the seed, which only the inputs name.
+            try run.proc.arena.allocator().print("  seed {d}\n", .{run.seed})
+        else
+            "";
+        return run.fail(harness_error, site, "  no answer by the contract `{s}`: {s}:\n    {s}\n{s}", .{ breach.contract, breach.why, breach.response, got });
     }
 
     fn answer(run: *Run, site: []const u8, r: *const records.Record, response: anytype) Error!void {
@@ -1186,14 +1209,19 @@ pub const Run = struct {
     /// Fails the run when `verdict`, what `run.contract` makes of the response
     /// `got`, is no match.
     pub fn checkContract(run: *Run, site: []const u8, got: Record, verdict: Verdict) Error!void {
+        if (verdict == .match) return;
         const c = run.contract.?;
-        const why = switch (verdict) {
-            .match => return,
-            // Its status or the PREDICATE, which are both above.
-            .other => "",
-            .undecodable => |u| try run.proc.arena.allocator().print("      it did not decode as {s}: {s}\n", .{ u.expected, try run.reason(u) }),
-        };
+        const why = try run.undecoded(verdict);
         return run.fail(.check, site, "  the response is not that of the contract `{s}`:\n    {s}\n  it is\n    {f}\n{s}{s}", .{ c.name, c.response, got.r, why, try run.waiting(run.seen.items.len) });
+    }
+
+    /// Why a response is not a contract's that `verdict` is of: nothing when it
+    /// is for its status or the PREDICATE, which are both in the report.
+    fn undecoded(run: *Run, verdict: Verdict) error{OutOfMemory}![]const u8 {
+        return switch (verdict) {
+            .match, .other => "",
+            .undecodable => |u| run.proc.arena.allocator().print("      it did not decode as {s}: {s}\n", .{ u.expected, try run.reason(u) }),
+        };
     }
 
     /// `expression`, and under it each of `values` where it starts:
@@ -1437,7 +1465,14 @@ fn onAmqp(quantifier: Quantifier, n: u32, body: []const u8) Clause {
     return .{ .text = body, .channel = "amqp", .quantifier = quantifier, .n = n };
 }
 
-const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0 };
+const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0, breach: ?Breach = null };
+/// As kwspec:host's.
+const Breach = struct {
+    contract: []const u8,
+    response: []const u8,
+    why: []const u8,
+    verdict: ?struct { matches: bool, expected: []const u8, undecodable: ?struct { kind: enum { missing_slot }, path: []const u8 } } = null,
+};
 
 const None = struct {
     fn call(_: None, _: u32, _: u32, _: Record) error{}!?Response {
@@ -2160,7 +2195,7 @@ fn expectInForce(run: *Run, want: []const u32, own: []const u32, functions: []co
 }
 
 fn installSome(run: *Run, n: usize) !void {
-    for (0..n) |_| try run.handlers.append(testing.allocator, .{ .channel = "http-client", .from = 0 });
+    for (0..n) |_| try run.handlers.append(testing.allocator, .{ .site = "s", .channel = "http-client", .from = 0 });
 }
 
 test "a `use` hands on what is installed at the top of the used spec, to the end of the caller's body" {
@@ -2283,6 +2318,41 @@ test "a form a spec gets wrong at run time is a harness error, in a `use` and in
             try testing.expectStringStartsWith(failure.text, says);
             try testing.expectEqualStrings("", failure.invariant);
             try testing.expectEqualStrings("", failure.within);
+        }
+    }
+}
+
+test "a request that a contract has no answer for ends the run at its `on`, in whatever form it is handled, and the SUT has none" {
+    const verdicts = [_]@FieldType(Breach, "verdict"){
+        null,
+        .{ .matches = false, .expected = "price", .undecodable = null },
+        .{ .matches = false, .expected = "price", .undecodable = .{ .kind = .missing_slot, .path = "price" } },
+    };
+    const Breaks = struct {
+        breach: Breach,
+        fn call(b: @This(), _: u32, _: u32, _: Record) error{}!?Response {
+            return .{ .status = 200, .headers = &.{}, .body = "{}", .breach = b.breach };
+        }
+    };
+    for (verdicts, [_][]const u8{ "  seed 0\n", "  it is\n    200 {}\n", "  it is\n    200 {}\n      it did not decode as price: " }) |verdict, ends| {
+        for (0..3) |form| {
+            var f: Fixture = undefined;
+            f.init();
+            defer f.deinit();
+            const on = try f.run.install("x.dfl:3: (on http-client (contract c))", "http-client", "respond");
+            try f.put(.http_client, "request", "r", .newRoot(testing.io, 0, 1));
+            const breaks: Breaks = .{ .breach = .{ .contract = "c", .response = "(response http (http:status 200) price)", .why = "why", .verdict = verdict } };
+            const got: anyerror!void = switch (form) {
+                0 => if (f.run.awaitRecords("s", "amqp", .some, 0, null, Any{}, &.{on}, breaks)) |_| {} else |err| err,
+                1 => if (f.run.awaitRecords("s", "amqp", .none, 0, null, Any{}, &.{on}, breaks)) |_| {} else |err| err,
+                else => f.run.end(&.{on}, breaks),
+            };
+            if (form < 2) try testing.expectError(error.SpecFailed, got);
+            const failure = f.run.failure.?;
+            try testing.expectEqual(harness_error, failure.kind);
+            try testing.expectEqualStrings("x.dfl:3: (on http-client (contract c))", failure.site);
+            try testing.expectStringStartsWith(failure.text, "  no answer by the contract `c`: why:\n    (response http (http:status 200) price)\n");
+            try testing.expect(std.mem.find(u8, failure.text, ends) != null);
         }
     }
 }

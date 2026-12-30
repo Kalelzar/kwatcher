@@ -18,33 +18,11 @@
 
 (module kwspec-fixtures:phase-2d)
 (require kwspec)
-(require kwspec:http)
-
-(defcontract device-announce ()
-  "A contract, for the forms below that use one."
-  (request http (kwspec:http:get "/device"))
-  (response http (kwspec:http:status 200) string))
 
 (defsuite suite
     ((http-client :inverted)
      (amqp :inverted))
   "Binds two channels that take answers.")
-
-(defspec later-contract () ()
-  "Answers as a contract says."
-  (kwspec:on http-client #t (contract device-announce))) ;! :comes-with-phase-2d
-
-(defspec later-contract-on-amqp () ()
-  "Is the contract's handler of the design's §13.3, on a channel whose handlers reply."
-  (kwspec:on amqp (contract device-announce))) ;! :comes-with-phase-2d
-
-(defspec later-contract-matched () ()
-  "Has a matcher too."
-  (kwspec:on amqp #t (contract device-announce))) ;! :comes-with-phase-2d
-
-(defspec later-contract-second () ()
-  "Has it after a response of today."
-  (kwspec:on http-client #t (respond 200 "{}") (contract device-announce))) ;! :comes-with-phase-2d
 
 (defspec no-response () ()
   "Has a matcher alone."

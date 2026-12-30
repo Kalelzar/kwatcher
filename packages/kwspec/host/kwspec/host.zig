@@ -164,7 +164,7 @@ fn Predicate(comptime Of: type) type {
     return struct {
         of: Of,
         pub fn call(p: @This(), r: Record) !run_.Verdict {
-            return verdictOf(try p.of.call(r));
+            return .of(try p.of.call(r));
         }
     };
 }
@@ -179,7 +179,7 @@ pub fn awaitAll(ctx: anytype, sut: Sut, site: []const u8, later: []const u8, cla
     const ClausePredicate = struct {
         of: @TypeOf(predicate),
         pub fn call(p: @This(), clause: u32, r: Record) !run_.Verdict {
-            return verdictOf(try p.of.call(clause, r));
+            return .of(try p.of.call(clause, r));
         }
     };
     const held = try ctx.allocator.alloc(Record, clauses.len);
@@ -196,11 +196,6 @@ fn quantifierOf(quantifier: anytype) run_.Quantifier {
         .count => .count,
         .none => .none,
     };
-}
-
-fn verdictOf(v: anytype) run_.Verdict {
-    const failure = v.undecodable orelse return if (v.matches) .match else .other;
-    return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
 }
 
 pub fn checkFailed(ctx: anytype, sut: Sut, site: []const u8, expression: []const u8, values: anytype, differences: []const []const u8) error{ SpecFailed, OutOfMemory }!void {

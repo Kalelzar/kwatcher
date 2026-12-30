@@ -24,8 +24,8 @@
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
 //! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
-//! - `use.zig` writes out each `use` of another spec (§14), and each `verify`
-//!   of a contract with its state (§13.3).
+//! - `use.zig` writes out each `use` of another spec (§14), each `verify` of a
+//!   contract with its state, and each `contract` an `on` answers by (§13.3).
 //! - `start.zig` refuses what a `use` gives a CONFIG that is not right for
 //!   every input.
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
@@ -232,9 +232,9 @@ const kinds = struct {
 };
 
 /// End the handlers of each spec and state where they are to end (design
-/// §6.4), write out its `use`s (§14) and `verify`s (§13.3), and hold its body
-/// forms and those of each invariant to the channels of the suite (§4.3): the
-/// first, as a second is refused. Without one, `judge` says so.
+/// §6.4), write out its `use`s (§14), `verify`s and `contract`s (§13.3), and
+/// hold its body forms and those of each invariant to the channels of the suite
+/// (§4.3): the first, as a second is refused. Without one, `judge` says so.
 fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
@@ -249,7 +249,7 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     try use.lower(a, module, forms.items, pipeline.errors == 0);
     // What a used spec's arguments and CONFIG are made of is then in the
     // functions of the spec that uses it; so are a contract's and a state's.
-    for (forms.items) |p| for ([_][]const *form.Payload{ p.uses, p.verifies }) |all| for (all) |used| {
+    for (forms.items) |p| for ([_][]const *form.Payload{ p.uses, p.verifies, p.answers }) |all| for (all) |used| {
         try require(a, module, p.module, &.{used.module});
         try require(a, module, p.module, try requiredBy(a, module, used.module));
     };

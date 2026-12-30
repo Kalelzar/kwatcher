@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; What the SUT and who orders from it agree on (KWSPEC design §13): its own
-;;; suite verifies these, and the states they are given are defined there.
+;;; suite verifies these, and the states they are given are defined there. And
+;;; what the SUT and its upstream do, of which it is the consumer.
 
 (module kwspec-spec-library:contracts)
 (require kwspec)
@@ -45,4 +46,18 @@
   (request http (http:post "/orders" :body o))
   (response http (http:status 502) refusal (= (.error it) "upstream")))
 
-(export small-price order-request refusal prices-an-order refuses-without-a-price)
+(defstruct quoted-price
+  "What the upstream answers with."
+  (price u32 "In cents."))
+
+(defcontract quotes-a-mug ()
+  "The upstream has a price for a mug, and gives none away."
+  (request http (http:get "/price?item=mug"))
+  (response http (http:status 200) quoted-price (> (.price it) 0)))
+
+(defcontract quotes-any-item ((target string))
+  "The upstream has a price for whatever it is asked for."
+  (request http (http:get target))
+  (response http (http:status 200) quoted-price (> (.price it) 0)))
+
+(export small-price order-request refusal prices-an-order refuses-without-a-price quoted-price quotes-a-mug quotes-any-item)

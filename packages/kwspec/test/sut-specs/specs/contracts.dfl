@@ -15,7 +15,8 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; The SUT as the provider of the contracts it shares with others (KWSPEC
-;;; design §13.3), and the states they are given.
+;;; design §13.3), and the states they are given; then as the consumer of what
+;;; it asks its upstream for.
 
 (module kwspec-sut-specs:contracts)
 (require kwspec :use)
@@ -53,5 +54,41 @@
   "Any order is refused without a price, and none published."
   (verify refuses-without-a-price)
   (await (none amqp (priced-p raw))))
+
+(defspec asks-as-the-contract-says ((qty small-qty)) ()
+  "The upstream answers as its contract says, with any price there is, and an order of any quantity is priced by it."
+  (closed http-client amqp)
+  (on http-client (contract quotes-a-mug))
+  (send public (order "mug" qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.qty it) qty) (>= (.total it) qty) (= (*| u64 (/ (.total it) qty) qty) (.total it)))))
+
+(defspec is-quoted-anew () ()
+  "Each request that the contract matches gets a price of its own."
+  (let ((totals (list u64) nil))
+    (on http-client (contract quotes-any-item))
+    (foreach (range 0 6)
+      (declare (ignore it))
+      (send public (order "mug" 1)
+        (check (= (http:status raw) 201)))
+      (await (exactly-once amqp priced-order (priced-p raw))
+        (let ((total u64 (.total it)))
+          (check (= (length (filter totals (= it total))) 0))
+          (push-back totals total))))))
+
+(defspec is-quoted-what-the-spec-says () ()
+  "The value of a `:respond` is the answer, and may be made of what the contract's request has."
+  (on http-client (contract quotes-a-mug :respond (make-quoted-price :price 1250)))
+  (on http-client (contract quotes-any-item :respond (make-quoted-price :price (if (= target "/price?item=cup") 100 7))))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 3750)))
+  (send public (order "cup" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 300)))
+  (send public (order "jug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 21))))
 
 (export upstream-has-a-price)

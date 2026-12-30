@@ -346,4 +346,22 @@
   "The state fails, and so the contract is not held against the SUT."
   (verify asks-first))
 
+;; What a contract's handler answers, and does not.
+(defspec says-what-a-contract-answered () ()
+  "Expects nothing to cost anything, of the prices that a contract gives: which they are, the seed says."
+  (let ((totals (list u64) nil))
+    (on http-client (contract quotes-any-item))
+    (foreach (range 0 4)
+      (declare (ignore it))
+      (send public (order "mug" 1))
+      (await (exactly-once amqp priced-order (priced-p raw))
+        (push-back totals (.total it))))
+    (check (= (length totals) 0))))
+
+(defspec asks-what-the-contract-has-not () ((driver.upstream.timeout_ms 300))
+  "Orders a cup, whose price the contract of a mug says nothing of."
+  (on http-client (contract quotes-a-mug))
+  (send public (order "cup" 3)
+    (check (= (http:status raw) 201))))
+
 (export shipped-order)

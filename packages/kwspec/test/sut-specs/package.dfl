@@ -104,6 +104,8 @@
                       "--must-fail" "breaks-a-contract-by-its-status"
                       "--must-fail" "leaves-a-contract-unanswered"
                       "--must-fail" "is-not-in-the-state"
+                      "--must-fail" "says-what-a-contract-answered"
+                      "--must-fail" "asks-what-the-contract-has-not"
                       "--must-fail" "crash"
                       "--must-fail" "crash-at-startup"
                       "--must-fail" "undelivered-to-its-own-exchange"))

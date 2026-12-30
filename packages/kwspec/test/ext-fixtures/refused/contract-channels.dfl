@@ -1,0 +1,65 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The channel of an `on` that answers as a contract does: one of the
+;;; contract's family on which the SUT asks (design §13.3).
+
+(module kwspec-fixtures:contract-channels)
+(require kwspec)
+(require kwspec:http)
+
+(defsuite suite
+    ((http-client :inverted)
+     (idp :inverted :driver http-client)
+     (public :real :driver http)
+     (amqp :inverted)
+     (cron :injected))
+  "Has every kind of channel.")
+
+(defcontract answers ()
+  "Is of the family http."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec on-the-broker () ()
+  "Answers a publish."
+  (kwspec:on amqp (contract answers)) ;! no `on` may answer the channel 'amqp' — its driver is amqp, and a contract of the family http answers on a channel of the driver http-client, which is :inverted
+  (kwspec:on amqp #t (contract answers :respond "x"))) ;! no `on` may answer the channel 'amqp' — its driver is amqp, and a contract of the family http answers
+
+(defspec on-the-way-in () ()
+  "Answers what the spec itself sends."
+  (kwspec:on public (contract answers))) ;! no `on` may answer the channel 'public' — its driver is http, and a contract of the family http answers on a channel of the driver http-client, which is :inverted
+
+(defspec on-the-clock () ()
+  "Answers a tick."
+  (kwspec:on cron #t (respond 200 "{}") (contract answers))) ;! no `on` may answer the channel 'cron' — its driver is cron, and a contract of the family http answers
+
+(defspec on-none () ()
+  "Names a channel the suite has not."
+  (kwspec:on nowhere (contract answers))) ;! the suite has no channel 'nowhere'
+
+(defstate (answered)
+  "A state is held to the same."
+  (kwspec:on amqp (contract answers))) ;! no `on` may answer the channel 'amqp' — its driver is amqp, and a contract
+
+(defspec on-each-that-asks () ()
+  "Is right."
+  (kwspec:on http-client (contract answers))
+  (kwspec:on idp #t (respond 200 "{}") (contract answers)))
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

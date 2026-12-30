@@ -83,6 +83,8 @@ pub const Payload = struct {
     uses: []const *Payload = &.{},
     /// The contracts its `verify`s name, and their states (use.zig).
     verifies: []const *Payload = &.{},
+    /// The contracts its `on`s answer by (use.zig).
+    answers: []const *Payload = &.{},
     defined: bool = false,
 
     /// What it has of a spec, when it has a body of body forms.

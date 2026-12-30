@@ -236,10 +236,34 @@ response an `await-timeout`.
 
 A `defstate` has the body of a spec, runs only in a `verify`, and is one of the
 program that has the `verify`; the contract may be in a library that both sides
-depend on. What fails in it is a precondition of the spec, as in a used spec.
-Contracts over `amqp`, a provider that is not the SUT and
-`(on CHANNEL (contract NAME))` come with later cards of phase 2d
+depend on. What fails in it is a precondition of the spec, as in a used spec
 ([docs/delta/2D-K2.md](docs/delta/2D-K2.md)).
+
+The suite of the side that asks has the contract answer its application, on an
+`http-client` channel:
+
+```lisp
+(defcontract quotes-any-item ((target string))
+  "The upstream has a price for whatever it is asked for."
+  (request http (http:get target))
+  (response http (http:status 200) quoted-price (> (.price it) 0)))
+
+(on http-client (contract quotes-any-item))
+(on http-client (contract quotes-any-item :respond (make-quoted-price :price (if (= target "/price?item=cup") 100 7))))
+```
+
+The handler takes each request that the contract's could have been, and no other.
+The first answers each with a response of its own that is generated of the
+contract's type, until one of 100 satisfies its predicate: the same for the same
+seed. The second answers with the value of an expression, in which the contract's
+parameters are what the request has. Either is held to the contract as the
+response to a `verify` is. When it has no such response, the spec is wrong, not
+the application: a harness error that names the contract, exit status 3. A
+`(contract NAME)` may also stand after a matcher and among `respond`s, as any
+response ([docs/delta/2D-K3.md](docs/delta/2D-K3.md)).
+
+Contracts over `amqp` and a provider that is not the SUT come with later cards of
+phase 2d.
 
 The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
 by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that
