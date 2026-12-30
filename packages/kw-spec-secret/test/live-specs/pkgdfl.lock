@@ -1,0 +1,12 @@
+;;; pkgdfl.lock: the packages the package kw-spec-secret-live depends on, as dfl lock resolved them (docs/pkgdfl/design.md §6.4).
+;;; Generated: dfl lock writes it, and dfl build refuses one that disagrees with the package files.
+(lockfile 4 :package kw-spec-secret-live)
+(lazy kw-amqp :registry zig :path "../../../amqp")
+(lazy kw-core :registry zig :path "../../../core")
+(lazy kw-cron :registry zig :path "../../../cron")
+(lazy kw-kwev :registry zig :path "../../../kwev")
+(lazy kw-protocol :registry zig :path "../../../protocol")
+(lazy kw-spec-secret :registry local :path "../..")
+(lazy kwatcher :registry zig :path "../../../runtime")
+(lazy kwspec :registry local :path "../../../kwspec")
+(expander dfull :packages (kw-spec-secret-live))

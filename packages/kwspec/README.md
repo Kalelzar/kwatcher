@@ -148,6 +148,9 @@ case, before the case's SUT starts, and the re-runs of a case have its value too
 When it raises, or returns nil, the spec ends in `environment`, without a verdict.
 In another suite a live argument does not compile.
 
+The package [kw-spec-secret](../kw-spec-secret/README.md) has that
+`live-refresh-token`, which asks a secret store.
+
 Nothing that the harness writes has the value: there is `<redacted rt>` instead,
 in the inputs of a report, a record, the values of a `check`, what the SUT wrote to
 its standard error, and both files of `--report`. It is found as it is, and as a
