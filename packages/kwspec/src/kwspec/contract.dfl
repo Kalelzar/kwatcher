@@ -161,10 +161,6 @@
   "TEXT, of a `NAME%payload`."
   text)
 
-(defun types-text ((text string))
-  "TEXT, of a `NAME%types`."
-  text)
-
 (defun whether ((matches bool))
   "MATCHES, of a `NAME%matches`."
   matches)
@@ -179,4 +175,4 @@
   "A message that is none, until the extension knows how to generate one."
   (kwspec:host:make-message :kind kwspec:host:http-request :method "" :target "" :headers nil :body nil))
 
-(export request contract reading request-of same-target-p media-type-p payload-of header-of written body-text types-text whether unmet no-message)
+(export request contract reading request-of same-target-p media-type-p payload-of header-of written body-text whether unmet no-message)

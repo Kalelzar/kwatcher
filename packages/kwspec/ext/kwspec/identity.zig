@@ -41,14 +41,15 @@ const EnvType = Env.EnvType;
 const EnvObject = Env.EnvObject;
 
 /// What the functions `roots` reach, a line each: the hash, in hexadecimal,
-/// then the modules, sorted. Functions whose names start with `generated` are
-/// the contract's own.
-pub fn of(g: *gen.Generators, resolver: *Resolver.Resolver, roots: []const Node, generated: []const u8) ![]const u8 {
+/// then the modules, sorted. The function named `generated` does not count: it
+/// is made of the contract.
+pub fn of(g: *gen.Generators, resolver: *Resolver.Resolver, roots: []const Node, generated: ?u64) ![]const u8 {
     var w: Walk = .{ .g = g, .resolver = resolver, .source = resolver.source, .generated = generated };
     for (roots) |root| {
-        const function = root.function_definition;
-        try w.names(try w.written(root), function.loc.file);
-        try w.body(resolver.root.lookupFn(function.name).?);
+        const o = resolver.root.lookupFn(root.function_definition.name).?;
+        // The file DFL reads its names in: `root` itself has none.
+        try w.names(try w.written(root), o.function.loc.file);
+        try w.body(o);
     }
     const definitions = sorted(&w.definitions);
     var hash: std.crypto.hash.Blake3 = .init(.{});
@@ -82,7 +83,7 @@ const Walk = struct {
     g: *gen.Generators,
     resolver: *Resolver.Resolver,
     source: *const Resolver.PreparedModule,
-    generated: []const u8,
+    generated: ?u64,
     definitions: Texts = .empty,
     modules: Texts = .empty,
     /// The types, functions and values that are reached, as text.
@@ -94,7 +95,7 @@ const Walk = struct {
 
     /// Whether the definition named `name` counts; its module is then noted.
     fn counts(w: *Walk, name: []const u8) !bool {
-        if (std.mem.eql(u8, name, "kwspec") or std.mem.startsWith(u8, name, "kwspec:") or std.mem.startsWith(u8, name, w.generated)) return false;
+        if (std.mem.eql(u8, name, "kwspec") or std.mem.startsWith(u8, name, "kwspec:")) return false;
         if (std.mem.cutScalarLast(u8, name, ':')) |parts| try w.modules.put(w.g.a, parts[0], {});
         return true;
     }
@@ -103,15 +104,16 @@ const Walk = struct {
         return NormalForm.alloc(w.g.a, .{ .symbols = &w.source.symbol_table, .functions = &w.source.function_table }, node);
     }
 
-    /// Add the definition `node`, and the aliases it names.
+    /// Add the definition `node`, and what `names` finds in it.
     fn definition(w: *Walk, node: Node) anyerror!void {
         const text = try w.written(node);
         if ((try w.definitions.getOrPut(w.g.a, text)).found_existing) return;
         try w.names(text, Resolver.nodeLoc(&node).file);
     }
 
-    /// Reach the aliases that `text`, normalized source of the file `file`,
-    /// names: DFL leaves no trace of one in a type.
+    /// Reach the aliases, the constants and the error sets that `text`,
+    /// normalized source of the file `file`, names, however it spells them:
+    /// DFL leaves no trace of them in a type.
     fn names(w: *Walk, text: []const u8, file: []const u8) anyerror!void {
         const symbols = &w.source.symbol_table;
         const terminated = try w.g.a.dupeSentinel(u8, text, 0);
@@ -122,10 +124,15 @@ const Walk = struct {
             if (token.kind == .eof) return;
             if (token.kind != .symbol) continue;
             const id = symbols.table.getIndex(terminated[token.loc.start..token.loc.end]) orelse continue;
-            const other = if (w.resolver.ctx.qualifiedFrom(.symbol, id, file)) |use| use.name.other else id;
-            for ([_]u64{ id, other }) |name| {
-                const alias = named(w.source.aliases, name) orelse continue;
-                if (try w.counts(symbols.get(name))) try w.definition(.{ .alias_definition = alias });
+            for (w.resolver.ctx.readingsOf(w.source, .symbol, id, file)) |reading| {
+                const name = reading orelse continue;
+                if (named(w.source.aliases, name)) |alias| {
+                    if (try w.counts(symbols.get(name))) try w.definition(.{ .alias_definition = alias });
+                } else if (named(w.source.error_sets, name)) |set| {
+                    if (try w.counts(symbols.get(name))) try w.definition(.{ .error_set_definition = set });
+                } else if (named(w.source.constants, name) != null) {
+                    try w.object(w.resolver.root.lookup(name) orelse continue);
+                } else continue;
                 break;
             }
         }
@@ -270,6 +277,7 @@ const Walk = struct {
                 try w.nodes(x.body);
             },
             .function => |x| {
+                if (x.name == w.generated) return;
                 const name = w.source.function_table.get(x.name);
                 // The methods of a generic have one name.
                 if (!try w.counts(name) or !try w.first(try w.g.a.print("{s} {s}:{d}", .{ name, x.loc.file, x.loc.start_byte }))) return;

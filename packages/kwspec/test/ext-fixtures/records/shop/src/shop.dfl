@@ -34,4 +34,8 @@
   "What the SUT answers what it does not take."
   (error string "What was wrong."))
 
-(export line priced-line refusal)
+(defalias answer string "What the SUT says, whatever that is.")
+
+(defconstant longest u32 80 "How long a short answer may be.")
+
+(export line priced-line refusal answer longest)

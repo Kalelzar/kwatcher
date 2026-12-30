@@ -576,7 +576,7 @@ fn records(r: *Runner, sut: []const u8) !void {
     try p.expect("a run that fails", "");
     const before = try today(r);
     const said = try p.run(harness, Recorder.all, 0);
-    r.expect("--record", said, "\nharness: --record: 3 contracts verified\n");
+    r.expect("--record", said, "\nharness: --record: 5 contracts verified\n");
     const day = if (std.mem.endsWith(u8, try p.records_(), try r.arena.print("{s}\n", .{before}))) before else try today(r);
     try p.expect("the first run", try p.expected(lines, day));
 
@@ -618,8 +618,9 @@ fn records(r: *Runner, sut: []const u8) !void {
     if (cwd.access(r.io, Recorder.file, .{})) r.wrong("--record writes to the directory of another package", .{}) else |_| {}
 
     // The pin of a package that has a contract's types is in its identity,
-    // and in no other's; of one at a path the lock has none. The lock is read
-    // as the harness runs.
+    // and in no other's, also when an alias or a constant is all that the
+    // contract names of it; of one at a path the lock has none. The lock is
+    // read as the harness runs.
     const lock = try r.read(from ++ "pkgdfl.lock");
     const at_path = "(package kwspec-shop :registry local :path \"shop\")";
     if (std.mem.find(u8, lock, at_path) == null) return r.wrong("{s}pkgdfl.lock has no {s}", .{ from, at_path });
@@ -629,33 +630,38 @@ fn records(r: *Runner, sut: []const u8) !void {
         try p.write("pkgdfl.lock", try std.mem.replaceOwned(u8, r.arena, lock, at_path, pinned));
         _ = try p.run(harness, Recorder.all, 0);
     }
-    for ([_][]const u8{ "prices-a-line", "refuses-what-is-no-line", "refuses-in-its-own-words" }, [_]usize{ 3, 3, 1 }) |name, count| {
+    for ([_][]const u8{ "prices-a-line", "refuses-what-is-no-line", "refuses-in-any-words", "refuses-in-short", "refuses-in-its-own-words" }, [_]usize{ 3, 3, 3, 3, 1 }) |name, count| {
         const got = try p.identities(name);
         if (got.count() != count) r.wrong("--record with other pins: {s} has {d} identities, not {d}, in\n{s}", .{ name, got.count(), count, try p.records_() });
     }
     // Each lock makes another provider, whose records are beside the first's.
-    if (std.mem.countScalar(u8, try p.records_(), '\n') != 9) r.wrong("--record with other pins: not 9 records in\n{s}", .{try p.records_()});
+    if (std.mem.countScalar(u8, try p.records_(), '\n') != 15) r.wrong("--record with other pins: not 15 records in\n{s}", .{try p.records_()});
 
-    // A new form of the one, and of the other a new definition that its type
-    // reaches, through a function, in the package at a path: new identities,
-    // in the place of the old ones.
+    // A new form of the one, of another a new definition that its type
+    // reaches, through a function, in the package at a path, and of a third
+    // one that its PREDICATE calls, which has a name as kwspec's functions of
+    // it do: new identities, in the place of the old ones.
     try p.write("pkgdfl.lock", lock);
     try p.write(Recorder.file, older);
     for ([_][3][]const u8{
         .{ "src/records.dfl", "(= (.error it) \"body\")", "(> (length (.error it)) 3)" },
+        .{ "src/records.dfl", "  42)", "  43)" },
+        .{ "src/records.dfl", "%types) 42)", "%types) 43)" },
         .{ "shop/src/units.dfl", "most u32 50", "most u32 40" },
     }) |change| {
-        const text = try r.read(try std.mem.concat(r.arena, u8, &.{ from, change[0] }));
+        const text = try r.read(try p.path(change[0]));
         if (std.mem.count(u8, text, change[1]) != 1) return r.wrong("{s} has not one {s}", .{ change[0], change[1] });
         try p.write(change[0], try std.mem.replaceOwned(u8, r.arena, text, change[1], change[2]));
     }
     const changed = try p.harnessOf("records") orelse return r.wrong("records: no harness of the changed copy", .{});
     _ = try p.run(changed, Recorder.all, 0);
     const after = try p.records_();
-    if (std.mem.countScalar(u8, after, '\n') != 3 or std.mem.count(u8, after, "\t2020-02-29\n") != 1) r.wrong("--record of changed contracts:\n{s}", .{after});
+    if (std.mem.countScalar(u8, after, '\n') != 5 or std.mem.count(u8, after, "\t2020-02-29\n") != 2) r.wrong("--record of changed contracts:\n{s}", .{after});
     var old = std.mem.tokenizeAny(u8, older, "\r\n");
     while (old.next()) |line| {
-        const kept = std.mem.startsWith(u8, line, "kwspec-records:refuses-in-its-own-words\t");
+        const kept = for ([_][]const u8{ "its-own-words", "short" }) |in| {
+            if (std.mem.startsWith(u8, line, try r.arena.print("kwspec-records:refuses-in-{s}\t", .{in}))) break true;
+        } else false;
         if ((std.mem.find(u8, after, line) != null) != kept) r.wrong("--record of changed contracts: {s}\nis {s}there:\n{s}", .{ line, if (kept) "not " else "", after });
     }
 }
