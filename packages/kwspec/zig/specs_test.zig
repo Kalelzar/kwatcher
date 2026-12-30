@@ -47,7 +47,9 @@
 //!   each runs the specs of its own and no other; that of the integration one
 //!   which fails is made no smaller and runs twice more (design §7.4);
 //!   `--report` writes for the implementer what such a suite lets him see, and
-//!   of the visible suite all that it writes for the gate.
+//!   of the visible suite all that it writes for the gate. Those of the
+//!   integration one with a live argument never have its value in what they
+//!   say, and without one come to no verdict (`live`).
 
 const std = @import("std");
 
@@ -56,8 +58,9 @@ const package = "test/sut-specs";
 
 /// The spec packages beside `package`, a suite each: what `--all --seed 7`
 /// writes, whose specs are all that `--list` names, and what its standard
-/// error has. `implementer` is all that `--report` writes for him.
-const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says: []const []const u8, implementer: []const u8 }{
+/// error has. `implementer` is what `--report` writes for him: all of it, but
+/// for `more`, where a report follows with what no two runs have the same.
+const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says: []const []const u8, implementer: []const u8, more: bool = false }{
     .{
         .package = "test/holdout-specs",
         .exit = 1,
@@ -77,8 +80,14 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
         .package = "test/integration-specs",
         .exit = 1,
         .ran = "qty-below-100\tfailed check\n" ++
+            "a-live-argument-reaches-the-sut\tpassed\n" ++
+            "a-live-argument-is-not-shown\tfailed await-violation\n" ++
+            "a-live-argument-in-a-crash\tfailed crash\n" ++
+            "a-live-argument-with-no-price\tfailed blocked-send\n" ++
+            "a-live-argument-in-a-check\tfailed check\n" ++
+            "uses-a-live-argument\tblocked by a-live-argument-in-a-check\n" ++
             "an-order-of-any-quantity-is-priced\tpassed\n" ++
-            "2 specs: 1 passed, 1 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+            "8 specs: 2 passed, 5 failed, 1 blocked, 0 harness error, 0 environment; seed 7\n",
         // `qty-below-100` is that of `package`, which `failing` has shrunk
         // and run ten times again: here it starts the SUT for its 2 cases,
         // and twice more.
@@ -86,6 +95,18 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "harness: the spec 'qty-below-100' failed in its case 2 of 5, seed 7: running it again 2 times\n",
             "\n  case 2 of 5\n    qty = 4294967295\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/failing.dfl:",
             "spec an-order-of-any-quantity-is-priced: passed\n  cases 5, seed 7\n",
+            // A live argument: beside a generated one, which is as without it.
+            "spec a-live-argument-reaches-the-sut: passed\n  cases 5, seed 7\n",
+            "\n  case 1 of 5\n    qty = 1\n    rt = <redacted rt>\n  not shrunk (integration suite)\n  failed 2 of 2 re-runs\nat specs/live.dfl:",
+            // In a record, as JSON, longer than a report shows a body.
+            " may:\n    amqp publish amq.direct/orders.priced {\"item\":\"<redacted rt>\",\"qty\":1,\"total\":1250}\n",
+            // In what the SUT logs, and in a URL.
+            "\nwarning(kwspec_sut): no price for '<redacted rt>': UnexpectedStatus\n",
+            "\n  http-client request GET http://upstream.test/price?item=<redacted rt> waited ",
+            // In the values of a check, and where they differ.
+            "  #S(kwspec-spec-library:orders:priced-order :item \"item=<redacted rt>\" :qty 1 :total 2)\n",
+            "    .item: \"<redacted rt>\" ≠ \"item=<redacted rt>\"\n",
+            "\n    a-live-argument-in-a-check.rt = <redacted a-live-argument-in-a-check.rt>\n",
         },
         // The report and no more: neither the progress nor the summary.
         .implementer = "spec qty-below-100: failed: check\n" ++
@@ -99,7 +120,9 @@ const beside = [_]struct { package: []const u8, exit: u8, ran: []const u8, says:
             "at specs/failing.dfl:26: (check (< qty 100))\n" ++
             "  (< qty 100)\n" ++
             "     |\n" ++
-            "     4294967295\n",
+            "     4294967295\n" ++
+            "spec a-live-argument-is-not-shown: failed: await-violation\n",
+        .more = true,
     },
 };
 
@@ -426,7 +449,7 @@ const fixtures = [_]Fixture{
     } },
 };
 
-const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR]\n";
+const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--secret-config FILE]\n";
 
 const Runner = struct {
     arena: std.mem.Allocator,
@@ -574,7 +597,50 @@ fn suiteBeside(r: *Runner, harness: []const u8, sut: []const u8, b: @TypeOf(besi
         r.wrong("{s} --all: {f}\n{s}{s}", .{ b.package, got.term, got.stdout, got.stderr });
     for (b.says) |text| r.expect(b.package, got.stderr, text);
     const written = try reports(r, b.package, got);
-    if (!std.mem.eql(u8, written.implementer, b.implementer)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ b.package, written.implementer, b.implementer });
+    if (!std.mem.startsWith(u8, written.implementer, b.implementer) or (!b.more and written.implementer.len > b.implementer.len)) r.wrong("{s}: implementer.txt is\n{s}not\n{s}", .{ b.package, written.implementer, b.implementer });
+    noSecret(r, b.package, got, written.gate, written.implementer);
+    if (std.mem.find(u8, got.stderr, "shrunk from") != null and std.mem.find(u8, got.stderr, "(integration suite)") != null) r.wrong("{s}: made something smaller:\n{s}", .{ b.package, got.stderr });
+}
+
+/// What each value of test/integration-specs/specs/live.dfl has, several times.
+const secret = "s3cr3t";
+
+/// The live arguments of the integration suite (design §10.3), whose harness
+/// is `harness`: their values are in nothing that it writes, and it asks for
+/// them before it starts a SUT.
+fn live(r: *Runner, harness: []const u8, sut: []const u8) !void {
+    const reaches = "a-live-argument-reaches-the-sut";
+    const no_value = "environment: the spec '" ++ reaches ++ "': token made no value for the live argument rt of its case 1 of 5, seed 7\n";
+    for ([_]struct { argv: []const []const u8, exit: u8, out: []const u8 = "", err: []const u8, implementer: bool = false }{
+        .{ .argv = &.{ "--spec", reaches, "--sut", sut }, .exit = 0, .err = "spec " ++ reaches ++ ": passed\n  cases 5, seed 7\n" },
+        .{ .argv = &.{ "--spec", reaches, "--sut", sut, "--secret-config", "store.json" }, .exit = 0, .err = "spec " ++ reaches ++ ": passed\n  cases 5, seed 7\n" },
+        // The FILE is what the function goes by, and the SUT is not started.
+        .{ .argv = &.{ "--spec", reaches, "--sut", sut, "--secret-config", "down" }, .exit = 3, .err = no_value },
+        .{ .argv = &.{ "--spec", reaches, "--sut", "no-such-sut", "--secret-config", "down" }, .exit = 3, .err = no_value },
+        .{
+            .argv = &.{ "--must-fail", reaches, "--sut", sut, "--secret-config", "down" },
+            .exit = 3,
+            .out = reaches ++ "\tenvironment\nmust-fail " ++ reaches ++ ": does not fail on the unmodified app (environment)\n" ++
+                "1 specs: 0 passed, 0 failed, 0 blocked, 0 harness error, 1 environment; seed 7\n",
+            .err = no_value,
+        },
+        .{ .argv = &.{ "--spec", "a-live-argument-in-a-crash", "--sut", sut }, .exit = 1, .err = "", .implementer = true },
+    }) |case| {
+        const got = try r.run(try std.mem.concat(r.arena, []const u8, &.{ &.{ harness, "--seed", "7", "--report", work }, case.argv }));
+        if (!std.meta.eql(got.term, .{ .exited = case.exit }) or !std.mem.eql(u8, got.stdout, case.out) or (case.err.len > 0 and !std.mem.eql(u8, got.stderr, case.err)))
+            r.wrong("{s} {s}: {f}\n{s}{s}", .{ case.argv[1], case.argv[case.argv.len - 1], got.term, got.stdout, got.stderr });
+        const written = try reports(r, case.argv[1], got);
+        if (case.implementer != (std.mem.count(u8, written.implementer, "<redacted rt>") == 2)) r.wrong("{s}: implementer.txt is\n{s}", .{ case.argv[1], written.implementer });
+        noSecret(r, case.argv[1], got, written.gate, written.implementer);
+    }
+    const empty = try r.run(&.{ harness, "--spec", reaches, "--sut", sut, "--secret-config", "" });
+    if (!std.meta.eql(empty.term, .{ .exited = 2 }) or !std.mem.eql(u8, empty.stderr, usage)) r.wrong("an empty --secret-config: {f}\n{s}", .{ empty.term, empty.stderr });
+}
+
+fn noSecret(r: *Runner, name: []const u8, got: std.process.RunResult, gate_txt: []const u8, implementer: []const u8) void {
+    for ([_][]const u8{ got.stdout, got.stderr, gate_txt, implementer }) |text| {
+        if (std.mem.find(u8, text, secret) != null) r.wrong("{s}: there is a secret in\n{s}", .{ name, text });
+    }
 }
 
 /// Runs the suite once; what it says on its standard error.
@@ -693,7 +759,11 @@ pub fn main(init: std.process.Init) !u8 {
     const sut = args[2];
 
     const harness = try build(&r, dfl, package) orelse return 1;
-    for (beside) |b| try suiteBeside(&r, try build(&r, dfl, b.package) orelse return 1, sut, b);
+    for (beside) |b| {
+        const own = try build(&r, dfl, b.package) orelse return 1;
+        try suiteBeside(&r, own, sut, b);
+        if (std.mem.endsWith(u8, b.package, "/integration-specs")) try live(&r, own, sut);
+    }
 
     const specs = try listed(&r, harness);
     const together = try suite(&r, harness, sut, specs);
@@ -776,6 +846,9 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .argv = &.{ harness, "--must-fail=", "--must-fail", "wrong-total", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--spec", "order-is-priced", "--sut", sut }, .says = usage },
         .{ .argv = &.{ harness, "--must-fail", "wrong-total", "--list" }, .says = usage },
+        // It has no live argument.
+        .{ .argv = &.{ harness, "--spec", "order-is-priced", "--sut", sut, "--secret-config", "x" }, .says = "harness: --secret-config is for a suite with a kwspec:live argument, and this one has none\n" },
+        .{ .argv = &.{ harness, "--all", "--sut", sut, "--secret-config", "" }, .says = usage },
         // What follows another option is its value.
         .{ .argv = &.{ harness, "--sut", "--must-fail" }, .says = usage },
     }) |case| {

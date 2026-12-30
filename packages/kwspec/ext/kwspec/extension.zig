@@ -194,6 +194,8 @@ fn translate(payload: *anyopaque, t: Extension.Translation) error{OutOfMemory}!v
     try translateNode(&p.configure, t);
     try translateNode(&p.entry, t);
     for (p.config()) |*setting| try translateNode(&setting.value, t);
+    // Those of its `use`s come later.
+    if (p.what == .spec) for (p.what.spec.args) |arg| if (arg.live) |live| try translateNode(&live.function, t);
     if (p.what == .contract) {
         const c = &p.what.contract;
         for ([_]*Parser.Node{ &c.holds, &c.envelope }) |node| try translateNode(node, t);
@@ -219,6 +221,7 @@ const kinds = struct {
     const no_suite_of_invariant = kind("no_suite", "an invariant in a program without a defsuite:");
     const duplicate_spec = kind("duplicate_spec", "a second spec of the program named");
     const duplicate_contract = kind("duplicate_contract", "a second contract of the module named");
+    const live_argument = kind("live_argument", "a live argument in a suite that is not :integration:");
     const ungeneratable_argument = kind("ungeneratable_argument", "no value is generated for the argument");
 };
 
@@ -254,6 +257,15 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         if (p.what == .spec or p.what == .invariant) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
+        if (p.what == .spec and !suite.what.suite.integration) for (p.what.spec.args) |arg| {
+            // One of a used spec is refused there.
+            if (arg.live == null or arg.of_use) continue;
+            p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, &.{.{ .loc = arg.loc, .problem = .{
+                .kind = kinds.live_argument,
+                .name = arg.name,
+                .detail = try a.print("the suite `{s}` is run with no secrets: only an :integration suite has credentials of real providers", .{suite.name}),
+            } }} });
+        };
     }
 }
 
@@ -292,6 +304,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 try define(a, module, node.loc, try registry.settings(a, module, p, spec.config, node.loc));
                 try define(a, module, node.loc, p.configure.function_definition);
                 try define(a, module, node.loc, p.entry.function_definition);
+                for (spec.args) |arg| if (arg.live) |live| if (!arg.of_use) try define(a, module, node.loc, live.function.function_definition);
                 if (verdict.problem == null) try specs.append(a, .{ .payload = p, .loc = node.loc });
             },
             .invariant => {
@@ -403,7 +416,7 @@ fn generate(pipeline: *Extension.Pipeline, module: *Resolver.PreparedModule, res
         // Without the executor.
         const params = function.function.signature.function.args.items[1..];
         const within = try a.alloc(?dfl.IntervalSet.IntervalSet, params.len);
-        for (params, within) |param, *set| set.* = try takenOf(a, module, resolver, checker, p, param.arg_name);
+        for (params, within, p.what.spec.args) |param, *set, arg| set.* = if (arg.live != null) null else try takenOf(a, module, resolver, checker, p, param.arg_name);
         generators.loc = node.loc;
         const run = try generators.case(p, params, within, &refused);
         try made.append(a, .{ .node = node, .name = p.name, .case = run, .generators = try generators.new.toOwnedSlice(a) });

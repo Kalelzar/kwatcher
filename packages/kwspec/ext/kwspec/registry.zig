@@ -37,8 +37,9 @@
 //!                    INTEGRATION "REPORT-INTEGRATION"))
 //!
 //! ENTRIES a chain of `(kwspec:main:with-entry ENTRIES "NAME" "DOC"
-//! "FILE:LINE" GENERATED USES #'NAME%case)` over `(kwspec:main:no-entries)`,
-//! GENERATED whether the spec has arguments, USES a chain of
+//! "FILE:LINE" GENERATED LIVE USES #'NAME%case)` over
+//! `(kwspec:main:no-entries)`, GENERATED whether the spec has arguments, LIVE
+//! whether one of them is a `kwspec:live`, USES a chain of
 //! `(kwspec:main:with-use USES "NAME")` over `(kwspec:main:no-uses)`, of the
 //! specs it has a `use` of (use.zig). `NAME%case` is gen.zig's.
 //! INTEGRATION is whether the suite is `:integration`.
@@ -185,6 +186,9 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             Code.string(spec.loc, p.function.function_definition.docstring),
             Code.string(spec.loc, try a.print("{s}:{d}", .{ p.file, spec.loc.line })),
             boolean(p.what.spec.args.len > 0),
+            boolean(for (p.what.spec.args) |arg| {
+                if (arg.live != null) break true;
+            } else false),
             uses,
             .{ .func_ref = .{ .loc = spec.loc, .symbol_id = try module.function_table.add(p.case) } },
         });

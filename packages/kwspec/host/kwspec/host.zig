@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const process = @import("process.zig");
 const records = @import("records.zig");
+const redact = @import("redact.zig");
 const run_ = @import("run.zig");
 const search = @import("search.zig");
 
@@ -316,12 +317,21 @@ pub fn report(ctx: anytype, s: Search, case: []const u8) ![]const u8 {
     const of = s.of.?;
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     of.report(case, &text.writer) catch return error.OutOfMemory;
+    const said = try redact.redacted(ctx.allocator, text.written());
     var stderr = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &.{});
-    stderr.interface.writeAll(text.written()) catch {};
-    note(text.written());
+    stderr.interface.writeAll(said) catch {};
+    note(said);
     of.deinit();
     gpa.destroy(of);
-    return text.written();
+    return said;
+}
+
+pub fn conceal(name: []const u8, value: []const u8) void {
+    redact.add(name, value) catch @panic("OOM");
+}
+
+pub fn redacted(ctx: anytype, text: []const u8) ![]const u8 {
+    return redact.redacted(ctx.allocator, text);
 }
 
 /// What the harness has written since `noted` was last asked: it runs one

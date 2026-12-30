@@ -1,0 +1,50 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What makes a live argument takes a context and the ARGs, and returns a
+;;; string: DFL says so where it is named.
+
+(module kwspec-fixtures:live-types)
+(require kwspec)
+
+(defun token ((context kwspec:live-context) (user string))
+  "Stands for what asks a secret store."
+  (declare (ignore context))
+  user)
+
+(defun alone ((user string))
+  "Takes no context."
+  user)
+
+(defspec by-no-function ((rt (kwspec:live tokens "ann"))) () ;! unresolved function 'kwspec-fixtures:live-types:tokens'
+  "Names a function that is not there."
+  (kwspec:closed amqp))
+
+(defspec by-one-of-no-context ((rt (kwspec:live alone))) () ;! argument type mismatch for 'user of kwspec-fixtures:live-types:alone' — expected string, got live-context
+  "Names one that takes no context."
+  (kwspec:closed amqp))
+
+(defspec of-a-number ((rt (kwspec:live token 5))) () ;! argument type mismatch for 'user of kwspec-fixtures:live-types:token' — expected string, got a number
+  "Gives a number for the user."
+  (kwspec:closed amqp))
+
+(defsuite suite ((amqp :inverted))
+  "Is of real providers."
+  :integration)
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

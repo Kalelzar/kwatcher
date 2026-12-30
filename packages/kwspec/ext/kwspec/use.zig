@@ -35,7 +35,8 @@
 //!
 //! - An argument that is not given becomes one of the spec the `use` is in,
 //!   `SPEC.ARG`, and so is generated and made smaller with its own. One of
-//!   SPEC that a `use` in SPEC left out does too, `SPEC.OTHER.ARG`.
+//!   SPEC that a `use` in SPEC left out does too, `SPEC.OTHER.ARG`. A live one
+//!   is made anew, by what makes SPEC's.
 //! - The settings of SPEC's CONFIG join those of the spec the `use` is in: the
 //!   SUT has them all as it starts. A path may be set by one CONFIG only.
 //!
@@ -256,7 +257,7 @@ const Walk = struct {
     late: std.ArrayList(form.Late) = .empty,
 
     const Error = Uses.Error;
-    const Generated = struct { name: []const u8, component: Parser.ArglistComponent };
+    const Generated = struct { name: []const u8, component: Parser.ArglistComponent, live: ?*form.Live };
 
     fn all(w: *Walk, nodes: []Node) Error!void {
         for (nodes) |*node| try w.walk(node);
@@ -416,7 +417,7 @@ const Walk = struct {
             var component = param;
             component.value.arg.type = t;
             component.value.arg.name = try u.fresh(dfl.Resolver.lastComponent(u.module.symbol_table.get(param.value.arg.name)));
-            try w.generated.append(a, .{ .name = try a.print("{s}.{s}", .{ prefix, arg.name }), .component = component });
+            try w.generated.append(a, .{ .name = try a.print("{s}.{s}", .{ prefix, arg.name }), .component = component, .live = arg.live });
             value.* = Uses.ref(loc, component.value.arg.name);
         }
         try w.join(loc, name, used, types, given, values);
@@ -626,7 +627,7 @@ const Walk = struct {
         for (w.generated.items, components, args, refs, ignorable) |g, *component, *arg, *node, *item| {
             const own = g.component.value.arg;
             component.* = g.component;
-            arg.* = .{ .name = g.name, .loc = own.loc, .of_use = true };
+            arg.* = .{ .name = g.name, .loc = own.loc, .of_use = true, .live = g.live };
             node.* = Uses.ref(own.loc, own.name);
             item.* = .{ .loc = own.loc, .name = own.name, .ignorable = true };
         }

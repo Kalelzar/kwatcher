@@ -18,6 +18,7 @@
 //! §4.8), and the functions each stands for:
 //!
 //!   (defspec NAME ((ARG TYPE)...) ((PATH VALUE)...) "DOC" FORM...)
+//!     an (ARG TYPE) may be (ARG (kwspec:live GEN LITERAL...))
 //!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"])...) "DOC" OPTION...)
 //!   (definvariant NAME "DOC" FORM)
 //!   (defcontract NAME ((PARAM TYPE)...) "DOC" [(given STATE ARG...)]
@@ -25,7 +26,9 @@
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
 //! runs it, and NAME%config, its CONFIG; each takes the spec's arguments,
-//! whose values are generated (gen.zig). A `defsuite` is the function NAME
+//! whose values are generated (gen.zig). One that is a `kwspec:live` is a
+//! string to them, which NAME%live-K, a function of the K-th argument, makes
+//! by a call of GEN. A `defsuite` is the function NAME
 //! (its channels), NAME%config and the program's `main`. The %settings
 //! functions NAME%config calls are made in registry.zig, as their names are
 //! those of no module's `require`. A `definvariant` is the function NAME and
@@ -108,7 +111,12 @@ pub const Arg = struct {
     loc: dfl.Parser.SrcLoc,
     /// One of a used spec, `SPEC.ARG`, that the `use` does not give.
     of_use: bool = false,
+    /// Of a `kwspec:live`; that of a used spec is the used spec's own.
+    live: ?*Live = null,
 };
+
+/// What makes a live argument: the function `NAME%live-K`, and GEN as written.
+pub const Live = struct { function: Node, gen: []const u8 };
 
 pub const Suite = struct {
     channels: []const Channel = &.{},
@@ -524,6 +532,7 @@ const Reading = struct {
         const written = (if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null) orelse
             return r.expected(r.form, 2, "the arglist, a list of (NAME TYPE)");
         const args = try r.arguments(written, "ex", "has the name of the executor the body forms use");
+        const gens = try r.liveGens(written);
         if (r.items.len <= 3) return r.expected(r.form, 3, "the CONFIG, a list of (PATH VALUE)");
         const settings = try r.config(r.form, 3);
         const doc = try r.docstring(4);
@@ -549,9 +558,10 @@ const Reading = struct {
             try b.list(&.{try b.list(&.{ ex, b.symbol("kwspec:executor"), try b.list(&.{ b.symbol("kwspec::enter"), ex }) })}),
             try b.list(try std.mem.concat(b.a, Form, &.{ &with, forms })),
         });
+        const arglist = try r.liveArguments(b, args, gens, doc);
         const names = try b.a.alloc(Form, args.len);
         for (names, args) |*name, arg| name.* = b.symbol(arg.name);
-        const params = try b.list(try std.mem.concat(b.a, Form, &.{ &.{try b.list(&.{ ex, b.symbol("kwspec:executor") })}, written }));
+        const params = try b.list(try std.mem.concat(b.a, Form, &.{ &.{try b.list(&.{ ex, b.symbol("kwspec:executor") })}, FormParser.plainList(&arglist).? }));
         // An argument may be there for the CONFIG alone, or for the body.
         const declared: ?Form = if (args.len == 0) null else try b.list(&.{
             b.symbol("declare"),
@@ -562,7 +572,7 @@ const Reading = struct {
             .module = r.p.module_name,
             .file = r.sourcePath(),
             .function = try r.named(r.name, params, doc, declared, body),
-            .configure = try r.configure(b, r.items[2], names, doc, declared),
+            .configure = try r.configure(b, arglist, names, doc, declared),
             .entry = try r.runs(b, params, names, doc),
             .what = .{ .spec = .{ .config = settings, .args = args } },
         };
@@ -602,6 +612,10 @@ const Reading = struct {
         const written = (if (r.items.len > 2) FormParser.plainList(&r.items[2]) else null) orelse
             return r.expected(r.form, 2, "the arglist, a list of (NAME TYPE)");
         const params = try r.arguments(written, "channel", "would be taken for the :channel of `verify`");
+        for (written) |*item| if (partsOf(&FormParser.plainList(item).?[1], "kwspec:live") != null) {
+            try r.wrong(FormParser.headSpan(item), "a contract's parameters are generated: only a defspec has a live argument", .{});
+            return error.Refused;
+        };
         const doc = try r.docstring(3);
         const b: Builder = .{ .a = r.p.allocator, .at = FormParser.headSpan(r.form) };
         const names = try b.a.alloc(Form, params.len);
@@ -822,7 +836,7 @@ const Reading = struct {
     /// The arguments of a spec, or the parameters of a contract, `written` in
     /// its arglist. Every one is generated, so none is optional. None may be
     /// named `taken`, which `why` says.
-    fn arguments(r: *Reading, written: []const Form, taken: []const u8, comptime why: []const u8) Error![]const Arg {
+    fn arguments(r: *Reading, written: []const Form, taken: []const u8, comptime why: []const u8) Error![]Arg {
         const out = try r.p.allocator.alloc(Arg, written.len);
         var whole = true;
         for (written, out, 0..) |*item, *arg, i| {
@@ -849,6 +863,67 @@ const Reading = struct {
         }
         // Refused now: the functions made of it would report it again.
         return if (whole) out else error.Refused;
+    }
+
+    /// For each of `written`, the arguments of a spec, the items after
+    /// `kwspec:live` when it is one: GEN and its ARGs, which are literals, as
+    /// what a secret is made of is no generated value.
+    fn liveGens(r: *Reading, written: []const Form) Error![]const ?[]const Form {
+        const out = try r.p.allocator.alloc(?[]const Form, written.len);
+        var whole = true;
+        for (written, out) |*item, *gen| {
+            const of = &FormParser.plainList(item).?[1];
+            gen.* = partsOf(of, "kwspec:live");
+            const parts = gen.* orelse continue;
+            if (parts.len == 0 or FormParser.plainSymbol(&parts[0]) == null) {
+                whole = false;
+                if (r.expected(of, 1, "the function that makes the live argument") == error.OutOfMemory) return error.OutOfMemory;
+                continue;
+            }
+            for (parts[1..], 2..) |*arg, i| switch (arg.data) {
+                .string, .integer, .float, .boolean, .nil => {},
+                else => {
+                    whole = false;
+                    if (r.expected(of, i, "a literal") == error.OutOfMemory) return error.OutOfMemory;
+                },
+            };
+        }
+        return if (whole) out else error.Refused;
+    }
+
+    /// The arglist that the functions of the spec have, where a live argument
+    /// is a string. Gives each of those of `args` what makes it:
+    ///
+    ///   (defun NAME%live-K ((context% kwspec:live-context))
+    ///     (catch (GEN context% ARG...) (#t nil)))
+    ///
+    /// One that makes no string does not fit `kwspec:main:maker`.
+    fn liveArguments(r: *Reading, b: Builder, args: []Arg, gens: []const ?[]const Form, doc: *const Form) Error!Form {
+        var out = r.items[2];
+        const items = try b.a.dupe(Form, FormParser.plainList(&out).?);
+        for (items, args, gens, 0..) |*item, *arg, gen, k| {
+            const parts = gen orelse continue;
+            const pair = try b.a.dupe(Form, FormParser.plainList(item).?);
+            const at: Builder = .{ .a = b.a, .at = FormParser.headSpan(&parts[0]) };
+            pair[1] = at.symbol("string");
+            item.data.list.items = pair;
+            const context = at.symbol("context%");
+            const call = try at.list(try std.mem.concat(b.a, Form, &.{ &.{ parts[0], context }, parts[1..] }));
+            const live = try b.a.create(Live);
+            live.* = .{
+                .function = try r.named(
+                    try b.a.print("{s}%live-{d}", .{ r.name, k }),
+                    try at.list(&.{try at.list(&.{ context, at.symbol("kwspec:live-context") })}),
+                    doc,
+                    null,
+                    try at.list(&.{ at.symbol("catch"), call, try at.list(&.{ at.boolean(true), .{ .span = at.at, .data = .nil } }) }),
+                ),
+                .gen = parts[0].data.symbol,
+            };
+            arg.live = live;
+        }
+        out.data.list.items = items;
+        return out;
     }
 
     /// `(defun NAME%config PARAMS (catch (NAME%settings ARG...) (#t nil)))`,

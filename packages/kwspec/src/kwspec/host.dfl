@@ -244,6 +244,16 @@
   "The report of S, whose case did not pass, which it prints too; CASE is its line that says which case it is, \"\" for a spec without arguments. S is no more."
   :effects (alloc io) :context)
 
+;;; The values of the `kwspec:live` arguments (design §10.3).
+
+(extern :function conceal ((name string) (value string)) nil
+  "Keeps VALUE, of the argument NAME, out of all that the harness writes from here on: it is `<redacted NAME>` there. Called before a SUT starts."
+  :effects (alloc mutable))
+
+(extern :function redacted ((text string)) string
+  "TEXT without the values `conceal` was given, also as they are in a string, in JSON or in a URL. What the harness writes goes through it, and so does what is cut short, before it is."
+  :effects (alloc) :context)
+
 ;;; What the harness wrote, for the two files of `--report` (design §2.3).
 
 (extern :function note ((text string)) nil
@@ -278,5 +288,5 @@
 (export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again summary exit-status report note noted write-reports
+        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports
         field record-header op status body)

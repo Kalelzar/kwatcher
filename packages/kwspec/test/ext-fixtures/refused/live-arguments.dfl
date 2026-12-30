@@ -1,0 +1,70 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A live argument is `(NAME (kwspec:live GEN ARG...))`, GEN a function's name
+;;; and each ARG a literal.
+
+(module kwspec-fixtures:live-arguments)
+(require kwspec)
+
+(defconstant user string "ann" "No literal where it is named.")
+
+(defun token ((context kwspec:live-context) (user string))
+  "Stands for what asks a secret store."
+  (declare (ignore context))
+  user)
+
+(defspec by-nothing ((rt (kwspec:live))) () ;! in defspec by-nothing: expected the function that makes the live argument, found the end of the form
+  "Does not say what makes it."
+  (kwspec:closed amqp))
+
+(defspec by-text ((rt (kwspec:live "ann"))) () ;! in defspec by-text: expected the function that makes the live argument, found the string "ann"
+  "Has a string for the function."
+  (kwspec:closed amqp))
+
+(defspec by-a-reference ((rt (kwspec:live #'token "ann"))) () ;! in defspec by-a-reference: expected the function that makes the live argument, found
+  "Has a reference, and no name."
+  (kwspec:closed amqp))
+
+(defspec of-a-name ((rt (kwspec:live token user))) () ;! in defspec of-a-name: expected a literal, found the symbol `user`
+  "Has a constant's name for a literal."
+  (kwspec:closed amqp))
+
+(defspec of-a-call ((qty u32) (rt (kwspec:live token (concat "a" "nn")))) () ;! in defspec of-a-call: expected a literal, found the list
+  "Has a call for a literal."
+  (kwspec:closed amqp))
+
+(defspec of-a-keyword ((rt (kwspec:live token :user "ann"))) () ;! in defspec of-a-keyword: expected a literal, found the keyword `:user`
+  "Has a keyword."
+  (kwspec:closed amqp))
+
+(defspec of-two ((rt (kwspec:live token user)) ;! in defspec of-two: expected a literal, found the symbol `user`
+                 (other (kwspec:live))) () ;! in defspec of-two: expected the function that makes the live argument, found the end of the form
+  "Has two that are wrong."
+  (kwspec:closed amqp))
+
+(defcontract of-a-contract ((rt (kwspec:live token "ann"))) ;! in defcontract of-a-contract: a contract's parameters are generated: only a defspec has a live argument
+  "Its parameters are generated."
+  (request http (kwspec:http:get rt))
+  (response http (kwspec:http:status 200) string))
+
+(defsuite suite ((amqp :inverted))
+  "Is of real providers."
+  :integration)
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

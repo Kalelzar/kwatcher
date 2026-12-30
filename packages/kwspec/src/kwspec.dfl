@@ -57,6 +57,14 @@
 (defalias record kwspec:host:record "A record of a channel (`raw`), which the driver modules read.")
 (defalias clause kwspec:host:clause "A clause of an `await-all`.")
 
+;;; What a GEN is given, the function of a `(NAME (kwspec:live GEN ARG...))` of
+;;; a spec's arguments, before its ARGs. It returns the value, a string; when it
+;;; raises, or returns nil, there is none.
+
+(defstruct live-context
+  "What the maker of a live argument has to go by."
+  (secret-config (or string nil) "The FILE of the harness's `--secret-config`; nil when it was given none. kwspec does not read it."))
+
 ;;; What the extension (ext/kwspec/) lowers a `defsuite` to: a function that
 ;;; returns the list of its channels, each made by `make-channel`.
 
@@ -645,7 +653,7 @@ top-level form has, as those one macro call makes have one column."
   (declare (ignore forms))
   (raise :comes-with-phase-2d))
 
-(export form-error ms seconds record clause channel make-channel executor make decode-body json-or-nil
+(export form-error ms seconds record clause live-context channel make-channel executor make decode-body json-or-nil
         verdict untyped-verdict verdict-of unread clause-of held
         some-or-exactly-once-clause await-all-clause refused
         body send await await-all on closed use verify)

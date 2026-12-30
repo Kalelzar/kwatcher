@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const core = @import("kw-core");
+const redact = @import("redact.zig");
 
 const CorrelationID = core.correlation.CorrelationID;
 
@@ -120,10 +121,7 @@ pub const Record = struct {
             },
             .cron, .control => for (r.fields) |f| try w.print(" {s}={s}", .{ f.name, f.value }),
         }
-        if (r.body.len > 0) {
-            const shown = r.body[0..@min(r.body.len, 512)];
-            try w.print(" {s}{s}", .{ shown, if (shown.len < r.body.len) "..." else "" });
-        }
+        if (r.body.len > 0) try w.print(" {f}", .{redact.Start{ .text = r.body, .most = 512, .more = "..." }});
     }
 };
 

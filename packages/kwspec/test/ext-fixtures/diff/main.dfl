@@ -41,9 +41,9 @@
 (defstruct maybe [t type] "Something that may be nil." (it (or t nil) "What."))
 
 (defun says ((what string) (lines (list string)))
-  "Writes WHAT, and LINES below it."
+  "Writes WHAT, and LINES below it, as a report has them."
   (std:io:format-line std:io:out "~A" what)
-  (foreach lines (std:io:format-line std:io:out "  ~A" it)))
+  (foreach lines (std:io:format-line std:io:out "  ~A" (kwspec:cut it))))
 
 (defun prints ((what string) (printed string))
   "Writes PRINTED, of WHAT, as a report has it."

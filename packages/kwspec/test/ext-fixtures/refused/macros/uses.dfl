@@ -100,6 +100,16 @@
 (kwspec-fixtures:macros:macros:forms ;! its body raises :expanded
  (definvariant beside "Calls a macro in its form." (kwspec-fixtures:macros:macros:refused)))
 
+;; What makes a live argument is no code: a macro there is no literal, and is
+;; not expanded.
+(defspec live-of-a-macro ((rt (kwspec:live nothing (kwspec-fixtures:macros:macros:refused)))) () ;! in defspec live-of-a-macro: expected a literal, found the list
+  "Has a macro's call for a literal."
+  (kwspec:closed amqp))
+(kwspec-fixtures:macros:macros:forms ;! in defspec made-live: expected a literal, found the list
+ (defspec made-live ((rt (kwspec:live nothing (kwspec-fixtures:macros:macros:refused)))) ()
+   "Is made by a macro."
+   (kwspec:closed amqp)))
+
 ;; A form of a later phase is refused before anything in it expands.
 (kwspec-fixtures:macros:macros:forms ;! `defstate` comes with KWSPEC's phase 2d
  (defstate (a-device-exists name)

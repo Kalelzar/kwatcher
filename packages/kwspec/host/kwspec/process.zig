@@ -28,6 +28,7 @@ const builtin = @import("builtin");
 const core = @import("kw-core");
 const kwev = @import("kw-kwev");
 const records = @import("records.zig");
+const redact = @import("redact.zig");
 
 const CorrelationID = core.correlation.CorrelationID;
 const File = std.Io.File;
@@ -500,7 +501,7 @@ pub const Process = struct {
             const text = &self.inbox.stderr;
             text.appendSlice(self.gpa, buf[0..n]) catch {};
             if (text.items.len > 2 * Inbox.stderr_kept)
-                text.replaceRangeAssumeCapacity(0, text.items.len - Inbox.stderr_kept, &.{});
+                text.replaceRangeAssumeCapacity(0, redact.cutBefore(text.items, text.items.len - Inbox.stderr_kept), &.{});
         }
         self.inbox.mutex.lockUncancelable(io);
         defer self.inbox.mutex.unlock(io);
@@ -608,8 +609,8 @@ const Log = struct {
                 };
                 try self.fresh.append(self.gpa, try kwev.tools.inspection.recordCid(scratch.allocator(), event.properties));
                 self.last.clearRetainingCapacity();
-                try self.last.print(self.gpa, "event {d} {s} {s}", .{
-                    event.event_id, event.data[0..@min(event.data.len, 512)], event.properties,
+                try self.last.print(self.gpa, "event {d} {f} {s}", .{
+                    event.event_id, redact.Start{ .text = event.data, .most = 512 }, event.properties,
                 });
             }
         }
