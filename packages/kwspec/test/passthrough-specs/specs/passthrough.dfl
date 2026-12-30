@@ -24,6 +24,16 @@
 (require kwspec:amqp :as amqp)
 (require kwspec:http :as http)
 (require kwspec-spec-library:orders :use)
+(require std:time)
+
+(defstruct quote-request
+  "What the SUT is asked for a quote with."
+  (item string "The item.")
+  (qty u32 "How many."))
+
+(defun quoted-at ((r record))
+  "When the upstream began to respond to R, in ms since the Unix epoch, as it says; one far off when it does not say."
+  (or (string->u128 (or (http:header "x-answered-at" (http:response r)) "")) 1000000000000000000))
 
 (defspec a-real-price-is-taken () ()
   "An order costs what the real upstream quotes, and its response is in the record of the request."
@@ -74,12 +84,26 @@
     (check (= (http:body raw) "{\"item\":\"mug\",\"qty\":1,\"total\":200}"))))
 
 (defspec a-slow-price-is-taken () ()
-  "A price the upstream's response is held for is taken as any."
-  (on http-client (price-p raw) (passthrough (delay (ms 300))))
+  "The SUT has a held price 300 ms or more after the upstream responded with it, and another request is answered meanwhile."
+  (on http-client (asks-p raw "mug") (passthrough (delay (ms 300))))
+  (on http-client #t (respond 200 "{\"price\":7}"))
   (send public (order "mug" 3)
-    (check (= (http:status raw) 201)))
-  (await (exactly-once http-client (price-p raw))
-    (check (= (http:status (http:response raw)) 200))))
+    (let ((answered u128 (std:time:now)))
+      (check (= (http:status raw) 201))
+      (await (exactly-once http-client (price-p raw))
+        (check (= (http:status (http:response raw)) 200))
+        (check (>= (-| u128 answered (quoted-at raw)) 300)))))
+  ;; Each quote waits for its price on a consumer thread of its own, so the cup
+  ;; is quoted while the mug's price is held.
+  (let ((asked u128 (std:time:now)))
+    (send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "mug" :qty 3) :reply-to "quotes.back"))
+    (send amqp (amqp:message "amq.direct" "orders.quote" (make-quote-request :item "cup" :qty 1) :reply-to "quotes.back"))
+    (await (some amqp priced-order (and (amqp:publish-p raw "amq.direct" "quotes.back") (= (.item it) "cup")))
+      (let ((answered u128 (std:time:now)))
+        (check (< (-| u128 answered asked) 300))))
+    (await (some amqp priced-order (and (amqp:publish-p raw "amq.direct" "quotes.back") (= (.item it) "mug")))
+      (let ((answered u128 (std:time:now)))
+        (check (>= (-| u128 answered asked) 300))))))
 
 (defspec a-price-too-late-is-502 () ((driver.upstream.timeout_ms 200))
   "A price held for longer than the SUT waits for it is one it does not get."
