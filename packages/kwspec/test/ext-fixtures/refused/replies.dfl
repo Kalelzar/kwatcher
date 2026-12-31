@@ -24,6 +24,10 @@
      (idp :inverted :driver http-client))
   "Binds two channels that take answers.")
 
+(defspec has-no-response () ()
+  "Has a matcher alone."
+  (kwspec:on amqp #t)) ;! :malformed-form
+
 (defspec replies-with-nothing () ()
   "Has no payload."
   (kwspec:on amqp #t (reply))) ;! :malformed-form

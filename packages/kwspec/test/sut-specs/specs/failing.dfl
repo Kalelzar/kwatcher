@@ -346,4 +346,44 @@
   "The state fails, and so the contract is not held against the SUT."
   (verify asks-first))
 
+;; What a contract's handler answers, and does not.
+(defspec says-what-a-contract-answered () ()
+  "Expects nothing to cost anything, of the prices that a contract gives: which they are, the seed says."
+  (let ((totals (list u64) nil))
+    (on http-client (contract quotes-any-item))
+    (foreach (range 0 4)
+      (declare (ignore it))
+      (send public (order "mug" 1))
+      (await (exactly-once amqp priced-order (priced-p raw))
+        (push-back totals (.total it))))
+    (check (= (length totals) 0))))
+
+(defspec asks-what-the-contract-has-not () ((driver.upstream.timeout_ms 300))
+  "Orders a cup, whose price the contract of a mug says nothing of."
+  (on http-client (contract quotes-a-mug))
+  (send public (order "cup" 3)
+    (check (= (http:status raw) 201))))
+
+;; The same over the broker, where the response is what the SUT publishes to the
+;; message's reply-to.
+(defcontract quotes-a-discount ((o order-request) (back queue-name))
+  "What is quoted costs less than one of it at the upstream."
+  (given upstream-has-a-price 1250)
+  (request amqp (amqp:message "amq.direct" "orders.quote" o :reply-to back))
+  (response amqp priced-order (< (.total it) 1250)))
+
+(defcontract quotes-without-a-price ()
+  "A quote is answered, whatever the upstream does."
+  (given upstream-has-no-price)
+  (request amqp (amqp:message "amq.direct" "orders.quote" "{\"item\":\"mug\",\"qty\":3}" :reply-to "quotes.back"))
+  (response amqp string))
+
+(defspec breaks-a-contract-over-the-broker () ()
+  "Quotes the wrong total for a contract."
+  (verify quotes-a-discount))
+
+(defspec leaves-a-message-unanswered () ()
+  "Rejects the contract's message, as it has no price."
+  (verify quotes-without-a-price))
+
 (export shipped-order)

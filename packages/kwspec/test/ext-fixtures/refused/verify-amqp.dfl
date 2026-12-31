@@ -14,22 +14,49 @@
 ;;; You should have received a copy of the GNU General Public License along
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
-;;; A contract of the family amqp comes later, and so does its `verify`.
+;;; The channel of a `verify` of a contract of the family amqp, in a suite with
+;;; two of the driver.
 
 (module kwspec-fixtures:verify-amqp)
 (require kwspec)
 (require kwspec:amqp)
+(require kwspec:http)
 
-(defsuite over-the-broker ((amqp :inverted)) "Has a broker.")
+(defsuite over-two-brokers
+    ((amqp :inverted)
+     (events :inverted :driver amqp)
+     (public :real :driver http)
+     (idp :inverted :driver http-client)
+     (cron :injected))
+  "Has two.")
 
-(defcontract acks ()
-  "Is over the broker."
-  (request amqp (kwspec:amqp:message "amq.direct" "client.announce" "{}" :reply-to "back")) ;! in defcontract acks: a contract of the family amqp comes with KWSPEC's phase 2d
+(defcontract acks ((back string))
+  "Is over a broker."
+  (request amqp (kwspec:amqp:message "amq.direct" "client.announce" "{}" :reply-to back))
   (response amqp string))
 
-(defspec verifies-it () ()
-  "Does not compile while its contract does not."
-  (kwspec:verify acks))
+(defcontract answers ()
+  "Is of the family http."
+  (request http (kwspec:http:get "/"))
+  (response http (kwspec:http:status 200) string))
+
+(defspec names-none () ()
+  "Does not say which."
+  (kwspec:verify acks)) ;! a `verify` with no channel to send on, of the contract 'acks' — of the family amqp the suite 'over-two-brokers' binds amqp and events that it can send on: name one, as in `(verify acks :channel amqp)`
+
+(defspec names-one-of-another-kind () ()
+  "Names one of the other family, one the suite has not, and for a contract of the other family a broker."
+  (kwspec:verify acks :channel public) ;! of the contract 'acks' — `public` is none it can send on: of the family amqp the suite 'over-two-brokers' binds amqp and events that it can send on
+  (kwspec:verify acks :channel idp) ;! of the contract 'acks' — `idp` is none it can send on
+  (kwspec:verify acks :channel cron) ;! of the contract 'acks' — `cron` is none it can send on
+  (kwspec:verify acks :channel nowhere) ;! of the contract 'acks' — `nowhere` is none it can send on
+  (kwspec:verify answers :channel events)) ;! of the contract 'answers' — `events` is none it can send on: of the family http the suite 'over-two-brokers' binds public that it can send on
+
+(defspec names-each () ()
+  "Is right, and so is one that needs to name none."
+  (kwspec:verify acks :channel amqp)
+  (kwspec:verify acks :channel events :back "x")
+  (kwspec:verify answers))
 
 (defun nothing () "A module exports something." nil)
 

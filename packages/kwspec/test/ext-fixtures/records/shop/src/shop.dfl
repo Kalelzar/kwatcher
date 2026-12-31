@@ -1,0 +1,39 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The types of the messages.
+
+(module kwspec-shop)
+(require kwspec-shop:units :use)
+
+(defstruct line
+  "An item of an order."
+  (item string "The item.")
+  (qty few "How many."))
+
+(defstruct priced-line
+  "What the SUT answers a line with."
+  (item string "The item.")
+  (qty u32 "How many.")
+  (total cents "What they cost."))
+
+(defstruct refusal
+  "What the SUT answers what it does not take."
+  (error string "What was wrong."))
+
+(defalias answer string "What the SUT says, whatever that is.")
+
+(export line priced-line refusal answer)

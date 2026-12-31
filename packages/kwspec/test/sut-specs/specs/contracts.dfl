@@ -15,10 +15,13 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; The SUT as the provider of the contracts it shares with others (KWSPEC
-;;; design §13.3), and the states they are given.
+;;; design §13.3), and the states they are given; then as the consumer of what
+;;; it asks its upstream for.
 
 (module kwspec-sut-specs:contracts)
 (require kwspec :use)
+(require kwspec:amqp :as amqp)
+(require kwspec:cron :as cron)
 (require kwspec:http :as http)
 (require kwspec-spec-library:contracts :use)
 (require kwspec-spec-library:orders :use)
@@ -54,4 +57,70 @@
   (verify refuses-without-a-price)
   (await (none amqp (priced-p raw))))
 
-(export upstream-has-a-price)
+(defspec asks-as-the-contract-says ((qty small-qty)) ()
+  "The upstream answers as its contract says, with any price there is, and an order of any quantity is priced by it."
+  (closed http-client amqp)
+  (on http-client (contract quotes-a-mug))
+  (send public (order "mug" qty)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.qty it) qty) (>= (.total it) qty) (= (*| u64 (/ (.total it) qty) qty) (.total it)))))
+
+(defspec is-quoted-anew () ()
+  "Each request that the contract matches gets a price of its own."
+  (let ((totals (list u64) nil))
+    (on http-client (contract quotes-any-item))
+    (foreach (range 0 6)
+      (declare (ignore it))
+      (send public (order "mug" 1)
+        (check (= (http:status raw) 201)))
+      (await (exactly-once amqp priced-order (priced-p raw))
+        (let ((total u64 (.total it)))
+          (check (= (length (filter totals (= it total))) 0))
+          (push-back totals total))))))
+
+(defspec is-quoted-what-the-spec-says () ()
+  "The value of a `:respond` is the answer, and may be made of what the contract's request has."
+  (on http-client (contract quotes-a-mug :respond (make-quoted-price :price 1250)))
+  (on http-client (contract quotes-any-item :respond (make-quoted-price :price (if (= target "/price?item=cup") 100 7))))
+  (send public (order "mug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 3750)))
+  (send public (order "cup" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 300)))
+  (send public (order "jug" 3))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 21))))
+
+(defspec keeps-the-quote-contract () ()
+  "Any order is quoted at any price, on whatever reply-to: the response is a publish, which no form need match."
+  (closed amqp)
+  (verify quotes-an-order))
+
+(defspec keeps-the-quote-contract-for-an-order () ()
+  "What the verify gives is in the message. Its response is in the window, once, as that of a send is, and a second one on the same reply-to is that of the second message."
+  (closed amqp)
+  (foreach (range 2 4)
+    (let ((qty small-qty (wrap u32 it)))
+      (verify quotes-an-order :o (make-order-request :item "mug" :qty qty) :price 7 :back "quotes.back" :channel amqp)
+      (await (exactly-once amqp priced-order (amqp:publish-p raw "amq.direct" "quotes.back"))
+        (check (= (.item it) "mug") (= (.qty it) qty) (= (.total it) (* 7 (wrap u64 qty))))))))
+
+(defspec is-told-of-a-low-stock () ()
+  "The SUT asks for the stock, gets a reply that its contract has, and publishes that the stock is low."
+  (closed amqp)
+  (on amqp (contract tells-a-low-stock))
+  (send cron (cron:tick "stock_check"))
+  (await (exactly-once amqp stock-left (amqp:publish-p raw "amq.direct" "stock.low"))
+    (check (< (.left it) 5))))
+
+(defspec is-told-what-the-spec-says () ()
+  "The value of a `:respond` is the reply, made of what the SUT's publish has."
+  (closed amqp)
+  (on amqp (contract tells-the-stock :respond (make-stock-left :item (concat (.item ask) " on " back) :left (if (= (.item ask) "mug") 4 5))))
+  (send cron (cron:tick "stock_check"))
+  (await (exactly-once amqp stock-left (amqp:publish-p raw "amq.direct" "stock.low"))
+    (check (= (.item it) "mug on sut.stock") (= (.left it) 4))))
+
+(export upstream-has-a-price upstream-has-no-price)

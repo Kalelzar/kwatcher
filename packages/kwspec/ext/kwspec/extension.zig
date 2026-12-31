@@ -24,8 +24,8 @@
 //! - `registry.zig` builds what needs the whole program: the registry and
 //!   `main` (§3.5), and the settings of each CONFIG.
 //! - `handlers.zig` ends each handler with the form around its `on` (§6.4).
-//! - `use.zig` writes out each `use` of another spec (§14), and each `verify`
-//!   of a contract with its state (§13.3).
+//! - `use.zig` writes out each `use` of another spec (§14), each `verify` of a
+//!   contract with its state, and each `contract` an `on` answers by (§13.3).
 //! - `start.zig` refuses what a `use` gives a CONFIG that is not right for
 //!   every input.
 //! - `gen.zig` makes the generators of the specs' arguments, and what runs a
@@ -34,6 +34,8 @@
 //! - `channels.zig` reads the body forms of a spec: the channels they name,
 //!   the one a `verify` sends on, and the `on`s that come after each form that
 //!   waits.
+//! - `fixtures.zig` looks up what each `respond-recorded` names in the index of
+//!   the package's fixtures (§10.4).
 //! - `invariant.zig` gives the body forms their meaning in a `definvariant`
 //!   (§6.9).
 //! - `diff.zig` makes the methods `kwspec:diff` compares the types of the
@@ -60,6 +62,7 @@ const channels = @import("channels.zig");
 const check = @import("check.zig");
 const contract = @import("contract.zig");
 const diff = @import("diff.zig");
+const fixtures = @import("fixtures.zig");
 const form = @import("form.zig");
 const handlers = @import("handlers.zig");
 const gen = @import("gen.zig");
@@ -203,8 +206,8 @@ fn translate(payload: *anyopaque, t: Extension.Translation) error{OutOfMemory}!v
     if (p.what == .spec) for (p.what.spec.args) |arg| if (arg.live) |live| try translateNode(&live.function, t);
     if (p.what == .contract) {
         const c = &p.what.contract;
-        for ([_]*Parser.Node{ &c.holds, &c.envelope }) |node| try translateNode(node, t);
-        if (c.payload) |*node| try translateNode(node, t);
+        try translateNode(&c.holds, t);
+        for ([_]*?Parser.Node{ &c.envelope, &c.payload }) |of| if (of.*) |*node| try translateNode(node, t);
         for (c.given) |*node| try translateNode(node, t);
     }
 }
@@ -232,15 +235,19 @@ const kinds = struct {
 };
 
 /// End the handlers of each spec and state where they are to end (design
-/// §6.4), write out its `use`s (§14) and `verify`s (§13.3), and hold its body
-/// forms and those of each invariant to the channels of the suite (§4.3): the
-/// first, as a second is refused. Without one, `judge` says so.
+/// §6.4), write out its `use`s (§14), `verify`s and `contract`s (§13.3), and
+/// hold its body forms and those of each invariant to the channels of the suite
+/// (§4.3): the first, as a second is refused. Without one, `judge` says so. The
+/// suite has the fixtures of the program too, as it has its `main`.
 fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     const module = pipeline.module orelse return;
     const a = pipeline.allocator;
+    var all_forms: std.ArrayList(*form.Payload) = .empty;
+    for (module.extension_forms) |node| if (payloadOf(node)) |p| try all_forms.append(a, p);
+    // After an error too, or DFL would report each `respond-recorded` besides.
+    const recorded = try fixtures.read(a, module, all_forms.items);
     var forms: std.ArrayList(*form.Payload) = .empty;
-    for (module.extension_forms) |node| {
-        const p = payloadOf(node) orelse continue;
+    for (all_forms.items) |p| {
         if (p.body() == null and p.what != .contract) continue;
         if (p.body() != null and pipeline.errors == 0) try handlers.scope(a, module, p);
         try forms.append(a, p);
@@ -249,7 +256,7 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
     try use.lower(a, module, forms.items, pipeline.errors == 0);
     // What a used spec's arguments and CONFIG are made of is then in the
     // functions of the spec that uses it; so are a contract's and a state's.
-    for (forms.items) |p| for ([_][]const *form.Payload{ p.uses, p.verifies }) |all| for (all) |used| {
+    for (forms.items) |p| for ([_][]const *form.Payload{ p.uses, p.verifies, p.answers }) |all| for (all) |used| {
         try require(a, module, p.module, &.{used.module});
         try require(a, module, p.module, try requiredBy(a, module, used.module));
     };
@@ -260,6 +267,9 @@ fn checkBodies(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
         const p = payloadOf(node) orelse continue;
         if (p.what == .suite) break p;
     } else return;
+    const found = try fixtures.check(a, pipeline.io, recorded);
+    suite.fixtures = found.fixtures;
+    suite.refused = found.refused;
     for (module.extension_forms) |node| {
         const p = payloadOf(node) orelse continue;
         if (p.body() != null or p.what == .invariant) p.refused = try std.mem.concat(a, form.Refused, &.{ p.refused, try channels.check(a, module, suite, p) });
@@ -323,7 +333,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 // not require.
                 try require(a, module, p.module, &contract.needed);
                 try require(a, module, p.module, try requiredBy(a, module, p.module));
-                for ([_]Parser.Node{ p.function, c.holds, c.envelope }) |function| try define(a, module, node.loc, function.function_definition);
+                for ([_]?Parser.Node{ p.function, c.holds, c.envelope }) |function| if (function) |f| try define(a, module, node.loc, f.function_definition);
                 for (c.given) |function| try define(a, module, node.loc, function.function_definition);
                 try contract.define(pipeline, module, node, p);
             },
@@ -659,6 +669,11 @@ fn report(resolver: *Resolver.Resolver, stage: Extension.ResolveStage) anyerror!
             .after_types => {},
             .after_functions => {
                 if (p.what == .contract and p.defined) try contract.checkNames(resolver, p);
+                // DFL then holds each to the exports of its module, and to be of
+                // one contract only, as it does the name in a `verify`.
+                if (p.defined) for (p.answer_names) |of| {
+                    _ = resolver.ctx.noteReferenceAt(.function, of.id, of.loc, of.loc);
+                };
                 if (!p.defined or p.refused_early.len + p.refused_late.len == 0) continue;
                 const function = resolver.root.lookupFn(p.function.function_definition.name) orelse continue;
                 for (p.refused_early, 1..) |r, number| {

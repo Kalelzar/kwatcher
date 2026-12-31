@@ -36,7 +36,10 @@
 
 (defextension kwspec "ext/kwspec/extension.zig"
   "The compiler extension: the top-level forms defspec, defsuite and definvariant. A package that uses them lists it, (extensions dfull kwspec)."
-  (api 2))
+  (api 2)
+  ;; The fixtures of a suite's package, which its (respond-recorded NAME)s
+  ;; name: a program is compiled again when this changes.
+  (lockfiles "fixtures/kwspec.fixtures"))
 
 (defartifact sources "src" "The module kwspec, its driver modules and the harness's main.")
 

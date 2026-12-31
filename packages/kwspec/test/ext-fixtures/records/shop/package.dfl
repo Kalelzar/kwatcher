@@ -1,0 +1,34 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The types that the contracts of kwspec-records are of.
+
+(module kwspec-shop:package)
+(require pkgdfl)
+
+(defpackage kwspec-shop "kwspec's shop"
+  "Types of the messages of examples/kwspec-sut."
+  (version "0.1.0")
+  (extensions dfull)
+  (contents (library)))
+
+(defartifact sources "src" "The types.")
+
+(defstep library ()
+  "The types, compiled."
+  (pkgdfl:compile (sources)))
+
+(export kwspec-shop library)

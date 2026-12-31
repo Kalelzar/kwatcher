@@ -15,12 +15,14 @@
 ;;; with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Contracts over the routes of examples/kwspec-sut, and what the functions
-;;; they stand for make of requests and responses. No spec here sends any:
-;;; the forms that use a contract come later.
+;;; they stand for make of requests and responses. Those that answer by a
+;;; contract are at the end.
 
 (module kwspec-fixtures:contracts)
 (require kwspec)
+(require kwspec:amqp :as amqp)
 (require kwspec:contract)
+(require kwspec:cron :as cron)
 (require kwspec:host)
 (require kwspec:http :as http)
 
@@ -234,6 +236,241 @@
       (let ((c kwspec:contract:contract it)
             (m kwspec:host:message (funcall (.request c) 0 0)))
         (kwspec:check (funcall (.matches c) (as-request m)))))))
+
+(defcontract never-gives-it-away ()
+  "The first candidate of the TYPE, 0, is no answer."
+  (request http (http:get "/price?item=mug"))
+  (response http (http:status 200) price (> (.price it) 0)))
+
+(defcontract gives-it-away ()
+  "Of all values one candidate alone satisfies the PREDICATE."
+  (request http (http:get "/price?item=mug"))
+  (response http (http:status 200) price (= (.price it) 0)))
+
+(defcontract asks-for-too-much ()
+  "One value satisfies the PREDICATE, which nothing that is generated is."
+  (request http (http:get "/price?item=mug"))
+  (response http (http:status 200) price (= (.price it) 3000000019)))
+
+(deftrait nothing-at-all (it u32) "No value." (= (logand it 0) 1))
+
+(defcontract has-no-answer ()
+  "No value is of the TYPE."
+  (request http (http:get "/price?item=mug"))
+  (response http (http:status 200) nothing-at-all))
+
+(defcontract answers-a-number ()
+  "Of some values of the TYPE there is no JSON."
+  (request http (http:get "/price?item=mug"))
+  (response http (http:status 200) f64))
+
+(defcontract is-asked-for ((target string))
+  "Is of any path, and has a TYPE that a test narrows."
+  (request http (http:get target))
+  (response http (http:status 200) (or small-qty nil)))
+
+(defcontract is-of-a-raw-request ((raw string) (request string) (record string))
+  "Its parameters are named as what the handler reads them from."
+  (request http (http:request request raw nil record))
+  (response http (http:status 200) price))
+
+(defspec contract-answers-by-its-seed ((seed u64)) ()
+  "Each answer is the contract's own, the same for the same seed, and another for another match."
+  (let ((contracts (list kwspec:contract:contract) nil))
+    (push-back contracts (never-gives-it-away%contract))
+    (push-back contracts (gives-it-away%contract))
+    (push-back contracts (prices-an-order%contract))
+    (push-back contracts (answers-a-number%contract))
+    (foreach contracts
+      (let ((c kwspec:contract:contract it))
+        (foreach (range 0 20)
+          (let ((n u32 (wrap u32 it))
+                (answer kwspec:host:response (kwspec:contract:generated c seed 1 2 n))
+                (again kwspec:host:response (kwspec:contract:generated c seed 1 2 n)))
+            (kwspec:check (= (.breach answer) nil))
+            (kwspec:check (takes c (.status answer) (.body answer)))
+            (kwspec:check (= (.body answer) (.body again)))))))
+    (let ((bodies (list string) nil))
+      (foreach (range 0 20)
+        (let ((answer kwspec:host:response (kwspec:contract:generated (never-gives-it-away%contract) seed 0 0 (wrap u32 it)))
+              (body string (.body answer)))
+          (unless (> (length (filter bodies (= it body))) 0) (push-back bodies body))))
+      ;; Some candidates are there twice.
+      (kwspec:check (> (length bodies) 15)))))
+
+(defun breach-of ((r kwspec:host:response))
+  "Why R answers nothing, empty when it does."
+  (let ((breach (or kwspec:host:breach nil) (.breach r)))
+    (typecase breach (nil "") ((.why breach)))))
+
+(defspec contract-has-no-answer () ()
+  "A contract that no generated response satisfies has none, and says why."
+  (let ((narrow string (breach-of (kwspec:contract:generated (asks-for-too-much%contract) 7 0 0 0)))
+        (empty string (breach-of (kwspec:contract:generated (has-no-answer%contract) 7 0 0 0))))
+    (kwspec:check (= narrow "none of 100 values generated satisfies its PREDICATE"))
+    (kwspec:check (= empty "no value of its TYPE was found"))))
+
+(defspec contract-answers-an-order () ()
+  "The upstream answers as a contract does; a request that is none of the contract's goes on to the next handler."
+  (kwspec:closed http-client)
+  (kwspec:on http-client (contract stores :respond (let ((qtys (list small-qty) nil)) (when (= path type) (push-back qtys (or note 1))) qtys)))
+  (kwspec:on http-client (contract prices-an-order :respond (make-priced-order :item (.item o) :qty (.qty o) :total 1)))
+  (kwspec:on http-client #f (contract never-gives-it-away :respond (make-price :price 1)))
+  (kwspec:on http-client #t (contract never-gives-it-away) (respond 200 "{\"price\":7}") (contract never-gives-it-away :respond (make-price :price 9)))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")
+    (kwspec:check (= (http:status raw) 201)))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")
+    (let ((c kwspec:contract:contract (prices-an-order%contract)))
+      (kwspec:check (takes c (http:status raw) (kwspec:host:body raw)))
+      (kwspec:check (= (kwspec:host:body raw) "{\"item\":\"mug\",\"qty\":3,\"total\":21}"))))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")
+    (kwspec:check (= (kwspec:host:body raw) "{\"item\":\"mug\",\"qty\":3,\"total\":27}"))))
+
+(defspec contract-answers-by-each-parameter () ()
+  "A `:respond` reads each parameter from the request, whatever their names are."
+  (kwspec:on http-client
+    (contract is-of-a-raw-request
+              :respond (make-price :price (if (= (concat request " " raw " " record) "GET /price?item=mug ") 7 1))))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")
+    (kwspec:check (= (kwspec:host:body raw) "{\"item\":\"mug\",\"qty\":3,\"total\":21}"))))
+
+;; Each is wrong itself: a harness error, at its `on`.
+(defspec answers-against-the-contract ((price u32)) ()
+  "Has a value that the PREDICATE refuses."
+  (kwspec:on http-client (contract never-gives-it-away :respond (make-price :price (* price 0))))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")))
+
+(defspec answers-with-no-value ((qty u32)) ()
+  "Has a value that is not of the TYPE."
+  (kwspec:on http-client (contract is-asked-for :respond (+| u32 qty 51)))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")))
+
+(defspec answers-by-too-much () ()
+  "Has a contract that nothing generated satisfies."
+  (kwspec:on http-client (contract asks-for-too-much))
+  (kwspec:send public (http:post "/orders" :body "{\"item\":\"mug\",\"qty\":3}")))
+
+(defspec uses-what-is-against-it () ()
+  "Uses a spec that is wrong: that is no precondition that failed."
+  (kwspec:use answers-by-too-much))
+
+;; Contracts over the broker: a message, and what is published to its reply-to.
+(deftrait queue-name (it string) "Names a queue." (and (>= (length it) 1) (<= (length it) 40)))
+
+(defstruct stock-ask
+  "What the SUT asks for the stock with."
+  (item string "The item."))
+
+(defstruct stock
+  "How many of an item are left."
+  (item string "The item.")
+  (left u32 "How many."))
+
+(defcontract tells-the-stock ((ask stock-ask) (back queue-name))
+  "Who keeps the stock says when it is low."
+  (request amqp (amqp:message "amq.direct" "stock.ask" ask :reply-to back))
+  (response amqp stock (< (.left it) 5)))
+
+(defcontract tells-anyone ((back string) (ask stock-ask) (key string) (exchange string))
+  "Every part of the message is a parameter."
+  (request amqp (amqp:message exchange key :reply-to back ask))
+  (response amqp stock))
+
+(defcontract is-elsewhere ((ask stock-ask))
+  "Is of a key that nothing of the SUT's is published to."
+  (request amqp (amqp:message "amq.direct" "stock.count" ask :reply-to "sut.stock"))
+  (response amqp stock))
+
+(defcontract echoes-a-message ((text string))
+  "One parameter is every part of the message."
+  (request amqp (amqp:message text text text :reply-to text))
+  (response amqp string (= it "")))
+
+(defcontract is-up ()
+  "Every part is a literal, and the payload is no string."
+  (request amqp (amqp:message nil "is.up" #t :reply-to "there"))
+  (response amqp (or bool nil)))
+
+(defun published ((exchange string) (key string) (body string) (reply-to (or string nil)))
+  "A publish of the SUT's."
+  (kwspec:contract:make-request :method "" :target key :content-type "application/json" :body body :exchange exchange :reply-to reply-to))
+
+(defun as-publish ((m kwspec:host:message))
+  "M, as the SUT would have published it."
+  (published (.exchange m) (.target m) (or (.body m) "") (.reply-to m)))
+
+(defspec contract-binds-a-publish () ()
+  "Each part of a publish is that of the message, and one without a reply-to is none of a contract's."
+  (let ((low (fn (kwspec:contract:request) bool) (.matches (tells-the-stock%contract)))
+        (anyone (fn (kwspec:contract:request) bool) (.matches (tells-anyone%contract)))
+        (echo (fn (kwspec:contract:request) bool) (.matches (echoes-a-message%contract)))
+        (up (fn (kwspec:contract:request) bool) (.matches (is-up%contract)))
+        (mug string "{\"item\":\"mug\"}"))
+    (kwspec:check (= (.family (tells-the-stock%contract)) "amqp"))
+    (kwspec:check (funcall low (published "amq.direct" "stock.ask" mug "back")))
+    (kwspec:check (not (funcall low (published "amq.topic" "stock.ask" mug "back"))))
+    (kwspec:check (not (funcall low (published "amq.direct" "stock.ask?" mug "back"))))
+    (kwspec:check (not (funcall low (published "amq.direct" "stock.ask" "{}" "back"))))
+    (kwspec:check (not (funcall low (published "amq.direct" "stock.ask" mug nil))))
+    (kwspec:check (not (funcall low (published "amq.direct" "stock.ask" mug ""))))
+    (kwspec:check (funcall anyone (published "" "" mug "")))
+    (kwspec:check (not (funcall anyone (published "" "" mug nil))))
+    (kwspec:check (funcall echo (published "x" "x" "x" "x")))
+    (kwspec:check (funcall echo (published "" "" "" "")))
+    (kwspec:check (not (funcall echo (published "y" "x" "x" "x"))))
+    (kwspec:check (not (funcall echo (published "x" "y" "x" "x"))))
+    (kwspec:check (not (funcall echo (published "x" "x" "y" "x"))))
+    (kwspec:check (not (funcall echo (published "x" "x" "x" "y"))))
+    (kwspec:check (not (funcall echo (published "" "" "" nil))))
+    (kwspec:check (funcall up (published "" "is.up" "true" "there")))
+    (kwspec:check (not (funcall up (published "" "is.up" "false" "there"))))
+    (kwspec:check (not (funcall up (published "amq.direct" "is.up" "true" "there"))))
+    (kwspec:check (not (funcall up (published "" "is.up" "true" "here"))))
+    (kwspec:check (not (funcall up (published "" "is.up" "true" nil))))
+    ;; Nor is a request.
+    (kwspec:check (not (funcall anyone (posted "application/json" mug))))))
+
+(defspec contract-generates-its-publishes ((seed u64)) ()
+  "What a contract over the broker generates is what it takes, and the same for the same seed."
+  (let ((contracts (list kwspec:contract:contract) nil))
+    (push-back contracts (tells-the-stock%contract))
+    (push-back contracts (tells-anyone%contract))
+    (push-back contracts (echoes-a-message%contract))
+    (push-back contracts (is-up%contract))
+    (foreach contracts
+      (let ((c kwspec:contract:contract it))
+        (foreach (range 0 20)
+          (let ((m kwspec:host:message (funcall (.request c) seed it))
+                (again kwspec:host:message (funcall (.request c) seed it))
+                (answer kwspec:host:response (kwspec:contract:generated c seed 1 2 (wrap u32 it))))
+            (kwspec:check (= (.body m) (.body again)) (= (.reply-to m) (.reply-to again)))
+            (kwspec:check (funcall (.matches c) (as-publish m)))
+            (kwspec:check (= (.breach answer) nil))
+            (kwspec:check (takes c (.status answer) (.body answer)))))))))
+
+(defspec contract-answers-a-publish () ()
+  "The broker answers as a contract does, whose parameters are read from the publish; one that is none of the contract's goes on to the next handler."
+  (kwspec:closed amqp)
+  (kwspec:on amqp (contract is-elsewhere))
+  (kwspec:on amqp (amqp:publish-p raw "amq.direct" "stock.ask")
+    (contract tells-anyone :respond (make-stock :item (concat exchange " " key " " (.item ask) " " back) :left 3))
+    (reply "{\"item\":\"cup\",\"left\":0}")
+    (contract tells-the-stock))
+  (kwspec:send cron (cron:tick "stock_check"))
+  (kwspec:await (exactly-once amqp stock (amqp:publish-p raw "amq.direct" "stock.low"))
+    (kwspec:check (= (.item it) "amq.direct stock.ask mug sut.stock") (= (.left it) 3)))
+  (kwspec:send cron (cron:tick "stock_check"))
+  (kwspec:await (exactly-once amqp stock (amqp:publish-p raw "amq.direct" "stock.low"))
+    (kwspec:check (= (.item it) "cup")))
+  (kwspec:send cron (cron:tick "stock_check"))
+  (kwspec:await (exactly-once amqp stock (amqp:publish-p raw "amq.direct" "stock.low"))
+    (kwspec:check (< (.left it) 5))))
+
+(defspec replies-against-the-contract () ()
+  "Has a value that the PREDICATE refuses: a harness error too."
+  (kwspec:on amqp (contract tells-the-stock :respond (make-stock :item (.item ask) :left 5)))
+  (kwspec:send cron (cron:tick "stock_check"))
+  (kwspec:await (some amqp (amqp:publish-p raw "amq.direct" "stock.low"))))
 
 (defun nothing () "A module exports something." nil)
 

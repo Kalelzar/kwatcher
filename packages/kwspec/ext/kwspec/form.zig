@@ -22,7 +22,7 @@
 //!   (defsuite NAME ((CHANNEL BINDING [:driver D] [:mount "M"] [:upstream URL])...) "DOC" OPTION...)
 //!   (definvariant NAME "DOC" FORM)
 //!   (defcontract NAME ((PARAM TYPE)...) "DOC" [(given STATE ARG...)]
-//!     (request FAMILY MESSAGE) (response FAMILY ENVELOPE TYPE [PRED]))
+//!     (request FAMILY MESSAGE) (response FAMILY [ENVELOPE] TYPE [PRED]))
 //!   (defstate (NAME (ARG TYPE)...) "DOC" FORM...)
 //!
 //! A `defspec` is the function NAME, and for the registry NAME%run, which
@@ -83,6 +83,13 @@ pub const Payload = struct {
     uses: []const *Payload = &.{},
     /// The contracts its `verify`s name, and their states (use.zig).
     verifies: []const *Payload = &.{},
+    /// The contracts its `on`s answer by, and the name each `on` has for its
+    /// own, which is in none of the code that DFL reads (use.zig).
+    answers: []const *Payload = &.{},
+    answer_names: []const Named = &.{},
+    /// Of a suite, what the `respond-recorded`s of the program name
+    /// (fixtures.zig).
+    fixtures: []const []const u8 = &.{},
     defined: bool = false,
 
     /// What it has of a spec, when it has a body of body forms.
@@ -100,6 +107,9 @@ pub const Payload = struct {
         };
     }
 };
+
+/// The name `id` of a function, at `loc`.
+pub const Named = struct { id: u64, loc: dfl.Parser.SrcLoc };
 
 pub const Problem = struct {
     kind: dfl.Resolver.Diagnostic.Kind,
@@ -153,16 +163,18 @@ pub const ReportHoldout = enum { count, none };
 pub const ReportIntegration = enum { full, count, none };
 
 /// The driver families a contract may be of (§13.2): `http` is the drivers
-/// `http` and `http-client`.
+/// `http` and `http-client`, `amqp` is `amqp`.
 pub const Family = enum { http, amqp };
 const family_names = "a driver family, http or amqp";
 
-/// A contract, of the family `http`.
+/// A contract (§13.2).
 pub const Contract = struct {
+    family: Family,
     /// Those of `Payload.function`, in order.
     params: []const Arg,
     message: Message,
-    /// The N of `(http:status N)`, and where that is.
+    /// The N of `(http:status N)`, and where that is. A response of the family
+    /// `amqp` has no envelope: 0, the status of any record but a response.
     status: u16,
     envelope_loc: dfl.Parser.SrcLoc,
     /// TYPE as written.
@@ -171,7 +183,7 @@ pub const Contract = struct {
     /// `NAME%holds`: what PRED makes of `it`, a TYPE, as a verdict.
     holds: Node,
     /// `NAME%envelope`: calls what ENVELOPE names, for DFL to resolve it.
-    envelope: Node,
+    envelope: ?Node,
     /// `NAME%given-K`: the K-th ARG of `(given STATE ARG...)`, of those of the
     /// params that it names. A `verify` runs STATE with them (use.zig).
     given: []Node,
@@ -185,7 +197,7 @@ pub const Contract = struct {
     hash: []const u8,
 };
 
-/// A MESSAGE of the family `http`: what a request has that it could have made.
+/// A MESSAGE: what a request, or a publish, has that it could have made.
 pub const Message = struct {
     loc: dfl.Parser.SrcLoc,
     /// The builder, as written and by its full name.
@@ -193,8 +205,12 @@ pub const Message = struct {
     builder: []const u8,
     parts: std.EnumArray(Part, Value),
 
-    pub const Part = enum { method, target, @"content-type", body };
+    /// The slots of `kwspec:contract:request`. The target of an AMQP message is
+    /// its routing key.
+    pub const Part = enum { method, exchange, target, @"content-type", @"reply-to", body };
     pub const Value = union(enum) {
+        /// The family's messages have no such part, or a matcher reads it not.
+        unread,
         text: []const u8,
         /// That there is none.
         nil,
@@ -709,32 +725,36 @@ const Reading = struct {
             at += 1;
         };
         const request = try r.clauseAt(at, "request", "(request FAMILY MESSAGE)");
-        const response = try r.clauseAt(at + 1, "response", "(response FAMILY ENVELOPE TYPE [PREDICATE])");
-        if (r.items.len > at + 2) return r.expected(r.form, at + 2, "the end of the form");
         const of = try r.familyOf(request);
+        const response = try r.clauseAt(at + 1, "response", switch (of) {
+            .http => "(response FAMILY ENVELOPE TYPE [PREDICATE])",
+            .amqp => "(response amqp TYPE [PREDICATE]), as a contract of the family amqp is a message and what is published to its reply-to",
+        });
+        if (r.items.len > at + 2) return r.expected(r.form, at + 2, "the end of the form");
         const answered = try r.familyOf(response);
         if (of != answered) {
             try r.wrong(FormParser.headSpan(&FormParser.plainList(response).?[1]), "the response is of the family {s}, and the request of {s}: a contract is of one", .{ @tagName(answered), @tagName(of) });
             return error.Refused;
         }
-        if (of == .amqp) {
-            try r.wrong(FormParser.headSpan(&FormParser.plainList(request).?[1]), "a contract of the family amqp comes with KWSPEC's phase 2d", .{});
-            return error.Refused;
-        }
 
-        const message, const call = try r.messageOf(b, request, params);
+        const message, const call = try r.messageOf(b, of, request, params);
         const parts = FormParser.plainList(response).?;
         const envelope = (if (parts.len > 2) FormParser.plainList(&parts[2]) else null) orelse &.{};
         const accessor = if (envelope.len == 2) FormParser.plainSymbol(&envelope[0]) else null;
-        if (accessor == null or !std.mem.eql(u8, dfl.Resolver.lastComponent(accessor.?), "status")) return r.expected(response, 2, "the envelope, (http:status N)");
-        const status = if (envelope[1].data == .integer) std.fmt.parseInt(u16, envelope[1].data.integer, 10) catch 0 else 0;
-        if (status < 100 or status > 599) return r.expected(&parts[2], 1, "a status, 100 to 599");
-        if (parts.len <= 3) return r.expected(response, 3, "the TYPE of the payload");
-        if (parts.len > 5) return r.expected(response, 5, "the end of the form");
+        const has_status = accessor != null and std.mem.eql(u8, dfl.Resolver.lastComponent(accessor.?), "status");
+        var status: u16 = 0;
+        if (of == .http) {
+            if (!has_status) return r.expected(response, 2, "the envelope, (http:status N)");
+            if (envelope[1].data == .integer) status = std.fmt.parseInt(u16, envelope[1].data.integer, 10) catch 0;
+            if (status < 100 or status > 599) return r.expected(&parts[2], 1, "a status, 100 to 599");
+        } else if (has_status and envelope[1].data == .integer) return r.expected(response, 2, "the TYPE of the payload, as a response of the family amqp has no envelope");
+        const type_at: usize = if (of == .http) 3 else 2;
+        if (parts.len <= type_at) return r.expected(response, type_at, "the TYPE of the payload");
+        if (parts.len > type_at + 2) return r.expected(response, type_at + 2, "the end of the form");
 
         const it = b.symbol("it");
         const raw = b.symbol("raw");
-        const pred = if (parts.len > 4) parts[4] else b.boolean(true);
+        const pred = if (parts.len > type_at + 1) parts[type_at + 1] else b.boolean(true);
         const as_written = try canonical(b.a, &try r.asWritten());
         const holds = try b.list(&.{
             b.symbol("with-effects"),
@@ -749,20 +769,21 @@ const Reading = struct {
             .configure = .{ .nil = .{} },
             .entry = .{ .nil = .{} },
             .what = .{ .contract = .{
+                .family = of,
                 .params = params,
                 .message = message,
                 .status = status,
                 .envelope_loc = r.p.locOf(&parts[2]),
-                .type_text = try printed(b.a, &try canonical(b.a, &parts[3])),
-                .type_loc = r.p.locOf(&parts[3]),
+                .type_text = try printed(b.a, &try canonical(b.a, &parts[type_at])),
+                .type_loc = r.p.locOf(&parts[type_at]),
                 .holds = try r.named(
                     try b.a.print("{s}%holds", .{r.name}),
-                    try b.list(&.{try b.list(&.{ it, parts[3] })}),
+                    try b.list(&.{try b.list(&.{ it, parts[type_at] })}),
                     doc,
                     try b.list(&.{ b.symbol("declare"), try b.list(&.{ b.symbol("ignorable"), it }) }),
                     holds,
                 ),
-                .envelope = try r.named(
+                .envelope = if (of == .amqp) null else try r.named(
                     try b.a.print("{s}%envelope", .{r.name}),
                     try b.list(&.{try b.list(&.{ raw, b.symbol("kwspec:record") })}),
                     doc,
@@ -806,52 +827,63 @@ const Reading = struct {
         return written orelse r.expected(of, 1, family_names);
     }
 
-    /// The MESSAGE of `request`, of the family `http`: what it makes, and the
+    /// The MESSAGE of `request`, of the family `of`: what it makes, and the
     /// call as the function NAME has it. There a parameter as the body is
     /// `(NAME%payload PARAM)`, its text.
-    fn messageOf(r: *Reading, b: Builder, request: *const Form, params: []const Arg) Error!struct { Message, Form } {
+    fn messageOf(r: *Reading, b: Builder, of: Family, request: *const Form, params: []const Arg) Error!struct { Message, Form } {
         const parts = FormParser.plainList(request).?;
-        const what = "a call of a message builder, http:get, http:post or http:request";
+        const what = switch (of) {
+            .http => "a call of a message builder, http:get, http:post or http:request",
+            .amqp => "a call of the message builder amqp:message",
+        };
         const items = (if (parts.len > 2) FormParser.plainList(&parts[2]) else null) orelse return r.expected(request, 2, what);
         const written = (if (items.len > 0) FormParser.plainSymbol(&items[0]) else null) orelse return r.expected(request, 2, what);
-        const Name = enum { get, post, request };
+        const Name = enum { get, post, request, message };
         const builder = std.meta.stringToEnum(Name, dfl.Resolver.lastComponent(written)) orelse return r.expected(request, 2, what);
+        if ((builder == .message) != (of == .amqp)) return r.expected(request, 2, what);
         if (parts.len > 3) return r.expected(request, 3, "the end of the form");
 
-        // The builder's own values, and what its arguments are, in order
-        // (src/kwspec/http.dfl).
+        // The builder's own values, and what its arguments are, in order, and
+        // by keyword (src/kwspec/http.dfl, src/kwspec/amqp.dfl).
         const Part = Message.Part;
         var made: std.EnumArray(Part, Message.Value) = switch (builder) {
-            .get => .init(.{ .method = .{ .text = "GET" }, .target = .wrong, .@"content-type" = .nil, .body = .{ .text = "" } }),
-            .post => .init(.{ .method = .{ .text = "POST" }, .target = .wrong, .@"content-type" = .{ .text = "application/json" }, .body = .{ .text = "" } }),
-            .request => .initFill(.wrong),
+            .get => .initDefault(.unread, .{ .method = .{ .text = "GET" }, .target = .wrong, .@"content-type" = .nil, .body = .{ .text = "" } }),
+            .post => .initDefault(.unread, .{ .method = .{ .text = "POST" }, .target = .wrong, .@"content-type" = .{ .text = "application/json" }, .body = .{ .text = "" } }),
+            .request => .initDefault(.unread, .{ .method = .wrong, .target = .wrong, .@"content-type" = .wrong, .body = .wrong }),
+            .message => .initDefault(.unread, .{ .exchange = .wrong, .target = .wrong, .@"reply-to" = .wrong, .body = .wrong }),
         };
         const positions: []const Part = switch (builder) {
             .get, .post => &.{.target},
             .request => &.{ .method, .target, .@"content-type", .body },
+            .message => &.{ .exchange, .target, .body },
+        };
+        const by_keyword: ?Part = switch (builder) {
+            .get, .request => null,
+            .post => .body,
+            .message => .@"reply-to",
         };
         const call = try b.a.dupe(Form, items);
         var position: usize = 0;
-        var body_at: ?*const Form = null;
+        var keyword_at: ?*const Form = null;
         var whole = true;
         var i: usize = 1;
         while (i < items.len) : (i += 1) {
             var part: ?Part = null;
             if (items[i].data == .keyword) {
-                if (builder == .post and std.mem.eql(u8, items[i].data.keyword, "body")) {
-                    part = .body;
+                if (by_keyword) |named_part| if (std.mem.eql(u8, items[i].data.keyword, @tagName(named_part))) {
+                    part = named_part;
                     // DFL takes the first, and has no error for the others.
-                    if (body_at) |first| {
+                    if (keyword_at) |first| {
                         whole = false;
-                        try r.wrong(FormParser.headSpan(&items[i]), ":body is given twice, first at line {d}", .{first.span.line});
-                    } else body_at = &items[i];
-                }
+                        try r.wrong(FormParser.headSpan(&items[i]), ":{t} is given twice, first at line {d}", .{ named_part, first.span.line });
+                    } else keyword_at = &items[i];
+                };
                 i += 1;
             } else {
                 if (position < positions.len) part = positions[position];
                 position += 1;
             }
-            const value = r.argumentAt(&parts[2], i, params) catch |err| switch (err) {
+            const value = r.argumentAt(&parts[2], i, params, if (builder == .message) part else null) catch |err| switch (err) {
                 // The others can be read all the same.
                 error.Refused => {
                     whole = false;
@@ -868,27 +900,40 @@ const Reading = struct {
         // DFL has no error for it.
         if (position < positions.len) return r.expected(&parts[2], items.len, switch (positions[position]) {
             .method => "the method",
-            .target => "the path",
+            .exchange => "the exchange",
+            .target => if (of == .amqp) "the routing key" else "the path",
             .@"content-type" => "the content type",
+            .@"reply-to" => unreachable, // no position has it
             .body => "the body",
         });
+        if (of == .amqp and keyword_at == null) return r.expected(&parts[2], items.len, ":reply-to, the routing key that the response is published to");
         var out = parts[2];
         out.data.list.items = call;
         return .{ .{
             .loc = r.p.locOf(&parts[2]),
             .written = written,
-            .builder = try b.a.print("kwspec:http:{s}", .{@tagName(builder)}),
+            .builder = try b.a.print("kwspec:{t}:{t}", .{ of, builder }),
             .parts = made,
         }, out };
     }
 
-    /// The item `i` of `call`, a MESSAGE: a literal, or one of `params`.
-    fn argumentAt(r: *Reading, call: *const Form, i: usize, params: []const Arg) Error!Message.Value {
+    /// The item `i` of `call`, a MESSAGE: a literal, or one of `params`. Of an
+    /// AMQP message it is the part `of_message`. Its body is of any type, but
+    /// DFL knows none of a number alone, and has no JSON of nil's.
+    fn argumentAt(r: *Reading, call: *const Form, i: usize, params: []const Arg, of_message: ?Message.Part) Error!Message.Value {
         const items = FormParser.plainList(call).?;
+        const is_body = of_message == .body;
+        const of_body = "a string, #t, #f or a parameter of the contract";
         if (i < items.len) switch (items[i].data) {
             .string => |s| return .{ .text = s.value },
-            .nil => return .nil,
-            .integer, .float, .boolean => return .wrong,
+            .nil => return if (is_body)
+                r.expected(call, i, of_body)
+            else if (of_message == .@"reply-to")
+                r.expected(call, i, "a string or a parameter of the contract, as the response is published to it")
+            else
+                .nil,
+            .integer, .float => return if (is_body) r.expected(call, i, of_body) else .wrong,
+            .boolean => |value| return if (is_body) .{ .text = if (value) "true" else "false" } else .wrong,
             .symbol => |name| for (params, 0..) |param, k| if (std.mem.eql(u8, param.name, name)) return .{ .param = k },
             else => {},
         };

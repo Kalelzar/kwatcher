@@ -1,0 +1,104 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts of the family amqp whose form is wrong, each with its error at the
+;;; item (design §13.2).
+
+(module kwspec-fixtures:contracts-amqp)
+(require kwspec)
+(require kwspec:amqp :as amqp)
+
+(defcontract broadcast ((id u32))
+  "Nothing answers it."
+  (request amqp (amqp:message "amq.direct" "device.up" id))) ;! in defcontract broadcast: expected (response amqp TYPE [PREDICATE]), as a contract of the family amqp is a message and what is published to its reply-to, found the end of the form
+
+(defcontract broadcast-to-someone ((id u32))
+  "Nor this one, which says where."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to "back"))) ;! expected (response amqp TYPE [PREDICATE])
+
+(defcontract no-reply-to ((id u32))
+  "Its message does not say where the response goes."
+  (request amqp (amqp:message "amq.direct" "device.up" id)) ;! expected :reply-to, the routing key that the response is published to, found the end of the form
+  (response amqp string))
+
+(defcontract nil-reply-to ((id u32))
+  "Nor does this one."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to nil)) ;! expected a string or a parameter of the contract, as the response is published to it, found `nil`
+  (response amqp string))
+
+(defcontract two-reply-tos ((id u32))
+  "Its message says so twice."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to "back" :reply-to "there")) ;! :reply-to is given twice, first at line 44
+  (response amqp string))
+
+(defcontract other-builder ((id u32))
+  "Its builder is that of the other family."
+  (request amqp (http:post "/device" :body id)) ;! expected a call of the message builder amqp:message, found the list
+  (response amqp string))
+
+(defcontract no-key ((exchange string))
+  "Its message has an exchange alone."
+  (request amqp (amqp:message exchange :reply-to "back")) ;! expected the routing key, found the end of the form
+  (response amqp string))
+
+(defcontract no-exchange ()
+  "Its message has nothing."
+  (request amqp (amqp:message)) ;! expected the exchange, found the end of the form
+  (response amqp string))
+
+(defcontract no-body ()
+  "Its message has no payload."
+  (request amqp (amqp:message "amq.direct" "device.up" :reply-to "back")) ;! expected the body, found the end of the form
+  (response amqp string))
+
+(defcontract computed ((id u32))
+  "An argument is computed."
+  (request amqp (amqp:message "amq.direct" "device.up" (+ id 1) :reply-to "back")) ;! expected a literal or a parameter of the contract, found the list `(+ id 1)`
+  (response amqp string))
+
+(defcontract a-number ()
+  "A payload of no type."
+  (request amqp (amqp:message "amq.direct" "device.up" 3 :reply-to "back")) ;! expected a string, #t, #f or a parameter of the contract, found the number 3
+  (response amqp string))
+
+(defcontract no-value ()
+  "A payload that has no JSON."
+  (request amqp (amqp:message "amq.direct" "device.up" nil :reply-to "back")) ;! expected a string, #t, #f or a parameter of the contract, found `nil`
+  (response amqp string))
+
+(defcontract with-an-envelope ((id u32))
+  "Its response has the envelope of the other family."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to "back"))
+  (response amqp (http:status 200) string)) ;! expected the TYPE of the payload, as a response of the family amqp has no envelope, found the list
+
+(defcontract no-type ((id u32))
+  "The TYPE is missing."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to "back"))
+  (response amqp)) ;! expected the TYPE of the payload, found the end of the form
+
+(defcontract two-values ((id u32))
+  "The response says what comes after the PREDICATE."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to "back"))
+  (response amqp string #t #t)) ;! expected the end of the form, found
+
+(defcontract of-two ((id u32))
+  "The families differ."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to "back"))
+  (response http (http:status 200) string)) ;! the response is of the family http, and the request of amqp: a contract is of one
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

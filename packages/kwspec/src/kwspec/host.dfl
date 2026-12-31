@@ -77,6 +77,13 @@
   (exchange string "The AMQP message's exchange." :default "")
   (reply-to (or string nil) "The AMQP message's reply-to property." :default nil))
 
+(defstruct breach
+  "Why the handler of a contract has no answer (design §13.3), which is a mistake of the spec's."
+  (contract string "The contract's name.")
+  (response string "Its `(response ...)`, as written.")
+  (why string "What is wrong.")
+  (verdict (or verdict nil) "What the contract makes of the response the handler has; nil when it has none."))
+
 (defstruct response
   "What an `on` handler answers a request with, or a publish: then it has a body alone."
   (status u16 "The status.")
@@ -86,7 +93,18 @@
   (delay u64 "Of a `passthrough`, for how many milliseconds what the upstream responds is held before the SUT has it (design §8.5); 0 for none." :default 0)
   (capture string "Of a `passthrough`, what the exchange is named for `--capture` (design §10.4); \"\" for nothing." :default "")
   (redacts bool "Whether it has a `:redact`, one without a FIELD too." :default #f)
-  (redact (list string) "The FIELDs of its `:redact`." :default nil))
+  (redact (list string) "The FIELDs of its `:redact`." :default nil)
+  (recorded string "Of a `respond-recorded`, the fixture whose status, headers and body it answers with (design §10.4): then the rest says nothing; \"\" for another." :default "")
+  (breach (or breach nil) "Why the handler answers nothing, though the request is one of its contract: the run ends there, without a verdict." :default nil))
+
+;;; Beyond `alloc` a handler has `io` only for the generator of a contract's
+;;; answer, which says when its type has no value: what a spec writes in an `on`
+;;; is held to `alloc` there (src/kwspec.dfl).
+
+(defalias handler (fn (u32 record) (or response nil) :effects (alloc io))
+  "An `on` form: the response to its Nth match (from 0) when the record is one, else nil.")
+(defalias dispatch (fn (u32 u32 record) (or response nil) :effects (alloc io))
+  "What runs the handler of a number, for its Nth match.")
 
 (defenum quantifier u8
   "How many matching records an `await` wants (design §4.5)."
@@ -117,23 +135,23 @@
   :effects (alloc io fs-read fs-write fs-create net proc random time))
 
 (extern :function install ((s sut) (site string) (channel string) (answers string)) u32
-  "The number of a new handler on CHANNEL, which ANSWERS (`respond`, `reply`, or `passthrough` when one of its responses is one) the records of the window now and those that follow."
+  "The number of a new handler on CHANNEL, which ANSWERS (`respond`, `respond-recorded`, `reply`, or `passthrough` when one of its responses is one) the records of the window now and those that follow."
   :effects (io) :raises (:spec-failed))
 
 (extern :function send ((s sut) (site string) (later string) (channel string) (m message) (ids (list u32))
-                        (dispatch (fn (u32 u32 record) (or response nil)))) record
+                        (dispatch dispatch)) record
   "Sends M, and waits for the response when the channel has one, running the handlers IDS. Of an AMQP message, which has none, the message itself."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
 (extern :function await ((s sut) (site string) (later string) (channel string) (quantifier quantifier) (count u32) (timeout (or u64 nil))
                          (predicate (fn (record) verdict)) (ids (list u32))
-                         (dispatch (fn (u32 u32 record) (or response nil)))) record
+                         (dispatch dispatch)) record
   "Waits until the records of CHANNEL in the window that PREDICATE says match are as many as QUANTIFIER says, for TIMEOUT milliseconds (the default when nil) at most. The record that matched, for `some` and `exactly-once`."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
 (extern :function await-all ((s sut) (site string) (later string) (clauses (list clause)) (timeout (or u64 nil))
                              (predicate (fn (u32 record) verdict)) (ids (list u32))
-                             (dispatch (fn (u32 u32 record) (or response nil)))) (list record)
+                             (dispatch dispatch)) (list record)
   "Waits until each of CLAUSES holds in the window, as `await` does for one, for TIMEOUT milliseconds (the default when nil) at most. PREDICATE says what the clause of a number (from 0) makes of a record. For each clause the first record that matched it, an empty one when none did."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
@@ -141,10 +159,11 @@
   "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
   :effects (alloc io time) :context :raises (:spec-failed))
 
-(extern :function verify ((s sut) (site string) (later string) (channel string) (contract string) (response string) (m message)
+(extern :function verify ((s sut) (site string) (later string) (channel string) (contract string) (response string)
+                          (path string) (form string) (types string) (m message)
                           (check (fn (record) verdict)) (ids (list u32))
-                          (dispatch (fn (u32 u32 record) (or response nil)))) nil
-  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
+                          (dispatch dispatch)) nil
+  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE, and whose identity is made of FORM and TYPES; PATH names it in a record. The response to an AMQP message is what the SUT publishes to its reply-to. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
 ;;; What stands around the call of a used spec's function (design §14), which
@@ -154,7 +173,7 @@
   "Begins the `use` at SITE of the spec SPEC, in a body that is DEPTH deep: until `used`, what fails is a precondition. How many others it is in."
   :effects (io))
 
-(extern :function leave ((s sut) (ids (list u32)) (handlers (list (fn (u32 record) (or response nil)))) (depth u32)) nil
+(extern :function leave ((s sut) (ids (list u32)) (handlers (list handler)) (depth u32)) nil
   "The end of a body that is DEPTH deep and in another, with the handlers in force at its top: IDS, and HANDLERS, their functions. Those of a used spec are kept, to the end of the run; no other extern keeps what it is given."
   :effects (io))
 
@@ -162,7 +181,7 @@
   "The handlers in force where those of the body are OWN: these, and what each `use` before has handed on."
   :effects (alloc))
 
-(extern :function functions-of ((s sut) (ids (list u32)) (own (list u32)) (handlers (list (fn (u32 record) (or response nil))))) (list (fn (u32 record) (or response nil)))
+(extern :function functions-of ((s sut) (ids (list u32)) (own (list u32)) (handlers (list handler))) (list handler)
   "The functions of IDS, which `in-force` gave for OWN, whose functions are HANDLERS."
   :effects (alloc))
 
@@ -205,7 +224,7 @@
   "At the end of the spec, each record of CHANNEL in the spec's traces must have been matched."
   :effects (io) :raises (:spec-failed))
 
-(extern :function end ((s sut) (ids (list u32)) (dispatch (fn (u32 u32 record) (or response nil)))) nil
+(extern :function end ((s sut) (ids (list u32)) (dispatch dispatch)) nil
   "The end of a spec that has not failed: waits until nothing more comes, running the handlers IDS. What it finds is the spec's failure; it does not raise it."
   :effects (alloc io net time) :context)
 
@@ -280,11 +299,40 @@
   "Writes GATE to gate.txt and IMPLEMENTER to implementer.txt in the directory DIR, which it makes when there is none, in place of what they had. Nil, or why it cannot."
   :effects (io fs-read fs-write fs-create))
 
+;;; The verification records of `--record` (design §13.5), kwspec.verified in
+;;; the directory the harness runs in (host/kwspec/verified.zig).
+
+(extern :function spec-ended ((passed bool)) nil
+  "The spec that ran has ended: when PASSED, what its `verify`s held the SUT to is verified."
+  :effects (mutable))
+
+(extern :function verified-count () u64
+  "How many contracts are verified: a spec that passed held the SUT to each, and no `verify` of it failed."
+  :effects (mutable))
+
+(extern :function begin-records ((path string) (home string)) (or string nil)
+  "Notes the identity of the provider: the SUT's executable PATH, and the package that HOME, the module of the suite, is of, whose directory this must be. Nil, or why no record can be written."
+  :effects (alloc io fs-read mutable) :context)
+
+(extern :function write-records ((path string)) (or string nil)
+  "Writes a record of each contract that is verified. Nil, or why it cannot: that the SUT PATH is no more what `begin-records` noted is one reason."
+  :effects (alloc io fs-read fs-write fs-create mutable) :context)
+
 ;;; The exchanges that `--capture` writes (design §10.4).
 
 (extern :function write-captures ((dir string)) (or string nil)
   "Writes the exchanges that were named since it was first called, which makes the runs from then on keep them, to the directory DIR, which it makes when there is none, and then the index of all that is there. Nil, or why it cannot."
   :effects (io fs-read fs-write fs-create mutable))
+
+;;; The fixtures that a `respond-recorded` of the program names (design §10.4).
+
+(extern :function fixture ((name string)) nil
+  "The program names the fixture NAME."
+  :effects (alloc mutable))
+
+(extern :function read-fixtures () (or string nil)
+  "Reads the index of the fixtures and the files of all that `fixture` told of, in the directory the harness runs in, before any SUT starts. Nil, or what is wrong with them, a line for each."
+  :effects (io fs-read mutable))
 
 ;;; What the driver modules read a record with.
 
@@ -306,8 +354,9 @@
 (extern :function upstream-response ((r record)) record
   "What the upstream responded to R, a request that was forwarded. An empty record, of the status 0, for any other, and for one whose upstream has not responded.")
 
-(export spec-error sut outcome search record channel setting header message-kind message response quantifier verdict clause subexpression
+(export spec-error sut outcome search record channel setting header message-kind message breach response handler dispatch quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures
+        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures fixture read-fixtures
+        spec-ended verified-count begin-records write-records
         field record-header op status body upstream-response)

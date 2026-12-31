@@ -18,8 +18,8 @@
 ;;; extension makes in the defsuite's module calls `run` with the registry of
 ;;; the program's specs (ext/kwspec/registry.zig).
 ;;;
-;;;   harness (--spec NAME | --all) --sut PATH [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]
-;;;   harness [--all] (--must-fail NAME)... --sut PATH [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]
+;;;   harness (--spec NAME | --all) --sut PATH [--seed S] [--cases N] [--report DIR] [--capture DIR] [--record] [--secret-config FILE]
+;;;   harness [--all] (--must-fail NAME)... --sut PATH [--seed S] [--cases N] [--report DIR] [--capture DIR] [--record] [--secret-config FILE]
 ;;;   harness --list
 ;;;
 ;;; `--all` runs every spec, one after the other, and writes a line for each to
@@ -32,9 +32,17 @@
 ;;; `--report` writes what the harness wrote to DIR/gate.txt too, and what the
 ;;; implementer may see of it to DIR/implementer.txt (design §2.3).
 ;;;
+;;; `--record` writes, after a run that exits with 0, a record of each contract
+;;; that the run verified to kwspec.verified (design §13.5), in the directory of
+;;; the spec package, which must be the one the harness runs in.
+;;;
 ;;; `--capture` writes each exchange with an upstream that a `(passthrough
 ;;; :capture NAME)` names to DIR/NAME.kwrc, and the index of DIR (design §10.4).
 ;;; It is given only to an `:integration` suite.
+;;;
+;;; Before any SUT starts, the fixtures of every `(respond-recorded NAME)` of
+;;; the program are read, fixtures/NAME.kwrc of the directory the harness runs
+;;; in, which has to be the spec package's (`fixtures-p`).
 ;;;
 ;;; A spec with arguments runs once for each of N cases, each with generated
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
@@ -80,6 +88,7 @@
   (cases string "" "How many cases a spec with arguments has; as many as the suite says without it.")
   (sut   string "" "The SUT's executable, built with -Dtest-client.")
   (report string "\x00" "A directory for gate.txt, all that a run says, and implementer.txt, what the implementer may see of it.")
+  (record bool   #f "Write which contracts the run verified to the package's kwspec.verified, when it exits with 0.")
   (capture string "\x00" "A directory for the exchanges that the specs name, as KWRC files, and their index.")
   (secret-config string "\x00" "The file that what makes the live arguments is configured with."))
 
@@ -97,7 +106,7 @@
       :effects (alloc io fs-read fs-write fs-create net proc random time mutable))
   "A spec: whether its body raised nothing.")
 
-(defconstant usage string "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]"
+(defconstant usage string "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--record] [--secret-config FILE]"
   "How the harness is called.")
 
 (defconstant no-verdict u8 3
@@ -342,7 +351,7 @@
     (typecase own
       (nil nil)
       ((let ((sut kwspec:host:sut (kwspec:host:start (.sut c) (.spec c) (.doc c) (.site c) (.seed c) (.inputs c) (.channels c) (joined (.settings c) own)))
-             (ended bool (funcall body (kwspec:make sut))))
+             (ended bool (funcall body (kwspec::make-for sut (case-seed c) (.index c)))))
          (hold sut (.invariants c))
          (kwspec:host:finish sut ended))))))
 
@@ -579,6 +588,7 @@
 
 (defun with-ending ((a account) (e ending))
   "A, then a spec that has just ended with E."
+  (kwspec:host:spec-ended (= (.status e) 0))
   (let ((out account (with-said a (not (= (.status e) no-verdict)))))
     (setf (.specs out) (+| u64 (.specs a) 1))
     (when (= (.status e) 1)
@@ -601,6 +611,29 @@
       ((progn (say (format "harness error: the reports cannot be written to ~A: ~A" dir why))
               #f)))))
 
+;;; The records of `--record` (design §13.5). That one cannot be written is a
+;;; harness error: before the first spec, as far as that is known then.
+
+(defun recordable-p ((sut string) (home string))
+  "Whether what is verified of SUT by the suite in the module HOME can be recorded. Says so when it cannot."
+  (let ((why (or string nil) (kwspec:host:begin-records sut home)))
+    (typecase why
+      (nil #t)
+      ((progn (say why) #f)))))
+
+(defun recorded-p ((sut string))
+  "Whether the contracts the run verified are recorded now. Says so when they cannot be."
+  (let ((why (or string nil) (kwspec:host:write-records sut)))
+    (typecase why
+      (nil #t)
+      ((progn (say why) #f)))))
+
+(defun not-recorded ((a account))
+  "A, whose run is to be recorded and cannot be."
+  (let ((out account (with-said a #f)))
+    (setf (.status out) no-verdict)
+    out))
+
 (defun captured-p ((dir string))
   "Whether the directory of `--capture` DIR has the exchanges named so far, and its index. Says so when it cannot."
   (let ((why (or string nil) (kwspec:host:write-captures dir)))
@@ -608,6 +641,17 @@
       (nil #t)
       ((progn (say (format "harness error: the captures cannot be written to ~A: ~A" dir why))
               #f)))))
+
+(defun fixture ((name string))
+  "A `respond-recorded` of the program names NAME: the extension calls it before `run`."
+  (kwspec:host:fixture name))
+
+(defun fixtures-p ()
+  "Whether each fixture of the program is there and is the one its line in the index, as that is now, is of. Says of each that is not."
+  (let ((why (or string nil) (kwspec:host:read-fixtures)))
+    (typecase why
+      (nil #t)
+      ((progn (say why) #f)))))
 
 ;;; The gate for new specs (design §2.2). What counts as a failure is what has
 ;;; the exit status 1: every kind but `environment`, and no harness error.
@@ -688,8 +732,8 @@
     out))
 
 (defun run ((args (list string)) (channels (list kwspec:host:channel)) (suite-config configure) (entries (list entry)) (cases u64)
-            (integration bool) (invariants (list invariant)) (who audience))
-  "Does with ENTRIES what ARGS say: runs the spec they name, or all, or those that must fail, against the SUT they name, or lists them. A run is with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. A spec with arguments has CASES cases, unless ARGS say how many. INTEGRATION says that the suite is `:integration`. Each run is held to INVARIANTS. WHO is the implementer, for `--report`."
+            (integration bool) (invariants (list invariant)) (who audience) (home string))
+  "Does with ENTRIES what ARGS say: runs the spec they name, or all, or those that must fail, against the SUT they name, or lists them. A run is with the CHANNELS of the suite, and the settings of SUITE-CONFIG, then the spec's own. A spec with arguments has CASES cases, unless ARGS say how many. INTEGRATION says that the suite is `:integration`. Each run is held to INVARIANTS. WHO is the implementer, for `--report`, and HOME the module of the suite, for `--record`."
   (let ((parsed cli (catch (cli:parse args)
                       (#t (say usage) (return 2))))
         (name string (.spec parsed))
@@ -726,19 +770,30 @@
       (return 2))
     ;; So that a run that is cut short leaves nothing of the one before it.
     (when (and reported (not (reported-p dir "" ""))) (return no-verdict))
+    (unless (fixtures-p)
+      (when reported (reported-p dir (kwspec:host:noted) ""))
+      (return no-verdict))
     ;; From here on the runs keep what they capture.
     (when (and capturing (not (captured-p fixtures))) (return no-verdict))
     (let ((chosen u64 (or seed (std:random:seed-from-os)))
           (count u64 (or wanted cases))
           (secret-config (or string nil) (if configured config nil))
-          (ran account (typecase found
-                         (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count integration secret-config))
-                         ((run-one found sut channels suite-config invariants chosen count integration secret-config))))
-          (written bool (or (not capturing) (captured-p fixtures))))
+          (ran account (if (and (.record parsed) (not (recordable-p sut home)))
+                           (not-recorded (no-account))
+                           (typecase found
+                             (nil (run-all entries (if (.all parsed) entries (those-named entries must-fail)) must-fail sut channels suite-config invariants chosen count integration secret-config))
+                             ((run-one found sut channels suite-config invariants chosen count integration secret-config)))))
+          (written bool (or (not capturing) (captured-p fixtures)))
+          (records bool (and (.record parsed) written (= (.status ran) 0))))
+      (when records
+        (say (format "harness: --record: ~D contracts verified" (kwspec:host:verified-count))))
       (setf ran (with-said ran #f))
-      (if (or (and reported (not (reported-p dir (.gate ran) (shown-to who ran)))) (not written))
-          no-verdict
-          (.status ran)))))
+      ;; Last, as a run that exits with another status records nothing.
+      (cond ((or (and reported (not (reported-p dir (.gate ran) (shown-to who ran)))) (not written)) no-verdict)
+            ((or (not records) (recorded-p sut)) (.status ran))
+            (#t (setf ran (not-recorded ran))
+                (when reported (reported-p dir (.gate ran) (shown-to who ran)))
+                no-verdict)))))
 
 (export configure spec-run case ending entry no-entries no-uses with-use with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64
-        no-settings with-setting case-seed argument with-input live with-live no-environment ungenerated no-case outcome run-case begin shrunk end run-once audience-of run)
+        no-settings with-setting case-seed argument with-input live with-live no-environment ungenerated no-case outcome run-case begin shrunk end run-once audience-of fixture run)

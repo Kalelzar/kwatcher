@@ -1,0 +1,64 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; An `on` that answers by what is no contract, and an EXPR of a `:respond` that
+;;; cannot be the contract's payload (design §13.3).
+
+(module kwspec-fixtures:contract-responses)
+(require kwspec)
+(require kwspec:http)
+(require std:io)
+
+(defsuite suite ((http-client :inverted)) "Has one channel.")
+
+(defstruct price
+  "What the upstream answers with."
+  (price u32 "In cents."))
+
+(defcontract has-a-price ((path string) (unused u8))
+  "The upstream has a price."
+  (given upstream-is-up unused)
+  (request http (kwspec:http:get path))
+  (response http (kwspec:http:status 200) price))
+
+(defspec no-contract () ()
+  "Names what is none."
+  (kwspec:on http-client (contract nothing)) ;! an `on` that answers by what is no contract of the program: 'nothing' — `(contract NAME)` answers as a `defcontract` of the same program says
+  (kwspec:on http-client #t (contract has-no-price :respond 3))) ;! an `on` that answers by what is no contract of the program: 'has-no-price'
+
+(defspec another-type () ()
+  "Has what is no price, by any value."
+  (kwspec:on http-client
+    (contract has-a-price :respond "free"))) ;! argument type mismatch for 'value of kwspec:contract:written' — expected kwspec-fixtures:contract-responses:price
+
+(defspec not-in-the-request () ()
+  "Names a parameter that the request does not tell."
+  (kwspec:on http-client
+    (contract has-a-price :respond (make-price :price unused)))) ;! unresolved symbol 'kwspec-fixtures:contract-responses:unused'
+
+(defspec writes () ()
+  "Does more than allocate."
+  (kwspec:on http-client
+    (contract has-a-price :respond (progn (std:io:format-line std:io:err "x") (make-price :price 1))))) ;! the call of std:io:format-line has io, but the with-effects around it allows alloc
+
+(defun helps ((ex kwspec:executor))
+  "Is no spec."
+  (kwspec:body
+    (kwspec:on http-client (contract has-a-price)))) ;! unresolved function 'kwspec::%contract'
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

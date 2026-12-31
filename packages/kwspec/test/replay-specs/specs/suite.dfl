@@ -1,0 +1,32 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; The suite of the specs with recorded answers.
+
+(module kwspec-sut-replay)
+(require kwspec)
+(require kwspec-spec-library:credentials :use)
+
+(defsuite kwspec-sut-replay
+    ((public :real :driver http)
+     (http-client :inverted :mount "upstream")
+     (amqp :inverted)
+     (cron :injected))
+  "The mounts of examples/kwspec-sut, for the specs with recorded answers."
+  :config ((driver.upstream.base_uri "http://upstream.test")
+           (driver.amqp.credentials (make-credentials :username "guest" :password "guest"))))
+
+(export kwspec-sut-replay)

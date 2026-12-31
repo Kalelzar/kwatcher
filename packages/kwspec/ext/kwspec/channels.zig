@@ -20,8 +20,9 @@
 //!
 //! - Each channel a form names must be bound by the suite, and that of an
 //!   `on` by a driver that takes what it answers with, and with an upstream
-//!   when that is a `(passthrough)`. This holds for an invariant's forms too,
-//!   as invariant.zig writes them.
+//!   when that is a `(passthrough)`. One that answers as a contract does needs
+//!   a channel of the contract's family on which the SUT asks (§13.3). This
+//!   holds for an invariant's forms too, as invariant.zig writes them.
 //! - A `(passthrough :capture NAME)` is for an `:integration` suite.
 //! - A `verify` (use.zig) sends on the channel it gives, or on the only one of
 //!   the suite that takes the contract's request (§13.3), which is written in
@@ -59,11 +60,15 @@ const Walk = struct {
     a: std.mem.Allocator,
     module: *Module,
     suite: *const form.Payload,
+    /// The form the walk is in.
+    of: *const form.Payload,
     refused: std.ArrayList(form.Refused) = .empty,
     /// Those an `on` the walk comes to may come after.
     waiting: std.ArrayList(Waiting) = .empty,
     /// The first of `waiting` in the body the walk is in.
     body_start: usize = 0,
+    /// The contracts that the `on` the walk is in answers by.
+    agreed: std.ArrayList(*const form.Contract) = .empty,
 
     const Error = error{OutOfMemory};
 
@@ -136,7 +141,12 @@ const Walk = struct {
     /// What `call` says of a channel, when it is what a body form expands
     /// to.
     fn read(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
+        // What a `(contract NAME)` of an `on` comes to (use.zig).
+        if (std.mem.eql(u8, w.module.function_table.get(call.name), "kwspec:contract:takes-p"))
+            if (w.contractOf(w.of.answers, &call.params[0])) |contract| try w.agreed.append(w.a, contract);
         const name = functionOf(w.module, call) orelse return;
+        // What an `on` holds was walked before it, and no `on` is in another.
+        defer if (std.mem.eql(u8, name, "with-handler")) w.agreed.clearRetainingCapacity();
         for (waiting_calls) |waits| if (std.mem.eql(u8, name, waits)) try w.waiting.append(w.a, .{ .call = call });
         if (std.mem.eql(u8, name, "captured") and !w.suite.what.suite.integration and call.params.len > 1 and call.params[1] == .string)
             return w.refuse(call.loc, no_capture, call.params[1].string.value, try w.a.print("the suite '{s}' is none", .{w.suite.name}));
@@ -157,10 +167,19 @@ const Walk = struct {
         } else return w.refuse(call.loc, unknown_channel, channel, try w.a.print("the suite '{s}' binds {s}", .{ w.suite.name, try w.channelNames() }));
         if (!std.mem.eql(u8, name, "with-handler")) return;
         if (call.params[3] != .string) return;
+        for (w.agreed.items) |contract| {
+            const asks: form.Driver = switch (contract.family) {
+                .http => .@"http-client",
+                .amqp => .amqp,
+            };
+            if (bound.driver != asks) return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {t}, and a contract of the family {t} answers on a channel of the driver {t}, which is :inverted", .{ bound.driver, contract.family, asks }));
+        }
+        // To the host its response is one as another.
+        if (std.mem.eql(u8, call.params[3].string.value, "contract")) call.params[3].string.value = if (bound.driver == .amqp) "reply" else "respond";
         const answers = call.params[3].string.value;
         const passes = std.mem.eql(u8, answers, "passthrough");
         const takes, const written = switch (bound.driver) {
-            .@"http-client" => .{ if (passes) answers else "respond", "`(respond STATUS BODY)`" },
+            .@"http-client" => .{ if (passes or std.mem.eql(u8, answers, "respond-recorded")) answers else "respond", "`(respond STATUS BODY)`" },
             .amqp => .{ "reply", "`(reply PAYLOAD)`" },
             .http, .cron => return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {s}, which takes no answer: an `on` is for a channel of the driver http-client or amqp", .{@tagName(bound.driver)})),
         };
@@ -175,28 +194,43 @@ const Walk = struct {
         for (w.waiting.items[w.body_start..]) |*waits| try waits.later.print(w.a, "{s} {s}\n", .{ channel, place });
     }
 
+    /// The contract among `forms` that `value` is, a call of its
+    /// `NAME%contract`.
+    fn contractOf(w: *const Walk, forms: []const *form.Payload, value: *const Node) ?*const form.Contract {
+        if (value.* != .function_call) return null;
+        const name = std.mem.cutSuffix(u8, w.module.function_table.get(value.function_call.name), "%contract") orelse return null;
+        return for (forms) |p| {
+            if (p.what == .contract and std.mem.eql(u8, w.module.function_table.get(p.function.function_definition.name), name)) break &p.what.contract;
+        } else null;
+    }
+
     /// Give `call`, what a `verify` comes to, the channel it sends on: one of
-    /// the driver http, as each contract is of that family. Of the family's
-    /// other driver a channel is one the SUT asks on.
+    /// the driver http, or amqp, as the contract's family is. Of the driver
+    /// http-client a channel is one the SUT asks on.
     fn chooseChannel(w: *Walk, call: *Parser.FunctionCallNode) Error!void {
         const given = call.params[verify_channel].string.value;
+        const family = w.contractOf(w.of.verifies, &call.params[verify_channel + 1]).?.family;
         var able: std.ArrayList([]const u8) = .empty;
         var others: std.ArrayList([]const u8) = .empty;
         for (w.suite.what.suite.channels) |c| switch (c.driver) {
-            .http => {
+            .http, .amqp => {
+                if ((c.driver == .amqp) != (family == .amqp)) continue;
                 if (std.mem.eql(u8, c.name, given)) return;
                 try able.append(w.a, c.name);
             },
-            .@"http-client" => try others.append(w.a, c.name),
-            .amqp, .cron => {},
+            .@"http-client" => if (family == .http) try others.append(w.a, c.name),
+            .cron => {},
         };
         const suite = w.suite.name;
         const takes = switch (able.items.len) {
-            0 => try w.a.print("the suite '{s}' binds none of the family http that it can send on, a :real one of the driver http{s}", .{
-                suite, if (others.items.len == 0) "" else try w.a.print("; of the family it binds {s}, on which the SUT is the client", .{try w.listed(others.items)}),
+            0 => try w.a.print("the suite '{s}' binds none of the family {t} that it can send on, {s}{s}", .{
+                suite,
+                family,
+                if (family == .amqp) "one of the driver amqp" else "a :real one of the driver http",
+                if (others.items.len == 0) "" else try w.a.print("; of the family it binds {s}, on which the SUT is the client", .{try w.listed(others.items)}),
             }),
-            1 => try w.a.print("of the family http the suite '{s}' binds {s} that it can send on", .{ suite, able.items[0] }),
-            else => try w.a.print("of the family http the suite '{s}' binds {s} that it can send on", .{ suite, try w.listed(able.items) }),
+            1 => try w.a.print("of the family {t} the suite '{s}' binds {s} that it can send on", .{ family, suite, able.items[0] }),
+            else => try w.a.print("of the family {t} the suite '{s}' binds {s} that it can send on", .{ family, suite, try w.listed(able.items) }),
         };
         const contract = dfl.Resolver.lastComponent(w.module.function_table.get(call.params[verify_channel + 2].function_call.name));
         const detail = if (given.len > 0)
@@ -248,7 +282,7 @@ pub fn functionOf(module: *const Module, call: *const Parser.FunctionCallNode) ?
 /// `suite`, and give each of its forms that wait the `on`s after it. What is
 /// refused.
 pub fn check(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, spec: *form.Payload) ![]const form.Refused {
-    var w: Walk = .{ .a = a, .module = module, .suite = suite };
+    var w: Walk = .{ .a = a, .module = module, .suite = suite, .of = spec };
     try w.all(spec.function.function_definition.body);
     // After the walk: it reads the calls it points at.
     for (w.waiting.items) |waits| {

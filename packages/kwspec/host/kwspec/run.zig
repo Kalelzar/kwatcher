@@ -49,6 +49,7 @@
 
 const std = @import("std");
 const capturing = @import("capture.zig");
+const fixtures = @import("fixtures.zig");
 const process = @import("process.zig");
 const records = @import("records.zig");
 const redact = @import("redact.zig");
@@ -69,6 +70,12 @@ pub const Verdict = union(enum) {
     /// The body writes none of the `await`'s TYPE, so it is no match, for
     /// the decoder's failure `kind` at `path` (§3.4).
     undecodable: struct { expected: []const u8, kind: []const u8, path: []const u8 },
+
+    /// That of `v`, a `kwspec:host:verdict`, whose type this module cannot name.
+    pub fn of(v: anytype) Verdict {
+        const failure = v.undecodable orelse return if (v.matches) .match else .other;
+        return .{ .undecodable = .{ .expected = v.expected, .kind = @tagName(failure.kind), .path = failure.path } };
+    }
 };
 
 /// A subexpression of a `check`'s expression, with its value.
@@ -496,15 +503,15 @@ pub const Run = struct {
 
     // -- Handlers (§6.4) --------------------------------------------------
 
-    /// `answers` is how the handler does: with `respond`, with `reply`, or with
-    /// `passthrough` when one of its responses is one.
+    /// `answers` is how the handler does: with `respond`, `respond-recorded` or
+    /// `reply`, or with `passthrough` when one of its responses is one.
     pub fn install(run: *Run, site: []const u8, channel: []const u8, answers: []const u8) Error!u32 {
         try run.begin();
         const c = try run.known(site, channel);
         // The extension refuses this in a defspec; a defun is not checked.
         const passes = std.mem.eql(u8, answers, "passthrough");
         const taken = switch (c.driver) {
-            .http_client => if (passes) answers else "respond",
+            .http_client => if (passes or std.mem.eql(u8, answers, "respond-recorded")) answers else "respond",
             .amqp => "reply",
             .http, .cron, .control => "",
         };
@@ -518,7 +525,7 @@ pub const Run = struct {
     /// `from` up to `to`, that a handler of `ids` takes: the first, in
     /// installation order.
     /// `dispatch.call(id, n, record)` is the handler's response to its `n`th
-    /// match, null when it is none.
+    /// match, null when it is none. One that a contract refuses ends the run.
     fn handle(run: *Run, site: []const u8, from: usize, to: usize, ids: []const u32, dispatch: anytype) !void {
         for (run.seen.items[from..to], from..) |*entry, i| {
             if (entry.answered or !entry.record.answerable()) continue;
@@ -529,14 +536,36 @@ pub const Run = struct {
                 handler.used += 1;
                 entry.answered = true;
                 entry.matched = true;
+                if (response.breach != null) return run.breached(handler.site, response);
                 if (response.passthrough) {
                     const f = try run.passOn(site, entry.record, response.delay);
                     entry.forward = f;
                     if (capturing.asked and response.capture.len > 0) f.captured_as = try run.wantedOf(response, handler.site);
+                } else if (response.recorded.len > 0) {
+                    // `main` read each that the program names before any spec ran.
+                    const f = fixtures.responseOf(response.recorded) orelse
+                        return run.fail(harness_error, handler.site, "  the fixture {s} was not read when the harness started\n", .{response.recorded});
+                    try run.respond(site, entry.record, f.status, f.headers, f.body);
                 } else try run.answer(site, entry.record, response);
                 break;
             }
         }
+    }
+
+    /// Fails the run as the handler at `site` has no response of its contract,
+    /// but `response` (§13.3), which the SUT is not given: the spec is wrong.
+    fn breached(run: *Run, site: []const u8, response: anytype) Error {
+        const breach = response.breach.?;
+        // A reply has no status.
+        const status = if (response.status == 0) "" else try run.proc.arena.allocator().print("{d} ", .{response.status});
+        const got = if (breach.verdict) |verdict| try run.proc.arena.allocator().print("  it is\n    {s}{f}\n{s}", .{
+            status, redact.Start{ .text = response.body, .most = 512, .more = "..." }, try run.undecoded(.of(verdict)),
+        }) else if (run.inputs.len == 0)
+            // What was generated is of the seed, which only the inputs name.
+            try run.proc.arena.allocator().print("  seed {d}\n", .{run.seed})
+        else
+            "";
+        return run.fail(harness_error, site, "  no answer by the contract `{s}`: {s}:\n    {s}\n{s}", .{ breach.contract, breach.why, breach.response, got });
     }
 
     fn answer(run: *Run, site: []const u8, r: *const records.Record, response: anytype) Error!void {
@@ -844,12 +873,13 @@ pub const Run = struct {
         return switch (m.kind) {
             .http_request => run.request(site, spec, m, root, start, ids, dispatch),
             .cron_tick => run.tick(site, spec, m, root, start, ids, dispatch),
-            .amqp_message => run.message(site, spec, m, root),
+            .amqp_message => run.message(site, spec, m, root, start, ids, dispatch),
         };
     }
 
-    /// Nothing answers it: the message itself, as a record.
-    fn message(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype) !Record {
+    /// The response to it that a contract has; without one nothing answers it,
+    /// and it is the message itself, as a record.
+    fn message(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
         var id: [128]u8 = undefined;
         const out = try records.messageOf(run.proc.arena.allocator(), .{
             .channel = spec.name,
@@ -863,7 +893,7 @@ pub const Run = struct {
             .body = m.body orelse "",
         });
         try run.deliver(site, out);
-        return .{ .r = out };
+        return if (run.contract == null) .{ .r = out } else run.responseTo(site, out, start, ids, dispatch);
     }
 
     fn request(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
@@ -878,25 +908,44 @@ pub const Run = struct {
             .correlation = root,
         }) catch |err| return run.fail(harness_error, site, "  the request cannot be sent: {t}\n", .{err});
         defer run.proc.endRequest();
+        return run.responseTo(site, null, start, ids, dispatch);
+    }
+
+    /// Waits for the response to the AMQP message `sent`, or without one to the
+    /// HTTP request that is out.
+    fn responseTo(run: *Run, site: []const u8, sent: ?*const records.Record, start: i64, ids: []const u32, dispatch: anytype) !Record {
         var at = run.window;
         while (true) {
             const s = try run.take(site);
             try run.handle(site, 0, run.seen.items.len, ids, dispatch);
             while (at < run.seen.items.len) : (at += 1) {
                 const entry = &run.seen.items[at];
-                if (entry.record.driver != .http) continue;
+                if (if (sent) |m| !records.responds(entry.record, m) else entry.record.driver != .http) continue;
                 entry.matched = true;
                 return .{ .r = entry.record };
             }
             if (s.request_failed) |err| return run.fail(.transport, site, "  the request failed: {t}\n", .{err});
             if (nowMs(run.proc.io) >= start + run.timeout_ms) {
-                if (s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
+                if (sent == null and s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
                 try run.upstreamsReached(site);
-                if (run.contract) |c| return run.fail(.@"await-timeout", site, "  no response in {d} ms, and the contract `{s}` has one:\n    {s}\n{s}{s}", .{ run.timeout_ms, c.name, c.response, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
+                if (run.contract) |c| return run.fail(.@"await-timeout", site, "  no response in {d} ms, and the contract `{s}` has one:\n    {s}\n{s}{s}{s}", .{ run.timeout_ms, c.name, c.response, if (sent) |m| try run.notPublished(m) else "", try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
                 return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
             }
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
+    }
+
+    /// Where the response to `sent` was to be published, and what the SUT did
+    /// publish, for a report.
+    fn notPublished(run: *Run, sent: *const records.Record) error{OutOfMemory}![]const u8 {
+        var others: std.ArrayList(usize) = .empty;
+        defer others.deinit(run.gpa);
+        for (run.seen.items[run.window..], run.window..) |entry, i| {
+            if (run.visible(entry.record, sent.channel)) try others.append(run.gpa, i);
+        }
+        return run.proc.arena.allocator().print("  it is a publish to {s}/{s} in the message's trace\n  {d} other records on {s} in the window{s}\n{s}", .{
+            sent.field("exchange").?, sent.field("reply-to").?, others.items.len, sent.channel, if (others.items.len > 0) ":" else "", try run.listed(others.items),
+        });
     }
 
     fn tick(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
@@ -1237,14 +1286,19 @@ pub const Run = struct {
     /// Fails the run when `verdict`, what `run.contract` makes of the response
     /// `got`, is no match.
     pub fn checkContract(run: *Run, site: []const u8, got: Record, verdict: Verdict) Error!void {
+        if (verdict == .match) return;
         const c = run.contract.?;
-        const why = switch (verdict) {
-            .match => return,
-            // Its status or the PREDICATE, which are both above.
-            .other => "",
-            .undecodable => |u| try run.proc.arena.allocator().print("      it did not decode as {s}: {s}\n", .{ u.expected, try run.reason(u) }),
-        };
+        const why = try run.undecoded(verdict);
         return run.fail(.check, site, "  the response is not that of the contract `{s}`:\n    {s}\n  it is\n    {f}\n{s}{s}", .{ c.name, c.response, got.r, why, try run.waiting(run.seen.items.len) });
+    }
+
+    /// Why a response is not a contract's that `verdict` is of: nothing when it
+    /// is for its status or the PREDICATE, which are both in the report.
+    fn undecoded(run: *Run, verdict: Verdict) error{OutOfMemory}![]const u8 {
+        return switch (verdict) {
+            .match, .other => "",
+            .undecodable => |u| run.proc.arena.allocator().print("      it did not decode as {s}: {s}\n", .{ u.expected, try run.reason(u) }),
+        };
     }
 
     /// `expression`, and under it each of `values` where it starts:
@@ -1488,7 +1542,14 @@ fn onAmqp(quantifier: Quantifier, n: u32, body: []const u8) Clause {
     return .{ .text = body, .channel = "amqp", .quantifier = quantifier, .n = n };
 }
 
-const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0, capture: []const u8 = "", redacts: bool = false, redact: []const []const u8 = &.{} };
+const Response = struct { status: u16, headers: []const records.Pair, body: []const u8, passthrough: bool = false, delay: u64 = 0, capture: []const u8 = "", redacts: bool = false, redact: []const []const u8 = &.{}, recorded: []const u8 = "", breach: ?Breach = null };
+/// As kwspec:host's.
+const Breach = struct {
+    contract: []const u8,
+    response: []const u8,
+    why: []const u8,
+    verdict: ?struct { matches: bool, expected: []const u8, undecodable: ?struct { kind: enum { missing_slot }, path: []const u8 } } = null,
+};
 
 const None = struct {
     fn call(_: None, _: u32, _: u32, _: Record) error{}!?Response {
@@ -2211,7 +2272,7 @@ fn expectInForce(run: *Run, want: []const u32, own: []const u32, functions: []co
 }
 
 fn installSome(run: *Run, n: usize) !void {
-    for (0..n) |_| try run.handlers.append(testing.allocator, .{ .channel = "http-client", .from = 0 });
+    for (0..n) |_| try run.handlers.append(testing.allocator, .{ .site = "s", .channel = "http-client", .from = 0 });
 }
 
 test "a `use` hands on what is installed at the top of the used spec, to the end of the caller's body" {
@@ -2334,6 +2395,41 @@ test "a form a spec gets wrong at run time is a harness error, in a `use` and in
             try testing.expectStringStartsWith(failure.text, says);
             try testing.expectEqualStrings("", failure.invariant);
             try testing.expectEqualStrings("", failure.within);
+        }
+    }
+}
+
+test "a request that a contract has no answer for ends the run at its `on`, in whatever form it is handled, and the SUT has none" {
+    const verdicts = [_]@FieldType(Breach, "verdict"){
+        null,
+        .{ .matches = false, .expected = "price", .undecodable = null },
+        .{ .matches = false, .expected = "price", .undecodable = .{ .kind = .missing_slot, .path = "price" } },
+    };
+    const Breaks = struct {
+        breach: Breach,
+        fn call(b: @This(), _: u32, _: u32, _: Record) error{}!?Response {
+            return .{ .status = 200, .headers = &.{}, .body = "{}", .breach = b.breach };
+        }
+    };
+    for (verdicts, [_][]const u8{ "  seed 0\n", "  it is\n    200 {}\n", "  it is\n    200 {}\n      it did not decode as price: " }) |verdict, ends| {
+        for (0..3) |form| {
+            var f: Fixture = undefined;
+            f.init();
+            defer f.deinit();
+            const on = try f.run.install("x.dfl:3: (on http-client (contract c))", "http-client", "respond");
+            try f.put(.http_client, "request", "r", .newRoot(testing.io, 0, 1));
+            const breaks: Breaks = .{ .breach = .{ .contract = "c", .response = "(response http (http:status 200) price)", .why = "why", .verdict = verdict } };
+            const got: anyerror!void = switch (form) {
+                0 => if (f.run.awaitRecords("s", "amqp", .some, 0, null, Any{}, &.{on}, breaks)) |_| {} else |err| err,
+                1 => if (f.run.awaitRecords("s", "amqp", .none, 0, null, Any{}, &.{on}, breaks)) |_| {} else |err| err,
+                else => f.run.end(&.{on}, breaks),
+            };
+            if (form < 2) try testing.expectError(error.SpecFailed, got);
+            const failure = f.run.failure.?;
+            try testing.expectEqual(harness_error, failure.kind);
+            try testing.expectEqualStrings("x.dfl:3: (on http-client (contract c))", failure.site);
+            try testing.expectStringStartsWith(failure.text, "  no answer by the contract `c`: why:\n    (response http (http:status 200) price)\n");
+            try testing.expect(std.mem.find(u8, failure.text, ends) != null);
         }
     }
 }
@@ -2853,6 +2949,68 @@ test "a channel without an upstream takes no passthrough, and one with none of t
     }
 }
 
+/// Answers the first request with the fixture `name`, and the next as
+/// `response` says.
+const Replays = struct {
+    name: []const u8,
+    response: Response,
+    fn call(p: Replays, _: u32, n: u32, _: Record) error{}!?Response {
+        return if (n == 0) .{ .status = 0, .headers = &.{}, .body = "", .recorded = p.name } else p.response;
+    }
+};
+
+test "a request that is answered with a fixture has the bytes that a `respond` of the same makes" {
+    defer fixtures.forget();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const response: Response = .{ .status = 503, .headers = &.{.{ .name = "Retry-After", .value = "7" }}, .body = "busy" };
+    const request: records.Record = .{ .channel = "idp", .driver = .http_client, .op = "request", .correlation = null, .fields = &.{ .{ .name = "method", .value = "GET" }, .{ .name = "url", .value = "http://idp.test/" } } };
+    const upstream: records.Record = .{ .channel = "", .driver = .http, .op = "response", .correlation = null, .status = 503, .headers = response.headers, .body = "busy" };
+    const file = (try capturing.fileOf(arena, testing.io, .{ .name = "idp/busy" }, &request, &upstream)).file;
+    try tmp.dir.createDirPath(testing.io, "fixtures/idp");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/idp/busy.kwrc", .data = file });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/kwspec.fixtures", .data = try arena.print("idp/busy\t{s}\n", .{&capturing.hashOf(file)}) });
+    try fixtures.add("idp/busy");
+    try testing.expectEqual(null, try fixtures.read(testing.io, tmp.dir));
+
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var w: Wire = undefined;
+    try w.init(&f, .http_client);
+    defer w.deinit();
+    defer w.ch.sut_input.close(testing.io);
+    defer w.ch.sut_output.close(testing.io);
+    const handler = try f.run.install("s", "http-client", "respond-recorded");
+    const id: CorrelationID = .newSyntheticRoot(testing.io, 0, 1);
+    for (0..2) |_| try f.put(.http_client, "request", "x", id);
+    _ = try f.run.awaitRecords("s", "http-client", .count, 2, null, Is{ .body = "x" }, &.{handler}, Replays{ .name = "idp/busy", .response = response });
+    var stream: core.test_client.FrameStream = undefined;
+    stream.init(testing.io, w.ch.sut_input);
+    try stream.header("http-client");
+    const replayed = (try stream.next(arena)).?;
+    try testing.expectEqualSlices(u8, (try stream.next(arena)).?, replayed);
+    try testing.expect(std.mem.find(u8, replayed, "Retry-After") != null);
+
+    // One that no `main` has told of, which a `defun` without the extension may
+    // name.
+    const other = try f.run.install("x.dfl:3: (on ...)", "http-client", "respond-recorded");
+    try f.put(.http_client, "request", "y", id);
+    try testing.expectError(error.SpecFailed, f.run.awaitRecords("s", "http-client", .some, 0, null, Is{ .body = "y" }, &.{other}, Replays{ .name = "nope", .response = response }));
+    try f.expectFailure(harness_error, "  the fixture nope was not read when the harness started\n");
+}
+
+test "a publish is answered with no fixture" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expectError(error.SpecFailed, f.run.install("s", "amqp", "respond-recorded"));
+    try f.expectFailure(harness_error, "  channel amqp is amqp, which takes no `respond-recorded`\n");
+}
+
 test "a publish the SUT takes no confirmation of is its fault" {
     var f: Fixture = undefined;
     f.init();
@@ -3101,6 +3259,85 @@ test "a reply is delivered in the trace of the publish it answers, and restarts 
     var r = core.test_client.frameReader(Ops, (try stream.next(f.arena.allocator())).?, f.arena.allocator());
     const entry = (try r.next()).?;
     try testing.expectEqualSlices(u8, &cause.toBytes(), entry.correlation);
+}
+
+/// `f`'s SUT publishes `body` in the trace `id`.
+fn publishesTo(f: *Fixture, id: ?CorrelationID, exchange: []const u8, key: []const u8, body: []const u8) !void {
+    try f.put(.amqp, "publish", body, id);
+    @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record).fields = try f.arena.allocator().dupe(records.Pair, &.{
+        .{ .name = "exchange", .value = exchange },
+        .{ .name = "routing-key", .value = key },
+    });
+}
+
+test "the response to a contract's message is the first publish to its reply-to, on its exchange and in its trace" {
+    var asked = to_stock;
+    asked.reply_to = "back";
+    const contract: Contract = .{ .name = "c", .response = "(response amqp string)" };
+    for ([_]bool{ true, false }) |answers| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .amqp);
+        defer w.deinit();
+        defer w.ch.sut_output.close(testing.io);
+        defer w.ch.sut_input.close(testing.io);
+        try consumes(&f, "bind", "stock", "stock");
+        // Of the spec's, but of an earlier message.
+        const earlier = try f.run.proc.newRoot("a-spec");
+        try publishesTo(&f, earlier, "amq.direct", "back", "before");
+        // Publishes, once the message is out.
+        const Sut = struct {
+            f: *Fixture,
+            earlier: CorrelationID,
+            answers: bool,
+            done: *bool,
+
+            fn call(sut: @This(), _: u32, _: u32, _: Record) !?Response {
+                if (sut.done.*) return null;
+                sut.done.* = true;
+                try testing.expectEqual(1, sut.f.run.deliveries);
+                const own = sut.f.run.proc.inbox.roots.getLast().hop(testing.io, 2);
+                try publishesTo(sut.f, sut.earlier, "amq.direct", "back", "of the earlier");
+                try publishesTo(sut.f, own, "amq.direct", "stock", "elsewhere");
+                try publishesTo(sut.f, own, "amq.topic", "back", "on another exchange");
+                try publishesTo(sut.f, null, "amq.direct", "back", "in no trace");
+                if (!sut.answers) return null;
+                try publishesTo(sut.f, own, "amq.direct", "back", "response");
+                try publishesTo(sut.f, own, "amq.direct", "back", "again");
+                return null;
+            }
+        };
+        const id = try f.run.install("s", "amqp", "reply");
+        f.run.contract = contract;
+        var done = false;
+        const got = f.run.send("s", "amqp", asked, &.{id}, Sut{ .f = &f, .earlier = earlier, .answers = answers, .done = &done });
+        f.run.contract = null;
+        if (!answers) {
+            try testing.expectError(error.SpecFailed, got);
+            try f.expectFailure(.@"await-timeout", "  no response in 120 ms, and the contract `c` has one:\n    (response amqp string)\n" ++
+                "  it is a publish to amq.direct/back in the message's trace\n  4 other records on amqp in the window:\n" ++
+                "    amqp publish amq.direct/back of the earlier\n    amqp publish amq.direct/stock elsewhere\n    amqp publish amq.topic/back on another exchange\n    amqp publish amq.direct/back in no trace\n");
+            continue;
+        }
+        try testing.expectEqualStrings("response", (try got).r.body);
+        // It is in the window, and matched for `closed`; the others are not.
+        for (f.run.seen.items) |entry| try testing.expectEqual(std.mem.eql(u8, entry.record.body, "response"), entry.matched);
+        try testing.expectEqualStrings("response", (try f.wait(.some, 0, "response")).r.body);
+    }
+}
+
+test "a contract's message that no consumer is bound for has no response, and the report says why" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var asked = to_stock;
+    asked.reply_to = "back";
+    f.run.contract = .{ .name = "c", .response = "(response amqp string)" };
+    try testing.expectError(error.SpecFailed, f.run.send("s", "amqp", asked, &.{}, None{}));
+    try f.expectFailure(.@"await-timeout", "  it is a publish to amq.direct/back in the message's trace\n  0 other records on amqp in the window\n  amqp deliver amq.direct/stock m waited ");
+    try f.expectFailure(.@"await-timeout", " ms with no consumer bound for it\n");
 }
 
 test "the last record of a report is no housekeeping of the SUT's consumers, unless there is no other" {

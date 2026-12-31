@@ -148,6 +148,9 @@ case, before the case's SUT starts, and the re-runs of a case have its value too
 When it raises, or returns nil, the spec ends in `environment`, without a verdict.
 In another suite a live argument does not compile.
 
+The package [kw-spec-secret](../kw-spec-secret/README.md) has that
+`live-refresh-token`, which asks a secret store.
+
 Nothing that the harness writes has the value: there is `<redacted rt>` instead,
 in the inputs of a report, a record, the values of a `check`, what the SUT wrote to
 its standard error, and both files of `--report`. It is found as it is, and as a
@@ -236,10 +239,60 @@ response an `await-timeout`.
 
 A `defstate` has the body of a spec, runs only in a `verify`, and is one of the
 program that has the `verify`; the contract may be in a library that both sides
-depend on. What fails in it is a precondition of the spec, as in a used spec.
-Contracts over `amqp`, a provider that is not the SUT and
-`(on CHANNEL (contract NAME))` come with later cards of phase 2d
+depend on. What fails in it is a precondition of the spec, as in a used spec
 ([docs/delta/2D-K2.md](docs/delta/2D-K2.md)).
+With `--record` a run that passes writes down which contracts it verified, for
+the side that asks ([below](#verification-records)).
+
+The suite of the side that asks has the contract answer its application, on an
+`http-client` channel:
+
+```lisp
+(defcontract quotes-any-item ((target string))
+  "The upstream has a price for whatever it is asked for."
+  (request http (http:get target))
+  (response http (http:status 200) quoted-price (> (.price it) 0)))
+
+(on http-client (contract quotes-any-item))
+(on http-client (contract quotes-any-item :respond (make-quoted-price :price (if (= target "/price?item=cup") 100 7))))
+```
+
+The handler takes each request that the contract's could have been, and no other.
+The first answers each with a response of its own that is generated of the
+contract's type, until one of 100 satisfies its predicate: the same for the same
+seed. The second answers with the value of an expression, in which the contract's
+parameters are what the request has. Either is held to the contract as the
+response to a `verify` is. When it has no such response, the spec is wrong, not
+the application: a harness error that names the contract, exit status 3. A
+`(contract NAME)` may also stand after a matcher and among `respond`s, as any
+response ([docs/delta/2D-K3.md](docs/delta/2D-K3.md)).
+
+A contract may be over `amqp` too, of a message and what is published to its
+`reply_to`:
+
+```lisp
+(deftrait queue-name (it string) "Names a queue." (and (>= (length it) 1) (<= (length it) 40)))
+
+(defcontract tells-the-stock ((ask stock-ask) (back queue-name))
+  "Who keeps the stock says how many of an item are left."
+  (request amqp (amqp:message "amq.direct" "stock.ask" ask :reply-to back))
+  (response amqp stock (<= (.left it) 1000)))
+
+(verify tells-the-stock)                  ; in the suite of who keeps the stock
+(on amqp (contract tells-the-stock))      ; in that of who asks for it
+```
+
+The request is a call of `amqp:message`, which must have a `:reply-to`, and the
+response has no envelope. A message that nothing answers has no contract: one
+without `(response amqp TYPE [PREDICATE])` does not compile. `verify` delivers the
+message to the SUT's consumers on the suite's `amqp` channel, and waits for what the
+SUT publishes to the `reply_to`, on the message's exchange and in its trace. `on`
+takes a publish that the contract's could have been and that has a `reply_to`, and
+replies there; among `reply`s it may stand as among `respond`s. A `reply_to` that is
+a parameter is generated, so give it a type that says what names a queue
+([docs/delta/2D-K4.md](docs/delta/2D-K4.md)).
+
+A provider that is not the SUT comes with a later card of phase 2d.
 
 The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
 by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that
@@ -307,6 +360,19 @@ the author says which of its fields are:
 A FIELD is a top-level member of a JSON body or a field of a form; `:redact ()`
 says that no field is one.
 
+A suite without an upstream answers with what was captured, in place of a
+document written by hand:
+
+```lisp
+  (on idp (http-client:get-p raw "/.well-known/openid-configuration")
+    (respond-recorded "idp/discovery"))
+```
+
+`(respond-recorded NAME)` gives the SUT the status, the headers and the body of
+`fixtures/NAME.kwrc` in the spec package ([below](#fixtures)). It may stand among
+`respond`s in a sequence, on a channel of the driver http-client. A NAME that is
+not captured there does not compile.
+
 What phase 2b brought, the card that did ([docs/delta/](docs/delta/)), and a
 spec of `test/sut-specs/` that shows it:
 
@@ -329,19 +395,20 @@ spec of `test/sut-specs/` that shows it:
 | `src/kwspec/{http,http-client,amqp,cron}.dfl` | the driver modules |
 | `src/kwspec/check.dfl` | `check`, whose report has the values of the subexpressions |
 | `src/kwspec/diff.dfl` | `kwspec:diff`, the places where two values differ, and `kwspec:cut`, for values in a report |
-| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, and what no output may have (`redact.zig`) |
+| `src/kwspec/host.dfl`, `host/kwspec/` | the executor: the SUT, its channels, the window, the report, what no output may have (`redact.zig`), what `--capture` writes (`capture.zig`), what a `respond-recorded` answers with (`fixtures.zig`) and the verification records (`verified.zig`) |
 | `src/kwspec/main.dfl` | the harness's `main`: the registry of the specs, the command line and the cases |
 | `src/kwspec/gen.dfl` | what the generators and the shrinkers of the specs' arguments are made of |
 | `src/kwspec/contract.dfl` | what the functions of a `defcontract` are made of |
-| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, and what a `check` shows of a value |
+| `ext/kwspec/` | the compiler extension: `defspec`, `defsuite`, `definvariant`, `defcontract`, `defstate` and the generated `main`, the fixtures that a `respond-recorded` names, the generators and the shrinkers of the specs' arguments, what `kwspec:diff` compares each struct, enum and union by, what a `check` shows of a value, and what a contract's types are (`identity.zig`) |
 | `test/sut-specs/` | the visible suite of `examples/kwspec-sut`: its specs, and those that must fail (`failing.dfl`) |
 | `test/holdout-specs/` | its hold-out suite, a package of its own |
 | `test/integration-specs/` | its integration suite, a package of its own, which needs no upstream |
 | `test/passthrough-specs/` | one more, whose specs pass requests on to an upstream that only `zig/specs_test.zig` starts, so `zig build test` there runs them |
 | `test/capture-specs/` | one more, whose specs name exchanges for `--capture`; `zig/specs_test.zig` is its SUT and its upstream |
+| `test/replay-specs/` | a suite of `examples/kwspec-sut` whose upstream answers with what `--capture` wrote of the one of `test/passthrough-specs/` |
 | `test/discovery-specs/` | one more, whose upstream is `https://auth.kalelzar.xyz` |
 | `test/spec-library/` | what the three suites share: structs, a trait, predicates and contracts |
-| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
+| `test/ext-fixtures/` | the extension's fixtures: a package that uses it, one with invariants, one that verifies contracts, one that records them, one whose reports are not for everybody, one with a second suite, and programs it must refuse |
 | `test/schema-fixtures/` | a package compiled with Zettel's extension too, whose specs take versions of schemas |
 | `zig/` | the tests that run the specs and the fixtures |
 
@@ -402,7 +469,8 @@ On Windows the SUT is `kwspec-sut.exe`. A harness is called as
 
 ```
 harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...)
-        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]
+        [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR]
+        [--record] [--secret-config FILE]
 ```
 
 `--spec` runs one spec, `--all` runs them all and `--list` runs none: it writes
@@ -456,14 +524,15 @@ caller to know: those that `--list` has and did not have before, for example.
 
 ### Running a suite with `dfl test`
 
-In the package of each of these three suites, `dfl test` runs the whole suite as
-a test:
+In the package of each of these suites, `dfl test` runs the whole suite as a
+test:
 
 ```sh
 cd packages/kwspec
 (cd test/sut-specs && dfl test)
 (cd test/holdout-specs && dfl test)
 (cd test/integration-specs && dfl test)
+(cd test/replay-specs && dfl test)
 ```
 
 It passes only when the harness exits with 0, and then the Zig tests of the host
@@ -526,6 +595,43 @@ those of a run that was cut short are empty. After the exit status 2 they are as
 they were: nothing ran. Give each of two runs at the same time a DIR of its own.
 What a spec's own code writes, with `std:io` for example, is in neither.
 
+### Verification records
+
+`--record` writes a line for each contract that the run verified to the file
+`kwspec.verified` in the directory of the spec package, which is to be checked
+in:
+
+```
+orders-specs:contracts:prices-an-order<TAB>CONTRACT-ID<TAB>PROVIDER-ID<TAB>passed<TAB>2026-12-30
+```
+
+It does so only at the end of a run that exits with 0, of `--spec`, `--all` or
+`--must-fail`; any other leaves the file as it is. Run the harness in the
+directory of its package, as `dfl run` and `dfl test` do: it reads the
+`pkgdfl.lock` there, and refuses that of another package.
+
+- **A contract is verified** when a spec that passed held the SUT to it with a
+  `verify`, its own or one of a state or a used spec, and no `verify` of it failed
+  in the run, in a spec that `--must-fail` names either.
+- **CONTRACT-ID** is a hash of the contract's form; of the definitions of the
+  types and functions it names, and of those that they name; and of the tree
+  hash that `pkgdfl.lock` has of each package these are in. A package at a path
+  has none there, so of it the definitions alone count. Spaces, comments and
+  line ends count nowhere, docstrings do.
+- **PROVIDER-ID** is a hash of the SUT's executable, of the spec package's name and
+  of its `pkgdfl.lock`. So each build of the SUT that is recorded has lines of its
+  own; delete those of the builds that are gone.
+- **A line stays** as long as both are the same, with the day (UTC) it was new. A
+  line of the same contract by the same provider with another CONTRACT-ID is
+  replaced. The lines are sorted.
+
+The harness exits with 3 and records nothing when the SUT or `pkgdfl.lock` is
+changed while the specs run, and when the file has a line that is no record, as
+that of a merge conflict. Two runs that record at the same time may lose a line of
+one of them: run it again. `host/kwspec/verified.zig` says what exactly is hashed.
+Nothing reads the file yet: that a consumer's build does comes with a later card
+([docs/delta/2D-V1.md](docs/delta/2D-V1.md)).
+
 ### Captures
 
 `--capture DIR`, for an `:integration` suite, writes each exchange that a
@@ -557,6 +663,40 @@ credential is noticed**: one in a field of another name is captured as it is.
 Read what a new capture has before you commit it
 ([docs/delta/2D-F1.md](docs/delta/2D-F1.md)).
 
+### Fixtures
+
+The fixtures of a spec package are in its `fixtures/`, as `--capture` writes
+them: `fixtures/NAME.kwrc` and the index `fixtures/kwspec.fixtures`. Commit both.
+To capture for a component suite, give its `fixtures/` to the harness of the
+integration suite whose `passthrough` has the NAME:
+
+```sh
+(cd login-integration-specs && dfl run -- --all --sut ../zig-out/bin/login --capture ../login-specs/fixtures)
+```
+
+A `(respond-recorded NAME)` with no line in the index is a compile error at the
+response, in a spec, a state or a function:
+
+```
+login.dfl:12: error: there is no fixture 'fixtures/idp/discovery.kwrc' — fixtures/kwspec.fixtures has no line for it: ...
+```
+
+The index is that of the package that `dfl` builds, whichever package the
+response is written in, and `dfl build` compiles the suite again when it changes.
+Before the harness starts a SUT it reads the index as it is then, and every
+fixture of the program, also those of specs that it is not to run. One that is not
+there, has no line, or is not the file of its line, is a harness error, exit
+status 3, and no spec runs: capture it again, or put the file or the index back.
+So is one that is no recording of the driver http-client as `--capture` writes it.
+
+**Run the harness in the spec package's directory**, as `dfl run` and `dfl test`
+do: that is where it looks for `fixtures/`.
+
+What was a credential is a fingerprint in the file. A header that is one is left
+out of the response, and a FIELD of a `:redact` has the fingerprint in place of
+its value, so a SUT that reads the token gets a string that is none
+([docs/delta/2D-F2.md](docs/delta/2D-F2.md)).
+
 ### Exit status
 
 The harness exits with
@@ -570,6 +710,8 @@ The harness exits with
 | 2 | `--secret-config` is given to a suite with no `kwspec:live` argument, or `--capture` to one that is not `:integration` | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start, a `kwspec:live` argument has no value, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`, or the captures; no spec ran, unless it was at the end that they could not | who runs the harness |
+| 3 | `harness error: the fixture fixtures/NAME.kwrc ...`: it is gone, has no line in the index or is not the file of it, or is none that a `respond-recorded` can answer with; no spec ran | who writes the spec |
+| 3 | `harness error: --record: ...`: no record can be written; no spec ran, unless it was at the end that it could not | who runs the harness |
 | 3 | `harness error: ...`: an exchange that `--capture` is to write is refused | who writes the spec |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 

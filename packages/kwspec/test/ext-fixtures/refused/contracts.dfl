@@ -66,10 +66,10 @@
   (request http (http:get "/"))
   (response amqp string)) ;! the response is of the family amqp, and the request of http: a contract is of one
 
-(defcontract of-amqp ((body string))
-  "What comes later."
-  (request amqp (amqp:message "amq.direct" "x" body)) ;! a contract of the family amqp comes with KWSPEC's phase 2d
-  (response amqp string))
+(defcontract of-the-other ((body string))
+  "Its builder is that of the other family."
+  (request http (amqp:message "amq.direct" "x" body :reply-to "back")) ;! expected a call of a message builder, http:get, http:post or http:request, found the list
+  (response http (http:status 200) string))
 
 (defcontract with-a-channel ((channel string)) ;! the argument `channel` would be taken for the :channel of `verify`
   "A parameter is verify's keyword."

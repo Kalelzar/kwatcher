@@ -1,0 +1,45 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts of the family amqp whose types are refused: a message has a string
+;;; for each part but its body, and DFL takes what may be nil for one.
+
+(module kwspec-fixtures:contracts-amqp-types)
+(require kwspec)
+(require kwspec:amqp :as amqp)
+
+(defstruct reply
+  "What answers."
+  (run (fn (u32) u32) "A slot that has no generator."))
+
+(defcontract may-go-nowhere ((id u32) (back (or string nil))) ;! a parameter that may be nil is a part of an AMQP message that may not: 'back' — it is the reply-to, a string
+  "Its message may have no reply-to."
+  (request amqp (amqp:message "amq.direct" "device.up" id :reply-to back))
+  (response amqp string))
+
+(defcontract may-have-no-key ((exchange (or string nil)) (key (or string nil)) (body (or string nil))) ;! a parameter that may be nil is a part of an AMQP message that may not: 'exchange' — it is the exchange, a string ;! 'key' — it is the routing key, a string
+  "Nor an exchange, nor a key. Its body may be nil."
+  (request amqp (amqp:message exchange key body :reply-to "back"))
+  (response amqp string))
+
+(defcontract ungenerable-response ()
+  "Its response has a slot without a generator."
+  (request amqp (amqp:message "amq.direct" "device.up" "{}" :reply-to "back"))
+  (response amqp reply)) ;! no value is generated for the response, a 'reply' — in the slot `run` of reply, (fn (u32) u32) is a function's type
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)
