@@ -379,8 +379,8 @@ pub fn writeCaptures(path: []const u8) ?[]const u8 {
     return null;
 }
 
-pub fn fixture(name: []const u8, blake3: []const u8) void {
-    fixtures.add(name, blake3) catch @panic("OOM");
+pub fn fixture(name: []const u8) void {
+    fixtures.add(name) catch @panic("OOM");
 }
 
 pub fn readFixtures() ?[]const u8 {

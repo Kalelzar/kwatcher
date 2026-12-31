@@ -46,8 +46,8 @@
 //! INVARIANTS is one of `(kwspec:main:with-invariant INVARIANTS "NAME" "DOC"
 //! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`. The last
 //! argument is what the suite's options say of its reports (§2.3), those that
-//! are not given as their defaults. Before it is a `(kwspec:main:fixture "NAME"
-//! "BLAKE3")` for each fixture that the program names (fixtures.zig).
+//! are not given as their defaults. Before it is a `(kwspec:main:fixture
+//! "NAME")` for each fixture that the program names (fixtures.zig).
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -208,7 +208,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
     var out = suite.entry.function_definition;
     out.loc = loc;
     const body = try a.alloc(Node, suite.fixtures.len + 1);
-    for (suite.fixtures, body[0..suite.fixtures.len]) |f, *node| node.* = try c.call(loc, "kwspec:main:fixture", &.{ Code.string(loc, f.name), Code.string(loc, f.blake3) });
+    for (suite.fixtures, body[0..suite.fixtures.len]) |name, *node| node.* = try c.call(loc, "kwspec:main:fixture", &.{Code.string(loc, name)});
     // The body it was parsed with is its parameter alone.
     body[suite.fixtures.len] = try c.call(loc, "kwspec:main:run", &.{
         out.body[0],

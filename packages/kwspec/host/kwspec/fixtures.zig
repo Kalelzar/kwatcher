@@ -16,11 +16,11 @@
 
 //! `(respond-recorded NAME)` (KWSPEC design §10.4): the responses of the
 //! program's fixtures, the files that `--capture` (capture.zig) wrote to the
-//! spec package's `fixtures/`. The extension has the BLAKE3 hash of each from
-//! the index there when it compiles the program, and the harness, which runs in
-//! the package's directory, reads them all before it starts a SUT: one that is
-//! gone, or that is another file by now, would make a spec say something of the
-//! SUT that is not so.
+//! spec package's `fixtures/`. A program that names one without a line in the
+//! index there does not compile, but both may change after that. So the
+//! harness, which runs in the package's directory, reads the index and all of
+//! them before it starts a SUT: one that is gone, or that is not the file its
+//! line is of, would make a spec say something of the SUT that is not so.
 
 const std = @import("std");
 const core = @import("kw-core");
@@ -30,6 +30,7 @@ const records = @import("records.zig");
 const Pair = records.Pair;
 
 const dir = "fixtures/";
+const index = dir ++ capture.index_name;
 
 /// What a fixture answers a request with.
 pub const Response = struct {
@@ -41,7 +42,6 @@ pub const Response = struct {
 
 const Fixture = struct {
     name: []const u8,
-    blake3: []const u8,
     /// Once it is read.
     response: ?Response = null,
 };
@@ -50,20 +50,22 @@ const Fixture = struct {
 var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
 var fixtures: std.ArrayList(Fixture) = .empty;
 
-/// The program names the fixture `name`, whose line in the index has `blake3`.
-pub fn add(name: []const u8, blake3: []const u8) error{OutOfMemory}!void {
+/// The program names the fixture `name`.
+pub fn add(name: []const u8) error{OutOfMemory}!void {
     const a = arena.allocator();
-    try fixtures.append(a, .{ .name = try a.dupe(u8, name), .blake3 = try a.dupe(u8, blake3) });
+    try fixtures.append(a, .{ .name = try a.dupe(u8, name) });
 }
 
-/// Reads each of them from `package`, the spec package's directory. Null, or a
-/// line for each that does not do.
+/// Reads each of them from `package`, the spec package's directory, and the
+/// index there. Null, or a line for each that does not do.
 pub fn read(io: std.Io, package: std.Io.Dir) error{OutOfMemory}!?[]const u8 {
+    if (fixtures.items.len == 0) return null;
     const a = arena.allocator();
+    const lines: anyerror![]const u8 = package.readFileAlloc(io, index, a, .unlimited);
     var wrong: std.ArrayList(u8) = .empty;
     for (fixtures.items) |*f| {
         const path = try a.print(dir ++ "{s}" ++ capture.extension, .{f.name});
-        const why = try load(a, io, package, path, f) orelse continue;
+        const why = try load(a, io, package, lines, path, f) orelse continue;
         try wrong.print(a, "{s}harness error: the fixture {s} {s}", .{ if (wrong.items.len > 0) "\n" else "", path, why });
     }
     return if (wrong.items.len > 0) wrong.items else null;
@@ -76,15 +78,21 @@ pub fn responseOf(name: []const u8) ?Response {
     } else null;
 }
 
-/// Reads the file `path` of `package`, that of `f`. Null, or what is wrong with it.
-fn load(a: std.mem.Allocator, io: std.Io, package: std.Io.Dir, path: []const u8, f: *Fixture) error{OutOfMemory}!?[]const u8 {
+/// Reads the file `path` of `package`, that of `f`, whose line is in `lines`,
+/// the index. Null, or what is wrong with it.
+fn load(a: std.mem.Allocator, io: std.Io, package: std.Io.Dir, lines: anyerror![]const u8, path: []const u8, f: *Fixture) error{OutOfMemory}!?[]const u8 {
+    const text = lines catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try a.print("has no line in " ++ index ++ ", which cannot be read: {t}", .{err}),
+    };
+    const wanted = lineOf(text, f.name) orelse return "has no line in " ++ index;
     const bytes = package.readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return try a.print("cannot be read: {t}", .{err}),
     };
     const blake3 = capture.hashOf(bytes);
-    if (!std.mem.eql(u8, &blake3, f.blake3))
-        return try a.print("is not the one that " ++ dir ++ capture.index_name ++ " had a line for when this harness was built: its BLAKE3 is {s}, not {s}", .{ &blake3, f.blake3 });
+    if (!std.mem.eql(u8, &blake3, wanted))
+        return try a.print("is not the one that " ++ index ++ " has a line for: its BLAKE3 is {s}, not {s}", .{ &blake3, wanted });
     var r: Reader = .{ .buffer = bytes, .allocator = a };
     const none = "is no recording of one exchange, as `--capture` writes it";
     const header = r.header() catch return none;
@@ -96,6 +104,19 @@ fn load(a: std.mem.Allocator, io: std.Io, package: std.Io.Dir, path: []const u8,
         error.OutOfMemory => |e| return e,
         else => return none,
     };
+    return null;
+}
+
+/// The BLAKE3 hash of the line that `text`, an index, has for `name`; null when
+/// it has none, or one that is cut short. A checkout may have made its line
+/// ends CR LF. The extension takes the same lines (`hasLine` in
+/// ext/kwspec/fixtures.zig).
+fn lineOf(text: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const of, const blake3 = std.mem.cutScalar(u8, std.mem.trimEnd(u8, line, "\r"), '\t') orelse continue;
+        if (std.mem.eql(u8, of, name) and blake3.len == 64 and std.mem.findNone(u8, blake3, "0123456789abcdef") == null) return blake3;
+    }
     return null;
 }
 
@@ -172,8 +193,10 @@ test "a captured exchange answers with its status, the headers that are no finge
     try tmp.dir.createDirPath(testing.io, "fixtures/idp");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/idp/token.kwrc", .data = written.file });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/page.kwrc", .data = try recordingOf(a, "http-client", &.{ .request, .response }) });
-    try add("idp/token", &capture.hashOf(written.file));
-    try add("page", &capture.hashOf(try tmp.dir.readFileAlloc(testing.io, "fixtures/page.kwrc", a, .unlimited)));
+    const page_hash = capture.hashOf(try tmp.dir.readFileAlloc(testing.io, "fixtures/page.kwrc", a, .unlimited));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = index, .data = try a.print("idp/token\t{s}\r\npage\t{s}\r\n", .{ &capture.hashOf(written.file), &page_hash }) });
+    try add("idp/token");
+    try add("page");
     try testing.expectEqual(null, responseOf("page"));
     try testing.expectEqual(null, try read(testing.io, tmp.dir));
 
@@ -216,7 +239,7 @@ test "each fixture that is not there, is another file, or no exchange of http-cl
     const cases = [_]Case{
         .{ .name = "a/good", .bytes = good, .why = null },
         .{ .name = "a/gone", .bytes = null, .why = "cannot be read: FileNotFound" },
-        .{ .name = "edited", .bytes = flipped, .of = good, .why = try a.print("is not the one that fixtures/kwspec.fixtures had a line for when this harness was built: its BLAKE3 is {s}, not {s}", .{ &capture.hashOf(flipped), &capture.hashOf(good) }) },
+        .{ .name = "edited", .bytes = flipped, .of = good, .why = try a.print("is not the one that fixtures/kwspec.fixtures has a line for: its BLAKE3 is {s}, not {s}", .{ &capture.hashOf(flipped), &capture.hashOf(good) }) },
         .{ .name = "amqp", .bytes = try recordingOf(a, "amqp", &.{ .request, .response }), .why = "is a recording of the driver amqp, and `respond-recorded` answers with one of http-client" },
         .{ .name = "http", .bytes = try recordingOf(a, "http", &.{}), .why = "is a recording of the driver http, and `respond-recorded` answers with one of http-client" },
         // Of the same index line, and so written so.
@@ -231,16 +254,54 @@ test "each fixture that is not there, is another file, or no exchange of http-cl
         .{ .name = "two", .bytes = try recordingOf(a, "http-client", &.{ .request, .response, .request, .response }), .why = none },
     };
     var wanted: std.ArrayList(u8) = .empty;
+    var lines: std.ArrayList(u8) = .empty;
     for (cases) |case| {
         if (case.bytes) |bytes| try tmp.dir.writeFile(testing.io, .{ .sub_path = try a.print("fixtures/{s}.kwrc", .{case.name}), .data = bytes });
-        try add(case.name, &capture.hashOf(case.of orelse case.bytes orelse ""));
+        try add(case.name);
+        try lines.print(a, "{s}\t{s}\n", .{ case.name, &capture.hashOf(case.of orelse case.bytes orelse "") });
         const why = case.why orelse continue;
         try wanted.print(a, "{s}harness error: the fixture fixtures/{s}.kwrc {s}", .{ if (wanted.items.len > 0) "\n" else "", case.name, why });
     }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = index, .data = lines.items });
     try testing.expectEqualStrings(wanted.items, (try read(testing.io, tmp.dir)).?);
     for (cases) |case| try testing.expectEqual(case.why == null, responseOf(case.name) != null);
 
     forget();
-    try add("a/directory", &capture.hashOf(""));
+    try add("a/directory");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = index, .data = try a.print("a/directory\t{s}\n", .{&capture.hashOf("")}) });
     try testing.expect(std.mem.startsWith(u8, (try read(testing.io, tmp.dir)).?, "harness error: the fixture fixtures/a/directory.kwrc cannot be read: "));
+}
+
+test "a fixture is held to the line that the index has when the harness starts" {
+    defer forget();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const good = try recordingOf(a, "http-client", &.{ .request, .response });
+    const hash = capture.hashOf(good);
+    const other = capture.hashOf("other");
+    try tmp.dir.createDirPath(testing.io, "fixtures/a");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/a/b.kwrc", .data = good });
+    const none = "has no line in fixtures/kwspec.fixtures";
+    const Case = struct { index: ?[]const u8, why: ?[]const u8 };
+    // The file is the same in all.
+    for ([_]Case{
+        .{ .index = try a.print("a/b\t{s}\n", .{&hash}), .why = null },
+        .{ .index = try a.print("a\t{s}\na/b\t{s}", .{ &other, &hash }), .why = null },
+        .{ .index = try a.print("a/b\t{s}\n", .{&other}), .why = try a.print("is not the one that fixtures/kwspec.fixtures has a line for: its BLAKE3 is {s}, not {s}", .{ &hash, &other }) },
+        .{ .index = null, .why = none ++ ", which cannot be read: FileNotFound" },
+        .{ .index = "", .why = none },
+        .{ .index = try a.print("a/b/c\t{s}\nb\t{s}\na/B\t{s}\n", .{ &hash, &hash, &hash }), .why = none },
+        .{ .index = try a.print("a/b\t{s}\n", .{hash[0..63]}), .why = none },
+        .{ .index = try a.print("a/b {s}\n", .{&hash}), .why = none },
+    }) |case| {
+        forget();
+        try add("a/b");
+        if (case.index) |text| try tmp.dir.writeFile(testing.io, .{ .sub_path = index, .data = text }) else try tmp.dir.deleteFile(testing.io, index);
+        const got = try read(testing.io, tmp.dir);
+        if (case.why) |why| try testing.expectEqualStrings(try a.print("harness error: the fixture fixtures/a/b.kwrc {s}", .{why}), got.?) else try testing.expectEqual(null, got);
+        try testing.expectEqual(case.why == null, responseOf("a/b") != null);
+    }
 }

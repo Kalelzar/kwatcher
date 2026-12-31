@@ -42,15 +42,27 @@ const no_fixture: dfl.Resolver.Diagnostic.Kind = .{ .extension = &.{ .name = "no
 /// A `respond-recorded`, and where it is.
 pub const Named = struct { name: []const u8, loc: Parser.SrcLoc };
 
-/// Each `respond-recorded` of the functions of `module` and of `forms`, whose
-/// calls it gives the NAME.
+/// Each `respond-recorded` of `module` and of `forms`, whose calls it gives the
+/// NAME. All that has an expression in it is walked, as a lambda with an `on`
+/// may be in any: DFL knows no function `respond-recorded`. One in a slot's
+/// default is there twice, as the struct's JSON decoder has a copy of that.
 pub fn read(a: std.mem.Allocator, module: *Module, forms: []const *form.Payload) error{OutOfMemory}![]const Named {
     var w: Walk = .{ .a = a, .module = module };
     try w.in(module.functions);
     try w.in(module.methods);
     try w.in(module.variables);
     try w.in(module.constants);
-    for (forms) |p| try w.in(p.function);
+    try w.in(module.structs);
+    try w.in(module.traits);
+    try w.in(module.properties);
+    for (forms) |p| {
+        try w.in(p.function);
+        for (p.config()) |setting| try w.in(setting.value);
+        if (p.what == .contract) {
+            try w.in(p.what.contract.holds);
+            try w.in(p.what.contract.given);
+        }
+    }
     return w.named.items;
 }
 
@@ -94,22 +106,25 @@ const Walk = struct {
     }
 };
 
-/// The fixtures that `named` names, each once, with the hash that its line in
-/// the index has; and what is refused, as it has none.
-pub fn check(a: std.mem.Allocator, io: std.Io, named: []const Named) error{OutOfMemory}!struct { fixtures: []const form.Fixture, refused: []const form.Refused } {
+/// The fixtures that `named` names, each once; and what is refused, as the
+/// index has no line for it, once at each place.
+pub fn check(a: std.mem.Allocator, io: std.Io, named: []const Named) error{OutOfMemory}!struct { fixtures: []const []const u8, refused: []const form.Refused } {
     if (named.len == 0) return .{ .fixtures = &.{}, .refused = &.{} };
     const text: ?[]const u8 = std.Io.Dir.cwd().readFileAlloc(io, index, a, .unlimited) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         // `dfl` takes it for absent too.
         else => null,
     };
-    var fixtures: std.ArrayList(form.Fixture) = .empty;
+    var fixtures: std.ArrayList([]const u8) = .empty;
     var refused: std.ArrayList(form.Refused) = .empty;
-    next: for (named) |n| {
-        for (fixtures.items) |f| if (std.mem.eql(u8, f.name, n.name)) continue :next;
-        if (lineOf(text orelse "", n.name)) |blake3| {
-            try fixtures.append(a, .{ .name = n.name, .blake3 = blake3 });
+    next: for (named, 0..) |n, i| {
+        for (fixtures.items) |f| if (std.mem.eql(u8, f, n.name)) continue :next;
+        if (hasLine(text orelse "", n.name)) {
+            try fixtures.append(a, n.name);
             continue;
+        }
+        for (named, 0..) |other, k| {
+            if (std.mem.eql(u8, other.name, n.name) and within(other.loc, n.loc) and (k < i or !within(n.loc, other.loc))) continue :next;
         }
         try refused.append(a, .{ .loc = n.loc, .problem = .{
             .kind = no_fixture,
@@ -122,14 +137,21 @@ pub fn check(a: std.mem.Allocator, io: std.Io, named: []const Named) error{OutOf
     return .{ .fixtures = fixtures.items, .refused = refused.items };
 }
 
-/// The BLAKE3 hash of the line that `text`, an index, has for `name`; null when
-/// it has none, or one that is cut short. A checkout may have made its line
-/// ends CR LF.
-fn lineOf(text: []const u8, name: []const u8) ?[]const u8 {
+/// Whether `x` is a part of `y`, or the same. A response has no other in it, so
+/// one that has is the copy in a decoder: its place is the whole `defstruct`.
+fn within(x: Parser.SrcLoc, y: Parser.SrcLoc) bool {
+    return std.mem.eql(u8, x.file, y.file) and y.start_byte <= x.start_byte and x.end_byte <= y.end_byte;
+}
+
+/// Whether `text`, an index, has a line for `name`, with a whole BLAKE3 hash:
+/// the harness reads that when it starts, as `lineOf` in
+/// host/kwspec/fixtures.zig, which has to take the same lines. A checkout may
+/// have made its line ends CR LF.
+fn hasLine(text: []const u8, name: []const u8) bool {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const of, const blake3 = std.mem.cutScalar(u8, std.mem.trimEnd(u8, line, "\r"), '\t') orelse continue;
-        if (std.mem.eql(u8, of, name) and blake3.len == 64 and std.mem.findNone(u8, blake3, "0123456789abcdef") == null) return blake3;
+        if (std.mem.eql(u8, of, name) and blake3.len == 64 and std.mem.findNone(u8, blake3, "0123456789abcdef") == null) return true;
     }
-    return null;
+    return false;
 }

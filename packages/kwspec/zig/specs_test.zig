@@ -63,7 +63,7 @@
 //! - a copy of the package `replayed` answers with what `--capture` wrote of
 //!   `passed_on`: a build after a fixture's line in the index is gone fails, one
 //!   after it is captured again does not, and with a file that is not that of
-//!   the index no spec runs (`replays`);
+//!   the index, whichever of the two has changed, no spec runs (`replays`);
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -1173,15 +1173,18 @@ fn replays(r: *Runner, dfl: []const u8, real_harness: []const u8, sut_path: []co
         }
     };
     const s: Suite = .{ .r = r, .sut = sut };
+    const no_line = "has no line in fixtures/kwspec.fixtures";
 
     const first = try build(r, dfl, copy) orelse return r.wrong("the copy of {s} does not build", .{replayed.package});
     try s.passes("the fixtures as they are checked in", first);
-    try s.refuses("in another directory", ".", first, "cannot be read: FileNotFound");
+    try s.refuses("in another directory", ".", first, no_line ++ ", which cannot be read: FileNotFound");
 
     // The sources are as they were, and the program is no longer right.
     const source = try cwd.readFileAlloc(r.io, copy ++ "/specs/replay.dfl", r.arena, .unlimited);
     for ([_]?[]const u8{ null, "prices/mug.kwrc\t\nprices/mu\nprices/mug\t0123\nprices/mugs\t" ++ @as([64]u8, @splat('0')) ++ "\n" }) |text| {
         if (text) |t| try cwd.writeFile(r.io, .{ .sub_path = index, .data = t }) else try cwd.deleteFile(r.io, index);
+        // Nor does the harness that was built before start a SUT.
+        try s.refuses("no line in the index", copy, first, if (text == null) no_line ++ ", which cannot be read: FileNotFound" else no_line);
         const got = try r.runIn(copy, &.{ dfl, "build", "harness" });
         if (got.term.success()) r.wrong("it builds without a line in the index", .{});
         var at: usize = 0;
@@ -1191,10 +1194,11 @@ fn replays(r: *Runner, dfl: []const u8, real_harness: []const u8, sut_path: []co
             r.expect("without a line in the index", got.stderr, try r.arena.print("replay.dfl:{d}: error: there is no fixture 'fixtures/prices/mug.kwrc' — {s}: a `(passthrough :capture \"prices/mug\")` in ", .{ Runner.lineOf(source, found), if (text == null) "the package has no fixtures/kwspec.fixtures" else "fixtures/kwspec.fixtures has no line for it" }));
         }
         // And no other: the compiler counts them.
-        if (times != 3 or std.mem.find(u8, got.stderr, ": 3 error(s)") == null) r.wrong("without a line in the index:\n{s}", .{got.stderr});
+        if (times != 4 or std.mem.find(u8, got.stderr, ": 4 error(s)") == null) r.wrong("without a line in the index:\n{s}", .{got.stderr});
     }
 
     // Captured again it is another file, as the upstream says when it answers.
+    const original = try cwd.readFileAlloc(r.io, mug, r.arena, .unlimited);
     {
         const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(Upstream.port) };
         var up: Upstream = .{ .arena = r.arena, .io = r.io, .listener = try address.listen(r.io, .{ .reuse_address = true }) };
@@ -1209,8 +1213,17 @@ fn replays(r: *Runner, dfl: []const u8, real_harness: []const u8, sut_path: []co
     const line = try cwd.readFileAlloc(r.io, index, r.arena, .unlimited);
     if (!std.mem.eql(u8, line, try r.arena.print("prices/mug\t{s}\n", .{hash})) or std.mem.find(u8, checked_in, hash) != null) r.wrong("captured again, the index is\n{s}", .{line});
     const before = std.mem.trimEnd(u8, checked_in["prices/mug\t".len..], "\r\n");
-    const changed = "is not the one that fixtures/kwspec.fixtures had a line for when this harness was built: its BLAKE3 is {s}, not {s}";
-    try s.refuses("the harness of the fixture before", copy, first, try r.arena.print(changed, .{ hash, before }));
+    const changed = "is not the one that fixtures/kwspec.fixtures has a line for: its BLAKE3 is {s}, not {s}";
+    // The harness goes by the two files as they are now: with the index alone
+    // of the capture, and with the fixture alone, no spec runs; with both it
+    // answers with what was captured, though it was built before.
+    try cwd.writeFile(r.io, .{ .sub_path = mug, .data = original });
+    try s.refuses("the index of another capture", copy, first, try r.arena.print(changed, .{ before, hash }));
+    try cwd.writeFile(r.io, .{ .sub_path = mug, .data = captured });
+    try cwd.writeFile(r.io, .{ .sub_path = index, .data = checked_in });
+    try s.refuses("the fixture of another capture", copy, first, try r.arena.print(changed, .{ hash, before }));
+    try cwd.writeFile(r.io, .{ .sub_path = index, .data = line });
+    try s.passes("the harness that was built before the capture", first);
     const second = try build(r, dfl, copy) orelse return r.wrong("the copy of {s} does not build with what is captured", .{replayed.package});
     try s.passes("the fixture captured again", second);
 

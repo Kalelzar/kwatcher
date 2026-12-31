@@ -594,12 +594,12 @@ login.dfl:12: error: there is no fixture 'fixtures/idp/discovery.kwrc' — fixtu
 ```
 
 The index is that of the package that `dfl` builds, whichever package the
-response is written in. The harness has the hashes that were in it when it was
-built, and a changed index makes `dfl build` build it again. Before it starts a
-SUT it reads every fixture of the program, also those of specs that it is not to
-run. One that is not there, or is not the file of its line, is a harness error,
-exit status 3, and no spec runs: capture it again, or put the file back. So is one
-that is no recording of the driver http-client as `--capture` writes it.
+response is written in, and `dfl build` compiles the suite again when it changes.
+Before the harness starts a SUT it reads the index as it is then, and every
+fixture of the program, also those of specs that it is not to run. One that is not
+there, has no line, or is not the file of its line, is a harness error, exit
+status 3, and no spec runs: capture it again, or put the file or the index back.
+So is one that is no recording of the driver http-client as `--capture` writes it.
 
 **Run the harness in the spec package's directory**, as `dfl run` and `dfl test`
 do: that is where it looks for `fixtures/`.
@@ -622,7 +622,7 @@ The harness exits with
 | 2 | `--secret-config` is given to a suite with no `kwspec:live` argument, or `--capture` to one that is not `:integration` | who runs the harness |
 | 3 | `environment: ...`: PATH is missing or does not start, a `kwspec:live` argument has no value, or an upstream is not reached or breaks off | who runs the harness |
 | 3 | `harness error: the reports cannot be written to DIR: ...`, or the captures; no spec ran, unless it was at the end that they could not | who runs the harness |
-| 3 | `harness error: the fixture fixtures/NAME.kwrc ...`: it is gone, is not the one of the index, or is none that a `respond-recorded` can answer with; no spec ran | who writes the spec |
+| 3 | `harness error: the fixture fixtures/NAME.kwrc ...`: it is gone, has no line in the index or is not the file of it, or is none that a `respond-recorded` can answer with; no spec ran | who writes the spec |
 | 3 | `harness error: ...`: an exchange that `--capture` is to write is refused | who writes the spec |
 | 3 | `harness error: ...`: a CONFIG raised, no value was found for an argument, or a form in a `defun` names a channel the suite has not, or one that does not take what it does | who writes the spec |
 

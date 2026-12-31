@@ -2882,7 +2882,8 @@ test "a request that is answered with a fixture has the bytes that a `respond` o
     const file = (try capturing.fileOf(arena, testing.io, .{ .name = "idp/busy" }, &request, &upstream)).file;
     try tmp.dir.createDirPath(testing.io, "fixtures/idp");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/idp/busy.kwrc", .data = file });
-    try fixtures.add("idp/busy", &capturing.hashOf(file));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/kwspec.fixtures", .data = try arena.print("idp/busy\t{s}\n", .{&capturing.hashOf(file)}) });
+    try fixtures.add("idp/busy");
     try testing.expectEqual(null, try fixtures.read(testing.io, tmp.dir));
 
     var f: Fixture = undefined;

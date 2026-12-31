@@ -59,4 +59,14 @@
   "A function of the program names a fixture as a spec does."
   (orders-at-the-recorded-price ex qty))
 
-(export a-recorded-price-is-taken a-recorded-price-is-the-second orders-at-the-recorded-price a-function-answers-with-it)
+(defstruct pricing
+  "How an upstream answers. A slot's default names a fixture too; no spec makes one, as DFL emits no default that is not a literal."
+  (item string "What is priced." :default "mug")
+  (handlers (fn (executor) u64 :effects (alloc io) :raises (:spec-failed)) "Answers, and tells how many handlers are in force then."
+    :default $(((ex executor))
+               (let ((ex executor ex))
+                 (on http-client (price-p raw)
+                   (respond-recorded "prices/mug"))
+                 (length (.ids ex))))))
+
+(export a-recorded-price-is-taken a-recorded-price-is-the-second orders-at-the-recorded-price a-function-answers-with-it pricing)

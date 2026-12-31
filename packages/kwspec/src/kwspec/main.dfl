@@ -613,12 +613,12 @@
       ((progn (say (format "harness error: the captures cannot be written to ~A: ~A" dir why))
               #f)))))
 
-(defun fixture ((name string) (blake3 string))
-  "A `respond-recorded` of the program names NAME, whose line in the index has the hash BLAKE3: the extension calls it before `run`."
-  (kwspec:host:fixture name blake3))
+(defun fixture ((name string))
+  "A `respond-recorded` of the program names NAME: the extension calls it before `run`."
+  (kwspec:host:fixture name))
 
 (defun fixtures-p ()
-  "Whether each fixture of the program is there and is the one its line in the index is of. Says of each that is not."
+  "Whether each fixture of the program is there and is the one its line in the index, as that is now, is of. Says of each that is not."
   (let ((why (or string nil) (kwspec:host:read-fixtures)))
     (typecase why
       (nil #t)

@@ -289,12 +289,12 @@
 
 ;;; The fixtures that a `respond-recorded` of the program names (design §10.4).
 
-(extern :function fixture ((name string) (blake3 string)) nil
-  "The program names the fixture NAME, whose line in the index had the hash BLAKE3 when it was compiled."
+(extern :function fixture ((name string)) nil
+  "The program names the fixture NAME."
   :effects (alloc mutable))
 
 (extern :function read-fixtures () (or string nil)
-  "Reads the files of all that `fixture` told of, in the directory the harness runs in, before any SUT starts. Nil, or what is wrong with them, a line for each."
+  "Reads the index of the fixtures and the files of all that `fixture` told of, in the directory the harness runs in, before any SUT starts. Nil, or what is wrong with them, a line for each."
   :effects (io fs-read mutable))
 
 ;;; What the driver modules read a record with.

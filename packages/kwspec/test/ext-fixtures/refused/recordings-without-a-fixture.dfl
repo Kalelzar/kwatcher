@@ -62,6 +62,71 @@
   "And a state."
   (kwspec:on idp #t (respond-recorded "e"))) ;! there is no fixture 'fixtures/e.kwrc'
 
+(defstruct upstream
+  "A slot's default is code too, of which DFL makes a copy for the decoder."
+  (name string "Which one." :default "idp")
+  (answers (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) "What answers for it."
+    :default $(((ex kwspec:executor))
+               (let ((ex kwspec:executor ex))
+                 (kwspec:on idp #t (respond-recorded "h")) ;! there is no fixture 'fixtures/h.kwrc'
+                 (kwspec:closed idp)))))
+
+(defstruct upstream-of [t type]
+  "And that of a generic struct."
+  (of t "Whose it is.")
+  (answers (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed)) "What answers for it."
+    :default $(((ex kwspec:executor))
+               (let ((ex kwspec:executor ex))
+                 (kwspec:on idp #t (respond-recorded "i")) ;! there is no fixture 'fixtures/i.kwrc'
+                 (kwspec:closed idp)))))
+
+(defproperty is-itself ((n u8))
+  "A property has a body."
+  (let ((answers (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed))
+          $(((ex kwspec:executor))
+            (let ((ex kwspec:executor ex))
+              (kwspec:on idp #t (respond-recorded "j")) ;! there is no fixture 'fixtures/j.kwrc'
+              (kwspec:closed idp)))))
+    (declare (ignore answers))
+    (= n n)))
+
+(deftrait itself (n u8)
+  "So has a trait."
+  (let ((answers (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed))
+          $(((ex kwspec:executor))
+            (let ((ex kwspec:executor ex))
+              (kwspec:on idp #t (respond-recorded "k")) ;! there is no fixture 'fixtures/k.kwrc'
+              (kwspec:closed idp)))))
+    (declare (ignore answers))
+    (= n n)))
+
+(defspec is-configured-by-one ()
+    ((driver.idp.retries (let ((answers (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed))
+                                 $(((ex kwspec:executor))
+                                   (let ((ex kwspec:executor ex))
+                                     (kwspec:on idp #t (respond-recorded "l")) ;! there is no fixture 'fixtures/l.kwrc'
+                                     (kwspec:closed idp)))))
+                           (declare (ignore answers))
+                           1)))
+  "A CONFIG's VALUE is an expression."
+  (kwspec:closed idp))
+
+(defstruct order
+  "What a contract is about."
+  (qty u8 "How many."))
+
+(defcontract takes-an-order ((o order))
+  "And a contract's PRED."
+  (request http (kwspec:http:post "/orders" :body o))
+  (response http (kwspec:http:status 201) order
+    (let ((answers (fn (kwspec:executor) nil :effects (alloc io net time) :raises (:spec-failed))
+            $(((ex kwspec:executor))
+              (let ((ex kwspec:executor ex))
+                (kwspec:on idp #t (respond-recorded "m")) ;! there is no fixture 'fixtures/m.kwrc'
+                (kwspec:closed idp)))))
+      (declare (ignore answers))
+      (>= (.qty it) 1))))
+
 (defspec replies-with-it () ()
   "Only a request is answered with a response."
   (kwspec:on amqp #t (respond-recorded "f"))) ;! there is no fixture 'fixtures/f.kwrc' ;! no `on` may answer the channel 'amqp' — its driver is amqp, which takes `(reply PAYLOAD)` and no `respond-recorded`
@@ -72,4 +137,4 @@
      (amqp :inverted))
   "Binds two channels that take answers.")
 
-(export answers answers-as)
+(export answers answers-as upstream upstream-of itself order takes-an-order)
