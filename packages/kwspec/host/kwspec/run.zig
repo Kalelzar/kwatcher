@@ -943,7 +943,7 @@ pub const Run = struct {
         for (run.seen.items[run.window..], run.window..) |entry, i| {
             if (run.visible(entry.record, sent.channel)) try others.append(run.gpa, i);
         }
-        return run.proc.arena.allocator().print("  it is a publish to {s}/{s}\n  {d} other records on {s} in the window{s}\n{s}", .{
+        return run.proc.arena.allocator().print("  it is a publish to {s}/{s} in the message's trace\n  {d} other records on {s} in the window{s}\n{s}", .{
             sent.field("exchange").?, sent.field("reply-to").?, others.items.len, sent.channel, if (others.items.len > 0) ":" else "", try run.listed(others.items),
         });
     }
@@ -3270,11 +3270,11 @@ fn publishesTo(f: *Fixture, id: ?CorrelationID, exchange: []const u8, key: []con
     });
 }
 
-test "the response to a contract's message is the first publish to its reply-to, on its exchange and in its trace or in none" {
+test "the response to a contract's message is the first publish to its reply-to, on its exchange and in its trace" {
     var asked = to_stock;
     asked.reply_to = "back";
     const contract: Contract = .{ .name = "c", .response = "(response amqp string)" };
-    for ([_]enum { traced, untraced, none }{ .traced, .untraced, .none }) |answers| {
+    for ([_]bool{ true, false }) |answers| {
         var f: Fixture = undefined;
         f.init();
         defer f.deinit();
@@ -3291,7 +3291,7 @@ test "the response to a contract's message is the first publish to its reply-to,
         const Sut = struct {
             f: *Fixture,
             earlier: CorrelationID,
-            answers: @TypeOf(answers),
+            answers: bool,
             done: *bool,
 
             fn call(sut: @This(), _: u32, _: u32, _: Record) !?Response {
@@ -3302,8 +3302,9 @@ test "the response to a contract's message is the first publish to its reply-to,
                 try publishesTo(sut.f, sut.earlier, "amq.direct", "back", "of the earlier");
                 try publishesTo(sut.f, own, "amq.direct", "stock", "elsewhere");
                 try publishesTo(sut.f, own, "amq.topic", "back", "on another exchange");
-                if (sut.answers == .none) return null;
-                try publishesTo(sut.f, if (sut.answers == .traced) own else null, "amq.direct", "back", "response");
+                try publishesTo(sut.f, null, "amq.direct", "back", "in no trace");
+                if (!sut.answers) return null;
+                try publishesTo(sut.f, own, "amq.direct", "back", "response");
                 try publishesTo(sut.f, own, "amq.direct", "back", "again");
                 return null;
             }
@@ -3313,15 +3314,15 @@ test "the response to a contract's message is the first publish to its reply-to,
         var done = false;
         const got = f.run.send("s", "amqp", asked, &.{id}, Sut{ .f = &f, .earlier = earlier, .answers = answers, .done = &done });
         f.run.contract = null;
-        if (answers == .none) {
+        if (!answers) {
             try testing.expectError(error.SpecFailed, got);
             try f.expectFailure(.@"await-timeout", "  no response in 120 ms, and the contract `c` has one:\n    (response amqp string)\n" ++
-                "  it is a publish to amq.direct/back\n  3 other records on amqp in the window:\n" ++
-                "    amqp publish amq.direct/back of the earlier\n    amqp publish amq.direct/stock elsewhere\n    amqp publish amq.topic/back on another exchange\n");
+                "  it is a publish to amq.direct/back in the message's trace\n  4 other records on amqp in the window:\n" ++
+                "    amqp publish amq.direct/back of the earlier\n    amqp publish amq.direct/stock elsewhere\n    amqp publish amq.topic/back on another exchange\n    amqp publish amq.direct/back in no trace\n");
             continue;
         }
         try testing.expectEqualStrings("response", (try got).r.body);
-        // It is in the window, and matched for `closed`; the other is not.
+        // It is in the window, and matched for `closed`; the others are not.
         for (f.run.seen.items) |entry| try testing.expectEqual(std.mem.eql(u8, entry.record.body, "response"), entry.matched);
         try testing.expectEqualStrings("response", (try f.wait(.some, 0, "response")).r.body);
     }
@@ -3335,7 +3336,7 @@ test "a contract's message that no consumer is bound for has no response, and th
     asked.reply_to = "back";
     f.run.contract = .{ .name = "c", .response = "(response amqp string)" };
     try testing.expectError(error.SpecFailed, f.run.send("s", "amqp", asked, &.{}, None{}));
-    try f.expectFailure(.@"await-timeout", "  it is a publish to amq.direct/back\n  0 other records on amqp in the window\n  amqp deliver amq.direct/stock m waited ");
+    try f.expectFailure(.@"await-timeout", "  it is a publish to amq.direct/back in the message's trace\n  0 other records on amqp in the window\n  amqp deliver amq.direct/stock m waited ");
     try f.expectFailure(.@"await-timeout", " ms with no consumer bound for it\n");
 }
 

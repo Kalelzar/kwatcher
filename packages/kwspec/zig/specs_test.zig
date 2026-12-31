@@ -487,7 +487,7 @@ const failing = [_]Failing{
     .{ .spec = "leaves-a-message-unanswered", .kind = "await-timeout", .form = "(verify ", .says = &.{
         "\n  no response in 10000 ms, and the contract `quotes-without-a-price` has one:\n" ++
             "    (response amqp string)\n" ++
-            "  it is a publish to amq.direct/quotes.back\n" ++
+            "  it is a publish to amq.direct/quotes.back in the message's trace\n" ++
             "  0 other records on amqp in the window\n",
     } },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{

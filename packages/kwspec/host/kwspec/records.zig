@@ -416,14 +416,15 @@ pub fn replyTo(arena: std.mem.Allocator, r: *const Record, body: []const u8) !*R
 }
 
 /// Whether the publish `r` of the SUT's is the response to the message `m`: to
-/// its reply-to on its exchange, as `replyTo` has it, and in its trace, or in
-/// none.
+/// its reply-to on its exchange and in its trace, as `replyTo` has it. One in no
+/// trace may be anyone's.
 pub fn responds(r: *const Record, m: *const Record) bool {
     if (!std.mem.eql(u8, r.op, "publish") or !std.mem.eql(u8, r.channel, m.channel)) return false;
     const reply_to = m.field("reply-to") orelse return false;
+    const correlation = r.correlation orelse return false;
     return std.mem.eql(u8, r.field("routing-key").?, reply_to) and
         std.mem.eql(u8, r.field("exchange").?, m.field("exchange").?) and
-        (r.correlation == null or r.correlation.?.sameTrace(m.correlation.?));
+        correlation.sameTrace(m.correlation.?);
 }
 
 /// Whether a broker gives a message to a consumer.
