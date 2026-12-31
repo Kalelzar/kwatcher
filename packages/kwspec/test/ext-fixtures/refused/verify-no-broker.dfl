@@ -1,0 +1,41 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; A suite without a broker, in which a contract of the family amqp has nothing
+;;; to be sent on.
+
+(module kwspec-fixtures:verify-no-broker)
+(require kwspec)
+(require kwspec:amqp)
+
+(defsuite no-broker
+    ((public :real :driver http)
+     (idp :inverted :driver http-client))
+  "Has none.")
+
+(defcontract acks ((back string))
+  "Is over a broker."
+  (request amqp (kwspec:amqp:message "amq.direct" "client.announce" "{}" :reply-to back))
+  (response amqp string))
+
+(defspec has-none () ()
+  "There is none, named or not."
+  (kwspec:verify acks) ;! a `verify` with no channel to send on, of the contract 'acks' — the suite 'no-broker' binds none of the family amqp that it can send on, one of the driver amqp
+  (kwspec:verify acks :channel public)) ;! `public` is none it can send on: the suite 'no-broker' binds none of the family amqp that it can send on, one of the driver amqp
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

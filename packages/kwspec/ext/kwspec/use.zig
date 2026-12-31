@@ -704,7 +704,7 @@ const Walk = struct {
             const id = try namedOf(a, u.module, payload, ids.items, .may) orelse continue;
             const t = try w.typeHere(contract, arg, param.value.arg);
             const text = try u.call(loc, try a.print("kwspec:contract:request:{t}", .{part}), &.{Uses.ref(loc, request)});
-            var read_ = try u.call(loc, if (part == .@"content-type") "kwspec:contract:header-of" else "kwspec:contract:payload-of", &.{text});
+            var read_ = try u.call(loc, try a.print("kwspec:contract:{s}", .{contracts.readerOf(part)}), &.{text});
             read_.function_call.instantiation = try a.dupe(Node, &.{t.*});
             var taken = try u.call(loc, "kwspec:contract:taken", &.{read_});
             taken.function_call.instantiation = read_.function_call.instantiation;

@@ -20,6 +20,7 @@
 
 (module kwspec-spec-library:contracts)
 (require kwspec)
+(require kwspec:amqp :as amqp)
 (require kwspec:http :as http)
 (require kwspec-spec-library:orders :use)
 
@@ -60,4 +61,32 @@
   (request http (http:get target))
   (response http (http:status 200) quoted-price (> (.price it) 0)))
 
-(export small-price order-request refusal prices-an-order refuses-without-a-price quoted-price quotes-a-mug quotes-any-item)
+(deftrait queue-name (it string) "Names a queue, for a reply." (and (>= (length it) 1) (<= (length it) 40)))
+
+(defcontract quotes-an-order ((o order-request) (price small-price) (back queue-name))
+  "A request for a quote is answered on its reply-to, when the upstream has a price."
+  (given upstream-has-a-price price)
+  (request amqp (amqp:message "amq.direct" "orders.quote" o :reply-to back))
+  (response amqp priced-order (>= (.qty it) 1)))
+
+(defstruct stock-ask
+  "What the SUT asks for the stock of an item with."
+  (item string "The item."))
+
+(defstruct stock-left
+  "What answers it."
+  (item string "The item.")
+  (left u32 "How many."))
+
+(defcontract tells-the-stock ((ask stock-ask) (back queue-name))
+  "Who keeps the stock says how many of an item are left."
+  (request amqp (amqp:message "amq.direct" "stock.ask" ask :reply-to back))
+  (response amqp stock-left (<= (.left it) 1000)))
+
+(defcontract tells-a-low-stock ((ask stock-ask) (back queue-name))
+  "The same, of an item that is nearly gone."
+  (request amqp (amqp:message "amq.direct" "stock.ask" ask :reply-to back))
+  (response amqp stock-left (< (.left it) 5)))
+
+(export small-price order-request refusal prices-an-order refuses-without-a-price quoted-price quotes-a-mug quotes-any-item
+        queue-name quotes-an-order stock-ask stock-left tells-the-stock tells-a-low-stock)

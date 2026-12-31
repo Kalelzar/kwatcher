@@ -19,6 +19,7 @@
 
 (module kwspec-fixtures:contract-channels)
 (require kwspec)
+(require kwspec:amqp)
 (require kwspec:http)
 
 (defsuite suite
@@ -33,6 +34,11 @@
   "Is of the family http."
   (request http (kwspec:http:get "/"))
   (response http (kwspec:http:status 200) string))
+
+(defcontract acks ((back string))
+  "Is of the family amqp."
+  (request amqp (kwspec:amqp:message "amq.direct" "client.announce" "{}" :reply-to back))
+  (response amqp string))
 
 (defspec on-the-broker () ()
   "Answers a publish."
@@ -55,10 +61,33 @@
   "A state is held to the same."
   (kwspec:on amqp (contract answers))) ;! no `on` may answer the channel 'amqp' — its driver is amqp, and a contract
 
+(defspec a-publish-on-the-others () ()
+  "Answers what is no publish."
+  (kwspec:on http-client (contract acks)) ;! no `on` may answer the channel 'http-client' — its driver is http-client, and a contract of the family amqp answers on a channel of the driver amqp, which is :inverted
+  (kwspec:on public (contract acks)) ;! its driver is http, and a contract of the family amqp answers on a channel of the driver amqp
+  (kwspec:on cron #t (contract acks :respond "x"))) ;! its driver is cron, and a contract of the family amqp answers
+
+(defspec by-both-families () ()
+  "Answers by contracts that no one channel is for, whichever comes first."
+  (kwspec:on http-client #t (contract answers) (contract acks)) ;! its driver is http-client, and a contract of the family amqp answers
+  (kwspec:on http-client #t (contract acks) (contract answers)) ;! its driver is http-client, and a contract of the family amqp answers
+  (kwspec:on amqp #t (contract acks) (contract answers))) ;! its driver is amqp, and a contract of the family http answers
+
+(defspec beside-another-response () ()
+  "Answers in the contract's way, and in one the channel does not take."
+  (kwspec:on amqp #t (contract acks) (respond 200 "{}")) ;! no `on` may answer the channel 'amqp' — its driver is amqp, which takes `(reply PAYLOAD)` and no `respond`
+  (kwspec:on amqp #t (respond 200 "{}") (contract acks)) ;! which takes `(reply PAYLOAD)` and no `respond`
+  (kwspec:on amqp #t (contract acks) (passthrough)) ;! which takes `(reply PAYLOAD)` and no `passthrough`
+  (kwspec:on amqp #t (passthrough) (contract acks)) ;! which takes `(reply PAYLOAD)` and no `passthrough`
+  (kwspec:on http-client #t (contract answers) (reply "{}")) ;! no `on` may answer the channel 'http-client' — its driver is http-client, which takes `(respond STATUS BODY)` and no `reply`
+  (kwspec:on http-client #t (reply "{}") (contract answers))) ;! which takes `(respond STATUS BODY)` and no `reply`
+
 (defspec on-each-that-asks () ()
   "Is right."
   (kwspec:on http-client (contract answers))
-  (kwspec:on idp #t (respond 200 "{}") (contract answers)))
+  (kwspec:on idp #t (respond 200 "{}") (contract answers))
+  (kwspec:on amqp (contract acks))
+  (kwspec:on amqp #t (reply "{}") (contract acks) (reply "{}") (contract acks :respond back)))
 
 (defun nothing () "A module exports something." nil)
 

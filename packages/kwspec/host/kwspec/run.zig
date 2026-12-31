@@ -556,8 +556,10 @@ pub const Run = struct {
     /// but `response` (§13.3), which the SUT is not given: the spec is wrong.
     fn breached(run: *Run, site: []const u8, response: anytype) Error {
         const breach = response.breach.?;
-        const got = if (breach.verdict) |verdict| try run.proc.arena.allocator().print("  it is\n    {d} {f}\n{s}", .{
-            response.status, redact.Start{ .text = response.body, .most = 512, .more = "..." }, try run.undecoded(.of(verdict)),
+        // A reply has no status.
+        const status = if (response.status == 0) "" else try run.proc.arena.allocator().print("{d} ", .{response.status});
+        const got = if (breach.verdict) |verdict| try run.proc.arena.allocator().print("  it is\n    {s}{f}\n{s}", .{
+            status, redact.Start{ .text = response.body, .most = 512, .more = "..." }, try run.undecoded(.of(verdict)),
         }) else if (run.inputs.len == 0)
             // What was generated is of the seed, which only the inputs name.
             try run.proc.arena.allocator().print("  seed {d}\n", .{run.seed})
@@ -871,12 +873,13 @@ pub const Run = struct {
         return switch (m.kind) {
             .http_request => run.request(site, spec, m, root, start, ids, dispatch),
             .cron_tick => run.tick(site, spec, m, root, start, ids, dispatch),
-            .amqp_message => run.message(site, spec, m, root),
+            .amqp_message => run.message(site, spec, m, root, start, ids, dispatch),
         };
     }
 
-    /// Nothing answers it: the message itself, as a record.
-    fn message(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype) !Record {
+    /// The response to it that a contract has; without one nothing answers it,
+    /// and it is the message itself, as a record.
+    fn message(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
         var id: [128]u8 = undefined;
         const out = try records.messageOf(run.proc.arena.allocator(), .{
             .channel = spec.name,
@@ -890,7 +893,7 @@ pub const Run = struct {
             .body = m.body orelse "",
         });
         try run.deliver(site, out);
-        return .{ .r = out };
+        return if (run.contract == null) .{ .r = out } else run.responseTo(site, out, start, ids, dispatch);
     }
 
     fn request(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
@@ -905,25 +908,44 @@ pub const Run = struct {
             .correlation = root,
         }) catch |err| return run.fail(harness_error, site, "  the request cannot be sent: {t}\n", .{err});
         defer run.proc.endRequest();
+        return run.responseTo(site, null, start, ids, dispatch);
+    }
+
+    /// Waits for the response to the AMQP message `sent`, or without one to the
+    /// HTTP request that is out.
+    fn responseTo(run: *Run, site: []const u8, sent: ?*const records.Record, start: i64, ids: []const u32, dispatch: anytype) !Record {
         var at = run.window;
         while (true) {
             const s = try run.take(site);
             try run.handle(site, 0, run.seen.items.len, ids, dispatch);
             while (at < run.seen.items.len) : (at += 1) {
                 const entry = &run.seen.items[at];
-                if (entry.record.driver != .http) continue;
+                if (if (sent) |m| !records.responds(entry.record, m) else entry.record.driver != .http) continue;
                 entry.matched = true;
                 return .{ .r = entry.record };
             }
             if (s.request_failed) |err| return run.fail(.transport, site, "  the request failed: {t}\n", .{err});
             if (nowMs(run.proc.io) >= start + run.timeout_ms) {
-                if (s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
+                if (sent == null and s.refused) return run.fail(.transport, site, "  the SUT refused the connection for {d} ms: it does not listen on 127.0.0.1:{d}\n", .{ run.timeout_ms, run.proc.port });
                 try run.upstreamsReached(site);
-                if (run.contract) |c| return run.fail(.@"await-timeout", site, "  no response in {d} ms, and the contract `{s}` has one:\n    {s}\n{s}{s}", .{ run.timeout_ms, c.name, c.response, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
+                if (run.contract) |c| return run.fail(.@"await-timeout", site, "  no response in {d} ms, and the contract `{s}` has one:\n    {s}\n{s}{s}{s}", .{ run.timeout_ms, c.name, c.response, if (sent) |m| try run.notPublished(m) else "", try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
                 return run.fail(.@"blocked-send", site, "  no response in {d} ms\n{s}{s}", .{ run.timeout_ms, try run.waiting(run.seen.items.len), try run.comesLater(run.seen.items.len) });
             }
             run.proc.waitChange(s.version, start + run.timeout_ms);
         }
+    }
+
+    /// Where the response to `sent` was to be published, and what the SUT did
+    /// publish, for a report.
+    fn notPublished(run: *Run, sent: *const records.Record) error{OutOfMemory}![]const u8 {
+        var others: std.ArrayList(usize) = .empty;
+        defer others.deinit(run.gpa);
+        for (run.seen.items[run.window..], run.window..) |entry, i| {
+            if (run.visible(entry.record, sent.channel)) try others.append(run.gpa, i);
+        }
+        return run.proc.arena.allocator().print("  it is a publish to {s}/{s}\n  {d} other records on {s} in the window{s}\n{s}", .{
+            sent.field("exchange").?, sent.field("reply-to").?, others.items.len, sent.channel, if (others.items.len > 0) ":" else "", try run.listed(others.items),
+        });
     }
 
     fn tick(run: *Run, site: []const u8, spec: process.ChannelSpec, m: Message, root: anytype, start: i64, ids: []const u32, dispatch: anytype) !Record {
@@ -3237,6 +3259,84 @@ test "a reply is delivered in the trace of the publish it answers, and restarts 
     var r = core.test_client.frameReader(Ops, (try stream.next(f.arena.allocator())).?, f.arena.allocator());
     const entry = (try r.next()).?;
     try testing.expectEqualSlices(u8, &cause.toBytes(), entry.correlation);
+}
+
+/// `f`'s SUT publishes `body` in the trace `id`.
+fn publishesTo(f: *Fixture, id: ?CorrelationID, exchange: []const u8, key: []const u8, body: []const u8) !void {
+    try f.put(.amqp, "publish", body, id);
+    @constCast(f.run.proc.inbox.arrivals.items[f.run.proc.inbox.arrivals.items.len - 1].record).fields = try f.arena.allocator().dupe(records.Pair, &.{
+        .{ .name = "exchange", .value = exchange },
+        .{ .name = "routing-key", .value = key },
+    });
+}
+
+test "the response to a contract's message is the first publish to its reply-to, on its exchange and in its trace or in none" {
+    var asked = to_stock;
+    asked.reply_to = "back";
+    const contract: Contract = .{ .name = "c", .response = "(response amqp string)" };
+    for ([_]enum { traced, untraced, none }{ .traced, .untraced, .none }) |answers| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        var w: Wire = undefined;
+        try w.init(&f, .amqp);
+        defer w.deinit();
+        defer w.ch.sut_output.close(testing.io);
+        defer w.ch.sut_input.close(testing.io);
+        try consumes(&f, "bind", "stock", "stock");
+        // Of the spec's, but of an earlier message.
+        const earlier = try f.run.proc.newRoot("a-spec");
+        try publishesTo(&f, earlier, "amq.direct", "back", "before");
+        // Publishes, once the message is out.
+        const Sut = struct {
+            f: *Fixture,
+            earlier: CorrelationID,
+            answers: @TypeOf(answers),
+            done: *bool,
+
+            fn call(sut: @This(), _: u32, _: u32, _: Record) !?Response {
+                if (sut.done.*) return null;
+                sut.done.* = true;
+                try testing.expectEqual(1, sut.f.run.deliveries);
+                const own = sut.f.run.proc.inbox.roots.getLast().hop(testing.io, 2);
+                try publishesTo(sut.f, sut.earlier, "amq.direct", "back", "of the earlier");
+                try publishesTo(sut.f, own, "amq.direct", "stock", "elsewhere");
+                try publishesTo(sut.f, own, "amq.topic", "back", "on another exchange");
+                if (sut.answers == .none) return null;
+                try publishesTo(sut.f, if (sut.answers == .traced) own else null, "amq.direct", "back", "response");
+                try publishesTo(sut.f, own, "amq.direct", "back", "again");
+                return null;
+            }
+        };
+        const id = try f.run.install("s", "amqp", "reply");
+        f.run.contract = contract;
+        var done = false;
+        const got = f.run.send("s", "amqp", asked, &.{id}, Sut{ .f = &f, .earlier = earlier, .answers = answers, .done = &done });
+        f.run.contract = null;
+        if (answers == .none) {
+            try testing.expectError(error.SpecFailed, got);
+            try f.expectFailure(.@"await-timeout", "  no response in 120 ms, and the contract `c` has one:\n    (response amqp string)\n" ++
+                "  it is a publish to amq.direct/back\n  3 other records on amqp in the window:\n" ++
+                "    amqp publish amq.direct/back of the earlier\n    amqp publish amq.direct/stock elsewhere\n    amqp publish amq.topic/back on another exchange\n");
+            continue;
+        }
+        try testing.expectEqualStrings("response", (try got).r.body);
+        // It is in the window, and matched for `closed`; the other is not.
+        for (f.run.seen.items) |entry| try testing.expectEqual(std.mem.eql(u8, entry.record.body, "response"), entry.matched);
+        try testing.expectEqualStrings("response", (try f.wait(.some, 0, "response")).r.body);
+    }
+}
+
+test "a contract's message that no consumer is bound for has no response, and the report says why" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var asked = to_stock;
+    asked.reply_to = "back";
+    f.run.contract = .{ .name = "c", .response = "(response amqp string)" };
+    try testing.expectError(error.SpecFailed, f.run.send("s", "amqp", asked, &.{}, None{}));
+    try f.expectFailure(.@"await-timeout", "  it is a publish to amq.direct/back\n  0 other records on amqp in the window\n  amqp deliver amq.direct/stock m waited ");
+    try f.expectFailure(.@"await-timeout", " ms with no consumer bound for it\n");
 }
 
 test "the last record of a report is no housekeeping of the SUT's consumers, unless there is no other" {

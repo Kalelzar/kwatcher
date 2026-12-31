@@ -157,7 +157,7 @@ fn build(r: *Runner, package: []const u8, name: []const u8, options: []const []c
 
 /// Run the specs of src/.
 fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
-    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "a-channel-needs-no-upstream", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there", "contract-binds-a-body", "contract-matches-a-query", "contract-holds-to-defaults", "contract-binds-each-part", "contract-checks-a-response", "contract-generates-its-messages", "contract-has-an-identity", "contract-reads-nil-as-its-builder", "contract-answers-by-its-seed", "contract-has-no-answer", "contract-answers-an-order", "contract-answers-by-each-parameter" }) |spec| {
+    for ([_][]const u8{ "order-is-priced", "a-spec-in-a-spec", "payloads-differ", "asks-and-replies", "functions-named-as-forms", "a-channel-needs-no-upstream", "the-suite-config", "a-spec-config-wins", "a-struct-in-config", "values-are-written", "calls-its-case", "waits-by-other-names", "waits-by-known-values", "checks-hold", "check-leaves-out-an-operand", "checks-of-what-a-call-may-leave-out", "checks-of-a-nil-that-is-there", "contract-binds-a-body", "contract-matches-a-query", "contract-holds-to-defaults", "contract-binds-each-part", "contract-checks-a-response", "contract-generates-its-messages", "contract-has-an-identity", "contract-reads-nil-as-its-builder", "contract-answers-by-its-seed", "contract-has-no-answer", "contract-answers-an-order", "contract-answers-by-each-parameter", "contract-binds-a-publish", "contract-generates-its-publishes", "contract-answers-a-publish" }) |spec| {
         const got = try r.run(&.{ harness, "--spec", spec, "--sut", sut }, ".");
         if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("{s}: {f}\n{s}", .{ spec, got.term, got.stderr });
         r.expect(spec, got.stderr, try r.arena.print("spec {s}: passed\n", .{spec}));
@@ -182,7 +182,7 @@ fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
     const contracts = try r.read(fixtures ++ "/src/contracts.dfl");
     const narrow = "no answer by the contract `asks-for-too-much`: none of 100 values generated satisfies its PREDICATE:\n" ++
         "    (response http (http:status 200) price (= (.price it) 3000000019))\n  seed 7\n";
-    for ([_]struct { spec: []const u8, says: []const u8, form: []const u8 }{
+    for ([_]struct { spec: []const u8, says: []const u8, form: []const u8, channel: []const u8 = "http-client" }{
         .{ .spec = "answers-against-the-contract", .form = "(contract never-gives-it-away :respond (make-price :price (* price 0))))", .says = "no answer by the contract `never-gives-it-away`: the value of its `:respond` breaks it:\n" ++
             "    (response http (http:status 200) price (> (.price it) 0))\n  it is\n    200 {\"price\":0}\n" ++
             "  case 1 of 4\n    price = 0\n  seed 7\n" },
@@ -190,10 +190,13 @@ fn specs(r: *Runner, harness: []const u8, sut: []const u8) !void {
             "    (response http (http:status 200) (or small-qty nil))\n" ++
             "  case 1 of 4\n    qty = 0\n  seed 7\n" },
         .{ .spec = "answers-by-too-much", .form = "(contract asks-for-too-much))", .says = narrow },
+        // A reply has no status.
+        .{ .spec = "replies-against-the-contract", .channel = "amqp", .form = "(contract tells-the-stock :respond (make-stock :item (.item ask) :left 5)))", .says = "no answer by the contract `tells-the-stock`: the value of its `:respond` breaks it:\n" ++
+            "    (response amqp stock (< (.left it) 5))\n  it is\n    {\"item\":\"mug\",\"left\":5}\n" },
         .{ .spec = "uses-what-is-against-it", .form = "(contract asks-for-too-much))", .says = narrow },
     }) |case| {
         const got = try r.run(&.{ harness, "--spec", case.spec, "--seed", "7", "--sut", sut }, ".");
-        const wanted = try r.arena.print("harness error: the spec '{s}': {s}at src/contracts.dfl:{d}: (on http-client {s}\n", .{ case.spec, case.says, lineOf(contracts, std.mem.find(u8, contracts, case.form).?), case.form });
+        const wanted = try r.arena.print("harness error: the spec '{s}': {s}at src/contracts.dfl:{d}: (on {s} {s}\n", .{ case.spec, case.says, lineOf(contracts, std.mem.find(u8, contracts, case.form).?), case.channel, case.form });
         if (!std.meta.eql(got.term, .{ .exited = 3 }) or !std.mem.eql(u8, got.stderr, wanted)) r.wrong("{s}: {f}: the harness does not say\n{s}but\n{s}", .{ case.spec, got.term, wanted, got.stderr });
     }
     {

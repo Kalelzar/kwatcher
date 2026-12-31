@@ -206,8 +206,8 @@ fn translate(payload: *anyopaque, t: Extension.Translation) error{OutOfMemory}!v
     if (p.what == .spec) for (p.what.spec.args) |arg| if (arg.live) |live| try translateNode(&live.function, t);
     if (p.what == .contract) {
         const c = &p.what.contract;
-        for ([_]*Parser.Node{ &c.holds, &c.envelope }) |node| try translateNode(node, t);
-        if (c.payload) |*node| try translateNode(node, t);
+        try translateNode(&c.holds, t);
+        for ([_]*?Parser.Node{ &c.envelope, &c.payload }) |of| if (of.*) |*node| try translateNode(node, t);
         for (c.given) |*node| try translateNode(node, t);
     }
 }
@@ -333,7 +333,7 @@ fn lower(_: ?*anyopaque, pipeline: *Extension.Pipeline) anyerror!void {
                 // not require.
                 try require(a, module, p.module, &contract.needed);
                 try require(a, module, p.module, try requiredBy(a, module, p.module));
-                for ([_]Parser.Node{ p.function, c.holds, c.envelope }) |function| try define(a, module, node.loc, function.function_definition);
+                for ([_]?Parser.Node{ p.function, c.holds, c.envelope }) |function| if (function) |f| try define(a, module, node.loc, f.function_definition);
                 for (c.given) |function| try define(a, module, node.loc, function.function_definition);
                 try contract.define(pipeline, module, node, p);
             },

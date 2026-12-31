@@ -267,8 +267,32 @@ the application: a harness error that names the contract, exit status 3. A
 `(contract NAME)` may also stand after a matcher and among `respond`s, as any
 response ([docs/delta/2D-K3.md](docs/delta/2D-K3.md)).
 
-Contracts over `amqp` and a provider that is not the SUT come with later cards of
-phase 2d.
+A contract may be over `amqp` too, of a message and what is published to its
+`reply_to`:
+
+```lisp
+(deftrait queue-name (it string) "Names a queue." (and (>= (length it) 1) (<= (length it) 40)))
+
+(defcontract tells-the-stock ((ask stock-ask) (back queue-name))
+  "Who keeps the stock says how many of an item are left."
+  (request amqp (amqp:message "amq.direct" "stock.ask" ask :reply-to back))
+  (response amqp stock (<= (.left it) 1000)))
+
+(verify tells-the-stock)                  ; in the suite of who keeps the stock
+(on amqp (contract tells-the-stock))      ; in that of who asks for it
+```
+
+The request is a call of `amqp:message`, which must have a `:reply-to`, and the
+response has no envelope. A message that nothing answers has no contract: one
+without `(response amqp TYPE [PREDICATE])` does not compile. `verify` delivers the
+message to the SUT's consumers on the suite's `amqp` channel, and waits for what the
+SUT publishes to the `reply_to`, on the message's exchange and in its trace. `on`
+takes a publish that the contract's could have been and that has a `reply_to`, and
+replies there; among `reply`s it may stand as among `respond`s. A `reply_to` that is
+a parameter is generated, so give it a type that says what names a queue
+([docs/delta/2D-K4.md](docs/delta/2D-K4.md)).
+
+A provider that is not the SUT comes with a later card of phase 2d.
 
 The body of a spec may have the effects `io`, `time` and `alloc`, and `net` only
 by waiting: in `send`, `await`, `await-all` and the end of the spec. A call that

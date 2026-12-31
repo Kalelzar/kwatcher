@@ -47,9 +47,10 @@
   "Has an option of `verify`."
   (kwspec:on http-client (contract has-a-price :path "/"))) ;! :malformed-form
 
-(defspec with-a-reply () ()
-  "Answers a publish too, which no channel does."
-  (kwspec:on http-client #t (contract has-a-price) (reply "{}"))) ;! :malformed-form
+(defspec between-a-reply-and-a-response () ()
+  "Answers a publish and a request, which no channel does."
+  (kwspec:on http-client #t (reply "{}") (contract has-a-price) (respond 200 "{}")) ;! :malformed-form
+  (kwspec:on http-client #t (contract has-a-price) (respond 200 "{}") (reply "{}"))) ;! :malformed-form
 
 (defun nothing () "A module exports something." nil)
 

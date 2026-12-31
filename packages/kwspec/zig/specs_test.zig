@@ -198,6 +198,10 @@ const passing = [_][]const u8{
     "asks-as-the-contract-says",
     "is-quoted-anew",
     "is-quoted-what-the-spec-says",
+    "keeps-the-quote-contract",
+    "keeps-the-quote-contract-for-an-order",
+    "is-told-of-a-low-stock",
+    "is-told-what-the-spec-says",
 };
 /// Those that are there for others to use. Only the suite run runs them by
 /// themselves, and `summary` is what it says of each.
@@ -235,6 +239,7 @@ const generated = [_][]const u8{
     "keeps-the-price-contract-for-an-order",
     "keeps-the-refusal-contract",
     "asks-as-the-contract-says",
+    "keeps-the-quote-contract",
 };
 const rounds = 3;
 
@@ -470,6 +475,20 @@ const failing = [_]Failing{
     .{ .spec = "asks-what-the-contract-has-not", .kind = "check", .form = "(check ", .says = &.{
         "\n     502\n  http-client request GET http://upstream.test/price?item=cup waited ",
         " ms with no handler\n",
+    } },
+    // Over the broker the response is a publish.
+    .{ .spec = "breaks-a-contract-over-the-broker", .kind = "check", .form = "(verify ", .says = &.{
+        "\n    quotes-a-discount.back = \"a\"\n  shrunk from\n",
+        "\n  the response is not that of the contract `quotes-a-discount`:\n" ++
+            "    (response amqp priced-order (< (.total it) 1250))\n" ++
+            "  it is\n" ++
+            "    amqp publish amq.direct/a {\"item\":\"\",\"qty\":1,\"total\":1250}\n",
+    } },
+    .{ .spec = "leaves-a-message-unanswered", .kind = "await-timeout", .form = "(verify ", .says = &.{
+        "\n  no response in 10000 ms, and the contract `quotes-without-a-price` has one:\n" ++
+            "    (response amqp string)\n" ++
+            "  it is a publish to amq.direct/quotes.back\n" ++
+            "  0 other records on amqp in the window\n",
     } },
     .{ .spec = "crash", .kind = "crash", .form = "(await (some ", .says = &.{
         "the SUT ended while this form ran",

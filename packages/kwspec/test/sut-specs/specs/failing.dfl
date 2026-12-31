@@ -364,4 +364,26 @@
   (send public (order "cup" 3)
     (check (= (http:status raw) 201))))
 
+;; The same over the broker, where the response is what the SUT publishes to the
+;; message's reply-to.
+(defcontract quotes-a-discount ((o order-request) (back queue-name))
+  "What is quoted costs less than one of it at the upstream."
+  (given upstream-has-a-price 1250)
+  (request amqp (amqp:message "amq.direct" "orders.quote" o :reply-to back))
+  (response amqp priced-order (< (.total it) 1250)))
+
+(defcontract quotes-without-a-price ()
+  "A quote is answered, whatever the upstream does."
+  (given upstream-has-no-price)
+  (request amqp (amqp:message "amq.direct" "orders.quote" "{\"item\":\"mug\",\"qty\":3}" :reply-to "quotes.back"))
+  (response amqp string))
+
+(defspec breaks-a-contract-over-the-broker () ()
+  "Quotes the wrong total for a contract."
+  (verify quotes-a-discount))
+
+(defspec leaves-a-message-unanswered () ()
+  "Rejects the contract's message, as it has no price."
+  (verify quotes-without-a-price))
+
 (export shipped-order)

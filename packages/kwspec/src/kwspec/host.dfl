@@ -163,7 +163,7 @@
                           (path string) (form string) (types string) (m message)
                           (check (fn (record) verdict)) (ids (list u32))
                           (dispatch dispatch)) nil
-  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE, and whose identity is made of FORM and TYPES; PATH names it in a record. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
+  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE, and whose identity is made of FORM and TYPES; PATH names it in a record. The response to an AMQP message is what the SUT publishes to its reply-to. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
 ;;; What stands around the call of a used spec's function (design §14), which

@@ -1,0 +1,50 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; Contracts of the family amqp that are well formed, and whose names or code
+;;; are refused.
+
+(module kwspec-fixtures:contracts-amqp-code)
+(require kwspec)
+(require kwspec:amqp :as amqp)
+
+(defun message ((exchange string) (key string) (body string) &keyword (reply-to string))
+  "A builder of its own."
+  (amqp:message exchange key body :reply-to reply-to))
+
+(defcontract own-builder ()
+  "Its message calls a function named as the builder."
+  (request amqp (message "amq.direct" "device.up" "{}" :reply-to "back")) ;! the MESSAGE of a contract calls what is no message builder: 'message' — it is `kwspec-fixtures:contracts-amqp-code:message`; a MESSAGE calls message of kwspec:amqp
+  (response amqp string))
+
+(defcontract wrong-arguments ()
+  "Its exchange and its reply-to are numbers."
+  (request amqp (amqp:message 3 "device.up" "{}" :reply-to 4)) ;! argument type mismatch for 'exchange of kwspec:amqp:message' — expected string, got a number ;! argument type mismatch for 'reply-to of kwspec:amqp:message' — expected string, got a number
+  (response amqp string))
+
+(defcontract other-arguments ()
+  "A keyword of its message is not the builder's."
+  (request amqp (amqp:message "amq.direct" "device.up" "{}" :mandatory #t :reply-to "back")) ;! unknown keyword ':mandatory'
+  (response amqp string))
+
+(defcontract sees-no-record ()
+  "Its predicate asks for the record."
+  (request amqp (amqp:message "amq.direct" "device.up" "{}" :reply-to "back"))
+  (response amqp string (= (amqp:routing-key raw) "back"))) ;! unresolved symbol 'kwspec-fixtures:contracts-amqp-code:raw'
+
+(defun nothing () "A module exports something." nil)
+
+(export nothing)

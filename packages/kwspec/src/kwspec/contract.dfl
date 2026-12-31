@@ -27,22 +27,24 @@
 (require std:json)
 
 (defstruct request
-  "What a contract's MESSAGE makes of an HTTP request, and nothing else a client sends."
-  (method string "The method.")
-  (target string "The path, and after a ? the query, still encoded.")
+  "What a contract's MESSAGE makes of an HTTP request or an AMQP publish, and nothing else a client sends."
+  (method string "The method; \"\" of a publish.")
+  (target string "The path, and after a ? the query, still encoded; or the routing key.")
   (content-type (or string nil) "The header content-type, nil without one.")
-  (body string "The body, \"\" without one."))
+  (body string "The body, \"\" without one.")
+  (exchange string "The exchange of a publish." :default "")
+  (reply-to (or string nil) "The reply-to property of a publish, nil without one." :default nil))
 
 (defstruct contract
   "A contract, for the forms that use one. The two that make a message take a seed and the number of the case, from 0: the same two give the same one. They raise :no-candidate when a type has no value."
   (name string "Its NAME.")
   (path string "Its NAME after its module's, `orders:contracts:prices-an-order`: no other contract of the program has it.")
-  (family string "The driver family it is of, `http`.")
+  (family string "The driver family it is of, `http` or `amqp`.")
   (response string "Its `(response ...)` as written, for the reports.")
   (form string "The BLAKE3 hash of its form as printed, in hexadecimal: whatever the file's spaces, comments and line ends, it is the same.")
   (types string "What the types and the functions are that its form names (ext/kwspec/identity.zig): the BLAKE3 hash of their definitions, then a line for each module that has one.")
   (matches (fn (request) bool) "Whether MESSAGE could have made the request.")
-  (check (fn (u16 string) kwspec:host:verdict) "What the contract makes of a response's status and body.")
+  (check (fn (u16 string) kwspec:host:verdict) "What the contract makes of a response's status and body. The status of a publish is 0.")
   (request (fn (u64 u64) kwspec:host:message :effects (alloc io) :raises (:no-candidate)) "MESSAGE, of generated parameters.")
   (answer (fn (u64 u64) kwspec:host:response :effects (alloc io) :raises (:no-candidate)) "A response of the envelope and a generated TYPE, which the PREDICATE may refuse: `check` tells."))
 
@@ -54,13 +56,16 @@
 ;;; Requests.
 
 (defun request-of ((r kwspec:host:record))
-  "The request R, a record of an `http-client` channel; one without a method for another record."
+  "The request R, a record of an `http-client` channel, or the publish R, one of an `amqp` channel; one without a method or a reply-to for another record."
   (let ((path string (or (kwspec:host:field r "path") ""))
         (query (or string nil) (kwspec:host:field r "query")))
-    (make-request :method (if (= (kwspec:host:op r) "request") (or (kwspec:host:field r "method") "") "")
-                  :target (typecase query (nil path) ((concat path "?" query)))
-                  :content-type (kwspec:host:record-header r "content-type")
-                  :body (kwspec:host:body r))))
+    (if (= (kwspec:host:op r) "publish")
+        (make-request :method "" :target (kwspec:amqp:routing-key r) :content-type (kwspec:host:field r "content-type") :body (kwspec:host:body r)
+                      :exchange (kwspec:amqp:exchange r) :reply-to (kwspec:amqp:reply-to r))
+        (make-request :method (if (= (kwspec:host:op r) "request") (or (kwspec:host:field r "method") "") "")
+                      :target (typecase query (nil path) ((concat path "?" query)))
+                      :content-type (kwspec:host:record-header r "content-type")
+                      :body (kwspec:host:body r)))))
 
 (defun until-byte ((text string) (byte u8))
   "TEXT up to the first BYTE in it; all of it without one."
@@ -145,7 +150,7 @@
                       :failure (if (= (length values) 1) nil (std:json:fail std:json:failure-kind:refinement-violated "$")))))
 
 (defun header-of [[t type]] ((value (or string nil)))
-  "The T that VALUE, of a header that may not be there, is: a string, or nil."
+  "The T that VALUE, of a header or a property that may not be there, is: a string, or nil."
   (json-of [t] (catch (std:json:encode value) (:out-of-memory (raise :out-of-memory)) (#t ""))))
 
 (defun written [[t type]] ((value t))
