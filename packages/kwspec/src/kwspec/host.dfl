@@ -142,10 +142,11 @@
   "Records the failure of a `check` whose EXPRESSION is false, with the VALUES of its subexpressions, the DIFFERENCES of the two structs it compares, and the SUT's requests that no handler has answered."
   :effects (alloc io time) :context :raises (:spec-failed))
 
-(extern :function verify ((s sut) (site string) (later string) (channel string) (contract string) (response string) (m message)
+(extern :function verify ((s sut) (site string) (later string) (channel string) (contract string) (response string)
+                          (path string) (form string) (types string) (m message)
                           (check (fn (record) verdict)) (ids (list u32))
                           (dispatch (fn (u32 u32 record) (or response nil)))) nil
-  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
+  "`send` of M, the request of the contract CONTRACT, whose `(response ...)` is written RESPONSE, and whose identity is made of FORM and TYPES; PATH names it in a record. No response is an `await-timeout`, and one that CHECK says does not match a failed `check`: the reports name the contract."
   :effects (alloc io net time) :context :raises (:spec-failed))
 
 ;;; What stands around the call of a used spec's function (design §14), which
@@ -281,6 +282,25 @@
   "Writes GATE to gate.txt and IMPLEMENTER to implementer.txt in the directory DIR, which it makes when there is none, in place of what they had. Nil, or why it cannot."
   :effects (io fs-read fs-write fs-create))
 
+;;; The verification records of `--record` (design §13.5), kwspec.verified in
+;;; the directory the harness runs in (host/kwspec/verified.zig).
+
+(extern :function spec-ended ((passed bool)) nil
+  "The spec that ran has ended: when PASSED, what its `verify`s held the SUT to is verified."
+  :effects (mutable))
+
+(extern :function verified-count () u64
+  "How many contracts are verified: a spec that passed held the SUT to each, and no `verify` of it failed."
+  :effects (mutable))
+
+(extern :function begin-records ((path string) (home string)) (or string nil)
+  "Notes the identity of the provider: the SUT's executable PATH, and the package that HOME, the module of the suite, is of, whose directory this must be. Nil, or why no record can be written."
+  :effects (alloc io fs-read mutable) :context)
+
+(extern :function write-records ((path string)) (or string nil)
+  "Writes a record of each contract that is verified. Nil, or why it cannot: that the SUT PATH is no more what `begin-records` noted is one reason."
+  :effects (alloc io fs-read fs-write fs-create mutable) :context)
+
 ;;; The exchanges that `--capture` writes (design §10.4).
 
 (extern :function write-captures ((dir string)) (or string nil)
@@ -321,4 +341,5 @@
         start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
         follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures fixture read-fixtures
+        spec-ended verified-count begin-records write-records
         field record-header op status body upstream-response)

@@ -36,9 +36,11 @@
 (defstruct contract
   "A contract, for the forms that use one. The two that make a message take a seed and the number of the case, from 0: the same two give the same one. They raise :no-candidate when a type has no value."
   (name string "Its NAME.")
+  (path string "Its NAME after its module's, `orders:contracts:prices-an-order`: no other contract of the program has it.")
   (family string "The driver family it is of, `http`.")
   (response string "Its `(response ...)` as written, for the reports.")
   (form string "The BLAKE3 hash of its form as printed, in hexadecimal: whatever the file's spaces, comments and line ends, it is the same.")
+  (types string "What the types and the functions are that its form names (ext/kwspec/identity.zig): the BLAKE3 hash of their definitions, then a line for each module that has one.")
   (matches (fn (request) bool) "Whether MESSAGE could have made the request.")
   (check (fn (u16 string) kwspec:host:verdict) "What the contract makes of a response's status and body.")
   (request (fn (u64 u64) kwspec:host:message :effects (alloc io) :raises (:no-candidate)) "MESSAGE, of generated parameters.")

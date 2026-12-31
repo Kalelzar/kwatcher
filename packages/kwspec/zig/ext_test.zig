@@ -29,6 +29,9 @@
 //!   also when the file has its specs the other way round (`reversed`);
 //! - `provider/`, a package too: its specs verify contracts, on either of two
 //!   channels, in states that are no specs of its suite;
+//! - `records/`, a package too, and its copy with another form, type and lock:
+//!   which contracts `--record` writes to kwspec.verified, and with which
+//!   identities;
 //! - `audiences/`, a package with an integration suite, and copies of it that
 //!   are a visible suite or a hold-out suite: what `--report` writes for the
 //!   gate and for the implementer;
@@ -101,6 +104,7 @@ pub fn main(init: std.process.Init) !u8 {
     try specs(&r, try build(&r, fixtures, "fixtures", &.{}) orelse return 1, args[2]);
     try invariants(&r, try build(&r, fixtures ++ "/invariants", "invariants", &.{}) orelse return 1, args[2]);
     try provider(&r, try build(&r, fixtures ++ "/provider", "provider", &.{}) orelse return 1, args[2]);
+    try records(&r, args[2]);
     try audiences(&r, args[2]);
     try optimized(&r, args[2]);
     try schemas(&r, args[2]);
@@ -463,6 +467,201 @@ fn provider(r: *Runner, harness: []const u8, sut: []const u8) !void {
     r.expect("state-shows-values", all.stderr, ": (verify is-asked-too-much :channel public)\n  (= path \"/price\")\n     |\n     \"/prices\"\n");
     r.expect("inputs-of-a-state", all.stderr, "\n    gives-up.o = #S(kwspec-provider:shared:order :item \"\" :qty 1)\n" ++
         "    upstream-is-slow.times-out.extra = 1\n  shrunk from\n");
+}
+
+/// A harness that `--record`s in the directory of its package, `package`.
+const Recorder = struct {
+    r: *Runner,
+    package: []const u8,
+    /// Absolute, as is the harness's path.
+    sut: []const u8,
+
+    const file = "kwspec.verified";
+    /// All specs, of which those that fail must: the run passes.
+    const all: []const []const u8 = &.{ "--all", "--must-fail", "breaks-its-contract", "--must-fail", "fails-after-it" };
+
+    fn path(p: Recorder, name: []const u8) ![]const u8 {
+        return p.r.arena.print("{s}/{s}", .{ p.package, name });
+    }
+
+    fn write(p: Recorder, name: []const u8, text: []const u8) !void {
+        try std.Io.Dir.cwd().writeFile(p.r.io, .{ .sub_path = try p.path(name), .data = text });
+    }
+
+    /// The records, "" when there is no file.
+    fn records_(p: Recorder) ![]const u8 {
+        return p.r.read(try p.path(file)) catch |err| if (err == error.FileNotFound) "" else err;
+    }
+
+    fn harnessOf(p: Recorder, name: []const u8) !?[]const u8 {
+        const harness = try build(p.r, p.package, name, &.{}) orelse return null;
+        return try std.Io.Dir.cwd().realPathFileAlloc(p.r.io, harness, p.r.arena);
+    }
+
+    /// Run `harness` with `--record`, which must exit with `status`; what it
+    /// says on the standard error.
+    fn run(p: Recorder, harness: []const u8, options: []const []const u8, status: u8) ![]const u8 {
+        const got = try p.r.run(try std.mem.concat(p.r.arena, []const u8, &.{ &.{ harness, "--record", "--sut", p.sut }, options }), p.package);
+        if (!std.meta.eql(got.term, .{ .exited = status })) p.r.wrong("--record {s}: {f}, not {d}\n{s}{s}", .{ options[0], got.term, status, got.stdout, got.stderr });
+        return got.stderr;
+    }
+
+    /// The file must be `wanted`.
+    fn expect(p: Recorder, when: []const u8, wanted: []const u8) !void {
+        const got = try p.records_();
+        if (!std.mem.eql(u8, got, wanted)) p.r.wrong("--record, {s}: " ++ file ++ " is\n{s}not\n{s}", .{ when, got, wanted });
+    }
+
+    /// What the file is with a record of each contract that expected.txt has
+    /// with its identity, the lines `NAME<TAB>CONTRACT-ID`.
+    fn expected(p: Recorder, lines: []const u8, day: []const u8) ![]const u8 {
+        // As host/kwspec/verified.zig says it.
+        const lock = try std.mem.replaceOwned(u8, p.r.arena, try p.r.read(try p.path("pkgdfl.lock")), "\r", "");
+        const of_package = std.mem.cut(u8, lock, "(lockfile 4 :package ").?[1];
+        const by = try blake3(p.r, try p.r.arena.print("kwspec provider 1\n{s}\n{s}\n{s}\n", .{
+            try blake3(p.r, try p.r.read(p.sut)), std.mem.cutScalar(u8, of_package, ')').?[0], try blake3(p.r, lock),
+        }));
+        var out: std.ArrayList(u8) = .empty;
+        var each = std.mem.tokenizeAny(u8, lines, "\r\n");
+        while (each.next()) |line| try out.print(p.r.arena, "{s}\t{s}\tpassed\t{s}\n", .{ line, by, day });
+        return out.items;
+    }
+
+    /// The identities that the records of the contract `name` have.
+    fn identities(p: Recorder, name: []const u8) !std.StringArrayHashMapUnmanaged(void) {
+        var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, try p.records_(), '\n');
+        while (lines.next()) |line| {
+            var parts = std.mem.splitScalar(u8, line, '\t');
+            if (std.mem.eql(u8, std.mem.cutScalarLast(u8, parts.first(), ':').?[1], name)) try out.put(p.r.arena, parts.next().?, {});
+        }
+        return out;
+    }
+};
+
+fn blake3(r: *Runner, text: []const u8) ![]const u8 {
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    std.crypto.hash.Blake3.hash(text, &digest, .{});
+    return r.arena.print("{x}", .{&digest});
+}
+
+/// Today, as a record has it.
+fn today(r: *Runner) ![]const u8 {
+    const now = std.Io.Timestamp.now(r.io, .real).toSeconds();
+    const year_day = (std.time.epoch.EpochSeconds{ .secs = @intCast(now) }).getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    return r.arena.print("{d}-{d:0>2}-{d:0>2}", .{ year_day.year, month_day.month.numeric(), month_day.day_index + 1 });
+}
+
+/// Run a copy of records/ with `--record` (§13.5): expected.txt has the
+/// identities of the contracts it verifies, which are the same on every
+/// platform. Of the others one is broken by a spec that must fail, and one is
+/// verified by such a spec alone.
+fn records(r: *Runner, sut: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const from = fixtures ++ "/records/";
+    // As deep as records/, whose package.dfl names its dependencies by their
+    // relative paths.
+    const p: Recorder = .{ .r = r, .package = "zig/.zig-cache/records", .sut = try cwd.realPathFileAlloc(r.io, sut, r.arena) };
+    try cwd.createDirPath(r.io, try p.path("shop/src"));
+    try cwd.createDirPath(r.io, try p.path("src"));
+    for ([_][]const u8{ "package.dfl", "pkgdfl.lock", "src/records.dfl", "shop/package.dfl", "shop/src/shop.dfl", "shop/src/units.dfl" }) |name|
+        try p.write(name, try r.read(try std.mem.concat(r.arena, u8, &.{ from, name })));
+    cwd.deleteFile(r.io, try p.path(Recorder.file)) catch |err| if (err != error.FileNotFound) return err;
+    const lines = try r.read(from ++ "expected.txt");
+    const harness = try p.harnessOf("records") orelse return r.wrong("records: no harness", .{});
+
+    // A run that fails records nothing, though some of its specs pass.
+    _ = try p.run(harness, &.{"--all"}, 1);
+    try p.expect("a run that fails", "");
+    const before = try today(r);
+    const said = try p.run(harness, Recorder.all, 0);
+    r.expect("--record", said, "\nharness: --record: 4 contracts verified\n");
+    const day = if (std.mem.endsWith(u8, try p.records_(), try r.arena.print("{s}\n", .{before}))) before else try today(r);
+    try p.expect("the first run", try p.expected(lines, day));
+
+    // The records stay to the byte, their day and line ends too, in a run that
+    // verifies the same, one that verifies one of them, one that fails, and
+    // one that comes to no verdict.
+    const older = try std.mem.replaceOwned(u8, r.arena, try p.expected(lines, "2020-02-29"), "\n", "\r\n");
+    try p.write(Recorder.file, older);
+    _ = try p.run(harness, Recorder.all, 0);
+    try p.expect("a second run", older);
+    r.expect("--record --spec", try p.run(harness, &.{ "--spec", "prices-lines" }, 0), "harness: --record: 1 contracts verified\n");
+    try p.expect("one spec", older);
+    _ = try p.run(harness, &.{"--all"}, 1);
+    _ = try p.run(harness, &.{ "--spec", "breaks-its-contract" }, 1);
+    try p.expect("a second run that fails", older);
+    const nowhere = try r.run(&.{ harness, "--all", "--record", "--sut", "no-such-sut" }, p.package);
+    if (!std.meta.eql(nowhere.term, .{ .exited = 3 }) or !std.mem.eql(u8, nowhere.stderr, "environment: the SUT no-such-sut cannot be read, FileNotFound\n")) r.wrong("--record without a SUT: {f}\n{s}", .{ nowhere.term, nowhere.stderr });
+    try p.expect("no SUT", older);
+    // Without the option nothing is recorded, and nothing said of it.
+    try p.write(Recorder.file, "");
+    const without = try r.run(&.{ harness, "--spec", "prices-lines", "--sut", p.sut }, p.package);
+    if (!std.meta.eql(without.term, .{ .exited = 0 }) or std.mem.find(u8, without.stderr, "record") != null) r.wrong("without --record: {f}\n{s}", .{ without.term, without.stderr });
+    try p.expect("without the option", "");
+
+    // Where no record can be written no spec runs.
+    for ([_]struct { package: []const u8, has: []const u8, says: []const u8 }{
+        .{ .package = p.package, .has = "<<<<<<< ours\n", .says = "harness error: --record: line 1 of kwspec.verified is no record\n" },
+        .{ .package = ".", .has = "", .says = "harness error: --record: the pkgdfl.lock here is that of the package kwspec, and the suite is in the module kwspec-records: run the harness in the directory of its package\n" },
+        .{ .package = work, .has = "", .says = "harness error: --record: pkgdfl.lock cannot be read, FileNotFound: run the harness in the directory of its package\n" },
+    }) |case| {
+        try p.write(Recorder.file, case.has);
+        const reports_ = try r.arena.print("{s}/{s}/record-reports", .{ try cwd.realPathFileAlloc(r.io, ".", r.arena), work });
+        const got = try r.run(&.{ harness, "--all", "--record", "--sut", p.sut, "--report", reports_ }, case.package);
+        if (!std.meta.eql(got.term, .{ .exited = 3 }) or got.stdout.len > 0 or !std.mem.eql(u8, got.stderr, case.says)) r.wrong("--record in {s}: {f}\n{s}{s}not\n{s}", .{ case.package, got.term, got.stdout, got.stderr, case.says });
+        const gate, _ = try reports(r, reports_);
+        if (!std.mem.eql(u8, gate, case.says)) r.wrong("--record in {s}: gate.txt is\n{s}", .{ case.package, gate });
+        try p.expect("what cannot be added to", case.has);
+    }
+    if (cwd.access(r.io, Recorder.file, .{})) r.wrong("--record writes to the directory of another package", .{}) else |_| {}
+
+    // The pin of a package that has a contract's types is in its identity,
+    // also when an alias is all that the contract names of it, and in no
+    // other's, though it has a binding spelled as that alias; of one at a
+    // path the lock has none. The lock is read as the harness runs.
+    const lock = try r.read(from ++ "pkgdfl.lock");
+    const at_path = "(package kwspec-shop :registry local :path \"shop\")";
+    if (std.mem.find(u8, lock, at_path) == null) return r.wrong("{s}pkgdfl.lock has no {s}", .{ from, at_path });
+    try p.write(Recorder.file, older);
+    for ([_][]const u8{ "aaaa", "bbbb" }) |hash| {
+        const pinned = try r.arena.print("(package kwspec-shop :registry shop :version \"0.1.0\" :fetcher (copy \"1\" \"e0\") :args (\"shop\") :hash \"{s}\")", .{hash});
+        try p.write("pkgdfl.lock", try std.mem.replaceOwned(u8, r.arena, lock, at_path, pinned));
+        _ = try p.run(harness, Recorder.all, 0);
+    }
+    for ([_][]const u8{ "prices-a-line", "refuses-what-is-no-line", "refuses-in-any-words", "refuses-in-its-own-words" }, [_]usize{ 3, 3, 3, 1 }) |name, count| {
+        const got = try p.identities(name);
+        if (got.count() != count) r.wrong("--record with other pins: {s} has {d} identities, not {d}, in\n{s}", .{ name, got.count(), count, try p.records_() });
+    }
+    // Each lock makes another provider, whose records are beside the first's.
+    if (std.mem.countScalar(u8, try p.records_(), '\n') != 12) r.wrong("--record with other pins: not 12 records in\n{s}", .{try p.records_()});
+
+    // A new form of the one, of another a new definition that its type
+    // reaches, through a function, in the package at a path, and of a third
+    // one that its PREDICATE calls, which has a name as kwspec's functions of
+    // it do: new identities, in the place of the old ones.
+    try p.write("pkgdfl.lock", lock);
+    try p.write(Recorder.file, older);
+    for ([_][3][]const u8{
+        .{ "src/records.dfl", "(= (.error it) \"body\")", "(> (length (.error it)) 3)" },
+        .{ "src/records.dfl", "  42)", "  43)" },
+        .{ "src/records.dfl", "%types) 42)", "%types) 43)" },
+        .{ "shop/src/units.dfl", "most u32 50", "most u32 40" },
+    }) |change| {
+        const text = try r.read(try p.path(change[0]));
+        if (std.mem.count(u8, text, change[1]) != 1) return r.wrong("{s} has not one {s}", .{ change[0], change[1] });
+        try p.write(change[0], try std.mem.replaceOwned(u8, r.arena, text, change[1], change[2]));
+    }
+    const changed = try p.harnessOf("records") orelse return r.wrong("records: no harness of the changed copy", .{});
+    _ = try p.run(changed, Recorder.all, 0);
+    const after = try p.records_();
+    if (std.mem.countScalar(u8, after, '\n') != 4 or std.mem.count(u8, after, "\t2020-02-29\n") != 1) r.wrong("--record of changed contracts:\n{s}", .{after});
+    var old = std.mem.tokenizeAny(u8, older, "\r\n");
+    while (old.next()) |line| {
+        const kept = std.mem.startsWith(u8, line, "kwspec-records:refuses-in-its-own-words\t");
+        if ((std.mem.find(u8, after, line) != null) != kept) r.wrong("--record of changed contracts: {s}\nis {s}there:\n{s}", .{ line, if (kept) "not " else "", after });
+    }
 }
 
 /// Run the suite of invariants/ with the specs of its blocked.dfl from the last

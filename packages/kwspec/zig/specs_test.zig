@@ -506,7 +506,7 @@ const fixtures = [_]Fixture{
     } },
 };
 
-const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--secret-config FILE]\n";
+const usage = "usage: harness (--spec NAME | --all | --list | [--all] (--must-fail NAME)...) [--sut PATH] [--seed S] [--cases N] [--report DIR] [--capture DIR] [--record] [--secret-config FILE]\n";
 
 const Runner = struct {
     arena: std.mem.Allocator,
