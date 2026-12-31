@@ -1131,7 +1131,8 @@ const replayed: @TypeOf(beside[0]) = .{
     .ran = "a-recorded-price-is-taken\tpassed\n" ++
         "a-recorded-price-is-the-second\tpassed\n" ++
         "a-function-answers-with-it\tpassed\n" ++
-        "3 specs: 3 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+        "a-contract-answers-between-two\tpassed\n" ++
+        "4 specs: 4 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
     .says = &.{},
     .implementer = "",
 };
@@ -1208,7 +1209,7 @@ fn replays(r: *Runner, dfl: []const u8, real_harness: []const u8, sut_path: []co
             r.expect("without a line in the index", got.stderr, try r.arena.print("replay.dfl:{d}: error: there is no fixture 'fixtures/prices/mug.kwrc' — {s}: a `(passthrough :capture \"prices/mug\")` in ", .{ Runner.lineOf(source, found), if (text == null) "the package has no fixtures/kwspec.fixtures" else "fixtures/kwspec.fixtures has no line for it" }));
         }
         // And no other: the compiler counts them.
-        if (times != 4 or std.mem.find(u8, got.stderr, ": 4 error(s)") == null) r.wrong("without a line in the index:\n{s}", .{got.stderr});
+        if (times != 6 or std.mem.find(u8, got.stderr, ": 6 error(s)") == null) r.wrong("without a line in the index:\n{s}", .{got.stderr});
     }
 
     // Captured again it is another file, as the upstream says when it answers.
@@ -1249,7 +1250,7 @@ fn replays(r: *Runner, dfl: []const u8, real_harness: []const u8, sut_path: []co
     try cwd.deleteFile(r.io, mug);
     try s.refuses("the fixture deleted", copy, third, "cannot be read: FileNotFound");
     const list = try r.runIn(copy, &.{ try cwd.realPathFileAlloc(r.io, third, r.arena), "--list" });
-    if (!std.meta.eql(list.term, .{ .exited = 0 }) or std.mem.countScalar(u8, list.stdout, '\n') != 3) r.wrong("--list without the fixture: {f}\n{s}{s}", .{ list.term, list.stdout, list.stderr });
+    if (!std.meta.eql(list.term, .{ .exited = 0 }) or std.mem.countScalar(u8, list.stdout, '\n') != 4) r.wrong("--list without the fixture: {f}\n{s}{s}", .{ list.term, list.stdout, list.stderr });
 
     // Of another driver, with its line.
     const other = "KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 4, 0 } ++ "amqp";

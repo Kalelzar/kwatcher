@@ -20,6 +20,7 @@
 (module kwspec-sut-replay:replay)
 (require kwspec :use)
 (require kwspec:http :as http)
+(require kwspec-spec-library:contracts :use)
 (require kwspec-spec-library:orders :use)
 
 (defspec a-recorded-price-is-taken () ()
@@ -59,6 +60,20 @@
   "A function of the program names a fixture as a spec does."
   (orders-at-the-recorded-price ex qty))
 
+(defspec a-contract-answers-between-two () ()
+  "In a sequence a contract's answer may come after a recorded one, and before one."
+  (on http-client (price-p raw)
+    (respond-recorded "prices/mug")
+    (contract quotes-a-mug :respond (make-quoted-price :price 7))
+    (respond-recorded "prices/mug"))
+  (let ((totals (list u64) nil))
+    (foreach (range 0 3)
+      (declare (ignore it))
+      (send public (order "mug" 1))
+      (await (exactly-once amqp priced-order (priced-p raw))
+        (push-back totals (.total it))))
+    (check (= (nth 0 totals) 200) (= (nth 1 totals) 7) (= (nth 2 totals) 200))))
+
 (defstruct pricing
   "How an upstream answers. A slot's default names a fixture too; no spec makes one, as DFL emits no default that is not a literal."
   (item string "What is priced." :default "mug")
@@ -69,4 +84,4 @@
                    (respond-recorded "prices/mug"))
                  (length (.ids ex))))))
 
-(export a-recorded-price-is-taken a-recorded-price-is-the-second orders-at-the-recorded-price a-function-answers-with-it pricing)
+(export a-recorded-price-is-taken a-recorded-price-is-the-second orders-at-the-recorded-price a-function-answers-with-it a-contract-answers-between-two pricing)
