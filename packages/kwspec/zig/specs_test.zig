@@ -60,6 +60,10 @@
 //! - what `--capture` writes of test/capture-specs, whose SUT is this program
 //!   too (`asksIdp`), has no credential in it and is the same each time, and
 //!   an exchange that may have one is refused (`captures`);
+//! - a copy of the package `replayed` answers with what `--capture` wrote of
+//!   `passed_on`: a build after a fixture's line in the index is gone fails, one
+//!   after it is captured again does not, and with a file that is not that of
+//!   the index, whichever of the two has changed, no spec runs (`replays`);
 //! - the discovery package gets a document of the internet over TLS, or says
 //!   that it is not reached (`discovery`).
 
@@ -524,7 +528,11 @@ const Runner = struct {
     failures: usize = 0,
 
     fn run(r: *Runner, argv: []const []const u8) !std.process.RunResult {
-        return std.process.run(r.arena, r.io, .{ .argv = argv });
+        return r.runIn(".", argv);
+    }
+
+    fn runIn(r: *Runner, dir: []const u8, argv: []const []const u8) !std.process.RunResult {
+        return std.process.run(r.arena, r.io, .{ .argv = argv, .cwd = .{ .path = dir } });
     }
 
     fn wrong(r: *Runner, comptime fmt: []const u8, args: anytype) void {
@@ -1019,9 +1027,13 @@ fn filesUnder(r: *Runner, path: []const u8) ![]const u8 {
 
 /// KWRC's fingerprint of `value`; in JSON its quotes are escaped.
 fn fingerprint(r: *Runner, value: []const u8, quote: []const u8) ![]const u8 {
+    return r.arena.print(".{{.len={d},.blake3={s}{s}{s}}}", .{ value.len, quote, try blake3(r, value), quote });
+}
+
+fn blake3(r: *Runner, bytes: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(value, &digest, .{});
-    return r.arena.print(".{{.len={d},.blake3={s}{x}{s}}}", .{ value.len, quote, &digest, quote });
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    return r.arena.print("{x}", .{&digest});
 }
 
 /// The number of the line of `text` that has the first `part`.
@@ -1081,9 +1093,7 @@ fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []co
     var index: std.ArrayList(u8) = .empty;
     for ([_][]const u8{ "idp/discovery", "idp/token", "me" }) |name| {
         const bytes = try cwd.readFileAlloc(r.io, try r.arena.print("{s}/1/{s}.kwrc", .{ dir, name }), r.arena, .unlimited);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
-        try index.print(r.arena, "{s}\t{x}\n", .{ name, &digest });
+        try index.print(r.arena, "{s}\t{s}\n", .{ name, try blake3(r, bytes) });
     }
     const written = try cwd.readFileAlloc(r.io, dir ++ "/1/kwspec.fixtures", r.arena, .unlimited);
     if (!std.mem.eql(u8, written, index.items)) r.wrong("kwspec.fixtures is\n{s}not\n{s}", .{ written, index.items });
@@ -1101,8 +1111,8 @@ fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []co
     // The real http-client's request, in the same way.
     const priced = try r.run(&.{ real_harness, "--spec", "a-real-price-is-taken", "--seed", "7", "--sut", sut, "--capture", dir ++ "/real" });
     if (!std.meta.eql(priced.term, .{ .exited = 0 })) r.wrong("--capture of a price: {f}\n{s}", .{ priced.term, priced.stderr });
-    const price = try cwd.readFileAlloc(r.io, dir ++ "/real/price.kwrc", r.arena, .unlimited);
-    for ([_][]const u8{ "http://upstream.test/price?item=mug", "x-correlation-id", "{\"price\":200}" }) |text| r.expect("price.kwrc", price, text);
+    const price = try cwd.readFileAlloc(r.io, dir ++ "/real/prices/mug.kwrc", r.arena, .unlimited);
+    for ([_][]const u8{ "http://upstream.test/price?item=mug", "x-correlation-id", "{\"price\":200}" }) |text| r.expect("mug.kwrc", price, text);
 
     // Where nothing can be written no spec runs.
     const before = up.got.items.len;
@@ -1111,6 +1121,142 @@ fn captures(r: *Runner, harness: []const u8, real_harness: []const u8, sut: []co
     r.expect("--capture to a file", nowhere.stderr, "harness error: the captures cannot be written to " ++ dir ++ "/1/me.kwrc: ");
     const empty = try r.run(&.{ harness, "--all", "--sut", self, "--capture", "" });
     if (!std.meta.eql(empty.term, .{ .exited = 2 }) or !std.mem.eql(u8, empty.stderr, usage)) r.wrong("an empty --capture: {f}\n{s}", .{ empty.term, empty.stderr });
+}
+
+/// The spec package whose upstream answers with fixtures. Not one of `beside`:
+/// its harness runs in its own directory, where they are.
+const replayed: @TypeOf(beside[0]) = .{
+    .package = "test/replay-specs",
+    .exit = 0,
+    .ran = "a-recorded-price-is-taken\tpassed\n" ++
+        "a-recorded-price-is-the-second\tpassed\n" ++
+        "a-function-answers-with-it\tpassed\n" ++
+        "3 specs: 3 passed, 0 failed, 0 blocked, 0 harness error, 0 environment; seed 7\n",
+    .says = &.{},
+    .implementer = "",
+};
+
+/// Builds and runs a copy of the package `replayed`, whose fixture and index
+/// it changes, and captures them again with `real_harness`, that of
+/// `passed_on`.
+fn replays(r: *Runner, dfl: []const u8, real_harness: []const u8, sut_path: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const sut = try cwd.realPathFileAlloc(r.io, sut_path, r.arena);
+    const copy = "zig/.zig-cache/replay";
+    const dir = copy ++ "/fixtures";
+    const mug = dir ++ "/prices/mug.kwrc";
+    const index = dir ++ "/kwspec.fixtures";
+    try cwd.deleteTree(r.io, dir);
+    for ([_][]const u8{ "specs", "fixtures/prices" }) |path| try cwd.createDirPath(r.io, try r.arena.print("{s}/{s}", .{ copy, path }));
+    for ([_][]const u8{ "package.dfl", "pkgdfl.lock", "specs/suite.dfl", "specs/replay.dfl", "fixtures/prices/mug.kwrc" }) |file| {
+        var data = try cwd.readFileAlloc(r.io, try r.arena.print("{s}/{s}", .{ replayed.package, file }), r.arena, .unlimited);
+        // It is one directory deeper than the package, whose dependencies are
+        // at relative paths.
+        if (std.mem.startsWith(u8, file, "p")) {
+            data = try std.mem.replaceOwned(u8, r.arena, data, "\"../..", "\"../../..");
+            data = try std.mem.replaceOwned(u8, r.arena, data, "\"../spec-library", "\"../../../test/spec-library");
+        }
+        try cwd.writeFile(r.io, .{ .sub_path = try r.arena.print("{s}/{s}", .{ copy, file }), .data = data });
+    }
+    const checked_in = try cwd.readFileAlloc(r.io, replayed.package ++ "/fixtures/kwspec.fixtures", r.arena, .unlimited);
+    // As a checkout on Windows may have it.
+    try cwd.writeFile(r.io, .{ .sub_path = index, .data = try std.mem.replaceOwned(u8, r.arena, try std.mem.replaceOwned(u8, r.arena, checked_in, "\r", ""), "\n", "\r\n") });
+
+    const Suite = struct {
+        r: *Runner,
+        sut: []const u8,
+
+        /// Runs `harness` in `where`; it has to end as `replayed` does.
+        fn passes(s: @This(), name: []const u8, harness: []const u8) !void {
+            const got = try s.run(copy, harness, &.{});
+            if (!std.meta.eql(got.term, .{ .exited = replayed.exit }) or !std.mem.eql(u8, got.stdout, replayed.ran)) s.r.wrong("{s}: {f}\n{s}{s}", .{ name, got.term, got.stdout, got.stderr });
+        }
+
+        /// The same, but no spec runs, and it says no more than `why`.
+        fn refuses(s: @This(), name: []const u8, where: []const u8, harness: []const u8, why: []const u8) !void {
+            const got = try s.run(where, harness, &.{ "--report", try std.Io.Dir.cwd().realPathFileAlloc(s.r.io, work, s.r.arena) });
+            const wanted = try s.r.arena.print("harness error: the fixture fixtures/prices/mug.kwrc {s}\n", .{why});
+            if (!std.meta.eql(got.term, .{ .exited = 3 }) or got.stdout.len > 0 or !std.mem.eql(u8, got.stderr, wanted)) s.r.wrong("{s}: {f}\n{s}{s}not\n{s}", .{ name, got.term, got.stdout, got.stderr, wanted });
+            const written = try reports(s.r, name, got);
+            if (written.implementer.len > 0) s.r.wrong("{s}: implementer.txt is\n{s}", .{ name, written.implementer });
+        }
+
+        fn run(s: @This(), where: []const u8, harness: []const u8, more: []const []const u8) !std.process.RunResult {
+            const exe = try std.Io.Dir.cwd().realPathFileAlloc(s.r.io, harness, s.r.arena);
+            return s.r.runIn(where, try std.mem.concat(s.r.arena, []const u8, &.{ &.{ exe, "--all", "--seed", "7", "--sut", s.sut }, more }));
+        }
+    };
+    const s: Suite = .{ .r = r, .sut = sut };
+    const no_line = "has no line in fixtures/kwspec.fixtures";
+
+    const first = try build(r, dfl, copy) orelse return r.wrong("the copy of {s} does not build", .{replayed.package});
+    try s.passes("the fixtures as they are checked in", first);
+    try s.refuses("in another directory", ".", first, no_line ++ ", which cannot be read: FileNotFound");
+
+    // The sources are as they were, and the program is no longer right.
+    const source = try cwd.readFileAlloc(r.io, copy ++ "/specs/replay.dfl", r.arena, .unlimited);
+    for ([_]?[]const u8{ null, "prices/mug.kwrc\t\nprices/mu\nprices/mug\t0123\nprices/mugs\t" ++ @as([64]u8, @splat('0')) ++ "\n" }) |text| {
+        if (text) |t| try cwd.writeFile(r.io, .{ .sub_path = index, .data = t }) else try cwd.deleteFile(r.io, index);
+        // Nor does the harness that was built before start a SUT.
+        try s.refuses("no line in the index", copy, first, if (text == null) no_line ++ ", which cannot be read: FileNotFound" else no_line);
+        const got = try r.runIn(copy, &.{ dfl, "build", "harness" });
+        if (got.term.success()) r.wrong("it builds without a line in the index", .{});
+        var at: usize = 0;
+        var times: usize = 0;
+        while (std.mem.findPos(u8, source, at, "(respond-recorded ")) |found| : (at = found + 1) {
+            times += 1;
+            r.expect("without a line in the index", got.stderr, try r.arena.print("replay.dfl:{d}: error: there is no fixture 'fixtures/prices/mug.kwrc' — {s}: a `(passthrough :capture \"prices/mug\")` in ", .{ Runner.lineOf(source, found), if (text == null) "the package has no fixtures/kwspec.fixtures" else "fixtures/kwspec.fixtures has no line for it" }));
+        }
+        // And no other: the compiler counts them.
+        if (times != 4 or std.mem.find(u8, got.stderr, ": 4 error(s)") == null) r.wrong("without a line in the index:\n{s}", .{got.stderr});
+    }
+
+    // Captured again it is another file, as the upstream says when it answers.
+    const original = try cwd.readFileAlloc(r.io, mug, r.arena, .unlimited);
+    {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(Upstream.port) };
+        var up: Upstream = .{ .arena = r.arena, .io = r.io, .listener = try address.listen(r.io, .{ .reuse_address = true }) };
+        defer up.listener.deinit(r.io);
+        var serving = try r.io.concurrent(Upstream.serve, .{&up});
+        defer serving.cancel(r.io);
+        const got = try r.run(&.{ real_harness, "--spec", "a-real-price-is-taken", "--seed", "7", "--sut", sut, "--capture", dir });
+        if (!std.meta.eql(got.term, .{ .exited = 0 })) r.wrong("--capture of a price: {f}\n{s}", .{ got.term, got.stderr });
+    }
+    const captured = try cwd.readFileAlloc(r.io, mug, r.arena, .unlimited);
+    const hash = try blake3(r, captured);
+    const line = try cwd.readFileAlloc(r.io, index, r.arena, .unlimited);
+    if (!std.mem.eql(u8, line, try r.arena.print("prices/mug\t{s}\n", .{hash})) or std.mem.find(u8, checked_in, hash) != null) r.wrong("captured again, the index is\n{s}", .{line});
+    const before = std.mem.trimEnd(u8, checked_in["prices/mug\t".len..], "\r\n");
+    const changed = "is not the one that fixtures/kwspec.fixtures has a line for: its BLAKE3 is {s}, not {s}";
+    // The harness goes by the two files as they are now: with the index alone
+    // of the capture, and with the fixture alone, no spec runs; with both it
+    // answers with what was captured, though it was built before.
+    try cwd.writeFile(r.io, .{ .sub_path = mug, .data = original });
+    try s.refuses("the index of another capture", copy, first, try r.arena.print(changed, .{ before, hash }));
+    try cwd.writeFile(r.io, .{ .sub_path = mug, .data = captured });
+    try cwd.writeFile(r.io, .{ .sub_path = index, .data = checked_in });
+    try s.refuses("the fixture of another capture", copy, first, try r.arena.print(changed, .{ hash, before }));
+    try cwd.writeFile(r.io, .{ .sub_path = index, .data = line });
+    try s.passes("the harness that was built before the capture", first);
+    const second = try build(r, dfl, copy) orelse return r.wrong("the copy of {s} does not build with what is captured", .{replayed.package});
+    try s.passes("the fixture captured again", second);
+
+    // The index is stale.
+    const edited = try std.mem.replaceOwned(u8, r.arena, captured, "{\"price\":200}", "{\"price\":100}");
+    try cwd.writeFile(r.io, .{ .sub_path = mug, .data = edited });
+    const third = try build(r, dfl, copy) orelse return r.wrong("the copy of {s} does not build with a fixture that was edited", .{replayed.package});
+    try s.refuses("the fixture edited", copy, third, try r.arena.print(changed, .{ try blake3(r, edited), hash }));
+    try cwd.deleteFile(r.io, mug);
+    try s.refuses("the fixture deleted", copy, third, "cannot be read: FileNotFound");
+    const list = try r.runIn(copy, &.{ try cwd.realPathFileAlloc(r.io, third, r.arena), "--list" });
+    if (!std.meta.eql(list.term, .{ .exited = 0 }) or std.mem.countScalar(u8, list.stdout, '\n') != 3) r.wrong("--list without the fixture: {f}\n{s}{s}", .{ list.term, list.stdout, list.stderr });
+
+    // Of another driver, with its line.
+    const other = "KWRC" ++ .{4} ++ @as([8]u8, @splat(0)) ++ .{ 4, 0 } ++ "amqp";
+    try cwd.writeFile(r.io, .{ .sub_path = mug, .data = other });
+    try cwd.writeFile(r.io, .{ .sub_path = index, .data = try r.arena.print("prices/mug\t{s}\n", .{try blake3(r, other)}) });
+    const fourth = try build(r, dfl, copy) orelse return r.wrong("the copy of {s} does not build with a recording of amqp", .{replayed.package});
+    try s.refuses("a recording of amqp", copy, fourth, "is a recording of the driver amqp, and `respond-recorded` answers with one of http-client");
 }
 
 /// Runs the suite of `passed_on` with its upstream, and then a spec without
@@ -1211,6 +1357,8 @@ pub fn main(init: std.process.Init) !u8 {
         try mustFail(&r, b.package, named.items);
     }
 
+    try mustFail(&r, replayed.package, &.{});
+
     const harness = try build(&r, dfl, package) orelse return 1;
     for (beside) |b| {
         const built = try build(&r, dfl, b.package) orelse return 1;
@@ -1221,6 +1369,8 @@ pub fn main(init: std.process.Init) !u8 {
     const passing_on = try build(&r, dfl, passed_on.package) orelse return 1;
     try passthrough(&r, passing_on, sut);
     try captures(&r, try build(&r, dfl, "test/capture-specs") orelse return 1, passing_on, sut);
+    try replays(&r, dfl, passing_on, sut);
+    try dflTest(&r, dfl, replayed);
     try discovery(&r, try build(&r, dfl, "test/discovery-specs") orelse return 1, sut);
 
     const specs = try listed(&r, harness);

@@ -66,8 +66,13 @@ pub fn keep(name: []const u8, bytes: []const u8) error{OutOfMemory}!void {
     try kept.append(gpa, .{ .name = try gpa.dupe(u8, name), .bytes = own });
 }
 
-const extension = ".kwrc";
-const index_name = "kwspec.fixtures";
+pub const extension = ".kwrc";
+pub const index_name = "kwspec.fixtures";
+
+/// What the index has of a file of `bytes`: its BLAKE3 hash.
+pub fn hashOf(bytes: []const u8) [64]u8 {
+    return core.redact.Redacted([]const u8).init(bytes).digest().hex();
+}
 
 /// Writes what is kept under `path`, which it makes when there is none, and
 /// then the index of all that is there.
@@ -95,7 +100,7 @@ pub fn write(io: std.Io, path: []const u8) !void {
         std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
         const bytes = try entry.dir.readFileAlloc(io, entry.basename, gpa, .unlimited);
         defer gpa.free(bytes);
-        try lines.append(arena, .{ .name = name, .blake3 = core.redact.Redacted([]const u8).init(bytes).digest().hex() });
+        try lines.append(arena, .{ .name = name, .blake3 = hashOf(bytes) });
     }
     std.mem.sortUnstable(Line, lines.items, {}, Line.before);
     var index: std.ArrayList(u8) = .empty;

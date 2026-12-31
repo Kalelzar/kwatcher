@@ -45,7 +45,7 @@
 
 (deferrors form-error
   "A body form that is written wrong."
-  :malformed-form :unknown-quantifier :unknown-response :comes-with-phase-2d :unassigned-fault
+  :malformed-form :unknown-quantifier :unknown-response :unassigned-fault
   :invalid-capture-name :redact-without-capture)
 
 (defun ms ((n u64))
@@ -135,7 +135,7 @@
     $(((id u32) (n u32) (r record)) (run-handler ids handlers id n r))))
 
 (defun with-handler ((ex executor) (site string) (channel string) (answers string) (run handler))
-  "EX with the handler RUN of CHANNEL, which ANSWERS with `respond`, `reply` or `passthrough`, after its others. The macro says `contract` of one that answers as a contract does, for the extension to hold the channel to it and to write what the host knows."
+  "EX with the handler RUN of CHANNEL, which ANSWERS with `respond`, `respond-recorded`, `reply` or `passthrough`, after its others. The macro says `contract` of one that answers as a contract does, for the extension to hold the channel to it and to write what the host knows."
   (let ((ids (list u32) nil)
         (handlers (list handler) nil))
     (foreach (.ids ex) (push-back ids it))
@@ -280,6 +280,10 @@
     (push-back fields field)
     (setf (.redact out) fields)
     out))
+
+(defun recorded ((name string))
+  "What `(respond-recorded NAME)` answers: the response of the fixture NAME. The extension knows it by its name (ext/kwspec/fixtures.zig)."
+  (kwspec:host:make-response :status 0 :headers nil :body "" :recorded name))
 
 (defun decode-body [[t type]] ((r record))
   "What the body of R, as JSON, makes of a T."
@@ -642,10 +646,6 @@ top-level form has, as those one macro call makes have one column."
                (declare (ignorable ,ex))
                ,@rest))))))
 
-(defun later-response-p ((name string))
-  "Whether NAME is a response of the design's phase 2d."
-  (= name "respond-recorded"))
-
 ;;; `(passthrough [FAULT] [:capture NAME [:redact (FIELD...)]])`, from its items.
 
 (defun faulty-p ((passthrough (list dfull:form)))
@@ -677,7 +677,7 @@ top-level form has, as those one macro call makes have one column."
   (typecase f (dfull:form:literal (literal-string f)) ((raise :malformed-form))))
 
 (defun file-name-p ((name string))
-  "Whether NAME, a part of a capture's, has only what Windows too has in a file's name. None may be `.` or `..`, or end as these do."
+  "Whether NAME, a part of a fixture's, has only what Windows too has in a file's name. None may be `.` or `..`, or end as these do."
   (let ((ok bool (not (= name "")))
         (last u8 0))
     (foreach name
@@ -692,6 +692,13 @@ top-level form has, as those one macro call makes have one column."
     (foreach (split "/" name) (unless (file-name-p it) (setf ok #f)))
     ok))
 
+(defun fixture-name ((f dfull:form))
+  "The NAME of a fixture that F is written as."
+  (declare (raises :malformed-form :invalid-capture-name))
+  (let ((name string (written-string f)))
+    (unless (capture-name-p name) (raise :invalid-capture-name))
+    name))
+
 (defun capture-of ((passthrough (list dfull:form)))
   "The NAME of the `:capture` of PASSTHROUGH, \"\" when it has none."
   (declare (raises :malformed-form :invalid-capture-name :redact-without-capture))
@@ -704,9 +711,7 @@ top-level form has, as those one macro call makes have one column."
           (unless (and (keyword-p (item options 0) "capture") (or (= count 2) (= count 4))) (raise :malformed-form))
           (when (= count 4)
             (unless (and (keyword-p (item options 2) "redact") (dfull:listp (item options 3))) (raise :malformed-form)))
-          (let ((name string (written-string (item options 1))))
-            (unless (capture-name-p name) (raise :invalid-capture-name))
-            name)))))
+          (fixture-name (item options 1))))))
 
 (defun redact-of ((passthrough (list dfull:form)))
   "The FIELDs of the `:redact` of PASSTHROUGH, whose `:capture` was read; nil when it has none."
@@ -732,7 +737,7 @@ top-level form has, as those one macro call makes have one column."
     out))
 
 (defmacro on (&whole form &rest forms)
-  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, or (passthrough), what the channel's upstream responds to it, which (passthrough (delay D)) holds for D milliseconds; and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish. (passthrough :capture NAME) names the exchange for the harness's `--capture DIR`, which writes it to DIR/NAME.kwrc; :redact (FIELD...) after it says which fields of the response's body are credentials, and it has to be there when the request carries one. (on CHANNEL (contract NAME)) answers each request that the contract NAME is about with a response that is generated from it, or with that of the payload EXPR for (contract NAME :respond EXPR), in which the contract's parameters are those of the request. Only a `defspec` or a `defstate` may have a `contract`."
+  "(on CHANNEL MATCHER RESPONSE...): answers each record of CHANNEL that satisfies MATCHER: the Nth with the Nth RESPONSE, those after the last with the last. A RESPONSE is (respond STATUS BODY) for an HTTP request, or (respond-recorded NAME), the response in fixtures/NAME.kwrc of the package, or (passthrough), what the channel's upstream responds to it, which (passthrough (delay D)) holds for D milliseconds; and (reply PAYLOAD), delivered to its reply-to, for an AMQP publish. (passthrough :capture NAME) names the exchange for the harness's `--capture DIR`, which writes it to DIR/NAME.kwrc; :redact (FIELD...) after it says which fields of the response's body are credentials, and it has to be there when the request carries one. (on CHANNEL (contract NAME)) answers each request that the contract NAME is about with a response that is generated from it, or with that of the payload EXPR for (contract NAME :respond EXPR), in which the contract's parameters are those of the request. Only a `defspec` or a `defstate` may have a `contract`."
   (declare (transparent))
   (let ((site dfull:form (site-of "on" form forms))
         (channel dfull:form (string-form (name-of (item forms 0))))
@@ -745,23 +750,23 @@ top-level form has, as those one macro call makes have one column."
         (raw dfull:form (symbol-form "raw"))
         (answers string "")
         (at u64 0))
-    ;; Before the rules of today's responses: one of phase 2d may be on any
-    ;; channel, with a matcher or without.
-    (foreach (from forms (if (= (length forms) 2) 1 2))
-      (when (later-response-p (head-of it)) (raise :comes-with-phase-2d)))
     (when (= (length responses) 0) (raise :malformed-form))
     (foreach responses
       ;; A fault as a response belongs to no phase yet (§15.1).
       (when (= (head-of it) "fault") (raise :unassigned-fault))
-      (unless (or (= (head-of it) "respond") (= (head-of it) "reply") (= (head-of it) "passthrough") (= (head-of it) "contract")) (raise :unknown-response))
+      (unless (or (= (head-of it) "respond") (= (head-of it) "reply") (= (head-of it) "passthrough") (= (head-of it) "respond-recorded") (= (head-of it) "contract")) (raise :unknown-response))
       (let ((parts (list dfull:form) (dfull:items it))
             (replies bool (= (head-of it) "reply"))
             (passes bool (= (head-of it) "passthrough"))
+            (replays bool (= (head-of it) "respond-recorded"))
             (agreed (list dfull:form) (if (= (head-of it) "contract") (contract-parts parts) nil))
             ;; §3.2: a response may only allocate. That of a contract is no
             ;; function: the extension puts the contract's own in its place, and
             ;; holds EXPR to that.
-            (answer dfull:form (cond (passes `(with-effects (alloc) (kwspec::passed-on ,(delay-of parts))))
+            (answer dfull:form (cond (replays
+                                      ;; As it is written: its place is that of what the extension says of NAME.
+                                      `(kwspec::recorded ,it))
+                                     (passes `(with-effects (alloc) (kwspec::passed-on ,(delay-of parts))))
                                      (replies `(with-effects (alloc) (kwspec:amqp:reply ,(item parts 1))))
                                      ((> (length agreed) 0) `(kwspec::%contract ,(symbol-form "ex") ,site #',(item agreed 0) ,n ,raw ,@(from agreed 1)))
                                      (#t `(with-effects (alloc) (answer ,(item parts 1) ,(item parts 2))))))
@@ -774,6 +779,9 @@ top-level form has, as those one macro call makes have one column."
               (typecase fields
                 (nil nil)
                 ((foreach fields (setf answer `(kwspec::redacting ,answer ,(string-form it)))))))))
+        (when replays
+          (unless (= (length parts) 2) (raise :malformed-form))
+          (fixture-name (item parts 1)))
         ;; No channel takes a reply and another response.
         (unless (or (= answers "") (= replies (= answers "reply"))) (raise :malformed-form))
         ;; One `passthrough` is enough for the channel to need an upstream, and

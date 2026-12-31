@@ -1,0 +1,72 @@
+;;; This file is part of the kwatcher project.
+;;;
+;;; Copyright (C) 2025-2026 Borislav Atanasov
+;;;
+;;; This program is free software: you can redistribute it and/or modify it
+;;; under the terms of the GNU General Public License as published by the Free
+;;; Software Foundation, version 3 of the License only.
+;;;
+;;; This program is distributed in the hope that it will be useful, but WITHOUT
+;;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;;; FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+;;; more details.
+;;;
+;;; You should have received a copy of the GNU General Public License along
+;;; with this program. If not, see <https://www.gnu.org/licenses/>.
+
+;;; What the SUT makes of an upstream's real response, without the upstream:
+;;; that of a-real-price-is-taken in ../../passthrough-specs, 200 cents for one.
+
+(module kwspec-sut-replay:replay)
+(require kwspec :use)
+(require kwspec:http :as http)
+(require kwspec-spec-library:orders :use)
+
+(defspec a-recorded-price-is-taken () ()
+  "An order costs what the upstream quoted when it was captured."
+  (closed http-client)
+  (on http-client (price-p raw)
+    (respond-recorded "prices/mug"))
+  (send public (order "mug" 3)
+    (check (= (http:status raw) 201)))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 600))))
+
+(defspec a-recorded-price-is-the-second () ()
+  "In a sequence it stands among responses that are written, and as the last it repeats."
+  (on http-client (price-p raw)
+    (respond 200 "{\"price\":5}")
+    (respond-recorded "prices/mug"))
+  (send public (order "mug" 1))
+  (await (exactly-once amqp priced-order (priced-p raw))
+    (check (= (.total it) 5)))
+  (foreach (range 0 2)
+    (declare (ignore it))
+    (send public (order "mug" 1))
+    (await (exactly-once amqp priced-order (priced-p raw))
+      (check (= (.total it) 200)))))
+
+(defun orders-at-the-recorded-price ((ex executor) (qty small-qty))
+  "Orders QTY mugs, and checks what they cost."
+  (let ((ex executor ex))
+    (on http-client (price-p raw)
+      (respond-recorded "prices/mug"))
+    (send public (order "mug" qty))
+    (await (exactly-once amqp priced-order (priced-p raw))
+      (check (= (.total it) (* 200 qty))))))
+
+(defspec a-function-answers-with-it ((qty small-qty)) ()
+  "A function of the program names a fixture as a spec does."
+  (orders-at-the-recorded-price ex qty))
+
+(defstruct pricing
+  "How an upstream answers. A slot's default names a fixture too; no spec makes one, as DFL emits no default that is not a literal."
+  (item string "What is priced." :default "mug")
+  (handlers (fn (executor) u64 :effects (alloc io) :raises (:spec-failed)) "Answers, and tells how many handlers are in force then."
+    :default $(((ex executor))
+               (let ((ex executor ex))
+                 (on http-client (price-p raw)
+                   (respond-recorded "prices/mug"))
+                 (length (.ids ex))))))
+
+(export a-recorded-price-is-taken a-recorded-price-is-the-second orders-at-the-recorded-price a-function-answers-with-it pricing)

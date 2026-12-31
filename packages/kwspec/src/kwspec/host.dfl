@@ -94,6 +94,7 @@
   (capture string "Of a `passthrough`, what the exchange is named for `--capture` (design §10.4); \"\" for nothing." :default "")
   (redacts bool "Whether it has a `:redact`, one without a FIELD too." :default #f)
   (redact (list string) "The FIELDs of its `:redact`." :default nil)
+  (recorded string "Of a `respond-recorded`, the fixture whose status, headers and body it answers with (design §10.4): then the rest says nothing; \"\" for another." :default "")
   (breach (or breach nil) "Why the handler answers nothing, though the request is one of its contract: the run ends there, without a verdict." :default nil))
 
 ;;; Beyond `alloc` a handler has `io` only for the generator of a contract's
@@ -134,7 +135,7 @@
   :effects (alloc io fs-read fs-write fs-create net proc random time))
 
 (extern :function install ((s sut) (site string) (channel string) (answers string)) u32
-  "The number of a new handler on CHANNEL, which ANSWERS (`respond`, `reply`, or `passthrough` when one of its responses is one) the records of the window now and those that follow."
+  "The number of a new handler on CHANNEL, which ANSWERS (`respond`, `respond-recorded`, `reply`, or `passthrough` when one of its responses is one) the records of the window now and those that follow."
   :effects (io) :raises (:spec-failed))
 
 (extern :function send ((s sut) (site string) (later string) (channel string) (m message) (ids (list u32))
@@ -323,6 +324,16 @@
   "Writes the exchanges that were named since it was first called, which makes the runs from then on keep them, to the directory DIR, which it makes when there is none, and then the index of all that is there. Nil, or why it cannot."
   :effects (io fs-read fs-write fs-create mutable))
 
+;;; The fixtures that a `respond-recorded` of the program names (design §10.4).
+
+(extern :function fixture ((name string)) nil
+  "The program names the fixture NAME."
+  :effects (alloc mutable))
+
+(extern :function read-fixtures () (or string nil)
+  "Reads the index of the fixtures and the files of all that `fixture` told of, in the directory the harness runs in, before any SUT starts. Nil, or what is wrong with them, a line for each."
+  :effects (io fs-read mutable))
+
 ;;; What the driver modules read a record with.
 
 (extern :function field ((r record) (name string)) (or string nil)
@@ -346,6 +357,6 @@
 (export spec-error sut outcome search record channel setting header message-kind message breach response handler dispatch quantifier verdict clause subexpression
         start install use leave in-force functions-of used use-raised send await await-all verify check-failed closed end kill finish
         matching invariant-check-failed judge judged traced raised
-        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures
+        follow passed-p failed-p round-p may-p take again summary exit-status report conceal redacted note noted write-reports write-captures fixture read-fixtures
         spec-ended verified-count begin-records write-records
         field record-header op status body upstream-response)

@@ -47,6 +47,8 @@
 //! "FILE:LINE" #'NAME%run)` over `(kwspec:main:no-invariants)`. Then comes
 //! what the suite's options say of its reports (§2.3), those that are not given
 //! as their defaults, and the module the suite is in, which tells its package.
+//! Before it is a `(kwspec:main:fixture "NAME")` for each fixture that the
+//! program names (fixtures.zig).
 
 const std = @import("std");
 const dfl = @import("dfl");
@@ -206,8 +208,10 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
     }
     var out = suite.entry.function_definition;
     out.loc = loc;
+    const body = try a.alloc(Node, suite.fixtures.len + 1);
+    for (suite.fixtures, body[0..suite.fixtures.len]) |name, *node| node.* = try c.call(loc, "kwspec:main:fixture", &.{Code.string(loc, name)});
     // The body it was parsed with is its parameter alone.
-    out.body = try a.dupe(Node, &.{try c.call(loc, "kwspec:main:run", &.{
+    body[suite.fixtures.len] = try c.call(loc, "kwspec:main:run", &.{
         out.body[0],
         try c.call(loc, c.nameOf(suite.function), &.{}),
         try c.reference(loc, suite.function, "%config"),
@@ -222,6 +226,7 @@ pub fn main(a: std.mem.Allocator, module: *Module, suite: *const form.Payload, s
             Code.string(loc, @tagName(kind.report_integration orelse .full)),
         }),
         Code.string(loc, suite.module),
-    })});
+    });
+    out.body = body;
     return out;
 }

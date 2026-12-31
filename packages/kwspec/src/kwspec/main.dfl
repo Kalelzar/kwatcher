@@ -40,6 +40,10 @@
 ;;; :capture NAME)` names to DIR/NAME.kwrc, and the index of DIR (design §10.4).
 ;;; It is given only to an `:integration` suite.
 ;;;
+;;; Before any SUT starts, the fixtures of every `(respond-recorded NAME)` of
+;;; the program are read, fixtures/NAME.kwrc of the directory the harness runs
+;;; in, which has to be the spec package's (`fixtures-p`).
+;;;
 ;;; A spec with arguments runs once for each of N cases, each with generated
 ;;; values (kwspec:gen) and a SUT of its own, until one fails; one without
 ;;; runs once. Of a case that failed the smallest inputs are looked for that
@@ -638,6 +642,17 @@
       ((progn (say (format "harness error: the captures cannot be written to ~A: ~A" dir why))
               #f)))))
 
+(defun fixture ((name string))
+  "A `respond-recorded` of the program names NAME: the extension calls it before `run`."
+  (kwspec:host:fixture name))
+
+(defun fixtures-p ()
+  "Whether each fixture of the program is there and is the one its line in the index, as that is now, is of. Says of each that is not."
+  (let ((why (or string nil) (kwspec:host:read-fixtures)))
+    (typecase why
+      (nil #t)
+      ((progn (say why) #f)))))
+
 ;;; The gate for new specs (design §2.2). What counts as a failure is what has
 ;;; the exit status 1: every kind but `environment`, and no harness error.
 
@@ -755,6 +770,9 @@
       (return 2))
     ;; So that a run that is cut short leaves nothing of the one before it.
     (when (and reported (not (reported-p dir "" ""))) (return no-verdict))
+    (unless (fixtures-p)
+      (when reported (reported-p dir (kwspec:host:noted) ""))
+      (return no-verdict))
     ;; From here on the runs keep what they capture.
     (when (and capturing (not (captured-p fixtures))) (return no-verdict))
     (let ((chosen u64 (or seed (std:random:seed-from-os)))
@@ -778,4 +796,4 @@
                 no-verdict)))))
 
 (export configure spec-run case ending entry no-entries no-uses with-use with-entry invariant no-invariants with-invariant json-text json-bool json-i128 json-u128 json-f32 json-f64
-        no-settings with-setting case-seed argument with-input live with-live no-environment ungenerated no-case outcome run-case begin shrunk end run-once audience-of run)
+        no-settings with-setting case-seed argument with-input live with-live no-environment ungenerated no-case outcome run-case begin shrunk end run-once audience-of fixture run)

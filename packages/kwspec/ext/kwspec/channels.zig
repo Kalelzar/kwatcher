@@ -168,7 +168,7 @@ const Walk = struct {
         const answers = call.params[3].string.value;
         const passes = std.mem.eql(u8, answers, "passthrough");
         const takes, const written = switch (bound.driver) {
-            .@"http-client" => .{ if (passes) answers else "respond", "`(respond STATUS BODY)`" },
+            .@"http-client" => .{ if (passes or std.mem.eql(u8, answers, "respond-recorded")) answers else "respond", "`(respond STATUS BODY)`" },
             .amqp => .{ "reply", "`(reply PAYLOAD)`" },
             .http, .cron => return w.refuse(call.loc, no_answer, channel, try w.a.print("its driver is {s}, which takes no answer: an `on` is for a channel of the driver http-client or amqp", .{@tagName(bound.driver)})),
         };

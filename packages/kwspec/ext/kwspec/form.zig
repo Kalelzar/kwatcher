@@ -87,6 +87,9 @@ pub const Payload = struct {
     /// own, which is in none of the code that DFL reads (use.zig).
     answers: []const *Payload = &.{},
     answer_names: []const Named = &.{},
+    /// Of a suite, what the `respond-recorded`s of the program name
+    /// (fixtures.zig).
+    fixtures: []const []const u8 = &.{},
     defined: bool = false,
 
     /// What it has of a spec, when it has a body of body forms.
