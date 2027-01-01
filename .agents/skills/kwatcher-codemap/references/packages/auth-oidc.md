@@ -12,7 +12,7 @@ OIDC **resource server** for HTTP routes (no login/session flow): validates `Aut
 ## Public Exports (`src/root.zig`)
 
 - **Submodules**: `jwk`, `jwt`, `discovery`, `egress`, `Timers`
-- **Middleware**: `WithAuth`, `Opts`, `stripBearer`, `setCookie`, `CookieError`
+- **Middleware**: `WithAuth`, `Opts`, `stripBearer`, `setCookie`, `CookieError`, `resourceRoutes`, `validResource`
 - **Types & DI**: `Settings`, `Identity`, `AuthState`, `AuthStateCtx`, `AuthCtx`, `DiscoveryStore`, `DiscoveryStoreCtx`, `Lifecycle`, `extension`, `ResolvedSettings`
 
 ---
@@ -36,6 +36,8 @@ OIDC **resource server** for HTTP routes (no login/session flow): validates `Aut
   8. Populates `auth_ctx.identity` and invokes the inner handler.
 - **`setCookie(res, identity, io, name, path) CookieError!void`**: Hands the verified token back as an `HttpOnly; Secure; SameSite=Strict` cookie that ends with the token. `error.TokenTooBig` above 4096 bytes with the name, which a browser would drop silently. Call it from a route wrapped *without* `cookie`.
 
+- **`resourceRoutes(path, Context, opts) []const type`** (`src/resource.zig`): The open route `GET /.well-known/oauth-protected-resource<path> @oauthResource` (RFC 9728), which tells clients such as MCP ones the provider and the scopes to ask for (`opts.scopes`, default `openid`). 404 without `Settings.resource`; `well_known` must end in `/.well-known/openid-configuration`. `validResource(address)` is for checking a config.
+
 ---
 
 ## Identity, Settings & DI (`src/identity.zig`, `src/settings.zig`, `src/di.zig`, `src/state.zig`)
@@ -49,7 +51,7 @@ OIDC **resource server** for HTTP routes (no login/session flow): validates `Aut
     - `roles: []const []const u8` (Keycloak-convention `resource_access.<audience>.roles`).
   - Helper: `identity.hasRole("role:name") bool` (also `identity.resourceRoles(...)` in `src/identity.zig`).
   - **Lifetime**: All slices live in `AuthCtx.arena` and are freed by `AuthCtx.deconstruct` after the response is written; never retain past the request.
-- **`Settings`**: `{ well_known: []const u8, audience: []const u8 }`.
+- **`Settings`**: `{ well_known: []const u8, audience: []const u8, authorized_parties: ?[]const []const u8 = null, resource: ?[]const u8 = null }`. With `resource`, the public address of the protected routes, every `WWW-Authenticate` also has `resource_metadata="..."`.
 - **`extension(config_path)`** (`src/di.zig`): Single-arg `.with(category, auth_oidc.extension("auth"), allocator)` DepHub extension registering under `category`:
   - Static `*ResolvedSettings(Config, config_path)` — comptime-checked `Resolver(Config).resolveType(config_path) == Settings`; lazily provides `*Settings` via `authSettings`.
   - Static `*AuthStateCtx` — sets `state.alloc = allocator.allocatorFor("oidc:" ++ config_path)` (panics on tag error).
@@ -110,7 +112,8 @@ Discovery and JWKS fetches ride an app-owned `http-client` driver so outbound Id
 - `src/root.zig` — Public module re-exports and comptime instantiation self-checks
 - `src/middleware.zig` — `WithAuth`, `Opts`, `stripBearer`, `setCookie`, debounced JWKS refresh kick, role enforcement
 - `src/identity.zig` — `Identity`, `hasRole`, `resourceRoles`
-- `src/settings.zig` — `Settings` (`well_known`, `audience`)
+- `src/settings.zig` — `Settings`
+- `src/resource.zig` — `resourceRoutes`, `validResource` (RFC 9728)
 - `src/di.zig` — `extension(config_path)`, `ResolvedSettings`
 - `src/state.zig` — `AuthState`, `AuthStateCtx`, `AuthCtx`, `DiscoveryStore`, `DiscoveryStoreCtx`
 - `src/discovery.zig` — `WellKnown`, standalone `fetchWellKnown`/`fetchKeySet`
@@ -121,6 +124,7 @@ Discovery and JWKS fetches ride an app-owned `http-client` driver so outbound Id
 - `src/test_vectors.zig` — Pinned OpenSSL RSA-2048 PKCS#1 v1.5 JWKS/JWT test vectors
 
 ## Related Packages
+- [mcp.md](./mcp.md) — Its clients sign in by way of `resourceRoutes`
 - [http.md](./http.md) — Target routes and `http.security.SecurityRequirement`
 - [http-client.md](./http-client.md) — Egress driver, `ClientSchedulerShim`, `BridgeShimCtx`
 - [cron.md](./cron.md) — Runs `auth_oidc.Timers`

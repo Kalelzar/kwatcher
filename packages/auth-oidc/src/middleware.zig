@@ -30,6 +30,7 @@ const EventPropertiesEx = core.event.ExtendedProperties;
 const egress = @import("egress.zig");
 const jwt = @import("jwt.zig");
 const state_mod = @import("state.zig");
+const resource = @import("resource.zig");
 const Settings = @import("settings.zig").Settings;
 const identity_mod = @import("identity.zig");
 const Identity = identity_mod.Identity;
@@ -171,13 +172,13 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             const req = ctx.request;
                             const res = ctx.response;
 
+                            const settings = try inj.require(*Settings);
                             const token = switch (presented(req, opts.cookie)) {
                                 .token => |t| t,
-                                .nothing => return fail(res, null),
-                                .malformed => return fail(res, "invalid_request"),
+                                .nothing => return fail(res, settings, null),
+                                .malformed => return fail(res, settings, "invalid_request"),
                             };
 
-                            const settings = try inj.require(*Settings);
                             const state = try inj.require(*state_mod.AuthState);
                             const auth_ctx = try inj.require(*state_mod.AuthCtx);
                             const store = try inj.require(*state_mod.DiscoveryStore);
@@ -201,25 +202,25 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                             // cadence.
                             var keyset = store.latestKeys(try inj.require(std.Io)) orelse {
                                 kickKeysRefresh(inj, store);
-                                return fail(res, null);
+                                return fail(res, settings, null);
                             };
                             const parsed = jwt.parse(arena, token, &keyset) catch |e| switch (e) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.InvalidKid => {
                                     kickKeysRefresh(inj, store);
-                                    return fail(res, "invalid_token");
+                                    return fail(res, settings, "invalid_token");
                                 },
-                                else => return fail(res, "invalid_token"),
+                                else => return fail(res, settings, "invalid_token"),
                             };
 
                             const wk = store.wellKnown(try inj.require(std.Io)) orelse
-                                return fail(res, null);
+                                return fail(res, settings, null);
                             jwt.validate(&parsed.claims, .{
                                 .now = std.Io.Clock.real.now(try inj.require(std.Io)).toSeconds(),
                                 .issuer = wk.issuer,
                                 .audience = settings.audience,
                                 .authorized_parties = settings.authorized_parties,
-                            }) catch return fail(res, "invalid_token");
+                            }) catch return fail(res, settings, "invalid_token");
 
                             const roles = try identity_mod.resourceRoles(
                                 arena,
@@ -235,7 +236,7 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
                                     if (std.mem.eql(u8, r, required)) break :held true;
                                 } else false;
                                 if (!held) {
-                                    res.header("WWW-Authenticate", "Bearer error=\"insufficient_scope\"");
+                                    res.header("WWW-Authenticate", try challenge(res.arena, settings.resource, "insufficient_scope"));
                                     return error.Forbidden;
                                 }
                             }
@@ -253,12 +254,8 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
 
                         /// RFC 6750 challenge; the response body/status is
                         /// rendered by the error handler's Unauthorized mapping.
-                        fn fail(res: anytype, comptime code: ?[]const u8) klib.meta.Return(Handler.call) {
-                            const challenge = if (code) |c|
-                                "Bearer error=\"" ++ c ++ "\""
-                            else
-                                "Bearer";
-                            res.header("WWW-Authenticate", challenge);
+                        fn fail(res: anytype, settings: *const Settings, comptime code: ?[]const u8) klib.meta.Return(Handler.call) {
+                            res.header("WWW-Authenticate", try challenge(res.arena, settings.resource, code));
                             return error.Unauthorized;
                         }
 
@@ -270,6 +267,26 @@ fn WrapRouteHandlers(comptime opts: Opts) type {
             };
         }
     };
+}
+
+/// What a refused client is told: what was wrong with its token, and where to
+/// read how to get one (RFC 9728, `resource.zig`).
+fn challenge(arena: std.mem.Allocator, address: ?[]const u8, comptime code: ?[]const u8) ![]const u8 {
+    const plain = if (code) |c| "Bearer error=\"" ++ c ++ "\"" else "Bearer";
+    const at = address orelse return plain;
+    return std.fmt.allocPrint(arena, plain ++ (if (code == null) " " else ", ") ++ "resource_metadata=\"{s}\"", .{try resource.metadataUrl(arena, at)});
+}
+
+test challenge {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = std.testing;
+    try t.expectEqualStrings("Bearer", try challenge(a, null, null));
+    try t.expectEqualStrings("Bearer error=\"invalid_token\"", try challenge(a, null, "invalid_token"));
+    const where = "resource_metadata=\"https://x/.well-known/oauth-protected-resource/kwev\"";
+    try t.expectEqualStrings("Bearer " ++ where, try challenge(a, "https://x/kwev", null));
+    try t.expectEqualStrings("Bearer error=\"invalid_token\", " ++ where, try challenge(a, "https://x/kwev", "invalid_token"));
 }
 
 // Ref all decls — WithAuth/WrapRouteHandlers are generic; instantiated in

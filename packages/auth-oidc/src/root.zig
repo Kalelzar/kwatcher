@@ -62,6 +62,10 @@ pub const stripBearer = @import("middleware.zig").stripBearer;
 pub const setCookie = @import("middleware.zig").setCookie;
 pub const CookieError = @import("middleware.zig").CookieError;
 
+/// Tells clients which provider to sign in at (RFC 9728).
+pub const resourceRoutes = @import("resource.zig").resourceRoutes;
+pub const validResource = @import("resource.zig").validResource;
+
 pub const extension = @import("di.zig").extension;
 pub const ResolvedSettings = @import("di.zig").ResolvedSettings;
 
@@ -97,6 +101,10 @@ comptime {
     for (secured ++ WithAuth(Rts, .{ .cookie = "kw" })) |CR| {
         _ = &CR.call;
     }
+
+    const document = resourceRoutes("/secured", Context, .{});
+    if (document.len != 1 or document[0].method != .get) @compileError("BUG: resourceRoutes");
+    _ = &document[0].call;
 
     // DI extension: instantiate against a representative app config.
     const Config = struct { auth: Settings };

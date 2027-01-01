@@ -33,6 +33,11 @@ pub const Settings = struct {
     /// credentials). Such a token must carry an `azp`. Null accepts only
     /// tokens issued to `audience` itself.
     authorized_parties: ?[]const []const u8 = null,
+    /// The address clients know the protected routes by, e.g.
+    /// `https://mcp.example.com/kwev`. With it, a refusal tells them where to
+    /// read which provider to sign in at (`resourceRoutes`, RFC 9728). Null
+    /// for what only its own pages call.
+    resource: ?[]const u8 = null,
 };
 
 // Ref all decls
