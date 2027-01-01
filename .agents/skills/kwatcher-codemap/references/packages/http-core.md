@@ -20,7 +20,7 @@ Shared HTTP kernel consumed by both `http` (ingress) and `http-client` (egress) 
 ### `grammar.Lexer`
 - **`Lexer.lex(comptime buffer: []const u8) []const Token`** (`@setEvalBranchQuota(10000)`) and **`Lexer.debug(tokens, buffer)`** (`@compileLog` dump). `Token` (`{ kind, lexeme, start, end }`) and `Kind` are private to `Lexer`.
 - **Keywords** (case-insensitive): `get`, `post`, `put`, `patch`, `delete`, `options`, `head`, `trace`, `connect`, `provide`. Matched only when `cursor + len < buffer.len` and immediately followed by `' '`, `'\r'`, `'\t'`, or `'!'`; otherwise rolled back and lexed as `.identifier` (so `/path`, `/profile`, `/health`, `/get/x`, etc. lex as identifiers).
-- **Identifiers**: Start with `[a-zA-Z0-9_\-$]`, continue with `[a-zA-Z0-9_\-$.]` (embedded/trailing `.` stays inside one `.identifier` token for dotted paths like `a.var0.len` or filenames like `index.html`). A leading `.` is rejected unless it starts `...` (`.spread`).
+- **Identifiers**: Start with `[a-zA-Z0-9_\-$]`, continue with `[a-zA-Z0-9_\-$.]` (embedded/trailing `.` stays inside one `.identifier` token for dotted paths like `a.var0.len` or filenames like `index.html`). A leading `.` is rejected unless it starts `...` (`.spread`) or comes right behind a `/` (`/.well-known`).
 - **Punctuation**: `/` (`.route_separator`), `{` / `}` (`.lbrace`/`.rbrace`), `[` / `]` (`.lbracket`/`.rbracket`), `*` (`.wildcard`), `...` (`.spread`), `@` (`.atsign`), `!` (`.norecord`), plus a trailing `.eof`.
 - **Whitespace**: Skips `' '`, `'\t'`, `'\r'` only (`'\n'` is an unexpected-character `@compileError`).
 

@@ -27,7 +27,8 @@
 //! ; "!" after the verb is the norecord modifier; grammar-level only —
 //! ; each driver decides whether (and what) it means.
 //! Verb ::= "get" | "post" | "put" | "patch" | "delete" | "options" | "head" | "trace" | "connect"
-//! Identifier ::= ( Letter | Digit | "_" | "-" | "$")+
+//! Identifier ::= "."? ( Letter | Digit | "_" | "-" | "$" | "." )+
+//!     A "." comes first only right behind a "/", as in `/.well-known`.
 //! Letter         ::= "a"..."z" | "A"..."Z"
 //! Digit          ::= "0"..."9"
 //! Path ::= PathSegment ( "/" PathSegment )
@@ -287,6 +288,9 @@ pub const Lexer = struct {
                                 cursor += 3;
                                 tokens = tokens ++ .{new(.spread, buffer, start, cursor)};
                                 continue :state .begin;
+                            } else if (cursor > 0 and buffer[cursor - 1] == '/') {
+                                // A segment such as `.well-known`.
+                                continue :state .identifier;
                             } else {
                                 @compileError(std.fmt.comptimePrint(
                                     "Encountered unexpected '.'. '.' is only allowed as part of a path expression or the spread operator.\nAt char {d}, \ncontext: {s}\n{s}^",
@@ -412,6 +416,18 @@ pub const Lexer = struct {
         try std.testing.expectEqual(Kind.identifier, tokens[2].kind);
         try std.testing.expectEqualStrings("api", tokens[2].lexeme);
         try std.testing.expectEqual(Kind.eof, tokens[3].kind);
+    }
+
+    test "a segment can begin with a dot" {
+        const tokens = comptime Lexer.lex("GET /.well-known/x");
+        try std.testing.expectEqual(6, tokens.len);
+        try std.testing.expectEqual(Kind.identifier, tokens[2].kind);
+        try std.testing.expectEqualStrings(".well-known", tokens[2].lexeme);
+        // The spread is still one.
+        const spread = comptime Lexer.lex("GET /[...a.b]");
+        try std.testing.expectEqual(Kind.spread, spread[3].kind);
+        const direct = comptime Lexer.lex("GET /...a");
+        try std.testing.expectEqual(Kind.spread, direct[2].kind);
     }
 
     test "basic_post" {
