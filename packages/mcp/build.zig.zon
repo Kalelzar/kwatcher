@@ -1,0 +1,29 @@
+.{
+    .name = .kw_mcp,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x55b76c3a995f1755,
+    .dependencies = .{
+        .kw_core = .{
+            .path = "../core",
+        },
+        .kw_http = .{
+            .path = "../http",
+        },
+        // Only for its module kw-jsonrpc.
+        .kw_stream = .{
+            .path = "../stream",
+        },
+        .klib = .{
+            .url = "git+https://github.com/Kalelzar/klib.git#0cd9445a3e6e3b221490d49108e947188881715d",
+            .hash = "klib-0.0.0-vum4ZECYAADdwIt-nHSYwH9QshEnJ6PkIXuu8Ybr7Q7W",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

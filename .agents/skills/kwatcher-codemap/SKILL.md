@@ -64,6 +64,7 @@ Each subpackage under `packages/<name>` has a dedicated reference at `./referenc
 | `http-core` | 5 | `kw-http-core` | Dependency-free shared HTTP route-string grammar & AST | [http-core.md](./references/packages/http-core.md) |
 | `kw-http-template` | 3 | `kw-http-template` | `zmpl` HTML template rendering & content negotiation for HTTP routes | [kw-http-template.md](./references/packages/kw-http-template.md) |
 | `kwev` | 3 | `kw-kwev`, exe `kwev` | Binary/ZON event trace format, recorder & inspection CLI | [kwev.md](./references/packages/kwev.md) |
+| `mcp` | 2 | `kw-mcp` | Tools for AI agents (Model Context Protocol) as HTTP routes | [mcp.md](./references/packages/mcp.md) |
 | `orm` | 5 | `kw-orm` | ORM markers, typestate queries & migration IR/runner for any SQL backend | [orm.md](./references/packages/orm.md) |
 | `orm-postgres` | 5 | `kw-orm-postgres` | `kw-orm` on Postgres (pg.zig) | [orm-postgres.md](./references/packages/orm-postgres.md) |
 | `orm-sqlite` | 5 | `kw-orm-sqlite` | `kw-orm` on SQLite | [orm-sqlite.md](./references/packages/orm-sqlite.md) |
