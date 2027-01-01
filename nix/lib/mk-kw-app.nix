@@ -11,6 +11,8 @@
 , vendorGrafts ? { }       # "vendor/<x>" -> a source, for submodules of the application's own
 , buildFlags ? [ "-Dall" ]
 , withUiFlags ? [ "-Dall" "-Dui=true" ]
+, variants ? { }           # more builds of the program: name -> flags besides buildFlags. Each is there
+                           # as <name>, cross-<arch>-<name> and docs-<name>, and is tested too.
 , optionalBuildFlags ? [ "-Dmetrics=true" "-Dstrip=true" ]   # dropped if build.zig doesn't declare them
 , optimize ? "small"       # of the programs. An application is mostly idle, and `small`
                            # compiles in half the time; "fast" for one that computes.
@@ -54,17 +56,31 @@ let
         zigDeps = zb.joinZigDeps name [ framework.zigDeps ownDeps ];
       };
       # One run of the docs generator for `default` and every cross-<arch>.
-      docs = zb.mkZigDocs {
-        pname = "${name}-docs";
+      docsFor = suffix: flags: zb.mkZigDocs {
+        pname = "${name}${suffix}-docs";
         inherit (common) version workspace relPath zigDeps;
-        inherit optimize buildFlags optionalBuildFlags;
+        inherit optimize optionalBuildFlags;
+        buildFlags = flags;
       };
+      docs = docsFor "" buildFlags;
       build = docs: suffix: flags: zb.mkZigBuild (common // {
         pname = name + suffix;
         buildFlags = flags;
         inherit optimize optionalBuildFlags docs;
       });
-      cross = arch: target: lib.nameValuePair "cross-${arch}" (build docs "-cross-${arch}" (buildFlags ++ [ "-Dtarget=${target}" ]));
+      # What gets deployed: the target's baseline CPU instead of the builder's
+      # own, and musl (`linuxAbi`), so that the program needs nothing else.
+      crosses = docs: suffix: flags: lib.mapAttrs'
+        (arch: target: lib.nameValuePair "cross-${arch}${suffix}" (build docs "${suffix}-cross-${arch}" (flags ++ [ "-Dtarget=${target}" ])))
+        ({ x86_64 = "x86_64-linux-${linuxAbi}"; aarch64 = "aarch64-linux-${linuxAbi}"; }
+          // lib.optionalAttrs windows { windows = "x86_64-windows"; });
+      variant = key: extra:
+        let
+          suffix = "-${key}";
+          flags = buildFlags ++ extra;
+          ownDocs = docsFor suffix flags;
+        in
+        { ${key} = build ownDocs suffix flags; "docs${suffix}" = ownDocs; } // crosses ownDocs suffix flags;
     in
     rec {
       packages = {
@@ -74,19 +90,20 @@ let
         zigDeps = ownDeps;
         inherit workspace;
       }
-      # What gets deployed: the target's baseline CPU instead of the builder's
-      # own, and musl (`linuxAbi`), so that the program needs nothing else.
-      // lib.listToAttrs ([ (cross "x86_64" "x86_64-linux-${linuxAbi}") (cross "aarch64" "aarch64-linux-${linuxAbi}") ]
-        ++ lib.optional windows (cross "windows" "x86_64-windows"));
+      // crosses docs "" buildFlags
+      // lib.concatMapAttrs variant variants;
 
       # `zig build check test` for a platform, on any machine. Windows is left to
       # cross-windows.
       tests = lib.genAttrs [ "x86_64" "aarch64" ] (platform:
-        zb.mkZigCheck { pname = name; large = true; tools = testTools pkgs; inherit platform; inherit (common) version workspace relPath zigDeps; });
+        let
+          test = suffix: flags: zb.mkZigCheck { pname = name + suffix; buildFlags = flags; large = true; tools = testTools pkgs; inherit platform; inherit (common) version workspace relPath zigDeps; };
+        in
+        { test = test "" [ ]; } // lib.mapAttrs' (key: flags: lib.nameValuePair "test-${key}" (test "-${key}" flags)) variants);
 
-      legacyPackages.ci = lib.mapAttrs (platform: check: {
-        test = zb.passedAnywhere { inherit check; reference = outputs.x86_64-linux.tests.${platform}; };
-      }) tests;
+      legacyPackages.ci = lib.mapAttrs (platform: lib.mapAttrs (key: check:
+        zb.passedAnywhere { inherit check; reference = outputs.x86_64-linux.tests.${platform}.${key}; }
+      )) tests;
 
       checks = {
         build = build docs "" buildFlags;

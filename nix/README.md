@@ -79,7 +79,9 @@ The application has this repo as the submodule `vendor/kwatcher`, for plain
 The outputs are `packages.<system>.{default,with-ui,docs,cross-x86_64,cross-aarch64}`,
 with `windows = true` also `cross-windows`, `checks.<system>.{build,test}`,
 `legacyPackages.<system>.ci.{x86_64,aarch64}.test`, which any machine can run, and a
-`devShells.<system>.default`. Programs are built `small` unless the application says
+`devShells.<system>.default`. `variants.<name> = [ "-Dflag=true" ]` builds and tests the
+program once more with other flags: `<name>`, `docs-<name>`, `cross-<arch>-<name>` and
+`ci.<arch>.test-<name>`. Programs are built `small` unless the application says
 `optimize = "fast"`, and without debug info. Deploy `cross-<arch>`, not `default`, which is built
 for the CPU of the machine that builds it. The other arguments are at the top of
 `lib/mk-kw-app.nix`.

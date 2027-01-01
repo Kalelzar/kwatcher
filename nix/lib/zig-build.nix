@@ -309,13 +309,14 @@ rec {
   # large: compiling one of its programs takes over 2 GB. Several at once get a
   # Pi's nix-daemon to its memory limit, where they crawl for hours instead of
   # failing. One for every 6 GB of the machine then.
-  mkZigCheck = { pname, version, workspace, relPath, zigDeps, platform ? null, large ? false, tools ? [ ] }:
+  mkZigCheck = { pname, version, workspace, relPath, zigDeps, buildFlags ? [ ], platform ? null, large ? false, tools ? [ ] }:
     let
       windows = platform == "windows";
       foreign = platform != null && !windows && platform != pkgs.stdenv.hostPlatform.parsed.cpu.name;
       flags = lib.optionalString (platform != null)
         (if windows then " -Dtarget=x86_64-windows" else " -Dtarget=${platform}-linux-musl")
-      + lib.optionalString foreign " -fqemu";
+      + lib.optionalString foreign " -fqemu"
+      + lib.concatMapStrings (flag: " ${lib.escapeShellArg flag}") buildFlags;
     in
     pkgs.stdenvNoCC.mkDerivation {
       pname = "${pname}-test" + lib.optionalString (platform != null) "-${platform}";
